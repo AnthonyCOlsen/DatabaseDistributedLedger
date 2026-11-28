@@ -32,6 +32,8 @@ internal static class Step2aCommand
             Scenario[] scenarios = args.Length == 2
                 ? [Scenario.Enrolled, Scenario.Unenrolled, Scenario.DuplicateSeed, Scenario.LostReply]
                 : args[2] switch { "--rollback" => [Scenario.Rollback], "--commit-control" => [Scenario.Enrolled],
+                    "--rebind-control" => [Scenario.Rebind],
+                    "--abandon-control" => [Scenario.Abandon, Scenario.Enrolled],
                     "--discard-at-savepoint" => [Scenario.Discard], "--retain-at-savepoint" => [Scenario.Retain],
                     "--outer-release" => [Scenario.Outer], "--outer-denied" => [Scenario.OuterDenied],
                     "--create-notes" => [Scenario.SchemaRollback, Scenario.SchemaUnsupported, Scenario.SchemaMixed, Scenario.SchemaCreate],
@@ -58,6 +60,7 @@ internal static class Step2aCommand
             using var server = new NamedPipeServerStream(PipeDirection.InOut, true, false, handle);
             foreach (var scenario in scenarios)
             {
+                if (scenarios[0] == Scenario.Abandon) Console.WriteLine($"NATIVE_ENDPOINT scenario={scenario} pipe={name}");
 #if UDDL_STORED_COMMIT_FIXTURE
                 ServeChild(server, name, ledger, scenario, path, fixtureRoot, journalKey);
 #else
@@ -97,7 +100,16 @@ internal static class Step2aCommand
         catch { file.Dispose(); throw; }
     }
 
-    private enum Scenario { Enrolled, Unenrolled, DuplicateSeed, LostReply, Rollback, Discard, Retain, Outer, OuterDenied, OuterLost, Update, Delete, Unchanged, Missing, UpdateRollback,
+    private static void ReportNativeLibrary(Process child)
+    {
+        var dll = child.Modules.Cast<ProcessModule>().Single(m =>
+            string.Equals(m.ModuleName, "publication-sqlite.dll", StringComparison.OrdinalIgnoreCase));
+        using var file = File.OpenRead(dll.FileName);
+        var hash = System.Security.Cryptography.SHA256.HashData(file);
+        Console.WriteLine($"NATIVE_LIBRARY pid={child.Id} sha256={Convert.ToHexString(hash)} path={dll.FileName}");
+    }
+
+    private enum Scenario { Enrolled, Unenrolled, DuplicateSeed, LostReply, Rollback, Abandon, Rebind, Discard, Retain, Outer, OuterDenied, OuterLost, Update, Delete, Unchanged, Missing, UpdateRollback,
         SchemaCreate, SchemaAdd, SchemaDrop, SchemaDuplicate, SchemaUnsupported, SchemaRollback, SchemaMixed,
 #if UDDL_STORED_COMMIT_FIXTURE
         StoredCommit, StoredRefused, StoredLost,
@@ -122,13 +134,13 @@ internal static class Step2aCommand
         var enroll = scenario is not (Scenario.Unenrolled or Scenario.OuterDenied);
         bool update = scenario is Scenario.Update or Scenario.UpdateRollback or Scenario.Unchanged;
         bool schema = scenario is Scenario.SchemaCreate or Scenario.SchemaAdd or Scenario.SchemaDrop;
-        bool silent = scenario is Scenario.SchemaMixed or Scenario.SchemaDuplicate or Scenario.SchemaUnsupported or Scenario.SchemaRollback or Scenario.Rollback or Scenario.Unchanged or Scenario.Missing or Scenario.UpdateRollback;
+        bool silent = scenario is Scenario.Abandon or Scenario.SchemaMixed or Scenario.SchemaDuplicate or Scenario.SchemaUnsupported or Scenario.SchemaRollback or Scenario.Rollback or Scenario.Unchanged or Scenario.Missing or Scenario.UpdateRollback;
         var row = update || scenario == Scenario.DuplicateSeed ? new Guid("01000000-0000-0000-0000-000000000000") :
             scenario == Scenario.Delete ? new Guid("02000000-0000-0000-0000-000000000000") : Guid.NewGuid();
         bool savepoint = outer || scenario is Scenario.Discard or Scenario.Retain;
-        bool barrier = savepoint || schema;
+        bool barrier = savepoint || schema || scenario == Scenario.Rebind;
         var start = new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "publication-client.exe"))
-        { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardInput = barrier };
+        { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardInput = barrier || scenario == Scenario.Abandon };
         start.ArgumentList.Add(path);
         start.ArgumentList.Add(row.ToString("N"));
         if (update || scenario is Scenario.Delete or Scenario.Missing)
@@ -140,6 +152,8 @@ internal static class Step2aCommand
         if (scenario == Scenario.StoredLost) start.ArgumentList.Add("--lost-reply");
 #endif
         if (scenario == Scenario.Rollback) start.ArgumentList.Add("--rollback");
+        if (scenario == Scenario.Abandon) start.ArgumentList.Add("--abandon");
+        if (scenario == Scenario.Rebind) start.ArgumentList.Add("--rebind");
         if (savepoint) start.ArgumentList.Add(outer ? "--outer-release" : scenario == Scenario.Discard ? "--discard-at-savepoint" : "--retain-at-savepoint");
         start.Environment["UDDL_PROJECTION"] = path;
         start.Environment["UDDL_SERVER_PID"] = Environment.ProcessId.ToString();
@@ -157,6 +171,21 @@ internal static class Step2aCommand
             _ = child.SafeHandle;
             if (silent && connection is not null)
             {
+                if (scenario == Scenario.Abandon)
+                {
+                    // Pin the loaded module while the native statement and connection are live.
+                    using var timeout = new CancellationTokenSource(WaitMs);
+                    string? line;
+                    do
+                    {
+                        line = child.StandardOutput.ReadLineAsync(timeout.Token).AsTask().GetAwaiter().GetResult();
+                        if (line is null) throw new IOException("Native client exited before abandonment barrier");
+                        Console.WriteLine(line);
+                    } while (line != "ABANDON step=101 changes=1 ac=0");
+                    ReportNativeLibrary(child);
+                    child.StandardInput.WriteLine("G");
+                    child.StandardInput.Flush();
+                }
                 if (!child.WaitForExit(WaitMs)) throw new IOException($"{scenario} client timed out");
                 Console.Write(child.StandardOutput.ReadToEnd());
                 observation.Cancel();
@@ -167,6 +196,12 @@ internal static class Step2aCommand
                 }
                 catch (OperationCanceledException) when (connection.IsCanceled) { }
                 if (child.ExitCode != 0) throw new IOException($"{scenario} client failed");
+                if (scenario == Scenario.Abandon)
+                {
+                    var inventory = ledger.SelectExport().Blocks;
+                    var hash = System.Security.Cryptography.SHA512.HashData(Ddlb.Encode(inventory));
+                    Console.WriteLine($"ABANDON_INVENTORY blocks={inventory.Count} sha512={Convert.ToHexString(hash)}");
+                }
                 Console.WriteLine($"{(scenario == Scenario.Rollback ? "ROLLBACK_OBSERVED" : "NO_SUBMISSION")} scenario={scenario} pid={child.Id} connections=0 requests=0");
                 return;
             }
@@ -195,7 +230,8 @@ internal static class Step2aCommand
                     throw new IOException("Unexpected submission before outer COMMIT");
                 }
                 catch (OperationCanceledException) when (connection!.IsCanceled) { }
-                if ((outer || schema) && ledger.SelectExport().Blocks.Any(record => record.Id == block))
+                if (scenario == Scenario.Rebind) ReportNativeLibrary(child);
+                if ((outer || schema || scenario == Scenario.Rebind) && ledger.SelectExport().Blocks.Any(record => record.Id == block))
                     throw new IOException("Block already retained before transaction boundary");
                 Console.WriteLine(outer ? "BEFORE_OUTER_RELEASE connections=0 requests=0 block=absent" :
                     "BEFORE_OUTER_COMMIT connections=0 requests=0");
