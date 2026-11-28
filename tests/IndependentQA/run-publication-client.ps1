@@ -358,6 +358,11 @@ Run $exe @('--instance-root',$l,'instance','init') 'instance' 0
 Run $exe @('--instance-root',$l,'ledger','init') 'genesis' 0
 [IO.File]::WriteAllBytes($db,$image)
 $before=(Get-FileHash -LiteralPath $db).Hash
+$rebindRoot=Join-Path $d 'rebind'
+Run $exe @('--instance-root',$rebindRoot,'instance','init') 'rebind-init' 0
+Run $exe @('--instance-root',$rebindRoot,'ledger','init') 'rebind-genesis' 0
+[IO.File]::WriteAllBytes("$rebindRoot.DLDB",$image)
+$rebindProjectionHash=(Get-FileHash "$rebindRoot.DLDB").Hash
 $r=Join-Path $d 'replica'
 $rdb=Join-Path $d 'replica.DLDB'
 $gen=(Get-Content "$b\genesis.out" -Raw | ConvertFrom-Json).data
@@ -418,6 +423,54 @@ foreach($e in 'Created','Changed','Deleted','Renamed','Error'){Register-ObjectEv
 $watch.EnableRaisingEvents=$true
 try{
   [IO.File]::WriteAllText("$d\control-before",'before')
+  Run $exe @('--instance-root',$rebindRoot,'block','export','--output',"$b\rebind-before.ddlb") 'rebind-before' 0
+  Run $exe @('serve-projection-write',"$rebindRoot.DLDB",'--rebind-control') 'rebind-host' 0
+  $trace=Get-Content "$b\rebind-host.out" -Raw
+  $launch=[regex]::Match($trace,'LAUNCH_EXPECTED scenario=Rebind instance=(\S+) enrolled=True block=(\S+) table=(\S+) row=(\S+)')
+  $identity=(Get-Content "$b\rebind-init.out" -Raw | ConvertFrom-Json).data
+  if(!$launch.Success -or $launch.Groups[1].Value -ne $identity.instance_guid -or
+     $launch.Groups[3].Value.Replace('-','') -ne ('1'*32)){throw 'Rebind launch identity'}
+  $id=$launch.Groups[2].Value
+  $rowB=$launch.Groups[4].Value.Replace('-','').ToUpperInvariant()
+  $a=[Convert]::FromHexString($rowB)
+  $a[0]=$a[0] -bxor 128
+  $rowA=[Convert]::ToHexString($a)
+  $body='01'+('1'*32)+$rowB+'00'
+  $child=[regex]::Match($trace,'PRODUCER_EXIT pid=(\d+) exit=0')
+  $dll=Get-Item -LiteralPath (Join-Path $App 'publication-sqlite.dll')
+  if(!$child.Success -or !$trace.Contains("NATIVE_LIBRARY pid=$($child.Groups[1].Value) sha256=$((Get-FileHash $dll.FullName).Hash) path=$($dll.FullName)") -or
+     [regex]::Matches($trace,'REBIND step=').Count -ne 1 -or [regex]::Matches($trace,'SUBMISSION_RECEIVED').Count -ne 1 -or
+     [regex]::Matches($trace,'PUBLISH_RETURNED').Count -ne 1){throw 'Rebind module, execution or submission count'}
+  $markers=@('SQL [BEGIN] rc=101','REBIND prepare_v3 flags=0 rc=0',"REBIND A=$rowA rc=0",'REBIND reset-unstepped=0',
+    "REBIND B=$rowB rc=0",'REBIND step=101 changes=1 ac=0','REBIND finalize=0 ac=0',
+    'BEFORE_OUTER_COMMIT connections=0 requests=0',"SUBMISSION_RECEIVED scenario=Rebind block=$id",
+    "block=$id event=$body hash=","sameLaunch=True block=$id event=$body status=1",'SQL [COMMIT] rc=101')
+  $last=-1
+  foreach($marker in $markers){
+    $at=$trace.IndexOf($marker,[StringComparison]::OrdinalIgnoreCase)
+    if($at -le $last){throw "Missing or out-of-order rebind marker: $marker"}
+    $last=$at
+  }
+  Run $exe @('--instance-root',$rebindRoot,'block','get','--id',$id,'--output',"$b\rebind.raw") 'rebind-block' 0
+  $raw=[IO.File]::ReadAllBytes("$b\rebind.raw")
+  if($raw.Length -ne 261 -or [Convert]::ToHexString($raw,34,16) -ne $id.Replace('-','') -or
+     [Convert]::ToHexString($raw,58,32) -ne $identity.public_key_hex -or
+     [Convert]::ToHexString($raw,163,34) -ne $body){throw 'Rebound signed content differs'}
+  Confirm-BlockSignature 'rebind' $raw
+  Run $exe @('--instance-root',$rebindRoot,'block','export','--output',"$b\rebind-after.ddlb") 'rebind-after' 0
+  # Account for every signed byte: precisely the original genesis and B, no event for A.
+  $beforeRebind=[IO.File]::ReadAllBytes("$b\rebind-before.ddlb")
+  $afterRebind=[IO.File]::ReadAllBytes("$b\rebind-after.ddlb")
+  if((Get-Content "$b\rebind-before.out" -Raw | ConvertFrom-Json).data.block_count -ne 1 -or
+     (Get-Content "$b\rebind-after.out" -Raw | ConvertFrom-Json).data.block_count -ne 2 -or
+     $afterRebind.Length -ne $beforeRebind.Length+8+$raw.Length -or
+     [Convert]::ToHexString($beforeRebind,14,$beforeRebind.Length-14) -ne [Convert]::ToHexString($afterRebind,14,$beforeRebind.Length-14) -or
+     [System.Buffers.Binary.BinaryPrimitives]::ReadUInt64BigEndian([byte[]]$afterRebind[$beforeRebind.Length..($beforeRebind.Length+7)]) -ne $raw.Length -or
+     [Convert]::ToHexString($raw) -ne [Convert]::ToHexString($afterRebind,$beforeRebind.Length+8,$raw.Length)){
+    throw 'Rebind inventory is not precisely genesis plus B'
+  }
+  if((Get-FileHash "$rebindRoot.DLDB").Hash -ne $rebindProjectionHash){throw 'Rebind projection changed'}
+  foreach($suffix in '-journal','-wal','-shm'){if(Test-Path -LiteralPath "$rebindRoot.DLDB$suffix"){throw "Rebind sidecar $suffix"}}
   Run $exe @('--instance-root',$r,'block','export','--output',"$b\replica-before.ddlb") 'replica-before' 0
   Run $exe @('serve-projection-write',$rdb,'--commit-control') 'replica-write' 0
   $trace=Get-Content "$b\replica-write.out" -Raw
@@ -449,10 +502,43 @@ try{
     (Get-Content "$b\inventory-after.out" -Raw | ConvertFrom-Json).data.block_count -ne 1){throw 'Rollback changed inventory'}
   Run $exe @('--instance-root',$l,'block','get','--id',$match.Groups[1].Value,'--output',"$b\unexpected.raw") 'rollback-read' 4
   if((Get-Content "$b\rollback-read.out" -Raw | ConvertFrom-Json).error.code -ne 'BLOCK_NOT_FOUND'){throw 'Unexpected rollback lookup'}
-  Run $exe @('serve-projection-write',$db,'--commit-control') 'positive' 0
+  $seedHash=(Get-FileHash -LiteralPath $ordinary).Hash
+  Run $exe @('serve-projection-write',$db,'--abandon-control') 'positive' 0
   $positive=Get-Content "$b\positive.out" -Raw
+  $parts=@($positive -split '(?m)^NATIVE_ENDPOINT scenario=Enrolled ')
+  if($parts.Count -ne 2){throw 'Missing same-endpoint COMMIT control'}
+  $abandon=$parts[0]
+  $endpoint=[regex]::Match($abandon,'(?m)^NATIVE_ENDPOINT scenario=Abandon pipe=(\S+)\r?$')
+  $launch=[regex]::Match($abandon,'LAUNCH_EXPECTED scenario=Abandon instance=(\S+) enrolled=True block=(\S+) table=\S+ row=(\S+)')
+  $child=[regex]::Match($abandon,'NO_SUBMISSION scenario=Abandon pid=(\d+) connections=0 requests=0')
+  if(!$endpoint.Success -or !$parts[1].StartsWith("pipe=$($endpoint.Groups[1].Value)") -or
+     !$launch.Success -or $launch.Groups[1].Value -ne $ms.instance.instance_guid -or !$child.Success -or
+     !$abandon.Contains("PRODUCER_EXIT pid=$($child.Groups[1].Value) exit=0") -or
+     $abandon -match 'SUBMISSION_RECEIVED|PUBLISH_RETURNED|SQL \[(COMMIT|ROLLBACK)\]'){throw 'Abandonment IPC or child receipt'}
+  $dll=Get-Item -LiteralPath (Join-Path $App 'publication-sqlite.dll')
+  $digest=(Get-FileHash -LiteralPath $dll.FullName).Hash
+  if(!$abandon.Contains("NATIVE_LIBRARY pid=$($child.Groups[1].Value) sha256=$digest path=$($dll.FullName)")){
+    throw 'Native module path or digest mismatch'
+  }
+  $markers=@('SQL [BEGIN] rc=101','ABANDON prepare=0','ABANDON bind=0','ABANDON step=101 changes=1 ac=0',
+             'ABANDON close-busy=5','ABANDON after-busy ac=0','ABANDON reset=0 ac=0','ABANDON finalize=0 ac=0',
+             'ABANDON close=0')
+  $last=-1
+  foreach($marker in $markers){
+    $at=$abandon.IndexOf($marker,[StringComparison]::Ordinal)
+    if($at -le $last){throw "Missing or out-of-order native call: $marker"}
+    $last=$at
+  }
+  $baseline=(Get-FileHash -LiteralPath "$b\after.ddlb" -Algorithm SHA512).Hash
+  if(!$abandon.Contains("ABANDON_INVENTORY blocks=1 sha512=$baseline") -or
+     (Get-FileHash -LiteralPath $ordinary).Hash -ne $seedHash -or
+     (Get-FileHash -LiteralPath $db).Hash -ne $before){throw 'Abandonment changed inventory, seed or projection'}
+  Run $exe @('--instance-root',$l,'block','get','--id',$launch.Groups[2].Value,'--output',"$b\unexpected-abandon.raw") 'abandon-absent' 4
+  if((Get-Content "$b\abandon-absent.out" -Raw | ConvertFrom-Json).error.code -ne 'BLOCK_NOT_FOUND'){throw 'Abandoned event lookup'}
+
   $commit=[regex]::Match($positive,'LAUNCH_EXPECTED scenario=Enrolled instance=\S+ enrolled=True block=(\S+) table=(\S+) row=(\S+)')
-  if(!$commit.Success -or $commit.Groups[1].Value -eq $match.Groups[1].Value -or
+  if(!$commit.Success -or $commit.Groups[1].Value -eq $launch.Groups[2].Value -or $commit.Groups[3].Value -eq $launch.Groups[3].Value -or
+     $commit.Groups[1].Value -eq $match.Groups[1].Value -or
      $commit.Groups[3].Value -eq $match.Groups[3].Value -or [regex]::Matches($positive,'SUBMISSION_RECEIVED').Count -ne 1 -or
      !$positive.Contains('SQL [COMMIT] rc=101') -or !$positive.Contains('status=1')){throw 'Commit control evidence incomplete'}
   Run $exe @('--instance-root',$l,'block','export','--output',"$b\control.ddlb") 'inventory-control' 0
