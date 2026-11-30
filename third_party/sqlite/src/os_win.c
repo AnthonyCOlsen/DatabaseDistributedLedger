@@ -4358,6 +4358,13 @@ static int winOpen(
   ));
 #endif
 
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  /* UDDL-TODO: no physical VFS capability until storage roles are qualified.
+  ** Guard direct use of the built-in VFS as well as sqlite3OsOpen callers. */
+  id->pMethods = 0;
+  if( pOutFlags ) *pOutFlags = 0;
+  return SQLITE_CANTOPEN;
+#endif
   OSTRACE(("OPEN name=%s, pFile=%p, flags=%x, pOutFlags=%p\n",
            zUtf8Name, id, flags, pOutFlags));
 
@@ -4559,6 +4566,10 @@ static int winDelete(
   DWORD attr;
   DWORD lastErrno = 0;
   LPWSTR zConverted;
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  /* UDDL-TODO: authorize lifecycle mutations before enabling deletion. */
+  return SQLITE_IOERR_DELETE;
+#endif
   UNUSED_PARAMETER(pVfs);
   UNUSED_PARAMETER(syncDir);
 

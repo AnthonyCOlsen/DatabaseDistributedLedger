@@ -588,6 +588,13 @@ static int sqlite3LoadExtension(
 
 
   if( pzErrMsg ) *pzErrMsg = 0;
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  /* UDDL-TODO: qualify extension effects before permitting native code. */
+  if( pzErrMsg ){
+    *pzErrMsg = sqlite3_mprintf("UDDL: extensions are unsupported");
+  }
+  return SQLITE_AUTH;
+#endif
 
   /* Ticket #1863.  To avoid a creating security problems for older
   ** applications that relink against newer versions of SQLite, the
@@ -812,6 +819,10 @@ int sqlite3_auto_extension(
   void (*xInit)(void)
 ){
   int rc = SQLITE_OK;
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  /* UDDL-TODO: automatic extensions run before managed open completes. */
+  return SQLITE_AUTH;
+#endif
 #ifdef SQLITE_ENABLE_API_ARMOR
   if( xInit==0 ) return SQLITE_MISUSE_BKPT;
 #endif

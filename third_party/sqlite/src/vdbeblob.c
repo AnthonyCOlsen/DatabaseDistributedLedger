@@ -151,6 +151,14 @@ int sqlite3_blob_open(
 
   sqlite3_mutex_enter(db->mutex);
 
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  if( wrFlag && db->publicationManaged ){
+    /* UDDL-TODO: capture incremental BLOB changes before allowing writes. */
+    sqlite3ErrorWithMsg(db, SQLITE_AUTH, "UDDL: writable BLOB is unsupported");
+    sqlite3_mutex_leave(db->mutex);
+    return SQLITE_AUTH;
+  }
+#endif
   pBlob = (Incrblob *)sqlite3DbMallocZero(db, sizeof(Incrblob));
   while(1){
     sqlite3ParseObjectInit(&sParse,db);

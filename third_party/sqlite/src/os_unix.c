@@ -6566,6 +6566,12 @@ static int unixOpen(
   char zTmpname[MAX_PATHNAME+2];
   const char *zName = zPath;
 
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  /* UDDL-TODO: no physical VFS capability until storage roles are qualified. */
+  pFile->pMethods = 0;
+  if( pOutFlags ) *pOutFlags = 0;
+  return SQLITE_CANTOPEN;
+#endif
   /* Check the following statements are true:
   **
   **   (a) Exactly one of the READWRITE and READONLY flags must be set, and
@@ -6839,6 +6845,10 @@ static int unixDelete(
   int dirSync               /* If true, fsync() directory after deleting file */
 ){
   int rc = SQLITE_OK;
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  /* UDDL-TODO: authorize lifecycle mutations before enabling deletion. */
+  return SQLITE_IOERR_DELETE;
+#endif
   UNUSED_PARAMETER(NotUsed);
   SimulateIOError(return SQLITE_IOERR_DELETE);
   if( osUnlink(zPath)==(-1) ){
