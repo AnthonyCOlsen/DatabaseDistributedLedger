@@ -2593,6 +2593,13 @@ int sqlite3BtreeOpen(
   assert( sqlite3_mutex_held(db->mutex) );
   assert( (flags&0xff)==flags );   /* flags fit in 8 bits */
 
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  /* UDDL-TODO: route supported mutations to the ledger. No file-backed
+  ** B-tree, including ATTACH/VACUUM destinations or temporary databases,
+  ** may reach pager recovery or a write transaction in the interim. */
+  if( !isMemdb && !sqlite3IsMemdb(pVfs) ) return SQLITE_CANTOPEN;
+#endif
+
   /* Only a BTREE_SINGLE database can be BTREE_UNORDERED */
   assert( (flags & BTREE_UNORDERED)==0 || (flags & BTREE_SINGLE)!=0 );
 

@@ -164,6 +164,17 @@ sqlite3_backup *sqlite3_backup_init(
   sqlite3_mutex_enter(pSrcDb->mutex);
   sqlite3_mutex_enter(pDestDb->mutex);
 
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  /* UDDL-TODO: capture backup changes as ledger events before enabling
+  ** backup destinations on a managed provisional connection. */
+  if( pDestDb->publicationManaged ){
+    sqlite3ErrorWithMsg(pDestDb, SQLITE_AUTH,
+                       "UDDL: managed backup destination is unsupported");
+    sqlite3_mutex_leave(pDestDb->mutex);
+    sqlite3_mutex_leave(pSrcDb->mutex);
+    return 0;
+  }
+#endif
   if( pSrcDb==pDestDb ){
     sqlite3ErrorWithMsg(
         pDestDb, SQLITE_ERROR, "source and destination must be distinct"

@@ -861,6 +861,15 @@ int sqlite3_deserialize(
 #endif
 
   sqlite3_mutex_enter(db->mutex);
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  if( db->publicationManaged==1 ){
+    /* UDDL-TODO: qualify rebinding without replacing captured managed state.
+    ** Configuring state 2 is reserved for the existing projection loader. */
+    rc = SQLITE_AUTH;
+    sqlite3ErrorWithMsg(db, rc, "UDDL: managed deserialize is unsupported");
+    goto end_deserialize;
+  }
+#endif
   if( zSchema==0 ) zSchema = db->aDb[0].zDbSName;
   iDb = sqlite3FindDbName(db, zSchema);
   testcase( iDb==1 );

@@ -36,3 +36,71 @@ does not authorize architecture changes or additional implementation work.
 ## Modification entries
 
 None at import.
+
+### 2026-11-30 — Temporary strict storage safeguard
+
+Owner requested blocking unsupported native mutation paths and explicitly chose
+rejection of file-backed SQLite operations in UDDL-enabled builds, except the
+existing read-only projection-to-memory loader. This entry describes that
+intentional temporary compatibility restriction, not completion of Step 2.
+Base: `4d865917d114a71c106c3ac697f6f6e94afbdf73`; see this entry's introducing
+commit for the exact downstream candidate.
+
+- Enabled by the existing `SQLITE_ENABLE_UDDL_STEP2A` build definition. Builds
+  without that definition retain ordinary SQLite behavior.
+- `main.c` rejects ordinary file-backed opens (including empty-name temporary
+  opens) and keeps provisional temporary storage in memory. The existing
+  `.DLDB` loader still uses a read-only OS handle and copies into owned memory.
+- `btree.c` and `os.c` reject physical database, ATTACH/VACUUM destination,
+  journal/WAL/recovery and temporary spill opens before filesystem callbacks.
+  Only the exact built-in memory VFS object is admitted, not a caller's name or
+  memory flag. Cleanup deletion also fails before the callback.
+- `os_win.c` and `os_unix.c` reject direct built-in VFS opens and deletes.
+  No physical handles are granted for subsequent writes, truncation or mapping.
+- Managed backup destinations (`backup.c`), writable BLOBs (`vdbeblob.c`),
+  replacement deserialization (`memdb.c`) and public file controls (`main.c`)
+  return explicit authorization errors. Internal configuring-state memory load
+  remains possible. Dynamic and automatic extensions (`loadext.c`) are refused.
+- `UDDL-TODO` comments identify future routing/authorization work. These are
+  executable error guards, not marker-only protection. Native C returns
+  `SQLITE_CANTOPEN`, `SQLITE_AUTH` or `SQLITE_IOERR_DELETE`; bindings may surface
+  them as exceptions. Reset/finalize/close retain their cleanup semantics.
+
+The existing managed SQL allowlist is retained; unsupported SQL is already
+rejected there. Pure in-memory functions, triggers and transactions are not
+universally disabled and scratch success is not ledger publication. The guard
+is not a sandbox for arbitrary host code, user callbacks or custom native code
+performing OS operations themselves. It does not authorize a projector or
+introduce ledger signing, registration, protocol or recovery policy changes.
+
+Validation and portability:
+
+- Independent Developer and Security source reviews found a memory-VFS loader
+  exception necessary at the B-tree boundary; it was corrected before testing.
+- Canonical source regenerated with the repository's unmodified Makefile.msc
+  and bundled jimsh0. MSVC x64 compiled both UDDL and non-UDDL configurations.
+  Installed Windows SDK include/library directories were supplied only to the
+  build processes; no system settings or installed software changed.
+- Native public-API regression source and reproducible commands are in
+  `tests/UserDimensions.Ledger.Tests/NativeStorageGuard/`. Runtime results are
+  recorded below.
+- Unmodified `nmake ... devtest` was attempted and stopped before any upstream
+  test ran: `tclsh` is not installed/on PATH. This is NOT an upstream-suite PASS.
+  Linux/macOS UDDL operation and hardware power-loss behavior are not qualified.
+
+Runtime receipt (Windows x64, 2026-11-30):
+
+- Guarded binary: **109 assertions, zero failures, exit 0**. Real projection
+  loader and provisional BEGIN/INSERT/ROLLBACK passed; no service COMMIT was
+  attempted. Denied filesystem and managed alternate operations returned the
+  expected errors; synthetic source bytes and sidecar absence were preserved.
+- Non-UDDL control: **38 assertions, zero failures, exit 0**, including memory
+  backup/deserialization and ordinary file/WAL transactions and readback.
+- Both binaries linked the same freshly generated source, with
+  `SQLITE_ENABLE_API_ARMOR`; only the guarded engine defined
+  `SQLITE_ENABLE_UDDL_STEP2A`. QA feedback added fresh managed handles for each SQL denial and positive observer controls before the final runs.
+- Ignored local evidence: `artifacts/native-storage-guard-20261130/`, including
+  compiler/generation logs, `strict-r2.log`, `control-r2.log`, `devtest.log`, exact
+  executables and retained disposable fixtures. No fixtures or generated code
+  are committed. Endpoint checks and delegated VFS counters are not a claim of
+  exhaustive OS tracing. Existing service publication acceptance was not rerun.

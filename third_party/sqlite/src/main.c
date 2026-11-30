@@ -3655,7 +3655,14 @@ static int openDatabase(
       flags |= SQLITE_OPEN_MEMORY|SQLITE_OPEN_PRIVATECACHE;
       db->temp_store = 2;
       db->publicationManaged = 2; /* Configuring, before the handle is returned. */
+    }else if( strcmp(zOpen,":memory:")!=0 && !(flags&SQLITE_OPEN_MEMORY) ){
+      /* UDDL-TODO: replace this temporary block with trusted role routing.
+      ** A filename suffix cannot authorize ordinary file-backed access. */
+      sqlite3ErrorWithMsg(db, SQLITE_CANTOPEN,
+                         "UDDL: file-backed SQLite operations are unsupported");
+      goto opendb_out;
     }
+    db->temp_store = 2; /* Provisional evaluation must not spill to disk. */
   }
 #endif
   /* Open the backend database driver */
@@ -4255,6 +4262,14 @@ int sqlite3_file_control(sqlite3 *db, const char *zDbName, int op, void *pArg){
   if( !sqlite3SafetyCheckOk(db) ) return SQLITE_MISUSE_BKPT;
 #endif
   sqlite3_mutex_enter(db->mutex);
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  if( db->publicationManaged==1 ){
+    /* UDDL-TODO: qualify individual controls before exposing managed storage. */
+    sqlite3ErrorWithMsg(db, SQLITE_AUTH, "UDDL: file control is unsupported");
+    sqlite3_mutex_leave(db->mutex);
+    return SQLITE_AUTH;
+  }
+#endif
   pBtree = sqlite3DbNameToBtree(db, zDbName);
   if( pBtree ){
     Pager *pPager;

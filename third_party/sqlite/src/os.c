@@ -220,6 +220,20 @@ int sqlite3OsOpen(
   int *pFlagsOut
 ){
   int rc;
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  /* UDDL-TODO: replace with qualified storage-role authorization.
+  ** Check the built-in object identity, never a VFS name or OPEN_MEMORY
+  ** supplied by the caller. This also rejects journal/WAL/sorter spills
+  ** before xOpen can create, recover, truncate or map a physical file. */
+#ifndef SQLITE_OMIT_DESERIALIZE
+  if( !sqlite3IsMemdb(pVfs) )
+#endif
+  {
+    pFile->pMethods = 0;
+    if( pFlagsOut ) *pFlagsOut = 0;
+    return SQLITE_CANTOPEN;
+  }
+#endif
   DO_OS_MALLOC_TEST(0);
   /* 0x87f7f is a mask of SQLITE_OPEN_ flags that are valid to be passed
   ** down into the VFS layer.  Some SQLITE_OPEN_ flags (for example,
@@ -231,6 +245,10 @@ int sqlite3OsOpen(
   return rc;
 }
 int sqlite3OsDelete(sqlite3_vfs *pVfs, const char *zPath, int dirSync){
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  /* UDDL-TODO: qualify cleanup ownership; deletion is a mutation too. */
+  return SQLITE_IOERR_DELETE;
+#endif
   DO_OS_MALLOC_TEST(0);
   assert( dirSync==0 || dirSync==1 );
   return pVfs->xDelete!=0 ? pVfs->xDelete(pVfs, zPath, dirSync) : SQLITE_OK;
