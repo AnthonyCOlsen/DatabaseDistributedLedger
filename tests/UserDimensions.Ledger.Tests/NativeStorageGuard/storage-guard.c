@@ -6,7 +6,12 @@
 #include <wchar.h>
 #include "sqlite3.h"
 
-static int checks, failures, extensionCalls, openCalls, deleteCalls;
+static int checks, failures, extensionCalls, openCalls, deleteCalls, managedLogs;
+static void guardLog(void *unused,int code,const char *message){
+  (void)unused;
+  if( code==SQLITE_AUTH && strstr(message,"UDDL: unsupported managed SQL") )
+    ++managedLogs;
+}
 static sqlite3_vfs observer;
 static sqlite3_vfs *originalVfs;
 static int check(const char *name, int ok){
@@ -113,10 +118,10 @@ static void memoryControls(const unsigned char *image,sqlite3_int64 n){
     return;
   }
   expect("memory transaction/savepoint/rollback",sql(db,
-    "CREATE TABLE t(v BLOB); BEGIN; INSERT INTO t VALUES(zeroblob(2));"
-    "SAVEPOINT a; INSERT INTO t VALUES(zeroblob(2));"
+    "CREATE TABLE t(v BLOB); BEGIN; INSERT INTO t VALUES(x'0000');"
+    "SAVEPOINT a; INSERT INTO t VALUES(x'0000');"
     "ROLLBACK TO a; RELEASE a; COMMIT;"),SQLITE_OK);
-  check("one retained memory row",scalar(db,"SELECT count(*) FROM t")==1);
+  check("one retained memory row",scalar(db,"SELECT NOT EXISTS(SELECT 1 FROM t WHERE rowid!=1) AND EXISTS(SELECT 1 FROM t WHERE rowid=1)")==1);
   if( expect("memory writable blob",
        sqlite3_blob_open(db,"main","t","v",1,1,&blob),SQLITE_OK) ){
     expect("memory blob write",sqlite3_blob_write(blob,value,2,0),SQLITE_OK);
@@ -139,7 +144,7 @@ static void memoryControls(const unsigned char *image,sqlite3_int64 n){
       expect("memory deserialize",sqlite3_deserialize(db,"main",copy,n,n,
         SQLITE_DESERIALIZE_FREEONCLOSE|SQLITE_DESERIALIZE_RESIZEABLE),SQLITE_OK);
       check("deserialized schema",scalar(db,
-        "SELECT count(*) FROM sqlite_schema WHERE name='items'")==1);
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='items')")==1);
     }
   }
   closeDb(&db);
@@ -212,12 +217,12 @@ static void guardedTests(const wchar_t *root,const wchar_t *plain,
       expect("observed memory schema",sql(db,"CREATE TABLE scratch(v);"),SQLITE_OK);
       command=sqlite3_mprintf("ATTACH %Q AS blocked",missing8);
       if( check("ATTACH SQL allocated",command!=0) ){
-        expect("disk ATTACH denied",sql(db,command),SQLITE_CANTOPEN);
+        expect("disk ATTACH denied",sql(db,command),SQLITE_AUTH);
         sqlite3_free(command);
       }
       command=sqlite3_mprintf("VACUUM INTO %Q",missing8);
       if( check("VACUUM SQL allocated",command!=0) ){
-        expect("disk VACUUM INTO denied",sql(db,command),SQLITE_CANTOPEN);
+        expect("disk VACUUM INTO denied",sql(db,command),SQLITE_AUTH);
         sqlite3_free(command);
       }
       check("no delegated VFS open",openCalls==0);
@@ -288,7 +293,9 @@ static void guardedTests(const wchar_t *root,const wchar_t *plain,
     for(i=0;i<(int)(sizeof(unsupported)/sizeof(unsupported[0]));++i){
       if( expect("fresh managed SQL handle",
           sqlite3_open_v2(projection8,&db,SQLITE_OPEN_READWRITE,0),SQLITE_OK) ){
+        int beforeLog=managedLogs;
         expect("unsupported managed SQL",sql(db,unsupported[i]),SQLITE_AUTH);
+        check("managed denial reaches native log",managedLogs>beforeLog);
       }
       closeDb(&db);
     }
@@ -344,6 +351,8 @@ int wmain(int argc,wchar_t **argv){
     fprintf(stderr,"Require a new absolute local fixture directory; existing paths refused.\n");
     return 2;
   }
+  expect("configure storage error-log callback",
+    sqlite3_config(SQLITE_CONFIG_LOG,guardLog,0),SQLITE_OK);
   printf("SQLite %s source=%s mode=%s\n",sqlite3_libversion(),sqlite3_sourceid(),
 #ifdef EXPECT_UDDL
          "UDDL strict"

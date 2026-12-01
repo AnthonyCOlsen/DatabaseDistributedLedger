@@ -104,3 +104,44 @@ Runtime receipt (Windows x64, 2026-11-30):
   executables and retained disposable fixtures. No fixtures or generated code
   are committed. Endpoint checks and delegated VFS counters are not a claim of
   exhaustive OS tracing. Existing service publication acceptance was not rerun.
+
+### 2026-12-01 — Reject SQL function calls in UDDL-enabled builds
+
+Owner-directed follow-up to the temporary storage guard, base
+60c719d389ab6012252c56499982212649e6981f. Application-defined and built-in SQL
+functions are now intentionally unavailable under SQLITE_ENABLE_UDDL_STEP2A.
+This is a newer implementation restriction than the earlier built-in support
+description; non-UDDL builds retain normal behavior.
+
+- resolve.c rejects function expressions before optimization, covering inline,
+  scalar, aggregate and window expressions. expr.c also rejects default/schema
+  function expressions before code generation.
+- build.c rejects table-valued syntax and implicit eponymous function tables
+  before module constructors, and preserves AUTH for late compiler errors.
+- vdbe.c blocks runtime function callbacks; vdbemem.c blocks STAT4 preparation
+  evaluation. Existing error, halt and memory-cleanup paths remain in use.
+- attach.c exposes only an internal exact-object predicate for the private
+  memory-reopen primitive. vdbe.c requires that identity AND internal
+  reopenMemdb state. This retains projection loading and memory deserialization
+  without admitting SQL function names or user-defined callbacks.
+- prepare.c logs managed-whitelist rejection, including calls denied before
+  function resolution. sqliteInt.h shares the fixed diagnostic.
+- SQLITE_AUTH and a diagnostic are returned to native callers. Error events
+  use sqlite3_log and the Owner-selected SQLITE_CONFIG_LOG callback. A host
+  must configure and persist its own log sink; no new log file or public API
+  is introduced. Parser/VM diagnostics may emit additional events.
+- Function registration and xDestroy cleanup are unchanged. CAST/arithmetic
+  are operators, not rejected callbacks. Function-backed LIKE/GLOB, JSON
+  expressions and timestamp keywords are unavailable, as are ALTER operations
+  requiring internal SQL helpers. This does not add a trigger-wide prohibition.
+
+MSVC x64 guarded/control builds with API_ARMOR and STAT4 succeeded. Focused
+public-native tests passed 102 guarded-function, 78 ordinary-function, 115
+guarded-storage and 39 ordinary-storage checks. Guarded application callback
+count was zero; configured logging received rejection events. Independent
+source/Security and QA review covered implementation and test receipts.
+The initial default-expression error mismatch was corrected in the compiler
+without weakening assertions. Full upstream devtest was attempted but could
+not run without tclsh. No Linux, service publication, production log persistence,
+or hardware qualification is claimed. See NativeStorageGuard/README.md for
+commands, retained local evidence and compatibility details.

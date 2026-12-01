@@ -1697,6 +1697,12 @@ typedef int (*sqlite3_xauth)(void*,int,const char*,const char*,const char*,
 ** Each database connection is an instance of the following structure.
 */
 #ifdef SQLITE_ENABLE_UDDL_STEP2A
+#define UDDL_FUNCTION_ERROR "UDDL: SQL functions are unsupported"
+#ifndef SQLITE_OMIT_ATTACH
+int sqlite3IsMemdbAttach(const FuncDef*);
+#else
+#define sqlite3IsMemdbAttach(X) 0
+#endif
 #define PUBLICATION_CREATE_NOTES 10
 #define PUBLICATION_ADD_TAG      11
 #define PUBLICATION_DROP_NOTES   12
