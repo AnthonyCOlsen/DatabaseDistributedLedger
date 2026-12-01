@@ -5467,6 +5467,14 @@ expr_code_doover:
       sqlite3 *db = pParse->db;  /* The database connection */
       u8 enc = ENC(db);      /* The text encoding used by this database */
       CollSeq *pColl = 0;    /* A collating sequence */
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+      /* Schema/default expressions can reach code generation without the
+      ** ordinary name-resolution path. Block before inline optimization. */
+      sqlite3ErrorMsg(pParse, "%s", UDDL_FUNCTION_ERROR);
+      pParse->rc = SQLITE_AUTH;
+      sqlite3_log(SQLITE_AUTH, "%s", UDDL_FUNCTION_ERROR);
+      break;
+#endif
 
 #ifndef SQLITE_OMIT_WINDOWFUNC
       if( ExprHasProperty(pExpr, EP_WinFunc) ){

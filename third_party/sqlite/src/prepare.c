@@ -884,6 +884,8 @@ static int sqlite3LockAndPrepare(
       (db->publicationSchemaOp || !sqlite3PublicationStatement(zSql,nBytes)) ){
     db->publicationConsumed=1;
     sqlite3ErrorWithMsg(db,SQLITE_AUTH,"unsupported managed SQL");
+    /* This pre-parser denial also covers function calls on managed handles. */
+    sqlite3_log(SQLITE_AUTH,"UDDL: unsupported managed SQL");
     if( pzTail ) *pzTail=zSql;
     sqlite3_mutex_leave(db->mutex);
     return SQLITE_AUTH;

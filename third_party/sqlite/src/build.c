@@ -274,6 +274,10 @@ void sqlite3FinishCoding(Parse *pParse){
     sqlite3VdbeMakeReady(v, pParse);
     pParse->rc = SQLITE_DONE;
   }else{
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+    /* Late default-expression rejection must retain the authorization error. */
+    if( pParse->rc==SQLITE_AUTH ) return;
+#endif
     pParse->rc = SQLITE_ERROR;
   }
 }
@@ -442,6 +446,16 @@ Table *sqlite3LocateTable(
 #ifdef SQLITE_ENABLE_CARRAY
       if( pMod==0 && sqlite3_stricmp(zName, "carray")==0 ){
         pMod = sqlite3CarrayRegister(db);
+      }
+#endif
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+      if( pMod ){
+        /* Eponymous function-table access can omit parentheses. Reject
+        ** before module constructors or query callbacks are invoked. */
+        sqlite3ErrorMsg(pParse, "%s", UDDL_FUNCTION_ERROR);
+        pParse->rc = SQLITE_AUTH;
+        sqlite3_log(SQLITE_AUTH, "%s", UDDL_FUNCTION_ERROR);
+        return 0;
       }
 #endif
       if( pMod && sqlite3VtabEponymousTableInit(pParse, pMod) ){
@@ -5263,6 +5277,13 @@ SrcList *sqlite3SrcListAppendList(Parse *pParse, SrcList *p1, SrcList *p2){
 ** table-valued-function.
 */
 void sqlite3SrcListFuncArgs(Parse *pParse, SrcList *p, ExprList *pList){
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  /* Table-valued calls do not use TK_FUNCTION. Retain argument ownership
+  ** below so the rejected parse still frees its expression list. */
+  sqlite3ErrorMsg(pParse, "%s", UDDL_FUNCTION_ERROR);
+  pParse->rc = SQLITE_AUTH;
+  sqlite3_log(SQLITE_AUTH, "%s", UDDL_FUNCTION_ERROR);
+#endif
   if( p ){
     SrcItem *pItem = &p->a[p->nSrc-1];
     assert( pItem->fg.notIndexed==0 );

@@ -1161,6 +1161,15 @@ static int resolveExprStep(Walker *pWalker, Expr *pExpr){
 #ifndef SQLITE_OMIT_WINDOWFUNC
       Window *pWin = (IsWindowFunc(pExpr) ? pExpr->y.pWin : 0);
 #endif
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+      /* UDDL-TODO: function calls are unsupported, including inline and
+      ** window optimizations that would never reach an OP_Function. */
+      sqlite3ErrorMsg(pParse, "%s", UDDL_FUNCTION_ERROR);
+      pParse->rc = SQLITE_AUTH;
+      pNC->nNcErr++;
+      sqlite3_log(SQLITE_AUTH, "%s", UDDL_FUNCTION_ERROR);
+      return WRC_Abort;
+#endif
       assert( !ExprHasProperty(pExpr, EP_xIsSelect|EP_IntValue) );
       assert( pExpr->pLeft==0 || pExpr->pLeft->op==TK_ORDER );
       pList = pExpr->x.pList;

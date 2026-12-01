@@ -8018,6 +8018,10 @@ case OP_AggStep: {
   sqlite3_context *pCtx;
   u64 nAlloc;
 
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  /* Reject before allocating aggregate state or invoking any callback. */
+  goto uddl_function_unsupported;
+#endif
   assert( pOp->p4type==P4_FUNCDEF );
   n = pOp->p5;
   assert( pOp->p3>0 && pOp->p3<=(p->nMem+1 - p->nCursor) );
@@ -8061,6 +8065,9 @@ case OP_AggStep1: {
   sqlite3_context *pCtx;
   Mem *pMem;
 
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  goto uddl_function_unsupported;
+#endif
   assert( pOp->p4type==P4_FUNCCTX );
   pCtx = pOp->p4.pCtx;
   pMem = &aMem[pOp->p3];
@@ -8153,6 +8160,9 @@ case OP_AggStep1: {
 case OP_AggValue:
 case OP_AggFinal: {
   Mem *pMem;
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  goto uddl_function_unsupported;
+#endif
   assert( pOp->p1>0 && pOp->p1<=(p->nMem+1 - p->nCursor) );
   assert( pOp->p3==0 || pOp->opcode==OP_AggValue );
   pMem = &aMem[pOp->p1];
@@ -9029,6 +9039,15 @@ case OP_Function: {            /* group */
   int i;
   sqlite3_context *pCtx;
 
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  /* The exact internal memory-reopen primitive is required by deserialize.
+  ** Its private identity plus internal reopen state is not a SQL exception. */
+  if( !db->init.reopenMemdb
+   || !sqlite3IsMemdbAttach(pOp->p4.pCtx->pFunc)
+  ){
+    goto uddl_function_unsupported;
+  }
+#endif
   assert( pOp->p4type==P4_FUNCCTX );
   pCtx = pOp->p4.pCtx;
 
@@ -9476,6 +9495,15 @@ default: {          /* This is really OP_Noop, OP_Explain */
   /* If we reach this point, it means that execution is finished with
   ** an error of some kind.
   */
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  goto abort_due_to_error; /* Preserve unrelated VM error codes. */
+uddl_function_unsupported:
+  /* UDDL-TODO: do not invoke scalar/aggregate/window functions. Native
+  ** callers receive an error; SQLITE_CONFIG_LOG supplies the host log sink. */
+  sqlite3VdbeError(p, "%s", UDDL_FUNCTION_ERROR);
+  sqlite3_log(SQLITE_AUTH, "%s", UDDL_FUNCTION_ERROR);
+  rc = SQLITE_AUTH;
+#endif
 abort_due_to_error:
   if( db->mallocFailed ){
     rc = SQLITE_NOMEM_BKPT;

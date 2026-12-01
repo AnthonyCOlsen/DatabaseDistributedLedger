@@ -1709,6 +1709,14 @@ static int valueFromFunction(
   ExprList *pList = 0;            /* Function arguments */
   int i;                          /* Iterator variable */
 
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  /* STAT4 can evaluate functions while preparing a statement, outside VDBE. */
+  *ppVal = 0;
+  sqlite3ErrorMsg(pCtx->pParse, "%s", UDDL_FUNCTION_ERROR);
+  pCtx->pParse->rc = SQLITE_AUTH;
+  sqlite3_log(SQLITE_AUTH, "%s", UDDL_FUNCTION_ERROR);
+  return SQLITE_AUTH;
+#endif
   assert( pCtx!=0 );
   assert( (p->flags & EP_TokenOnly)==0 );
   assert( ExprUseXList(p) );

@@ -68,7 +68,7 @@ suites remain separate obligations.
 On 2026-11-30, MSVC 19.51 x64 built the generated source with /MT /W3 /Od
 and SQLITE_ENABLE_API_ARMOR. The guarded engine additionally defined
 SQLITE_ENABLE_UDDL_STEP2A; only its harness defined EXPECT_UDDL.
-The guarded run passed 109 assertions; the non-UDDL run passed 33, both exit 0.
+The guarded run passed 109 assertions; the non-UDDL run passed 38, both exit 0.
 Upstream devtest was attempted but could not start because tclsh was missing.
 
 The installed vcvars64 environment omitted its already-installed Windows SDK.
@@ -82,3 +82,54 @@ Those directories are beneath C:/Program Files (x86). Verify the SDK version
 and files on the executing machine; do not assume these paths exist elsewhere.
 Generation and both compilations then exited 0. Logs and fixtures are retained
 locally under artifacts/native-storage-guard-20261130.
+
+## Function-call restriction (2026-12-01)
+
+The Owner subsequently disabled application-defined and built-in SQL function
+calls in UDDL-enabled builds. Scalar, inline, aggregate, window and table-valued
+calls return SQLITE_AUTH with "UDDL: SQL functions are unsupported".
+Managed pre-parser rejections retain "unsupported managed SQL".
+Both routes emit SQLite error-log callbacks. The host must configure
+SQLITE_CONFIG_LOG before SQLite initialization to receive those events.
+SQLite does not create a persistent exception log itself; this test host writes
+received events to the explicitly supplied fresh disposable log file.
+
+Registration APIs and destructor cleanup remain available, but registered
+functions cannot be invoked by SQL. Literal arithmetic, CAST and other
+non-function operators remain supported. LIKE/GLOB, CURRENT_TIMESTAMP and
+other function-backed syntax are rejected. ALTER helpers and ordinary SQL
+ATTACH/DETACH also become unsupported. The sole internal function-opcode
+exception is exact private memory-attach identity while SQLite is internally
+reopening a deserialized memory database. A matching SQL name cannot use it.
+
+After generating sqlite3.c as above, run these additional cmd commands. Use
+fresh log filenames and stop after any nonzero exit:
+
+    cl /nologo /MT /W3 /Od /I"%BUILD%" /DSQLITE_ENABLE_API_ARMOR /DSQLITE_ENABLE_STAT4 /DSQLITE_ENABLE_UDDL_STEP2A /DEXPECT_UDDL "%REPO%\tests\UserDimensions.Ledger.Tests\NativeStorageGuard\function-guard.c" sqlite3.c /Fe:function-uddl.exe
+    function-uddl.exe "%BUILD%\exceptions-uddl.log"
+    cl /nologo /MT /W3 /Od /I"%BUILD%" /DSQLITE_ENABLE_API_ARMOR /DSQLITE_ENABLE_STAT4 "%REPO%\tests\UserDimensions.Ledger.Tests\NativeStorageGuard\function-guard.c" sqlite3.c /Fe:function-control.exe
+    function-control.exe "%BUILD%\exceptions-control.log"
+
+Also rebuild and rerun storage-guard.c against these same engine options.
+Its positive controls now use function-free literals/EXISTS, preserving the
+original storage assertions. ATTACH/VACUUM are rejected earlier with AUTH.
+The harness additionally verifies managed pre-parser log delivery.
+
+Recorded Windows x64 outcomes:
+- Function UDDL: 102 checks, zero failures; 57 matching rejection-log events,
+  zero application-function callback invocations.
+- Function ordinary control: 78 checks, zero failures; 22 callbacks observed,
+  zero function-rejection events.
+- Storage UDDL: 115 checks, zero failures.
+- Storage ordinary control: 39 checks, zero failures.
+
+The initial function run found two default-expression error-code mismatches.
+The compiler was corrected to preserve AUTH; assertions were not weakened.
+Final receipts are function-uddl-r2.log, storage-uddl-r2.log,
+function-control.log and storage-control.log under the ignored
+artifacts/native-function-guard-20261201 directory. Fresh exception-log files,
+generated sources and binaries remain there. No official data or service
+COMMIT/signing was used. Upstream devtest was attempted again and remained
+unavailable because tclsh is absent. This is not exhaustive SQLite or platform
+qualification; STAT4 was compiled, but no complete STAT4 workload suite was run.
+Callback log delivery does not certify a production log sink.
