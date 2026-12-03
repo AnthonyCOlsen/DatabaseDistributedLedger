@@ -13,6 +13,16 @@
 #include "sqliteInt.h"
 
 #ifndef SQLITE_OMIT_TRIGGER
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+/* User triggers have no supported ledger-event contract. Reject instead of
+** silently disabling their effects. SQLite's internal RETURNING and foreign
+** key machinery still uses Trigger objects and is not a user trigger. */
+static void publicationTriggerError(Parse *pParse){
+  sqlite3ErrorMsg(pParse, "UDDL: SQL triggers are unsupported");
+  pParse->rc = SQLITE_AUTH;
+  sqlite3_log(SQLITE_AUTH, "UDDL: SQL triggers are unsupported");
+}
+#endif
 /*
 ** Delete a linked list of TriggerStep structures.
 */
@@ -120,6 +130,11 @@ void sqlite3BeginTrigger(
   int iDb;                /* The database to store the trigger in */
   Token *pName;           /* The unqualified db name */
   DbFixer sFix;           /* State vector for the DB fixer */
+
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  publicationTriggerError(pParse);
+  goto trigger_cleanup;
+#endif
 
   assert( pName1!=0 );   /* pName1->z might be NULL, but not pName1 itself */
   assert( pName2!=0 );
@@ -668,6 +683,10 @@ void sqlite3DropTrigger(Parse *pParse, SrcList *pName, int noErr){
   const char *zName;
   sqlite3 *db = pParse->db;
 
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  publicationTriggerError(pParse);
+  goto drop_trigger_cleanup;
+#endif
   if( db->mallocFailed ) goto drop_trigger_cleanup;
   if( SQLITE_OK!=sqlite3ReadSchema(pParse) ){
     goto drop_trigger_cleanup;
@@ -1372,6 +1391,13 @@ static TriggerPrg *getRowTrigger(
 ){
   Parse *pRoot = sqlite3ParseToplevel(pParse);
   TriggerPrg *pPrg;
+
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  if( pTrigger->zName!=0 && !pTrigger->bReturning ){
+    publicationTriggerError(pParse);
+    return 0;
+  }
+#endif
 
   assert( pTrigger->zName==0 || pTab==tableOfTrigger(pTrigger) );
 

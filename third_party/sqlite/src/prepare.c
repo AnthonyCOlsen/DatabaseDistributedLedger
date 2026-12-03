@@ -102,6 +102,10 @@ int sqlite3InitCallback(void *pInit, int argc, char **argv, char **NotUsed){
   UNUSED_PARAMETER2(NotUsed, argc);
   assert( sqlite3_mutex_held(db->mutex) );
   db->mDbFlags |= DBFLAG_EncodingFixed;
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  /* Keep the first feature refusal sticky if the enclosing scan continues. */
+  if( pData->rc==SQLITE_AUTH ) return 0;
+#endif
   if( argv==0 ) return 0;   /* Might happen if EMPTY_RESULT_CALLBACKS are on */
   pData->nInitRow++;
   if( db->mallocFailed ){
@@ -156,6 +160,15 @@ int sqlite3InitCallback(void *pInit, int argc, char **argv, char **NotUsed){
         if( rc > pData->rc ) pData->rc = rc;
         if( rc==SQLITE_NOMEM ){
           sqlite3OomFault(db);
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+        }else if( rc==SQLITE_AUTH ){
+          /* A valid schema can contain a deliberately unsupported feature.
+          ** Preserve rejection instead of diagnosing file corruption. */
+          pData->rc = rc;
+          if( *pData->pzErrMsg==0 ){
+            *pData->pzErrMsg = sqlite3MPrintf(db, "%s", sqlite3_errmsg(db));
+          }
+#endif
         }else if( rc!=SQLITE_INTERRUPT && (rc&0xFF)!=SQLITE_LOCKED ){
           corruptSchema(pData, argv, sqlite3_errmsg(db));
         }
@@ -410,7 +423,12 @@ int sqlite3InitOne(sqlite3 *db, int iDb, char **pzErrMsg, u32 mFlags){
     sqlite3ResetAllSchemasOfConnection(db);
     pDb = &db->aDb[iDb];
   }else
-  if( rc==SQLITE_OK || ((db->flags&SQLITE_NoSchemaError) && rc!=SQLITE_NOMEM)){
+  if( rc==SQLITE_OK || ((db->flags&SQLITE_NoSchemaError) && rc!=SQLITE_NOMEM
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+      /* Never load a partial schema by ignoring a UDDL feature rejection. */
+      && rc!=SQLITE_AUTH && initData.rc!=SQLITE_AUTH
+#endif
+  )){
     /* Hack: If the SQLITE_NoSchemaError flag is set, then consider
     ** the schema loaded, even if errors (other than OOM) occurred. In
     ** this situation the current sqlite3_prepare() operation will fail,
