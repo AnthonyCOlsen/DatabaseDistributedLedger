@@ -145,3 +145,39 @@ without weakening assertions. Full upstream devtest was attempted but could
 not run without tclsh. No Linux, service publication, production log persistence,
 or hardware qualification is claimed. See NativeStorageGuard/README.md for
 commands, retained local evidence and compatibility details.
+
+### 2026-12-02 - Reject user triggers throughout UDDL builds
+
+Feature-branch follow-up at base 351217f52a99f944bf173fe68dc3eb5020e4f2df.
+This closes the global trigger restriction gap; it does not complete general
+Step 2 mutation capture or promote the fixture publication bridge to production.
+
+- trigger.c rejects CREATE TRIGGER (including TEMP and schema initialization),
+  DROP TRIGGER and named user-trigger program generation with SQLITE_AUTH and
+  `UDDL: SQL triggers are unsupported` through sqlite3_log. Existing parse-input
+  cleanup remains in use. Internal RETURNING and foreign-key action machinery
+  are not user-defined triggers and retain their existing paths.
+- prepare.c preserves AUTH and its diagnostic for unsupported stored schemas,
+  rather than reporting corruption. The first refusal remains sticky across
+  subsequent callbacks; schema-error suppression cannot load a partial schema
+  after that refusal, even if a later scan error changes the enclosing result.
+- Non-UDDL builds are unchanged. No public API, signed protocol, publisher,
+  projector, official-file write permission or function policy is added.
+
+Regenerated canonical sources and built guarded/ordinary engines with MSVC x64,
+API_ARMOR and STAT4. The existing local regression harnesses passed all 491
+assertions: guarded functions/features 141, ordinary features 140, guarded
+storage 171 and ordinary storage 39; each exited 0. The five trigger definitions
+that previously returned success now fail and log rejection. Developer runs do
+not replace the separately requested QA-Tester coverage. Stored-schema refusal,
+DROP variants and positive RETURNING/foreign-key cases still need focused QA.
+No new test code was authored for this feature-branch change.
+
+Build and run receipts are retained under the ignored local directory
+artifacts/step2-native-completion-20261202 (generation-r3.log, *-compile-r3.log,
+*-link-r3.log and *-r3.log/*.exit). Upstream devtest was attempted and exited 2
+before executing tests because tclsh is unavailable. It is not a passing
+upstream result. No tool installation, antivirus exclusion or security-setting
+change was made. Full Step 2 service/native integration remains unfinished:
+production registration, stable entity binding, general effect capture and
+restartable multi-event custody must precede removal of the fixture guards.
