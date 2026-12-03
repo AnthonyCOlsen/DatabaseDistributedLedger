@@ -6,6 +6,14 @@
 
 **Revision focus:** Immutable verified-file exchanges; recovery from missing delivery receipts and shared-browser contention; QA/Security independence; separate assignment and message counters; cross-specification closeout evidence; and explicit distinction between established Owner requirements and incomplete technical contracts.
 
+## Operating history
+
+### November 27, 2026: Step 2c clean restart
+
+- The November 21–24 pilots established persistent specialist tasks and verified same-task follow-ups. The November 26 connected-write and rollback work used disposable Windows checkouts with command-specific approvals. [PR #16](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/pull/16) recorded the separation between the Coordinator verifying the Owner’s approval and workers verifying their own assignments.
+- For [PR #17](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/pull/17), the Coordinator verified two-way delivery in the existing Developer task. Messaging reachability and workspace write access were checked separately. The Developer used a pinned disposable checkout and command-specific approval for the clone; independent Windows QA and source-only Security reviewed the same candidate.
+- Windows QA verified that a new service process recognized one previously published native SQLite COMMIT from the authenticated journal. The ledger retained exactly one matching signed block, with the expected GUID and bytes, and no new publication calls. The Owner merged the change at [`458b0f9`](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/commit/458b0f9f29dcdfc5eb03fe42ea322731098b0512), using the eighth and final PR slot of that delivery package. This was clean-restart evidence for one disposable event, not interrupted-publication recovery, a new grant, or Step 2 acceptance.
+
 ## 1. Responsibilities and shared resources
 
 ```mermaid
