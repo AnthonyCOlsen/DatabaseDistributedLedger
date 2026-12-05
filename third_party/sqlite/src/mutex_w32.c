@@ -58,9 +58,11 @@ struct sqlite3_mutex {
     SRWLOCK srwl;            /* The Slim reader/writer lock.  id!=1 */
   } u;
   int id;                    /* Mutex type */
-#ifdef SQLITE_DEBUG
+#if defined(SQLITE_DEBUG) || defined(SQLITE_ENABLE_UDDL_NATIVE)
   volatile int nRef;         /* Number of entrances */
   volatile DWORD owner;      /* Thread holding this mutex */
+#endif
+#ifdef SQLITE_DEBUG
   volatile LONG trace;       /* True to trace changes */
 #endif
 };
@@ -292,10 +294,12 @@ static void winMutexEnter(sqlite3_mutex *p){
   }else{
     AcquireSRWLockExclusive(&p->u.srwl);
   }
-#ifdef SQLITE_DEBUG
+#if defined(SQLITE_DEBUG) || defined(SQLITE_ENABLE_UDDL_NATIVE)
   assert( p->nRef>0 || p->owner==0 );
   p->owner = GetCurrentThreadId();
   p->nRef++;
+#endif
+#ifdef SQLITE_DEBUG
   if( p->trace ){
     OSTRACE(("ENTER-MUTEX tid=%lu, mutex(%d)=%p (%d), nRef=%d\n",
              GetCurrentThreadId(), p->id, p, p->trace, p->nRef));
@@ -318,7 +322,7 @@ static int winMutexTry(sqlite3_mutex *p){
     rc = TryAcquireSRWLockExclusive(&p->u.srwl);
   }
   if( rc ){
-#ifdef SQLITE_DEBUG
+#if defined(SQLITE_DEBUG) || defined(SQLITE_ENABLE_UDDL_NATIVE)
     p->owner = GetCurrentThreadId();
     p->nRef++;
 #endif
@@ -345,7 +349,7 @@ static int winMutexTry(sqlite3_mutex *p){
 */
 static void winMutexLeave(sqlite3_mutex *p){
   assert( p );
-#ifdef SQLITE_DEBUG
+#if defined(SQLITE_DEBUG) || defined(SQLITE_ENABLE_UDDL_NATIVE)
   assert( p->nRef>0 );
   assert( p->owner==GetCurrentThreadId() );
   p->nRef--;
@@ -365,6 +369,24 @@ static void winMutexLeave(sqlite3_mutex *p){
   }
 #endif
 }
+
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+/* Private qualification for an installed native I/O/wait boundary. This
+** reads only SQLite-owned bookkeeping while this thread holds the mutex;
+** never inspect CRITICAL_SECTION internals or cast a custom-provider object.
+** Zero means no database mutex; -1 means its ownership depth is unqualified.
+** Assertion-only sqlite3_mutex_held() is not runtime evidence. */
+int sqlite3UddlMutexDepth(sqlite3_mutex *p){
+  const sqlite3_mutex_methods *m=&sqlite3GlobalConfig.mutex;
+  if( !p ) return 0;
+  if( m->xMutexAlloc!=winMutexAlloc || m->xMutexFree!=winMutexFree
+   || m->xMutexEnter!=winMutexEnter || m->xMutexTry!=winMutexTry
+   || m->xMutexLeave!=winMutexLeave ) return -1;
+  if( p->id!=SQLITE_MUTEX_RECURSIVE || p->owner!=GetCurrentThreadId()
+   || p->nRef<=0 ) return -1;
+  return p->nRef;
+}
+#endif
 
 sqlite3_mutex_methods const *sqlite3DefaultMutex(void){
   static const sqlite3_mutex_methods sMutex = {
@@ -387,3 +409,9 @@ sqlite3_mutex_methods const *sqlite3DefaultMutex(void){
 }
 
 #endif /* SQLITE_MUTEX_W32 */
+
+#if defined(SQLITE_ENABLE_UDDL_NATIVE) && !defined(SQLITE_MUTEX_W32)
+int sqlite3UddlMutexDepth(sqlite3_mutex *p){
+  return p ? -1 : 0;
+}
+#endif

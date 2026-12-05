@@ -24,6 +24,19 @@
 */
 #include "sqliteInt.h"
 
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+/* These logical object kinds have no supported ledger event. Deny before
+** evaluation; schema loading/reparse and ordinary SQLite retain native rules. */
+static int uddlUnsupportedSchema(Parse *pParse, const char *operation){
+  if( pParse->db->publicationManaged!=3 || pParse->db->init.busy
+   || IN_SPECIAL_PARSE ) return 0;
+  sqlite3ErrorMsg(pParse,"UDDL: unsupported %s",operation);
+  pParse->rc=SQLITE_AUTH;
+  sqlite3_log(SQLITE_AUTH,"UDDL: unsupported %s",operation);
+  return 1;
+}
+#endif
+
 #ifndef SQLITE_OMIT_SHARED_CACHE
 /*
 ** The TableLock structure is only used by the sqlite3TableLock() and
@@ -295,19 +308,23 @@ void sqlite3FinishCoding(Parse *pParse){
 **      SQL functions.  In other words, it is not possible to override a
 **      built-in function.
 */
-void sqlite3NestedParse(Parse *pParse, const char *zFormat, ...){
-  va_list ap;
+static void nestedParse(
+  Parse *pParse, u8 eUddlScope, const char *zFormat, va_list ap
+){
   char *zSql;
   sqlite3 *db = pParse->db;
   u32 savedDbFlags = db->mDbFlags;
   char saveBuf[PARSE_TAIL_SZ];
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  u8 savedUddlScope = pParse->uddlFunctionScope;
+#else
+  UNUSED_PARAMETER(eUddlScope);
+#endif
 
   if( pParse->nErr ) return;
   if( pParse->eParseMode ) return;
   assert( pParse->nested<10 );  /* Nesting should only be of limited depth */
-  va_start(ap, zFormat);
   zSql = sqlite3VMPrintf(db, zFormat, ap);
-  va_end(ap);
   if( zSql==0 ){
     /* This can result either from an OOM or because the formatted string
     ** exceeds SQLITE_LIMIT_LENGTH.  In the latter case, we need to set
@@ -320,11 +337,37 @@ void sqlite3NestedParse(Parse *pParse, const char *zFormat, ...){
   memcpy(saveBuf, PARSE_TAIL(pParse), PARSE_TAIL_SZ);
   memset(PARSE_TAIL(pParse), 0, PARSE_TAIL_SZ);
   db->mDbFlags |= DBFLAG_PreferBuiltin;
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  /* Reset even for ordinary nested SQL: an outer origin is not inherited. */
+  pParse->uddlFunctionScope = eUddlScope;
+#endif
   sqlite3RunParser(pParse, zSql);
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  pParse->uddlFunctionScope = savedUddlScope;
+#endif
   db->mDbFlags = savedDbFlags;
   sqlite3DbFree(db, zSql);
   memcpy(PARSE_TAIL(pParse), saveBuf, PARSE_TAIL_SZ);
   pParse->nested--;
+}
+
+void sqlite3NestedParse(Parse *pParse, const char *zFormat, ...){
+  va_list ap;
+  va_start(ap, zFormat);
+  nestedParse(pParse, UDDL_FUNC_NONE, zFormat, ap);
+  va_end(ap);
+}
+
+/* Only fixed, engine-generated ALTER statements use this entry point.
+** User names/text are quoted as data by each caller. A separately parsed
+** schema expression or reentrant application prepare receives no origin. */
+void sqlite3UddlNestedParse(
+  Parse *pParse, u8 eScope, const char *zFormat, ...
+){
+  va_list ap;
+  va_start(ap, zFormat);
+  nestedParse(pParse, eScope, zFormat, ap);
+  va_end(ap);
 }
 
 /*
@@ -1293,6 +1336,10 @@ void sqlite3StartTable(
   int iDb;         /* Database number to create the table in */
   Token *pName;    /* Unqualified name of the table to create */
 
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  if( (isView || isVirtual)
+   && uddlUnsupportedSchema(pParse,"view or virtual-table creation") ) return;
+#endif
   if( db->init.busy && db->init.newTnum==1 ){
     /* Special case:  Parsing the sqlite_schema or sqlite_temp_schema schema */
     iDb = db->init.iDb;
@@ -1405,6 +1452,11 @@ void sqlite3StartTable(
     /* nullRow[] is an OP_Record encoding of a row containing 5 NULLs */
     static const char nullRow[] = { 6, 0, 0, 0, 0, 0 };
     sqlite3BeginWriteOperation(pParse, 1, iDb);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+    if( !isView && !isVirtual ){
+      sqlite3UddlCodeSchema(pParse,UDDL_SCHEMA_CREATE,iDb,zName,"",-1);
+    }
+#endif
 
 #ifndef SQLITE_OMIT_VIRTUALTABLE
     if( isVirtual ){
@@ -1606,7 +1658,13 @@ void sqlite3AddColumn(Parse *pParse, Token sName, Token sType){
        if( sType.n==sqlite3StdTypeLen[i]
         && sqlite3_strnicmp(sType.z, sqlite3StdType[i], sType.n)==0
        ){
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+         /* Keep the actual declaration for event capture, while preserving
+         ** eCType for INTEGER PRIMARY KEY and STRICT native semantics. */
+         if( db->publicationManaged<2 ) sType.n = 0;
+#else
          sType.n = 0;
+#endif
          eType = i+1;
          affinity = sqlite3StdTypeAffinity[i];
          if( affinity<=SQLITE_AFF_TEXT ) szEst = 5;
@@ -1636,6 +1694,7 @@ void sqlite3AddColumn(Parse *pParse, Token sName, Token sType){
   memset(pCol, 0, sizeof(p->aCol[0]));
   pCol->zCnName = z;
   pCol->hName = sqlite3StrIHash(z);
+  pCol->eCType = eType;
   sqlite3ColumnPropertiesFromName(p, pCol);
 
   if( sType.n==0 ){
@@ -3036,6 +3095,9 @@ void sqlite3EndTable(
              sqlite3MPrintf(db, "SELECT*FROM\"%w\".\"%w\"",
                    db->aDb[iDb].zDbSName, p->zName), P4_DYNAMIC);
     }
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+    sqlite3UddlCodeSchemaEnd(pParse);
+#endif
   }
 
   /* Add the table to the in-memory representation of the database.
@@ -3487,6 +3549,11 @@ void sqlite3CodeDropTable(Parse *pParse, Table *pTab, int iDb, int isView){
   v = sqlite3GetVdbe(pParse);
   assert( v!=0 );
   sqlite3BeginWriteOperation(pParse, 1, iDb);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  if( !isView && !IsVirtual(pTab) ){
+    sqlite3UddlCodeSchema(pParse,UDDL_SCHEMA_DROP,iDb,pTab->zName,"",-1);
+  }
+#endif
 
 #ifndef SQLITE_OMIT_VIRTUALTABLE
   if( IsVirtual(pTab) ){
@@ -3545,6 +3612,9 @@ void sqlite3CodeDropTable(Parse *pParse, Table *pTab, int iDb, int isView){
   sqlite3VdbeAddOp4(v, OP_DropTable, iDb, 0, 0, pTab->zName, 0);
   sqlite3ChangeCookie(pParse, iDb);
   sqliteViewResetAll(db, iDb);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  sqlite3UddlCodeSchemaEnd(pParse);
+#endif
 }
 
 /*
@@ -3595,6 +3665,11 @@ void sqlite3DropTable(Parse *pParse, SrcList *pName, int isView, int noErr){
   if( db->mallocFailed ){
     goto exit_drop_table;
   }
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  if( isView && uddlUnsupportedSchema(pParse,"view removal") ){
+    goto exit_drop_table;
+  }
+#endif
   assert( pParse->nErr==0 );
   assert( pName->nSrc==1 );
   assert( pName->a[0].fg.fixedSchema==0 );
@@ -3615,6 +3690,12 @@ void sqlite3DropTable(Parse *pParse, SrcList *pName, int isView, int noErr){
   iDb = sqlite3SchemaToIndex(db, pTab->pSchema);
   assert( iDb>=0 && iDb<db->nDb );
 
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  if( IsVirtual(pTab)
+   && uddlUnsupportedSchema(pParse,"virtual-table removal") ){
+    goto exit_drop_table;
+  }
+#endif
   /* If pTab is a virtual table, call ViewGetColumnNames() to ensure
   ** it is initialized.
   */
@@ -4067,6 +4148,11 @@ void sqlite3CreateIndex(
     goto exit_create_index;
   }
   assert( db->mallocFailed==0 );
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  if( pTblName && uddlUnsupportedSchema(pParse,"index creation") ){
+    goto exit_create_index;
+  }
+#endif
   if( IN_DECLARE_VTAB && idxType!=SQLITE_IDXTYPE_PRIMARYKEY ){
     goto exit_create_index;
   }
@@ -4696,6 +4782,9 @@ void sqlite3DropIndex(Parse *pParse, SrcList *pName, int ifExists){
   if( db->mallocFailed ){
     goto exit_drop_index;
   }
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  if( uddlUnsupportedSchema(pParse,"index removal") ) goto exit_drop_index;
+#endif
   assert( pParse->nErr==0 );   /* Never called with prior non-OOM errors */
   assert( pName->nSrc==1 );
   assert( pName->a[0].fg.fixedSchema==0 );
@@ -5394,7 +5483,12 @@ void sqlite3EndTransaction(Parse *pParse, int eType){
   }
   v = sqlite3GetVdbe(pParse);
   if( v ){
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+    int addr=sqlite3VdbeAddOp2(v, OP_AutoCommit, 1, isRollback);
+    sqlite3VdbeUddlBoundary(v,addr);
+#else
     sqlite3VdbeAddOp2(v, OP_AutoCommit, 1, isRollback);
+#endif
   }
 }
 
@@ -5414,7 +5508,14 @@ void sqlite3Savepoint(Parse *pParse, int op, Token *pName){
       sqlite3DbFree(pParse->db, zName);
       return;
     }
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+    {
+      int addr=sqlite3VdbeAddOp4(v, OP_Savepoint, op, 0, 0, zName, P4_DYNAMIC);
+      if( op!=SAVEPOINT_BEGIN ) sqlite3VdbeUddlBoundary(v,addr);
+    }
+#else
     sqlite3VdbeAddOp4(v, OP_Savepoint, op, 0, 0, zName, P4_DYNAMIC);
+#endif
   }
 }
 
@@ -5675,6 +5776,10 @@ void sqlite3Reindex(Parse *pParse, Token *pName1, Token *pName2){
   Index *pReIndex = 0;        /* Rebuild this index */
   int isExprIdx = 0;          /* Rebuild all expression indexes */
   int bAll = 0;               /* Rebuild all indexes */
+
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  if( uddlUnsupportedSchema(pParse,"REINDEX") ) return;
+#endif
 
   /* Read the database schema. If an error occurs, leave an error message
   ** and code in pParse and return NULL. */

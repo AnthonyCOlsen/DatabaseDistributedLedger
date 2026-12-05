@@ -33,6 +33,18 @@ struct Incrblob {
   Table *pTab;            /* Table object */
 };
 
+/* Installed callers already own the connection operation and mutex. Avoid a
+** second public API mutex level at a retained-effects completion boundary. */
+static int blobFinalize(Incrblob *p){
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  if( p->db->publicationManaged==3 ){
+    assert( sqlite3_mutex_held(p->db->mutex) );
+    assert( p->db->uddlUsers && !p->db->uddlBusy );
+    return sqlite3VdbeFinalize((Vdbe*)p->pStmt);
+  }
+#endif
+  return sqlite3_finalize(p->pStmt);
+}
 
 /*
 ** This function is used by both blob_open() and blob_reopen(). It seeks
@@ -85,7 +97,7 @@ static int blobSeekToRow(Incrblob *p, sqlite3_int64 iRow, char **pzErr){
           type==0?"null": type==7?"real": "integer"
       );
       rc = SQLITE_ERROR;
-      sqlite3_finalize(p->pStmt);
+      blobFinalize(p);
       p->pStmt = 0;
     }else{
       p->iOffset = pC->aType[p->iCol + pC->nField];
@@ -98,7 +110,7 @@ static int blobSeekToRow(Incrblob *p, sqlite3_int64 iRow, char **pzErr){
   if( rc==SQLITE_ROW ){
     rc = SQLITE_OK;
   }else if( p->pStmt ){
-    rc = sqlite3_finalize(p->pStmt);
+    rc = blobFinalize(p);
     p->pStmt = 0;
     if( rc==SQLITE_OK ){
       zErr = sqlite3MPrintf(p->db, "no such rowid: %lld", iRow);
@@ -151,10 +163,30 @@ int sqlite3_blob_open(
 
   sqlite3_mutex_enter(db->mutex);
 
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  rc=sqlite3UddlOperationEnter(db,1);
+  if( rc!=SQLITE_OK ){
+    sqlite3_mutex_leave(db->mutex);
+    return rc;
+  }
+  rc=sqlite3UddlReadBarrier(db);
+  if( rc!=SQLITE_OK ){
+    sqlite3UddlOperationLeave(db);
+    sqlite3LeaveMutexAndCloseZombie(db);
+    return rc;
+  }
+#endif
 #ifdef SQLITE_ENABLE_UDDL_STEP2A
-  if( wrFlag && db->publicationManaged ){
-    /* UDDL-TODO: capture incremental BLOB changes before allowing writes. */
+  if( wrFlag && db->publicationManaged
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+   && db->publicationManaged!=3
+#endif
+  ){
     sqlite3ErrorWithMsg(db, SQLITE_AUTH, "UDDL: writable BLOB is unsupported");
+    sqlite3_log(SQLITE_AUTH, "UDDL: writable BLOB is unsupported");
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+    sqlite3UddlOperationLeave(db);
+#endif
     sqlite3_mutex_leave(db->mutex);
     return SQLITE_AUTH;
   }
@@ -357,6 +389,9 @@ blob_open_out:
   sqlite3DbFree(db, zErr);
   sqlite3ParseObjectReset(&sParse);
   rc = sqlite3ApiExit(db, rc);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  sqlite3UddlOperationLeave(db);
+#endif
   sqlite3_mutex_leave(db->mutex);
   return rc;
 }
@@ -374,6 +409,21 @@ int sqlite3_blob_close(sqlite3_blob *pBlob){
     sqlite3_stmt *pStmt = p->pStmt;
     db = p->db;
     sqlite3_mutex_enter(db->mutex);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+    if( db->publicationManaged==3 ){
+      rc=sqlite3UddlOperationEnter(db,1);
+      if( rc!=SQLITE_OK ){
+        sqlite3_mutex_leave(db->mutex);
+        return rc; /* Active reentry cannot destroy the owned handle. */
+      }
+      rc=pStmt ? blobFinalize(p) : SQLITE_OK;
+      sqlite3DbFree(db,p);
+      rc=sqlite3ApiExit(db,rc);
+      sqlite3UddlOperationLeave(db);
+      sqlite3LeaveMutexAndCloseZombie(db);
+      return rc;
+    }
+#endif
     sqlite3DbFree(db, p);
     sqlite3_mutex_leave(db->mutex);
     rc = sqlite3_finalize(pStmt);
@@ -397,10 +447,20 @@ static int blobReadWrite(
   Incrblob *p = (Incrblob *)pBlob;
   Vdbe *v;
   sqlite3 *db;
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  UddlMutation *uddlEntry=0;
+#endif
 
   if( p==0 ) return SQLITE_MISUSE_BKPT;
   db = p->db;
   sqlite3_mutex_enter(db->mutex);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  rc=sqlite3UddlOperationEnter(db,1);
+  if( rc!=SQLITE_OK ){
+    sqlite3_mutex_leave(db->mutex);
+    return rc;
+  }
+#endif
   v = (Vdbe*)p->pStmt;
 
   if( n<0 || iOffset<0 || ((sqlite3_int64)iOffset+n)>p->nByte ){
@@ -411,6 +471,16 @@ static int blobReadWrite(
     ** already been invalidated. Return SQLITE_ABORT in this case.
     */
     rc = SQLITE_ABORT;
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  }else if( (rc=sqlite3UddlReadBarrier(db))!=SQLITE_OK ){
+    /* Preserve the correlated read-admission diagnostic as well as its code.
+    ** The common sqlite3Error() tail would clear it. No B-tree access, cursor
+    ** retirement, SQL retry or change to retained request custody occurs. */
+    rc=sqlite3ApiExit(db,rc);
+    sqlite3UddlOperationLeave(db);
+    sqlite3_mutex_leave(db->mutex);
+    return rc;
+#endif
   }else{
     /* Call either BtreeData() or BtreePutData(). If SQLITE_ABORT is
     ** returned, clean-up the statement handle.
@@ -418,8 +488,33 @@ static int blobReadWrite(
     assert( db == v->db );
     sqlite3BtreeEnterCursor(p->pCsr);
 
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+    if( db->publicationManaged==3 && xCall==sqlite3BtreePutData ){
+      VdbeCursor *cursor=v->nCursor>0 ? v->apCsr[0] : 0;
+      if( v->readOnly ){
+        rc=SQLITE_READONLY;
+      }else if( !cursor || cursor->eCurType!=CURTYPE_BTREE
+             || cursor->uc.pCursor!=p->pCsr || cursor->iDb!=0
+             || cursor->isEphemeral || !cursor->isTable ){
+        rc=SQLITE_AUTH;
+      }else{
+        int different=0;
+        rc=sqlite3BtreeCursorRestore(p->pCsr,&different);
+        if( rc==SQLITE_OK && !sqlite3BtreeCursorIsValidNN(p->pCsr) ){
+          rc=SQLITE_ABORT;
+        }
+        if( rc==SQLITE_OK && n>0 ){
+          /* An incremental write preserves row identity and storage class.
+          ** Capture the actual row before the effect, not a new INSERT. The
+          ** final typed bytes are selected by the common retained-state path. */
+          rc=sqlite3UddlTraceReserve(v,0,UDDL_TRACE_INSERT,cursor->pgnoRoot,
+                  sqlite3BtreeIntegerKey(p->pCsr),1,&uddlEntry);
+        }
+      }
+    }
+#endif
 #ifdef SQLITE_ENABLE_PREUPDATE_HOOK
-    if( xCall==sqlite3BtreePutData && db->xPreUpdateCallback ){
+    if( rc==SQLITE_OK && xCall==sqlite3BtreePutData && db->xPreUpdateCallback ){
       /* If a pre-update hook is registered and this is a write cursor, 
       ** invoke it here. 
       ** 
@@ -452,12 +547,13 @@ static int blobReadWrite(
         );
       }
     }
+#endif
     if( rc==SQLITE_OK ){
       rc = xCall(p->pCsr, iOffset+p->iOffset, n, z);
-    }
-#else
-    rc = xCall(p->pCsr, iOffset+p->iOffset, n, z);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+      sqlite3UddlTraceFinish(uddlEntry,rc,0);
 #endif
+    }
 
     sqlite3BtreeLeaveCursor(p->pCsr);
     if( rc==SQLITE_ABORT ){
@@ -469,6 +565,9 @@ static int blobReadWrite(
   }
   sqlite3Error(db, rc);
   rc = sqlite3ApiExit(db, rc);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  sqlite3UddlOperationLeave(db);
+#endif
   sqlite3_mutex_leave(db->mutex);
   return rc;
 }
@@ -516,6 +615,18 @@ int sqlite3_blob_reopen(sqlite3_blob *pBlob, sqlite3_int64 iRow){
   if( p==0 ) return SQLITE_MISUSE_BKPT;
   db = p->db;
   sqlite3_mutex_enter(db->mutex);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  rc=sqlite3UddlOperationEnter(db,1);
+  if( rc!=SQLITE_OK ){
+    sqlite3_mutex_leave(db->mutex);
+    return rc;
+  }
+  if( p->pStmt && (rc=sqlite3UddlReadBarrier(db))!=SQLITE_OK ){
+    sqlite3UddlOperationLeave(db);
+    sqlite3_mutex_leave(db->mutex);
+    return rc; /* No row reseek, SQL retry or destruction of frozen custody. */
+  }
+#endif
 
   if( p->pStmt==0 ){
     /* If there is no statement handle, then the blob-handle has
@@ -535,6 +646,9 @@ int sqlite3_blob_reopen(sqlite3_blob *pBlob, sqlite3_int64 iRow){
 
   rc = sqlite3ApiExit(db, rc);
   assert( rc==SQLITE_OK || p->pStmt==0 );
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  sqlite3UddlOperationLeave(db);
+#endif
   sqlite3_mutex_leave(db->mutex);
   return rc;
 }

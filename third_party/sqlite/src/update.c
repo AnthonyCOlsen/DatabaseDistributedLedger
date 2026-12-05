@@ -1097,7 +1097,18 @@ void sqlite3Update(
     }
 #else
     if( hasFK>1 || chngKey ){
-      sqlite3VdbeAddOp2(v, OP_Delete, iDataCur, 0);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+      if( db->publicationManaged==3 ){
+        /* Preserve UPDATE identity even without application pre-update hooks.
+        ** This is the same physical deletion, with the already evaluated new
+        ** rowid register identified for private retained-effects capture. */
+        sqlite3VdbeAddOp3(v, OP_Delete, iDataCur,
+                         OPFLAG_ISUPDATE, regNewRowid);
+      }else
+#endif
+      {
+        sqlite3VdbeAddOp2(v, OP_Delete, iDataCur, 0);
+      }
     }
 #endif
 

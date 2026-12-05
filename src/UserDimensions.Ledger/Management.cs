@@ -38,7 +38,7 @@ public static class Management
                 "key.backup" or "key.restore" => ["directory"], "block.publish" => ["event-file","block-guid","revocation-consent-file"],
                 "block.import" => ["input"], "block.get" => ["id","output","ledger-id","sha512"],
                 "block.export" => ["output","ledger-id","id","sha512","from-timestamp-ms","to-timestamp-ms"],
-                "master.countersign-revocation" => ["outer-signer-public-key","revoked-public-key","output"],
+                "master.countersign-revocation" => ["outer-signer-public-key","revoked-public-key","output","request-id"],
                 "config.set" => ["name","value"], _ => throw new LedgerException("INVALID_ARGUMENT",2,"Unknown Phase 1 command.") };
             while(position<args.Length)
             {
@@ -52,12 +52,12 @@ public static class Management
                 "instance.recover" => ["from"], "ledger.join" => ["ledger-id","genesis-sha512","genesis-file"], "ledger.recover-genesis" => ["ledger-id","genesis-sha512"],
                 "key.backup" or "key.restore" => ["directory"], "block.publish" => [], "block.import" => ["input"],
                 "block.get" => ["id","output"], "block.export" => ["output"], "config.set" => ["name","value"],
-                "master.countersign-revocation" => allowed, _ => [] };
+                "master.countersign-revocation" => ["outer-signer-public-key","revoked-public-key","output"], _ => [] };
             foreach(var r in required) Need(r);
             foreach(var pair in options)
             {
                 if(pair.Key is "from" or "directory" or "event-file" or "genesis-file" or "revocation-consent-file" or "input" or "output") Paths.Absolute(pair.Value);
-                if(pair.Key is "id" or "block-guid") StrictJson.Uuid(pair.Value,"INVALID_ARGUMENT");
+                if(pair.Key is "id" or "block-guid" or "request-id") StrictJson.Uuid(pair.Value,"INVALID_ARGUMENT");
                 if(pair.Key is "sha512" or "genesis-sha512") StrictJson.Hex(pair.Value,64,"INVALID_ARGUMENT");
                 if(pair.Key is "outer-signer-public-key" or "revoked-public-key" or "ledger-id") StrictJson.Hex(pair.Value,32,"INVALID_ARGUMENT");
                 if(pair.Key is "from-timestamp-ms" or "to-timestamp-ms" or "value") Number(pair.Key);
@@ -97,7 +97,7 @@ public static class Management
             case "ledger.recover-genesis": genesis=instance.RecoverGenesis(a.Need("ledger-id"),a.Need("genesis-sha512")); return new { operation=op,ledger_id_hex=genesis.LedgerId,genesis_sha512=genesis.Hash,genesis_block_guid=genesis.Id,recovered=true,binding_durable=true };
             case "key.backup": instance.Backup(a.Need("directory")); return new { operation=op,directory=Paths.Absolute(a.Need("directory")),instance_guid=instance.Manifest.InstanceId,public_key_hex=instance.PublicKey,durable=true };
             case "config.get": return new { operation=op,limits=instance.LimitFields() };
-            case "config.set": instance.Configure(a.Need("name"),a.Number("value")!.Value); return new { operation=op,limits=instance.LimitFields(),changed_name=a.Need("name") };
+            case "config.set": instance.Configure(a.Need("name"),a.Number("value")!.Value); return new { operation=op,limits=instance.CapturedLimitFields(),changed_name=a.Need("name") };
             case "block.publish":
                 var isRevocation=a.Get("revocation-consent-file")!=null;
                 var eventBytes=Paths.ReadBounded(a.Need(isRevocation?"revocation-consent-file":"event-file"),isRevocation?229:Math.Min(instance.Limits.MaxDecompressedEventBytes,instance.Limits.MaxInflightImportBytes/8));
@@ -105,8 +105,22 @@ public static class Management
                 if(isRevocation) return new { operation=op,ledger_id_hex=b.LedgerId,block_guid=b.Id,sha512=b.Hash,timestamp_utc_ms=b.Timestamp.ToString(CultureInfo.InvariantCulture),authorization=published.Authorization,durable=true,path=instance.BlockPath(b,false),consent_timestamp_utc_ms=b.Event!.ConsentTimestamp.ToString(CultureInfo.InvariantCulture),consent_age_ms=RevocationConsent.CheckInterval(b.Timestamp,b.Event.ConsentTimestamp) };
                 return new { operation=op,ledger_id_hex=b.LedgerId,block_guid=b.Id,sha512=b.Hash,timestamp_utc_ms=b.Timestamp.ToString(CultureInfo.InvariantCulture),authorization=published.Authorization,durable=true,path=instance.BlockPath(b,false) };
             case "master.countersign-revocation":
-                var consent=instance.CreateRevocationConsent(StrictJson.Hex(a.Need("outer-signer-public-key"),32),StrictJson.Hex(a.Need("revoked-public-key"),32));
-                instance.WriteOutput(a.Need("output"),consent.Encode());
+                var consentResult=instance.ConsentResult(StrictJson.Hex(a.Need("outer-signer-public-key"),32),
+                    StrictJson.Hex(a.Need("revoked-public-key"),32),a.Guid("request-id"));
+                var consent=consentResult.Consent;
+                try { instance.WriteOutput(a.Need("output"),consent.Encode()); }
+                catch(Exception e) when(consentResult.Request is not null && e is LedgerException or IOException or UnauthorizedAccessException)
+                {
+                    throw new LedgerException(e is LedgerException le ? le.Code : "CONSENT_OUTPUT_UNCERTAIN",6,
+                        "The service retained the consent; recover the original request before retrying output.",
+                        new { request_id=consentResult.Request,block_guid=consent.BlockId,next="RECOVER_SAME_CONSENT" });
+                }
+                if(consentResult.Request is not null)
+                    return new { operation=op,request_id=consentResult.Request,ledger_id_hex=consent.LedgerId,
+                        block_guid=consent.BlockId,consent_timestamp_utc_ms=consent.Timestamp.ToString(CultureInfo.InvariantCulture),
+                        outer_signer_public_key=a.Need("outer-signer-public-key"),revoked_public_key=a.Need("revoked-public-key"),
+                        countersigner_public_key=instance.PublicKey,consent_sha512=Binary.Sha512(consent.Intent),
+                        signature_hex=Binary.Hex(consent.Signature),path=Paths.Absolute(a.Need("output")),bytes=229,durable=true };
                 return new { operation=op,ledger_id_hex=consent.LedgerId,block_guid=consent.BlockId,consent_timestamp_utc_ms=consent.Timestamp.ToString(CultureInfo.InvariantCulture),outer_signer_public_key=a.Need("outer-signer-public-key"),revoked_public_key=a.Need("revoked-public-key"),countersigner_public_key=instance.PublicKey,consent_sha512=Binary.Sha512(consent.Intent),signature_hex=Binary.Hex(consent.Signature),path=Paths.Absolute(a.Need("output")),bytes=229,durable=true };
             case "block.get":
                 b=instance.Get(a.Guid("id")!.Value,a.Get("ledger-id"),a.Get("sha512")); instance.WriteOutput(a.Need("output"),b.Raw);
@@ -177,6 +191,7 @@ public static class Management
         }
         // Only successfully durable history is authority for the next item. Canonical sorting makes
         // grants durable before their dependents, even when transport order is inverted.
+        instance.RequireImportCohortCapacity(candidates.Select(x => x.Block.Id).Distinct().Count());
         var durabilityInterrupted=false;
         foreach(var item in candidates.OrderBy(x=>x.Block.Timestamp).ThenBy(x=>x.Block.Id,Comparer<Guid>.Create(Binary.CompareGuid))
             .ThenBy(x=>Binary.Hex(x.Block.Signer),StringComparer.Ordinal).ThenBy(x=>x.Index))
@@ -196,7 +211,7 @@ public static class Management
             catch(Exception exception) when(exception is LedgerException or IOException or UnauthorizedAccessException)
             {
                 var e=exception as LedgerException ?? new LedgerException("IO_ERROR",6,"Block publication failed."); errors[item.Index]=e;
-                durabilityInterrupted=e.Code is "IO_ERROR" or "DURABILITY_UNCERTAIN";
+                durabilityInterrupted=e.ExitCode==6 || e.Code is "IO_ERROR" or "DURABILITY_UNCERTAIN";
                 if(e.Details is ImportInterruption receipt)
                 {
                     var d=receipt.Disposition;
@@ -229,7 +244,8 @@ public static class Management
         {
             try
             {
-                var final=instance.Snapshot().Blocks.ToDictionary(x=>x.Block.Hash,StringComparer.Ordinal);
+                var final=instance.ClassifyImported(results.Where(x=>x.durable)
+                    .Select(x=>new MutationBlockKey(x.block_guid!.Value,x.sha512!)));
                 for(var i=0;i<results.Count;i++) if(results[i].durable && final.TryGetValue(results[i].sha512!,out var d))
                     results[i]=results[i] with {status=d.Status,reason=d.Reason,authorization=d.Authorization,retryable=false};
             }
@@ -255,6 +271,7 @@ public static class Management
         var historyUnavailable = false;
         var codes = new List<string>();
         AuthorizationSnapshot? snapshot = null;
+        MutationRoutedStatus? serviceStatus = null;
         var newRoot = (!Directory.Exists(root) || !Directory.EnumerateFileSystemEntries(root).Any()) &&
             (!File.Exists(root+".DLDB") || new FileInfo(root+".DLDB").Length == 0);
 
@@ -268,8 +285,13 @@ public static class Management
                 if (instance.ConfigError != null) codes.Add(instance.ConfigError);
                 else
                 {
-                    snapshot = instance.Snapshot();
-                    authorized = manifest.Binding != null && snapshot.AuthorizedKeys.Contains(manifest.PublicKey);
+                    serviceStatus = instance.ReadServiceStatus();
+                    if (serviceStatus is not null) authorized = serviceStatus.Authorized;
+                    else
+                    {
+                        snapshot = instance.Snapshot();
+                        authorized = manifest.Binding != null && snapshot.AuthorizedKeys.Contains(manifest.PublicKey);
+                    }
                 }
             }
         }
@@ -306,11 +328,11 @@ public static class Management
             };
 
         var blocks = snapshot?.Blocks;
-        object? blockFields = blocks==null && !newRoot?null:new
+        object? blockFields = blocks==null && serviceStatus==null && !newRoot?null:new
         {
-            retained_count=blocks?.Count ?? 0,
-            pending_count=blocks?.Count(x=>x.Status=="pending") ?? 0,
-            quarantined_count=blocks?.Count(x=>x.Status=="quarantined") ?? 0,
+            retained_count=serviceStatus?.RetainedCount ?? blocks?.Count ?? 0,
+            pending_count=serviceStatus?.PendingCount ?? blocks?.Count(x=>x.Status=="pending") ?? 0,
+            quarantined_count=serviceStatus?.QuarantinedCount ?? blocks?.Count(x=>x.Status=="quarantined") ?? 0,
             disputed_count=0,opaque_count=0
         };
         return new

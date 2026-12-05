@@ -538,7 +538,7 @@ LIBOBJS0 = alter.o analyze.o attach.o auth.o \
          fts5.o \
          func.o global.o hash.o \
          icu.o insert.o json.o legacy.o loadext.o \
-         main.o malloc.o mem0.o mem1.o mem2.o mem3.o mem5.o \
+         main.o uddl.o malloc.o mem0.o mem1.o mem2.o mem3.o mem5.o \
          memdb.o memjournal.o \
          mutex.o mutex_noop.o mutex_unix.o mutex_w32.o \
          notify.o opcodes.o os.o os_kv.o os_unix.o os_win.o \
@@ -601,6 +601,7 @@ SRC = \
   $(TOP)/src/legacy.c \
   $(TOP)/src/loadext.c \
   $(TOP)/src/main.c \
+  $(TOP)/src/uddl.c \
   $(TOP)/src/malloc.c \
   $(TOP)/src/mem0.c \
   $(TOP)/src/mem1.c \
@@ -1261,6 +1262,9 @@ loadext.o:	$(TOP)/src/loadext.c $(DEPS_OBJ_COMMON)
 
 main.o:	$(TOP)/src/main.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/main.c
+
+uddl.o:	$(TOP)/src/uddl.c $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/uddl.c
 
 malloc.o:	$(TOP)/src/malloc.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/malloc.c

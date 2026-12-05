@@ -1693,16 +1693,195 @@ typedef int (*sqlite3_xauth)(void*,int,const char*,const char*,const char*,
 */
 #define SQLITE_MAX_DB (SQLITE_MAX_ATTACHED+2)
 
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+/* Private installed-component ABI. Call outside connection-held I/O waits;
+** caller retains its native statement/connection lifetime and exact request. */
+int sqlite3UddlBridgeInvoke(const unsigned char*, int, unsigned char*, int);
+void sqlite3UddlNativeClose(i64);
+int sqlite3UddlNativeControl(sqlite3*, sqlite3_uddl_request*);
+int sqlite3UddlOperationEnter(sqlite3*, int);
+void sqlite3UddlOperationLeave(sqlite3*);
+int sqlite3UddlReadBarrier(sqlite3*);
+int sqlite3UddlHasRequest(sqlite3*);
+int sqlite3UddlEvaluationGuard(sqlite3*);
+int sqlite3UddlMutexDepth(sqlite3_mutex*);
+
+/* Private immutable captures; physical addresses are never ledger identities. */
+typedef struct UddlImage UddlImage;
+typedef struct UddlTableImage UddlTableImage;
+typedef struct UddlColumnImage UddlColumnImage;
+typedef struct UddlRowImage UddlRowImage;
+struct UddlRowImage {
+  UddlRowImage *pNext;
+  i64 rowid;
+  u8 *aRecord;
+  u32 nRecord;
+};
+struct UddlColumnImage {
+  char *zName, *zType, *zColl;
+  sqlite3_value *pDefault, *pMissing; /* Literal and native-affinity values. */
+  u16 colFlags;
+  u8 affinity, notNull, hasDefault;
+};
+struct UddlTableImage {
+  UddlTableImage *pNext;
+  char *zName;
+  UddlColumnImage *aCol;
+  UddlRowImage *pRows;
+  u32 root, tabFlags;
+  int nCol, nRows, iPKey;
+  u8 eTabType, rowsComplete;
+  u8 hasIndex, hasCheck, hasTrigger, hasForeignKey;
+};
+struct UddlImage {
+  UddlTableImage *pTables;
+  sqlite3_uint64 nBytes, nLimit; /* Zero limit uses the ordinary capture bound. */
+  int nTables, nRows, schemaCookie, schemaGeneration;
+  u8 encoding;
+};
+int sqlite3UddlImageCapture(sqlite3*, UddlImage**);
+void sqlite3UddlImageFree(UddlImage*);
+/* Local projector metadata, never fresh authority or service custody. The map
+** borrows one immutable image and owns its complete copied metadata blob. */
+typedef struct UddlIdentityMap UddlIdentityMap;
+typedef struct UddlTableBinding UddlTableBinding;
+typedef struct UddlRowBinding UddlRowBinding;
+struct UddlRowBinding {
+  const UddlRowImage *pRow;
+  const u8 *id;
+};
+struct UddlTableBinding {
+  const UddlTableImage *pTable;
+  const u8 *id, *columnIds;
+  UddlRowBinding *aRows;
+};
+struct UddlIdentityMap {
+  u8 *aData;
+  int nData, nTables;
+  u8 generation[16];
+  UddlTableBinding *aTables;
+};
+int sqlite3UddlIdentityMapRead(sqlite3*, const UddlImage*, UddlIdentityMap**);
+void sqlite3UddlIdentityMapFree(UddlIdentityMap*);
+const UddlTableBinding *sqlite3UddlFindTableBinding(
+  const UddlIdentityMap*, const UddlTableImage*);
+const u8 *sqlite3UddlFindRowBinding(const UddlTableBinding*, const UddlRowImage*);
+/* Execution facts supplement snapshots for delete/reinsert and root reuse.
+** A successful primitive is not proof that native rollback retained it. */
+typedef struct UddlMutation UddlMutation;
+typedef struct UddlTrace UddlTrace;
+#define UDDL_TRACE_INSERT  1
+#define UDDL_TRACE_DELETE  2
+#define UDDL_TRACE_CLEAR   3
+#define UDDL_TRACE_CREATE  4
+#define UDDL_TRACE_DESTROY 5
+#define UDDL_TRACE_SCHEMA  6
+
+#define UDDL_LOCAL_PENDING    0
+#define UDDL_LOCAL_ROLLEDBACK 1
+#define UDDL_LOCAL_RETAINED   2
+#define UDDL_LOCAL_UNKNOWN    3
+#define UDDL_TRACE_SAVEPOINTS 1024
+struct UddlMutation {
+  UddlMutation *pNext, *pStatementNext;
+  u64 execution;
+  i64 rowid, updateRowid;
+  u32 root, auxiliaryRoot;
+  int primitiveRc, nativeRc, schemaGeneration;
+  u8 kind, isUpdate, attempted, settled, autoCommit, rowidKnown;
+  u8 localOutcome; /* Private B-tree outcome, never ledger publication. */
+  u8 updateRowidKnown;
+  u8 schemaKind, schemaFinished;
+  int schemaColumn, schemaColumnsBefore, schemaColumnsAfter;
+  char *zSchemaNames; /* Owned table/new-name/old-column strings, not SQL. */
+  UddlImage *pSchemaBefore, *pSchemaAfter; /* Owned bounded metadata, no rows. */
+};
+struct UddlTrace {
+  UddlMutation *pFirst, *pLast;
+  u64 lastExecution;
+  int nEntry, transactionStart, nSavepoint;
+  u32 nSchemaBytes; /* Includes rolled-back records until trace disposal. */
+  int aSavepoint[UDDL_TRACE_SAVEPOINTS];
+  u8 transactionActive, uncertain;
+};
+int sqlite3UddlTraceReserve(Vdbe*, int, int, u32, i64, int, UddlMutation**);
+void sqlite3UddlTraceFinish(UddlMutation*, int, u32);
+void sqlite3UddlCodeSchema(Parse*, int, int, const char*, const char*, int);
+void sqlite3UddlCodeSchemaEnd(Parse*);
+int sqlite3UddlTraceSchema(Vdbe*, int, int, int, const char*, int);
+int sqlite3UddlTraceSchemaEnd(Vdbe*);
+void sqlite3UddlTraceSettle(Vdbe*);
+void sqlite3UddlTraceDetach(Vdbe*);
+void sqlite3UddlTraceFree(UddlTrace*);
+int sqlite3UddlTracePrepare(sqlite3*, Btree*, int);
+void sqlite3UddlTraceOpen(sqlite3*, Btree*, int, int, int);
+void sqlite3UddlTraceBoundary(sqlite3*, Btree*, int, int, int, int);
+/* A lineage refers to immutable capture/trace owners. It is not a GUID and
+** cannot outlive either input. NULL before with a birth means a new entity. */
+typedef struct UddlRowLineage UddlRowLineage;
+typedef struct UddlRowPlan UddlRowPlan;
+struct UddlRowLineage {
+  const UddlRowImage *pBefore, *pAfter;
+  const UddlMutation *pBirth;
+  i64 rowid;
+  u8 live, touched;
+};
+struct UddlRowPlan {
+  UddlRowLineage *aRow;
+  int nRow;
+};
+int sqlite3UddlReconcileTableRows(sqlite3*, const UddlImage*,
+    const UddlTableImage*, const UddlImage*, const UddlTableImage*,
+    const UddlTrace*, int, int, UddlRowPlan**);
+void sqlite3UddlRowPlanFree(UddlRowPlan*);
+int sqlite3UddlEncodeRow(sqlite3*, const UddlImage*, const UddlTableImage*,
+    const UddlImage*, const UddlTableImage*, const UddlRowLineage*,
+    const u8*, const u8*, const u8*, u8**, int*);
+#define UDDL_BATCH_EVENTS 128
+typedef struct UddlEventBody UddlEventBody;
+typedef struct UddlEventBatch UddlEventBatch;
+struct UddlEventBody {
+  u8 blockId[16];
+  u8 *aBody;
+  int nBody;
+};
+struct UddlEventBatch {
+  UddlIdentityMap *pNextMap; /* Borrows the exact after-image until transferred. */
+  u8 request[16], business[16];
+  int nEvent, nBytes;
+  UddlEventBody aEvents[UDDL_BATCH_EVENTS];
+};
+int sqlite3UddlAllocateIdentities(sqlite3*, int, u8*);
+int sqlite3UddlBuildDmlBatch(sqlite3*, const UddlImage*, int, int, UddlEventBatch**);
+int sqlite3UddlBuildCommitBatch(Vdbe*, UddlImage**, UddlEventBatch**);
+int sqlite3UddlCaptureSubmit(sqlite3*, const UddlEventBatch*, int);
+int sqlite3UddlResumeFrozen(sqlite3*);
+u32 sqlite3UddlRequestFlags(sqlite3*);
+int sqlite3UddlVerifyFrozenImage(sqlite3*);
+void sqlite3VdbeUddlBoundary(Vdbe*, int);
+int sqlite3UddlFrozenStep(Vdbe*);
+int sqlite3UddlLocalControl(Vdbe*);
+void sqlite3UddlRememberNativeError(sqlite3*, int, int);
+void sqlite3UddlFlushNativeErrors(sqlite3*);
+int sqlite3UddlCaptureAllowed(sqlite3*);
+void sqlite3UddlEventBatchFree(UddlEventBatch*);
+int sqlite3UddlImageValue(const UddlImage*, const UddlTableImage*,
+                         const UddlRowImage*, int, sqlite3_value**);
+#endif
+
 /*
 ** Each database connection is an instance of the following structure.
 */
 #ifdef SQLITE_ENABLE_UDDL_STEP2A
 #define UDDL_FUNCTION_ERROR "UDDL: SQL functions are unsupported"
+int sqlite3UddlFunctionAllowed(sqlite3*, const FuncDef*, int, u8, u8);
 #ifndef SQLITE_OMIT_ATTACH
 int sqlite3IsMemdbAttach(const FuncDef*);
 #else
 #define sqlite3IsMemdbAttach(X) 0
 #endif
+#ifndef SQLITE_ENABLE_UDDL_NATIVE
+/* Historical fixture declarations are not part of the installed adapter. */
 #define PUBLICATION_CREATE_NOTES 10
 #define PUBLICATION_ADD_TAG      11
 #define PUBLICATION_DROP_NOTES   12
@@ -1711,15 +1890,41 @@ void sqlite3PublicationSchemaFrame(sqlite3*, int);
 int sqlite3PublicationStatement(const char*, int);
 int sqlite3PublicationSubmit(sqlite3*);
 #endif
+#endif
 struct sqlite3 {
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  UddlImage *pUddlBaseline; /* Local retained bytes, not GUID or custody evidence. */
+  UddlIdentityMap *pUddlIdentityMap; /* Owned mapping of that exact baseline. */
+  UddlTrace *pUddlTrace;    /* Bounded physical execution facts, not events. */
+  Vdbe *pUddlCaptureOwner; /* Closed-cursor precommit selection, not settled VM. */
+  UddlEventBatch *pUddlFrozen; /* Exact completion batch, retained across errors. */
+  UddlImage *pUddlFrozenImage; /* Selected local effects, not publication proof. */
+  u8 uddlCaptureAttempted; /* Never repeat Capture after a possibly durable F. */
+  u8 uddlFrozenExplicit; /* Original F arose at COMMIT/transaction RELEASE. */
+  int uddlOriginalRc, uddlFinalRc, uddlCleanupRc, uddlDiagnosticRc;
+  int uddlRollbackRc, uddlLocalRc;
+  u8 uddlLocalState;       /* Scratch settlement only, not custody/publication. */
+  u8 uddlDiagnosticKnown, uddlDiagnosticStored; /* Per-category evidence bits. */
+  i64 uddlConnection; /* Private installed-service owner; no signing capability. */
+  i64 uddlRequest;    /* Same-request owner, never a SQL retry token. */
+  u8 uddlIdentity[144]; /* Original instance/signer/ledger/full genesis only. */
+  u8 uddlIdentityKnown; /* Not master authority or projection freshness. */
+  sqlite3_mutex *pUddlOperationMutex; /* Serializes native operation lifetimes. */
+  unsigned int uddlUsers, uddlWaiters; /* Pins owners and unlocked waiters. */
+  u8 uddlBusy;        /* Keeps this connection alive across an unlocked RPC. */
+  u8 uddlLast[136];   /* Allocation-independent diagnostic snapshot. */
+#endif
 #ifdef SQLITE_ENABLE_UDDL_STEP2A
-  u8 publicationManaged, publicationRow, publicationConsumed;
+  u8 publicationManaged; /* Native configuration/evaluation role, never a grant. */
+#ifndef SQLITE_ENABLE_UDDL_NATIVE
+  u8 publicationRow, publicationConsumed;
   u32 publicationServer;
   char publicationPipe[64];
   unsigned char publicationFrame[86];
   u8 publicationSchemaOp; /* Owning DDL step during native schema reparse. */
   u8 publicationSchemaBytes; /* Complete instance/id/event frame size, or zero for DML. */
   u8 publicationEmptyDml; /* A completed fixture DML matched no effective row. */
+#endif
 #endif
   sqlite3_vfs *pVfs;            /* OS Interface */
   struct Vdbe *pVdbe;           /* List of active virtual machines */
@@ -3094,6 +3299,10 @@ typedef int ynVar;
 */
 struct Expr {
   u8 op;                 /* Operation performed by this node */
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  u8 uddlFunctionScope;   /* Origin captured when this call node was created. */
+  u8 uddlSchemaOp;        /* Enclosing compiler-owned logical schema operation. */
+#endif
   char affExpr;          /* affinity, or RAISE type */
   u8 op2;                /* TK_REGISTER/TK_TRUTH: original value of Expr.op
                          ** TK_COLUMN: the value of p5 for OP_Column
@@ -3942,6 +4151,26 @@ struct ParseCleanup {
 ** compiled. Function sqlite3TableLock() is used to add entries to the
 ** list.
 */
+/* Compiler-owned origins for the central internal-call policy in func.c.
+** These are not connection settings, public capabilities or SQL modes. */
+#define UDDL_SCHEMA_CREATE        1
+#define UDDL_SCHEMA_DROP          2
+#define UDDL_SCHEMA_RENAME_TABLE  3
+#define UDDL_SCHEMA_ADD_COLUMN    4
+#define UDDL_SCHEMA_DROP_COLUMN   5
+#define UDDL_SCHEMA_RENAME_COLUMN 6
+
+#define UDDL_FUNC_NONE          0
+#define UDDL_FUNC_RENAME_TABLE  1
+#define UDDL_FUNC_RENAME_COLUMN 2
+#define UDDL_FUNC_ADD_COLUMN    3
+#define UDDL_FUNC_DROP_COLUMN   4
+#define UDDL_FUNC_SCHEMA_CHECK  5
+#define UDDL_FUNC_QUOTE_FIX     6
+#define UDDL_FUNC_MEMDB_REOPEN  7
+
+void sqlite3UddlNestedParse(Parse*, u8, const char*, ...);
+
 struct Parse {
   sqlite3 *db;         /* The main database structure */
   char *zErrMsg;       /* An error message */
@@ -3949,6 +4178,12 @@ struct Parse {
   int rc;              /* Return code from execution */
   LogEst nQueryLoop;   /* Est number of iterations of a query (10*log2(N)) */
   u8 nested;           /* Number of nested calls to the parser/code generator */
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  u8 uddlSchemaOp;     /* The enclosing explicit logical schema operation. */
+#endif
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  u8 uddlFunctionScope; /* Only the current compiler-generated SQL text. */
+#endif
   u8 nTempReg;         /* Number of temporary registers in aTempReg[] */
   u8 isMultiWrite;     /* True if statement may modify/insert multiple rows */
   u8 disableLookaside; /* Number of times lookaside has been disabled */

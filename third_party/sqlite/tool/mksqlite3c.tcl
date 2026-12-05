@@ -470,6 +470,7 @@ set flist {
    complete.c
 
    main.c
+   uddl.c
    notify.c
 
    fts3.c

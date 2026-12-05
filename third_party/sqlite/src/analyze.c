@@ -1464,6 +1464,16 @@ void sqlite3Analyze(Parse *pParse, Token *pName1, Token *pName2){
   Token *pTableName;
   Vdbe *v;
 
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  /* Statistics have no supported Step 2 logical event representation. */
+  if( db->publicationManaged==3 ){
+    sqlite3ErrorMsg(pParse,"UDDL: managed ANALYZE is unsupported");
+    pParse->rc=SQLITE_AUTH;
+    sqlite3_log(SQLITE_AUTH,"UDDL: managed ANALYZE is unsupported");
+    return;
+  }
+#endif
+
   /* Read the database schema. If an error occurs, leave an error message
   ** and code in pParse and return NULL. */
   assert( sqlite3BtreeHoldsAllMutexes(pParse->db) );

@@ -475,6 +475,15 @@ int sqlite3VdbeAddFunctionCall(
   pCtx->pVdbe = 0;
   pCtx->isError = 0;
   pCtx->argc = nArg;
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  pCtx->uddlFunctionScope = UDDL_FUNC_NONE;
+  pCtx->uddlSchemaOp = 0;
+  /* Existing private deserialize/reopen primitive, never a SQL-name grant. */
+  if( sqlite3UddlFunctionAllowed(pParse->db, pFunc, nArg,
+                                 UDDL_FUNC_MEMDB_REOPEN,0) ){
+    pCtx->uddlFunctionScope = UDDL_FUNC_MEMDB_REOPEN;
+  }
+#endif
   pCtx->iOp = sqlite3VdbeCurrentAddr(v);
   addr = sqlite3VdbeAddOp4(v, eCallCtx ? OP_PureFunc : OP_Function,
                            p1, p2, p3, (char*)pCtx, P4_FUNCCTX);
@@ -482,6 +491,30 @@ int sqlite3VdbeAddFunctionCall(
   sqlite3MayAbort(pParse);
   return addr;
 }
+
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+/* Bind an already checked expression origin to its final function identity.
+** Allocation failure cannot leave an executable, partially marked program. */
+void sqlite3VdbeUddlFunctionScope(
+  Parse *pParse, int addr, u8 eScope, u8 eSchema
+){
+  VdbeOp *pOp;
+  sqlite3_context *pCtx;
+  if( pParse->db->mallocFailed ) return;
+  pOp = sqlite3VdbeGetOp(pParse->pVdbe, addr);
+  assert( pOp->p4type==P4_FUNCCTX );
+  pCtx = pOp->p4.pCtx;
+  if( sqlite3UddlFunctionAllowed(pParse->db, pCtx->pFunc, pCtx->argc,
+                                 eScope,eSchema) ){
+    pCtx->uddlFunctionScope = eScope;
+    pCtx->uddlSchemaOp = eSchema;
+  }else{
+    sqlite3ErrorMsg(pParse, "%s", UDDL_FUNCTION_ERROR);
+    pParse->rc = SQLITE_AUTH;
+    sqlite3_log(SQLITE_AUTH, "%s", UDDL_FUNCTION_ERROR);
+  }
+}
+#endif
 
 #ifndef SQLITE_OMIT_EXPLAIN
 /*
@@ -794,6 +827,9 @@ int sqlite3VdbeAssertMayAbort(Vdbe *v, int mayAbort){
      || opcode==OP_VCreate
      || opcode==OP_ParseSchema
      || opcode==OP_Function || opcode==OP_PureFunc
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+     || opcode==OP_UddlSchema || opcode==OP_UddlSchemaEnd
+#endif
      || ((opcode==OP_Halt || opcode==OP_HaltIfNull)
       && ((pOp->p1)!=SQLITE_OK && pOp->p2==OE_Abort))
      || (opcode==OP_MustBeInt && pOp->p2==0)
@@ -2931,6 +2967,221 @@ int sqlite3VdbeSetColName(
 ** write-transaction spanning more than one database file, this routine
 ** takes care of the super-journal trickery.
 */
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+/* The native completion boundary has already selected retained effects and
+** checked constraints/commit hooks. Freeze once before the scratch pager's
+** commit. All B-trees in this scope are private memory, so VdbeEnter holds no
+** shared-cache locks across the bridge. The operation owner retains lifetime.
+**
+** State 1 forbids generic Halt rollback of a frozen/possibly submitted request.
+** State 2 permits local detachment, but is not successful SQL completion.
+** State 3 still needs successful local native completion. */
+/* Mark only compiler-owned end/rollback/savepoint-control opcodes. The
+** local-control and frozen-retry consumers independently qualify their exact
+** operation. A rollback marker is never a frozen-COMMIT retry grant. */
+void sqlite3VdbeUddlBoundary(Vdbe *p, int addr){
+  /* AddOp can return a sentinel address after allocation failure. Do not
+  ** manufacture a retry marker for a statement that failed to compile. */
+  if( p->db->mallocFailed || addr<0 || addr>=p->nOp ) return;
+  assert( p->aOp[addr].opcode==OP_AutoCommit
+       || p->aOp[addr].opcode==OP_Savepoint );
+  p->uddlBoundaryOp=addr+1;
+}
+/* Cleanup of unsubmitted private state and SQLite's no-active COMMIT error
+** do not require a projected-data lease. This grants neither data evaluation
+** nor an active COMMIT/outermost RELEASE. Possible submission/F always takes
+** the separate recovery path, including after the local transaction ended. */
+int sqlite3UddlLocalControl(Vdbe *p){
+  sqlite3 *db=p->db;
+  const Op *op;
+  int i, allowed;
+  if( db->publicationManaged!=3 || sqlite3UddlHasRequest(db)
+   || db->uddlBusy || !db->uddlUsers
+   || p->explain || !p->readOnly || !p->bIsReader
+   || p->uddlBoundaryOp<=0 || p->uddlBoundaryOp>p->nOp
+   || DbMaskNonZero(p->lockMask) ) return 0;
+  op=&p->aOp[p->uddlBoundaryOp-1];
+  allowed=(op->opcode==OP_AutoCommit && op->p1==1
+            && (op->p2==1 || (op->p2==0 && db->autoCommit)))
+       || (op->opcode==OP_Savepoint && op->p1==SAVEPOINT_ROLLBACK);
+  if( !allowed ) return 0;
+  for(i=0; i<db->nDb; i++){
+    Btree *bt=db->aDb[i].pBt;
+    if( bt && (sqlite3BtreeSharable(bt)
+               || !sqlite3PagerIsMemdb(sqlite3BtreePager(bt))) ) return 0;
+  }
+  return 1;
+}
+
+/* Only an explicit compiler-marked COMMIT/transaction RELEASE can retry F.
+** A mutation VM, rollback and inner RELEASE never acquire this route. */
+int sqlite3UddlFrozenStep(Vdbe *p){
+  sqlite3 *db=p->db;
+  const Op *op;
+  Savepoint *savepoint;
+  if( p->explain || !p->readOnly || !p->bIsReader
+   || p->uddlBoundaryOp<=0 || p->uddlBoundaryOp>p->nOp
+   || p->eVdbeState==VDBE_RUN_STATE ) return SQLITE_BUSY;
+  op=&p->aOp[p->uddlBoundaryOp-1];
+  if( op->opcode==OP_AutoCommit && op->p1==1 && op->p2==0 ){
+    if( db->autoCommit ){
+      /* A confirmed local end is not an outcome-query spelling of COMMIT.
+      ** Unresolved implicit work still has to reconcile by request control. */
+      return db->uddlLocalState==2 ? SQLITE_ERROR : SQLITE_BUSY;
+    }
+  }else if( op->opcode==OP_Savepoint && op->p1==SAVEPOINT_RELEASE ){
+    if( db->autoCommit || !db->isTransactionSavepoint || !op->p4.z ){
+      return SQLITE_BUSY;
+    }
+    for(savepoint=db->pSavepoint; savepoint; savepoint=savepoint->pNext){
+      if( sqlite3StrICmp(savepoint->zName,op->p4.z)==0 ) break;
+    }
+    if( !savepoint || savepoint->pNext ) return SQLITE_BUSY;
+  }else{
+    return SQLITE_BUSY;
+  }
+  if( !db->uddlFrozenExplicit || db->uddlLocalState!=1
+   || db->nVdbeActive || db->nStatement || db->uddlBusy
+   || DbMaskNonZero(p->lockMask) ) return SQLITE_BUSY;
+  return SQLITE_OK;
+}
+static int uddlCommitBeforePager(sqlite3 *db, Vdbe *p){
+  UddlImage *image=0;
+  UddlEventBatch *batch=0;
+  int i, depth, rc, primary, retry=db->pUddlFrozen!=0;
+  p->uddlCommitState=0;
+  if( db->publicationManaged!=3 ) return SQLITE_OK;
+  if( retry ) p->uddlCommitState=1;
+  if( !retry && sqlite3UddlHasRequest(db) ){
+    p->uddlCommitState=1;
+    return SQLITE_BUSY;
+  }
+  if( sqlite3BtreeTxnState(db->aDb[0].pBt)!=SQLITE_TXN_WRITE ){
+    return retry ? SQLITE_ABORT : SQLITE_OK;
+  }
+  /* Refuse an unsupported boundary before Capture or any service traffic.
+  ** Active readers need a separately qualified reconciliation boundary. */
+  depth=sqlite3UddlMutexDepth(db->mutex);
+  rc=SQLITE_BUSY;
+  if( !db->uddlUsers || db->uddlBusy || depth<0 || depth>1
+   || DbMaskNonZero(p->lockMask) || db->nVdbeRead!=1 ) goto refused;
+  for(i=0; i<db->nDb; i++){
+    Btree *bt=db->aDb[i].pBt;
+    if( bt && (sqlite3BtreeSharable(bt)
+        || !sqlite3PagerIsMemdb(sqlite3BtreePager(bt))
+        || (i!=0 && sqlite3BtreeTxnState(bt)==SQLITE_TXN_WRITE)) ){
+      rc=SQLITE_AUTH;
+      goto refused;
+    }
+  }
+  if( retry ){
+    if( !p->uddlExplicitEnd || !db->uddlFrozenExplicit
+     || db->uddlLocalState!=1 || db->pUddlCaptureOwner ) return SQLITE_BUSY;
+    db->pUddlCaptureOwner=p;
+    rc=sqlite3UddlVerifyFrozenImage(db);
+    if( rc==SQLITE_ABORT ){
+      /* Contradictory retained state is sticky. Later matching bytes alone
+      ** cannot qualify an unknown local history or clear its restriction. */
+      db->uddlLocalState=3;
+      sqlite3UddlRememberNativeError(db,rc,0);
+    }
+    if( rc==SQLITE_OK ){
+      rc=db->uddlCaptureAttempted ? sqlite3UddlResumeFrozen(db)
+         : sqlite3UddlCaptureSubmit(db,db->pUddlFrozen,db->uddlOriginalRc);
+    }
+    db->pUddlCaptureOwner=0;
+    goto outcome;
+  }
+  /* reset/finalize and writable-BLOB close can reach this boundary without
+  ** another public step. Recheck local admission before freezing or submitting.
+  ** This guard cannot perform IPC while native B-tree locks are held. Existing
+  ** frozen custody took its separate reconciliation route above. */
+  rc=sqlite3UddlEvaluationGuard(db);
+  if( rc!=SQLITE_OK ) goto refused;
+  rc=sqlite3UddlBuildCommitBatch(p,&image,&batch);
+  if( rc!=SQLITE_OK ) goto refused;
+  if( batch->nEvent==0 ){
+    /* Even an empty effective set can move a private rowid. Transfer its map
+    ** only if the native pager commits. No service request/GUID is created. */
+    sqlite3UddlEventBatchFree(p->pUddlEmptyBatch);
+    sqlite3UddlImageFree(p->pUddlEmptyImage);
+    p->pUddlEmptyBatch=batch;
+    p->pUddlEmptyImage=image;
+    return SQLITE_OK;
+  }
+  db->pUddlFrozenImage=image;
+  db->pUddlFrozen=batch;
+  db->uddlFrozenExplicit=p->uddlExplicitEnd!=0;
+  db->uddlLocalState=1;
+  p->uddlCommitState=1;
+  db->pUddlCaptureOwner=p;
+  rc=sqlite3UddlCaptureSubmit(db,batch,p->rc);
+  db->pUddlCaptureOwner=0;
+outcome:
+  /* These bits belong to the validated, same-request retained bridge header.
+  ** Matching bytes alone do not manufacture acceptance or publication. */
+  if( sqlite3UddlRequestFlags(db)&SQLITE_UDDL_ABANDONMENT_CONFIRMED ){
+    /* A confirmed request-specific disposition can end only private scratch.
+    ** Published subsets and F survive. Preserve an earlier native error and
+    ** never pass through the successful local commit/image-advance path. */
+    p->uddlCommitState=4;
+    return p->rc!=SQLITE_OK ? p->rc : (rc==SQLITE_OK ? SQLITE_ABORT : rc);
+  }
+  if( db->uddlLast[16]&SQLITE_UDDL_CANCELLATION_CONFIRMED ){
+    /* A durable pre-P fence permits rollback of this exact canceled scratch.
+    ** It does not discard F/correlation or turn cancellation into success. */
+    p->uddlCommitState=4;
+    return p->rc!=SQLITE_OK ? p->rc : (rc==SQLITE_OK ? SQLITE_INTERRUPT : rc);
+  }
+  if( db->uddlLast[16]&SQLITE_UDDL_ACCEPTANCE_CONFIRMED ){
+    p->uddlCommitState=2;
+    if( db->uddlLast[16]&SQLITE_UDDL_PUBLICATION_COMPLETE ){
+      /* An original OR FAIL error remains p->rc, even if publication finished.
+      ** Permit local commit only for a fresh successful observation or that
+      ** same original native failure; never turn a transport fault into OK. */
+      if( (db->uddlLast[16]&SQLITE_UDDL_FRESH_OBSERVATION)!=0
+       && (rc==SQLITE_OK || (p->rc!=SQLITE_OK && rc==p->rc)) ){
+        p->uddlCommitState=3;
+        return SQLITE_OK;
+      }
+    }
+  }
+  return rc==SQLITE_OK ? SQLITE_ERROR : rc;
+refused:
+  primary=rc&0xff;
+  if( p->uddlExplicitEnd && primary!=SQLITE_NOMEM && primary!=SQLITE_IOERR
+   && primary!=SQLITE_FULL && primary!=SQLITE_INTERRUPT ){
+    p->uddlCommitState=1;
+  }
+  return rc;
+}
+/* Allocation-free ownership transfer after successful local pager completion.
+** This is a private baseline only. F remains retained and new SQL remains
+** guarded until the separate request/read-generation reconciliation. */
+static void uddlAdvanceLocalImage(sqlite3 *db, Vdbe *p){
+  UddlImage *image=p->pUddlEmptyImage;
+  UddlEventBatch *batch=p->pUddlEmptyBatch;
+  if( p->uddlCommitState==3 ){
+    image=db->pUddlFrozenImage;
+    batch=db->pUddlFrozen;
+  }
+  if( !image || !batch || !batch->pNextMap ) return;
+  sqlite3UddlIdentityMapFree(db->pUddlIdentityMap);
+  sqlite3UddlImageFree(db->pUddlBaseline);
+  db->pUddlIdentityMap=batch->pNextMap;
+  db->pUddlBaseline=image;
+  batch->pNextMap=0;
+  if( p->uddlCommitState==3 ){
+    db->pUddlFrozenImage=0;
+    db->uddlLocalState=2;
+  }else{
+    p->pUddlEmptyImage=0;
+    p->pUddlEmptyBatch=0;
+    sqlite3UddlEventBatchFree(batch);
+  }
+}
+#endif
+
 static int vdbeCommit(sqlite3 *db, Vdbe *p){
   int i;
   int nTrans = 0;  /* Number of databases with an active write-transaction
@@ -2944,6 +3195,18 @@ static int vdbeCommit(sqlite3 *db, Vdbe *p){
   ** SQLITE_OK so p is not used.
   */
   UNUSED_PARAMETER(p);
+#endif
+
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  if( db->publicationManaged==3 && db->pUddlFrozen ){
+    /* The original freeze already passed native constraints/commit hook.
+    ** Retry only retained F, with all B-trees requalified as private memory.
+    ** Do not repeat application callbacks or manufacture new effects. */
+    rc=uddlCommitBeforePager(db,p);
+    if( rc!=SQLITE_OK ) return rc;
+    needXcommit=1;
+    goto uddl_private_commit;
+  }
 #endif
 
   /* Before doing anything else, call the xSync() callback for any
@@ -3001,6 +3264,11 @@ static int vdbeCommit(sqlite3 *db, Vdbe *p){
     }
   }
 
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  rc=uddlCommitBeforePager(db,p);
+  if( rc!=SQLITE_OK ) return rc;
+#endif
+
   /* The simple case - no more than one database file (not counting the
   ** TEMP database) has a transaction active.   There is no need for the
   ** super-journal.
@@ -3010,6 +3278,9 @@ static int vdbeCommit(sqlite3 *db, Vdbe *p){
   ** that case we do not support atomic multi-file commits, so use the
   ** simple case then too.
   */
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+uddl_private_commit:
+#endif
   if( 0==sqlite3Strlen30(sqlite3BtreeGetFilename(db->aDb[0].pBt))
    || nTrans<=1
   ){
@@ -3364,6 +3635,21 @@ int sqlite3VdbeHalt(Vdbe *p){
     /* Lock all btrees used by the statement */
     sqlite3VdbeEnter(p);
 
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+    if( db->publicationManaged==3 && db->pUddlFrozen
+     && db->uddlFrozenExplicit && db->uddlLocalState==1
+     && p->uddlBoundaryOp>0 && p->readOnly && p->rc!=SQLITE_OK ){
+      /* A boundary-only retry has executed no new mutation instructions.
+      ** An interrupt/allocation/constraint error before recovery is not a
+      ** request cancellation and must not silently roll back unresolved F. */
+      sqlite3UddlRememberNativeError(db,p->rc,0);
+      p->uddlCommitState=1;
+      p->uddlExplicitEnd=1;
+      db->autoCommit=0;
+      goto uddl_halt_release;
+    }
+#endif
+
     /* Check for one of the special errors */
     if( p->rc ){
       mrc = p->rc & 0xff;
@@ -3435,19 +3721,68 @@ int sqlite3VdbeHalt(Vdbe *p){
           ** is required. */
           rc = vdbeCommit(db, p);
         }
-        if( rc==SQLITE_BUSY && p->readOnly ){
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+        if( p->uddlCommitState==1 ){
+          /* The statement may now be destroyed. Keep F and the scratch
+          ** transaction on the connection, not on this VDBE. Release only
+          ** its statement journal; no SQL replay or service abandonment. */
+          if( p->rc==SQLITE_OK ) p->rc=rc==SQLITE_OK ? SQLITE_ERROR : rc;
+          if( p->iStatement ) eStatementOp=SAVEPOINT_RELEASE;
+          if( p->uddlExplicitEnd ) db->autoCommit=0;
+        }else
+#endif
+        if( rc==SQLITE_BUSY && p->readOnly
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+         && p->uddlCommitState==0
+#endif
+        ){
           sqlite3VdbeLeave(p);
           return SQLITE_BUSY;
         }else if( rc!=SQLITE_OK ){
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+          /* Only state 3 reached the local pager after full publication.
+          ** State 2's error is a service result, not a native pager failure. */
+          if( p->uddlCommitState==3 ) sqlite3UddlRememberNativeError(db,rc,0);
+#endif
           sqlite3SystemError(db, rc);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+          /* A partial/blocked service result cannot replace an earlier native
+          ** OR FAIL error. Actual local pager failures retain SQLite's normal
+          ** final-error promotion and the separately saved original result. */
+          if( p->uddlCommitState!=2 || p->rc==SQLITE_OK )
+#endif
           p->rc = rc;
           sqlite3RollbackAll(db, SQLITE_OK);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+          if( p->uddlCommitState>=2 ){
+            /* A/publication or confirmed cancellation/abandonment permits detachment.
+            ** Its success still requires actual rollback and no write B-tree;
+            ** never report settled solely because the service owns the work. */
+            int i, localRc=db->uddlRollbackRc;
+            for(i=0; localRc==SQLITE_OK && i<db->nDb; i++){
+              if( sqlite3BtreeTxnState(db->aDb[i].pBt)==SQLITE_TXN_WRITE ){
+                localRc=SQLITE_ABORT;
+              }
+            }
+            db->uddlLocalRc=localRc;
+            db->uddlLocalState=localRc==SQLITE_OK ? 2 : 3;
+            if( localRc==SQLITE_OK ){
+              sqlite3CloseSavepoints(db);
+              db->autoCommit=1;
+            }else{
+              sqlite3UddlRememberNativeError(db,localRc,1);
+            }
+          }
+#endif
           p->nChange = 0;
         }else{
           db->nDeferredCons = 0;
           db->nDeferredImmCons = 0;
           db->flags &= ~(u64)SQLITE_DeferFKs;
           sqlite3CommitInternalChanges(db);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+          if( db->publicationManaged==3 ) uddlAdvanceLocalImage(db,p);
+#endif
         }
       }else if( p->rc==SQLITE_SCHEMA && db->nVdbeActive>1 ){
         p->nChange = 0;
@@ -3455,6 +3790,9 @@ int sqlite3VdbeHalt(Vdbe *p){
         sqlite3RollbackAll(db, SQLITE_OK);
         p->nChange = 0;
       }
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+      if( p->uddlCommitState!=1 )
+#endif
       db->nStatement = 0;
     }else if( eStatementOp==0 ){
       if( p->rc==SQLITE_OK || p->errorAction==OE_Fail ){
@@ -3478,6 +3816,9 @@ int sqlite3VdbeHalt(Vdbe *p){
     if( eStatementOp ){
       rc = sqlite3VdbeCloseStatement(p, eStatementOp);
       if( rc ){
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+        sqlite3UddlRememberNativeError(db,rc,1);
+#endif
         if( p->rc==SQLITE_OK || (p->rc&0xff)==SQLITE_CONSTRAINT ){
           p->rc = rc;
           sqlite3DbFree(db, p->zErrMsg);
@@ -3502,6 +3843,9 @@ int sqlite3VdbeHalt(Vdbe *p){
       p->nChange = 0;
     }
 
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+uddl_halt_release:
+#endif
     /* Release the locks */
     sqlite3VdbeLeave(p);
   }
@@ -3519,6 +3863,14 @@ int sqlite3VdbeHalt(Vdbe *p){
     p->rc = SQLITE_NOMEM_BKPT;
   }
 
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  if( db->mallocFailed && p->uddlCommitState ){
+    sqlite3UddlRememberNativeError(db,SQLITE_NOMEM,0);
+  }
+  sqlite3UddlTraceSettle(p);
+  if( DbMaskAllZero(p->lockMask) ) sqlite3UddlFlushNativeErrors(db);
+#endif
+
   /* If the auto-commit flag is set to true, then any locks that were held
   ** by connection db have now been released. Call sqlite3ConnectionUnlocked()
   ** to invoke any required unlock-notify callbacks.
@@ -3528,6 +3880,11 @@ int sqlite3VdbeHalt(Vdbe *p){
   }
 
   assert( db->nVdbeActive>0 || db->autoCommit==0 || db->nStatement==0 );
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  /* This VM really halted. A service BUSY is not a runnable native VM and
+  ** must not trigger OP_AutoCommit's ordinary pager-busy retry path. */
+  if( p->uddlCommitState ) return SQLITE_OK;
+#endif
   return (p->rc==SQLITE_BUSY ? SQLITE_BUSY : SQLITE_OK);
 }
 
@@ -3682,6 +4039,9 @@ int sqlite3VdbeReset(Vdbe *p){
     }
   }
 #endif
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  sqlite3UddlTraceDetach(p);
+#endif
   return p->rc & db->errMask;
 }
 
@@ -3750,6 +4110,11 @@ static void sqlite3VdbeClearObject(sqlite3 *db, Vdbe *p){
   SubProgram *pSub, *pNext;
   assert( db!=0 );
   assert( p->db==0 || p->db==db );
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  /* sqlite3_db_status also visits this path to count memory, without actually
+  ** deleting the VM. Observation must not detach its execution facts. */
+  if( db->pnBytesFreed==0 ) sqlite3UddlTraceDetach(p);
+#endif
   if( p->aColName ){
     releaseMemArray(p->aColName, p->nResAlloc*COLNAME_N);
     sqlite3DbNNFreeNN(db, p->aColName);

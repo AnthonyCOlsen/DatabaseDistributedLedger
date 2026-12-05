@@ -1208,6 +1208,14 @@ Expr *sqlite3ExprFunction(
     sqlite3ErrorMsg(pParse, "too many arguments on function %T", pToken);
   }
   pNew->x.pList = pList;
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  if( pParse->nested ){
+    pNew->uddlFunctionScope = pParse->uddlFunctionScope;
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+    pNew->uddlSchemaOp = pParse->uddlSchemaOp;
+#endif
+  }
+#endif
   ExprSetProperty(pNew, EP_HasFunc);
   assert( ExprUseXList(pNew) );
   sqlite3ExprSetHeightAndFlags(pParse, pNew);
@@ -5468,12 +5476,19 @@ expr_code_doover:
       u8 enc = ENC(db);      /* The text encoding used by this database */
       CollSeq *pColl = 0;    /* A collating sequence */
 #ifdef SQLITE_ENABLE_UDDL_STEP2A
-      /* Schema/default expressions can reach code generation without the
-      ** ordinary name-resolution path. Block before inline optimization. */
-      sqlite3ErrorMsg(pParse, "%s", UDDL_FUNCTION_ERROR);
-      pParse->rc = SQLITE_AUTH;
-      sqlite3_log(SQLITE_AUTH, "%s", UDDL_FUNCTION_ERROR);
-      break;
+      /* Schema/default expressions can bypass ordinary name resolution.
+      ** Validate their own captured origin before any optimization. */
+      pFarg = pExpr->x.pList;
+      nFarg = pFarg ? pFarg->nExpr : 0;
+      pDef = sqlite3FindFunction(db, pExpr->u.zToken, nFarg, enc, 0);
+      if( !sqlite3UddlFunctionAllowed(db, pDef, nFarg,
+                                      pExpr->uddlFunctionScope,
+                                      pExpr->uddlSchemaOp) ){
+        sqlite3ErrorMsg(pParse, "%s", UDDL_FUNCTION_ERROR);
+        pParse->rc = SQLITE_AUTH;
+        sqlite3_log(SQLITE_AUTH, "%s", UDDL_FUNCTION_ERROR);
+        break;
+      }
 #endif
 
 #ifndef SQLITE_OMIT_WINDOWFUNC
@@ -5585,8 +5600,13 @@ expr_code_doover:
         if( !pColl ) pColl = db->pDfltColl;
         sqlite3VdbeAddOp4(v, OP_CollSeq, 0, 0, 0, (char *)pColl, P4_COLLSEQ);
       }
-      sqlite3VdbeAddFunctionCall(pParse, constMask, r1, target, nFarg,
-                                 pDef, pExpr->op2);
+      i = sqlite3VdbeAddFunctionCall(pParse, constMask, r1, target, nFarg,
+                                     pDef, pExpr->op2);
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+      /* Check again after overload resolution and bind the opcode, not db. */
+      sqlite3VdbeUddlFunctionScope(pParse,i,pExpr->uddlFunctionScope,
+                                   pExpr->uddlSchemaOp);
+#endif
       if( nFarg ){
         if( constMask==0 ){
           sqlite3ReleaseTempRange(pParse, r1, nFarg);
@@ -6698,6 +6718,11 @@ int sqlite3ExprCompare(
   if( pA==0 || pB==0 ){
     return pB==pA ? 0 : 2;
   }
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  /* Optimization must not substitute a call from a different origin. */
+  if( pA->uddlFunctionScope!=pB->uddlFunctionScope
+   || pA->uddlSchemaOp!=pB->uddlSchemaOp ) return 2;
+#endif
   if( pParse && pA->op==TK_VARIABLE ){
     return exprCompareVariable(pParse, pA, pB);
   }

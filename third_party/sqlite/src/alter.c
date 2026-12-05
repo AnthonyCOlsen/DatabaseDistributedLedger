@@ -58,7 +58,7 @@ static void renameTestSchema(
   int bNoDQS                      /* Do not allow DQS in the schema */
 ){
   pParse->colNamesSet = 1;
-  sqlite3NestedParse(pParse,
+  sqlite3UddlNestedParse(pParse, UDDL_FUNC_SCHEMA_CHECK,
       "SELECT 1 "
       "FROM \"%w\"." LEGACY_SCHEMA_TABLE " "
       "WHERE name NOT LIKE 'sqliteX_%%' ESCAPE 'X'"
@@ -69,7 +69,7 @@ static void renameTestSchema(
   );
 
   if( bTemp==0 ){
-    sqlite3NestedParse(pParse,
+    sqlite3UddlNestedParse(pParse, UDDL_FUNC_SCHEMA_CHECK,
         "SELECT 1 "
         "FROM temp." LEGACY_SCHEMA_TABLE " "
         "WHERE name NOT LIKE 'sqliteX_%%' ESCAPE 'X'"
@@ -88,14 +88,14 @@ static void renameTestSchema(
 ** of the temp db.
 */
 static void renameFixQuotes(Parse *pParse, const char *zDb, int bTemp){
-  sqlite3NestedParse(pParse,
+  sqlite3UddlNestedParse(pParse, UDDL_FUNC_QUOTE_FIX,
       "UPDATE \"%w\"." LEGACY_SCHEMA_TABLE
       " SET sql = sqlite_rename_quotefix(%Q, sql)"
       "WHERE name NOT LIKE 'sqliteX_%%' ESCAPE 'X'"
       " AND sql NOT LIKE 'create virtual%%'" , zDb, zDb
   );
   if( bTemp==0 ){
-    sqlite3NestedParse(pParse,
+    sqlite3UddlNestedParse(pParse, UDDL_FUNC_QUOTE_FIX,
       "UPDATE temp." LEGACY_SCHEMA_TABLE
       " SET sql = sqlite_rename_quotefix('temp', sql)"
       "WHERE name NOT LIKE 'sqliteX_%%' ESCAPE 'X'"
@@ -206,6 +206,10 @@ void sqlite3AlterRenameTable(
     goto exit_rename_table;
   }
   sqlite3MayAbort(pParse);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  sqlite3UddlCodeSchema(pParse,UDDL_SCHEMA_RENAME_TABLE,iDb,
+                        pTab->zName,zName,-1);
+#endif
 
   /* figure out how many UTF-8 characters are in zName */
   zTabName = pTab->zName;
@@ -213,7 +217,7 @@ void sqlite3AlterRenameTable(
 
   /* Rewrite all CREATE TABLE, INDEX, TRIGGER or VIEW statements in
   ** the schema to use the new table name.  */
-  sqlite3NestedParse(pParse,
+  sqlite3UddlNestedParse(pParse, UDDL_FUNC_RENAME_TABLE,
       "UPDATE \"%w\"." LEGACY_SCHEMA_TABLE " SET "
       "sql = sqlite_rename_table(%Q, type, name, sql, %Q, %Q, %d) "
       "WHERE (type!='index' OR tbl_name=%Q COLLATE nocase)"
@@ -223,7 +227,7 @@ void sqlite3AlterRenameTable(
 
   /* Update the tbl_name and name columns of the sqlite_schema table
   ** as required.  */
-  sqlite3NestedParse(pParse,
+  sqlite3UddlNestedParse(pParse, UDDL_FUNC_RENAME_TABLE,
       "UPDATE %Q." LEGACY_SCHEMA_TABLE " SET "
           "tbl_name = %Q, "
           "name = CASE "
@@ -254,7 +258,7 @@ void sqlite3AlterRenameTable(
   ** edit view and trigger definitions within the temp database
   ** as required.  */
   if( iDb!=1 ){
-    sqlite3NestedParse(pParse,
+    sqlite3UddlNestedParse(pParse, UDDL_FUNC_RENAME_TABLE,
         "UPDATE sqlite_temp_schema SET "
             "sql = sqlite_rename_table(%Q, type, name, sql, %Q, %Q, 1), "
             "tbl_name = "
@@ -280,6 +284,9 @@ void sqlite3AlterRenameTable(
 
   renameReloadSchema(pParse, iDb, INITFLAG_AlterRename);
   renameTestSchema(pParse, zDb, iDb==1, "after rename", 0);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  sqlite3UddlCodeSchemaEnd(pParse);
+#endif
 
 exit_rename_table:
   sqlite3SrcListDelete(db, pSrc);
@@ -428,6 +435,10 @@ void sqlite3AlterFinishAddColumn(Parse *pParse, Token *pColDef){
   }
 
 
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  sqlite3UddlCodeSchema(pParse,UDDL_SCHEMA_ADD_COLUMN,iDb,
+                        pTab->zName,pCol->zCnName,pTab->nCol);
+#endif
   /* Modify the CREATE TABLE statement. */
   zCol = sqlite3DbStrNDup(db, (char*)pColDef->z, pColDef->n);
   if( zCol ){
@@ -439,7 +450,7 @@ void sqlite3AlterFinishAddColumn(Parse *pParse, Token *pColDef){
     ** have to use printf() to translate between these units: */
     assert( IsOrdinaryTable(pTab) );
     assert( IsOrdinaryTable(pNew) );
-    sqlite3NestedParse(pParse,
+    sqlite3UddlNestedParse(pParse, UDDL_FUNC_ADD_COLUMN,
         "UPDATE \"%w\"." LEGACY_SCHEMA_TABLE " SET "
           "sql = printf('%%.%ds, ',sql) || %Q"
           " || substr(sql,1+length(printf('%%.%ds',sql))) "
@@ -489,6 +500,9 @@ void sqlite3AlterFinishAddColumn(Parse *pParse, Token *pColDef){
       );
     }
   }
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  sqlite3UddlCodeSchemaEnd(pParse);
+#endif
 }
 
 /*
@@ -667,6 +681,12 @@ void sqlite3AlterRenameColumn(
     goto exit_rename_column;
   }
 
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  zNew = sqlite3NameFromToken(db, pNew);
+  if( !zNew ) goto exit_rename_column;
+  sqlite3UddlCodeSchema(pParse,UDDL_SCHEMA_RENAME_COLUMN,iSchema,
+                        pTab->zName,zNew,iCol);
+#endif
   /* Ensure the schema contains no double-quoted strings */
   renameTestSchema(pParse, zDb, iSchema==1, "", 0);
   renameFixQuotes(pParse, zDb, iSchema==1);
@@ -676,13 +696,15 @@ void sqlite3AlterRenameColumn(
   ** CREATE statement text for the sqlite_schema table.
   */
   sqlite3MayAbort(pParse);
+#ifndef SQLITE_ENABLE_UDDL_NATIVE
   zNew = sqlite3NameFromToken(db, pNew);
+#endif
   if( !zNew ) goto exit_rename_column;
   if( isRowidAlias(pParse, pTab, zOld, "rename from") ) goto exit_rename_column;
   if( isRowidAlias(pParse, pTab, zNew, "rename to") ) goto exit_rename_column;
   assert( pNew->n>0 );
   bQuote = sqlite3Isquote(pNew->z[0]);
-  sqlite3NestedParse(pParse,
+  sqlite3UddlNestedParse(pParse, UDDL_FUNC_RENAME_COLUMN,
       "UPDATE \"%w\"." LEGACY_SCHEMA_TABLE " SET "
       "sql = sqlite_rename_column(sql, type, name, %Q, %Q, %d, %Q, %d, %d) "
       "WHERE name NOT LIKE 'sqliteX_%%' ESCAPE 'X' "
@@ -692,7 +714,7 @@ void sqlite3AlterRenameColumn(
       pTab->zName
   );
 
-  sqlite3NestedParse(pParse,
+  sqlite3UddlNestedParse(pParse, UDDL_FUNC_RENAME_COLUMN,
       "UPDATE temp." LEGACY_SCHEMA_TABLE " SET "
       "sql = sqlite_rename_column(sql, type, name, %Q, %Q, %d, %Q, %d, 1) "
       "WHERE type IN ('trigger', 'view')",
@@ -702,6 +724,9 @@ void sqlite3AlterRenameColumn(
   /* Drop and reload the database schema. */
   renameReloadSchema(pParse, iSchema, INITFLAG_AlterRename);
   renameTestSchema(pParse, zDb, iSchema==1, "after rename", 1);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  sqlite3UddlCodeSchemaEnd(pParse);
+#endif
 
  exit_rename_column:
   sqlite3SrcListDelete(db, pSrc);
@@ -2334,9 +2359,13 @@ void sqlite3AlterDropColumn(Parse *pParse, SrcList *pSrc, const Token *pName){
     goto exit_drop_column;
   }
 #endif
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  sqlite3UddlCodeSchema(pParse,UDDL_SCHEMA_DROP_COLUMN,iDb,
+                        pTab->zName,"",iCol);
+#endif
   renameTestSchema(pParse, zDb, iDb==1, "", 0);
   renameFixQuotes(pParse, zDb, iDb==1);
-  sqlite3NestedParse(pParse,
+  sqlite3UddlNestedParse(pParse, UDDL_FUNC_DROP_COLUMN,
       "UPDATE \"%w\"." LEGACY_SCHEMA_TABLE " SET "
       "sql = sqlite_drop_column(%d, sql, %d) "
       "WHERE (type=='table' AND tbl_name=%Q COLLATE nocase)"
@@ -2414,6 +2443,10 @@ void sqlite3AlterDropColumn(Parse *pParse, SrcList *pSrc, const Token *pName){
     sqlite3VdbeAddOp2(v, OP_Next, iCur, addr+1); VdbeCoverage(v);
     sqlite3VdbeJumpHere(v, addr);
   }
+
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  sqlite3UddlCodeSchemaEnd(pParse);
+#endif
 
 exit_drop_column:
   sqlite3DbFree(db, zCol);

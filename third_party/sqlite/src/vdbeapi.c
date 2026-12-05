@@ -113,11 +113,21 @@ int sqlite3_finalize(sqlite3_stmt *pStmt){
     sqlite3 *db = v->db;
     if( vdbeSafety(v) ) return SQLITE_MISUSE_BKPT;
     sqlite3_mutex_enter(db->mutex);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+    rc=sqlite3UddlOperationEnter(db,1);
+    if( rc!=SQLITE_OK ){
+      sqlite3_mutex_leave(db->mutex);
+      return rc; /* Only reentry/invalid ownership; the active call owns v. */
+    }
+#endif
     checkProfileCallback(db, v);
     assert( v->eVdbeState>=VDBE_READY_STATE );
     rc = sqlite3VdbeReset(v);
     sqlite3VdbeDelete(v);
     rc = sqlite3ApiExit(db, rc);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+    sqlite3UddlOperationLeave(db);
+#endif
     sqlite3LeaveMutexAndCloseZombie(db);
   }
   return rc;
@@ -139,11 +149,21 @@ int sqlite3_reset(sqlite3_stmt *pStmt){
     Vdbe *v = (Vdbe*)pStmt;
     sqlite3 *db = v->db;
     sqlite3_mutex_enter(db->mutex);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+    rc=sqlite3UddlOperationEnter(db,1);
+    if( rc!=SQLITE_OK ){
+      sqlite3_mutex_leave(db->mutex);
+      return rc;
+    }
+#endif
     checkProfileCallback(db, v);
     rc = sqlite3VdbeReset(v);
     sqlite3VdbeRewind(v);
     assert( (rc & (db->errMask))==rc );
     rc = sqlite3ApiExit(db, rc);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+    sqlite3UddlOperationLeave(db);
+#endif
     sqlite3_mutex_leave(db->mutex);
   }
   return rc;
@@ -168,6 +188,12 @@ int sqlite3_clear_bindings(sqlite3_stmt *pStmt){
   mutex = p->db->mutex;
 #endif
   sqlite3_mutex_enter(mutex);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  if( p->db->publicationManaged==3 && p->db->uddlBusy ){
+    sqlite3_mutex_leave(mutex);
+    return SQLITE_BUSY;
+  }
+#endif
   for(i=0; i<p->nVar; i++){
     sqlite3VdbeMemRelease(&p->aVar[i]);
     p->aVar[i].flags = MEM_Null;
@@ -841,6 +867,35 @@ static int sqlite3Step(Vdbe *p){
 
   assert(p);
   db = p->db;
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  if( db->publicationManaged==3 && db->pUddlFrozen ){
+    /* Only a compiler-marked explicit completion may resume its retained F.
+    ** This never restarts an implicit mutation or evaluates new mutation SQL. */
+    rc=sqlite3UddlFrozenStep(p);
+    if( rc!=SQLITE_OK ){
+      p->rc=rc;
+      sqlite3ErrorWithMsg(db,rc,rc==SQLITE_ERROR
+          ? "cannot commit - no transaction is active"
+          : "UDDL: reconcile the retained request before SQL");
+      return ((p->prepFlags & SQLITE_PREPARE_SAVESQL)!=0
+           || (rc & 0xff)==SQLITE_BUSY)
+          ? (rc & db->errMask) : SQLITE_ERROR;
+    }
+  }else if( db->publicationManaged==3 && !sqlite3UddlLocalControl(p) ){
+    /* A successful prepare is not a lifetime admission. This also fences a
+    ** previously prepared VM, a resumed reader and automatic VM restart before
+    ** the first opcode. Frozen-custody reconciliation takes precedence above. */
+    rc=sqlite3UddlEvaluationGuard(db);
+    if( rc!=SQLITE_OK ){
+      p->rc=rc;
+      sqlite3VdbeError(p,"%s",sqlite3_errmsg(db));
+      rc=sqlite3ApiExit(db,rc);
+      return ((p->prepFlags & SQLITE_PREPARE_SAVESQL)!=0
+           || (rc & 0xff)==SQLITE_BUSY)
+          ? (rc & db->errMask) : SQLITE_ERROR;
+    }
+  }
+#endif
   if( p->eVdbeState!=VDBE_RUN_STATE ){
     restart_step:
     if( p->eVdbeState==VDBE_READY_STATE ){
@@ -988,7 +1043,33 @@ int sqlite3_step(sqlite3_stmt *pStmt){
   }
   db = v->db;
   sqlite3_mutex_enter(db->mutex);
-#ifdef SQLITE_ENABLE_UDDL_STEP2A
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  rc=sqlite3UddlOperationEnter(db,1);
+  if( rc!=SQLITE_OK ){
+    sqlite3_mutex_leave(db->mutex);
+    return rc;
+  }
+  if( db->publicationManaged==3 && db->eOpenState!=SQLITE_STATE_OPEN ){
+    sqlite3UddlOperationLeave(db);
+    sqlite3_mutex_leave(db->mutex);
+    return SQLITE_MISUSE_BKPT;
+  }
+  if( db->publicationManaged==3 && !db->pUddlFrozen
+   && !sqlite3UddlLocalControl(v) ){
+    rc=sqlite3UddlReadBarrier(db);
+    if( rc!=SQLITE_OK ){
+      v->rc=rc;
+      sqlite3VdbeError(v,"%s",sqlite3_errmsg(db));
+      rc=sqlite3ApiExit(db,rc);
+      sqlite3UddlOperationLeave(db);
+      sqlite3_mutex_leave(db->mutex);
+      return ((v->prepFlags & SQLITE_PREPARE_SAVESQL)!=0
+           || (rc&255)==SQLITE_BUSY || rc==SQLITE_MISUSE)
+           ? (rc & db->errMask) : SQLITE_ERROR;
+    }
+  }
+#endif
+#if defined(SQLITE_ENABLE_UDDL_STEP2A) && !defined(SQLITE_ENABLE_UDDL_NATIVE)
   int publicationOp=0;
   int outerRelease=0;
   if( db->publicationManaged==1 && !(v->readOnly && sqlite3PublicationSchemaRead(db,v->zSql,-1)) ){
@@ -1014,6 +1095,9 @@ int sqlite3_step(sqlite3_stmt *pStmt){
      || (publicationOp==3 && (db->autoCommit || db->pSavepoint || (!db->publicationRow && !db->publicationEmptyDml))) ){
       db->publicationConsumed=1;
       sqlite3ErrorWithMsg(db,SQLITE_AUTH,"unsupported managed transaction");
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+      sqlite3UddlOperationLeave(db);
+#endif
       sqlite3_mutex_leave(db->mutex);
       return SQLITE_AUTH;
     }
@@ -1023,6 +1107,9 @@ int sqlite3_step(sqlite3_stmt *pStmt){
   while( (rc = sqlite3Step(v))==SQLITE_SCHEMA
          && cnt++ < SQLITE_MAX_SCHEMA_RETRY ){
     int savedPc = v->pc;
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+    if( db->publicationManaged==3 && db->pUddlFrozen ) break;
+#endif
     rc = sqlite3Reprepare(v);
     if( rc!=SQLITE_OK ){
       /* This case occurs after failing to recompile an sql statement.
@@ -1054,7 +1141,7 @@ int sqlite3_step(sqlite3_stmt *pStmt){
     }
     assert( v->expired==0 );
   }
-#ifdef SQLITE_ENABLE_UDDL_STEP2A
+#if defined(SQLITE_ENABLE_UDDL_STEP2A) && !defined(SQLITE_ENABLE_UDDL_NATIVE)
   if( publicationOp ){
     if( publicationOp>=PUBLICATION_CREATE_NOTES ) db->publicationSchemaOp=0;
     if( rc!=SQLITE_DONE || publicationOp==4 ) db->publicationConsumed=1;
@@ -1092,6 +1179,9 @@ int sqlite3_step(sqlite3_stmt *pStmt){
       }
     }
   }
+#endif
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  sqlite3UddlOperationLeave(db);
 #endif
   sqlite3_mutex_leave(db->mutex);
   return rc;
@@ -1795,6 +1885,12 @@ static int vdbeUnbind(Vdbe *p, unsigned int i){
     return SQLITE_MISUSE_BKPT;
   }
   sqlite3_mutex_enter(p->db->mutex);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  if( p->db->publicationManaged==3 && p->db->uddlBusy ){
+    sqlite3_mutex_leave(p->db->mutex);
+    return SQLITE_BUSY;
+  }
+#endif
   if( p->eVdbeState!=VDBE_READY_STATE ){
     sqlite3Error(p->db, SQLITE_MISUSE_BKPT);
     sqlite3_mutex_leave(p->db->mutex);
@@ -1938,6 +2034,12 @@ int sqlite3_bind_int64(sqlite3_stmt *pStmt, int i, sqlite_int64 iValue){
     return SQLITE_MISUSE_BKPT;
   }
   sqlite3_mutex_enter(p->db->mutex);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  if( p->db->publicationManaged==3 && p->db->uddlBusy ){
+    sqlite3_mutex_leave(p->db->mutex);
+    return SQLITE_BUSY;
+  }
+#endif
   if( p->eVdbeState!=VDBE_READY_STATE ){
     sqlite3Error(p->db, SQLITE_MISUSE_BKPT);
     sqlite3_mutex_leave(p->db->mutex);
@@ -2171,6 +2273,23 @@ int sqlite3TransferBindings(sqlite3_stmt *pFromStmt, sqlite3_stmt *pToStmt){
 int sqlite3_transfer_bindings(sqlite3_stmt *pFromStmt, sqlite3_stmt *pToStmt){
   Vdbe *pFrom = (Vdbe*)pFromStmt;
   Vdbe *pTo = (Vdbe*)pToStmt;
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  if( pFrom->db->publicationManaged==3 || pTo->db->publicationManaged==3 ){
+    int rc;
+    sqlite3 *db=pFrom->db;
+    if( db!=pTo->db ) return SQLITE_MISUSE_BKPT;
+    sqlite3_mutex_enter(db->mutex);
+    if( db->uddlBusy ) rc=SQLITE_BUSY;
+    else if( pFrom->nVar!=pTo->nVar ) rc=SQLITE_ERROR;
+    else{
+      if( pTo->expmask ) pTo->expired=1;
+      if( pFrom->expmask ) pFrom->expired=1;
+      rc=sqlite3TransferBindings(pFromStmt,pToStmt);
+    }
+    sqlite3_mutex_leave(db->mutex);
+    return rc;
+  }
+#endif
   if( pFrom->nVar!=pTo->nVar ){
     return SQLITE_ERROR;
   }
@@ -2222,6 +2341,12 @@ int sqlite3_stmt_explain(sqlite3_stmt *pStmt, int eMode){
   if( pStmt==0 ) return SQLITE_MISUSE_BKPT;
 #endif
   sqlite3_mutex_enter(v->db->mutex);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  if( v->db->publicationManaged==3 && v->db->uddlBusy ){
+    sqlite3_mutex_leave(v->db->mutex);
+    return SQLITE_BUSY;
+  }
+#endif
   if( ((int)v->explain)==eMode ){
     rc = SQLITE_OK;
   }else if( eMode<0 || eMode>2 ){

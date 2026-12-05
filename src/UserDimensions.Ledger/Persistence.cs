@@ -24,6 +24,21 @@ public static class Paths
             if (File.Exists(p) || Directory.Exists(p)) Errors.Require((File.GetAttributes(p) & FileAttributes.ReparsePoint) == 0, "INVALID_ARGUMENT", 2, "Symlink/junction paths are not supported.");
         }
     }
+    // Only an absent leaf beneath an accessible parent is absence. File.Exists
+    // suppresses access/I/O errors and is unsuitable for choosing recovery defaults.
+    internal static bool ExistsOrRefuse(string path)
+    {
+        Safe(path);
+        try { _ = File.GetAttributes(path); return true; }
+        catch (FileNotFoundException)
+        {
+            var parent = Path.GetDirectoryName(path)!;
+            Safe(parent);
+            using var entries = Directory.EnumerateFileSystemEntries(parent).GetEnumerator();
+            _ = entries.MoveNext();
+            return false;
+        }
+    }
     public static byte[] ReadBounded(string path, long limit, string code = "RESOURCE_LIMIT")
     {
         Safe(path); using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
@@ -44,6 +59,32 @@ public sealed class DurableFiles(Action<string>? checkpoint = null)
         var temporary = Path.Combine(parent, ".uddl-dir-" + Guid.NewGuid().ToString("N") + ".tmp");
         System.IO.Directory.CreateDirectory(temporary); Move(temporary, path);
     }
+    // Step 2's exclusive owner has already bound this deterministic empty staging
+    // name to an independently reserved request. Creation alone is not durable
+    // publication; the existing no-overwrite write-through Move qualifies it.
+    // Preserve the named directory on every failure, including a lost reply.
+    internal void PublishEmptyDirectory(string path, string staging)
+    {
+        Paths.Safe(path); Paths.Safe(staging);
+        var parent = Path.GetDirectoryName(path)!;
+        Errors.Require(!path.Equals(staging, StringComparison.OrdinalIgnoreCase) &&
+            parent.Equals(Path.GetDirectoryName(staging), StringComparison.OrdinalIgnoreCase) &&
+            System.IO.Directory.Exists(parent), "INVALID_ARGUMENT", 2,
+            "Reserved directory publication requires distinct siblings in an existing parent.");
+        Errors.Require(OperatingSystem.IsWindows(), "DURABILITY_UNCERTAIN", 6,
+            "Reserved directory publication currently requires Windows NTFS.");
+        var drive = new DriveInfo(Path.GetPathRoot(path)!);
+        Errors.Require(drive.DriveType == DriveType.Fixed && drive.DriveFormat == "NTFS",
+            "DURABILITY_UNCERTAIN", 6, "Local NTFS is required for reserved directory publication.");
+        Checkpoint("before-reserved-directory-create:" + Path.GetFileName(path));
+        System.IO.Directory.CreateDirectory(staging);
+        Checkpoint("after-reserved-directory-create:" + Path.GetFileName(path));
+        Paths.Safe(staging);
+        Errors.Require(!System.IO.Directory.EnumerateFileSystemEntries(staging).Any(),
+            "RECOVERY_REQUIRED", 4, "Reserved staging directory is not empty; preserve it.");
+        Move(staging, path);
+        Checkpoint("after-reserved-directory-publish:" + Path.GetFileName(path));
+    }
     public void Publish(string path, byte[] bytes, bool replace = false)
     {
         Paths.Safe(path); Errors.Require(!System.IO.Directory.Exists(path), "OUTPUT_EXISTS", 4, "Destination is a directory.");
@@ -60,6 +101,57 @@ public sealed class DurableFiles(Action<string>? checkpoint = null)
         Checkpoint("after-flush:" + Path.GetFileName(path));
         Move(temporary, path, replace);
         Checkpoint("after-publish:" + Path.GetFileName(path));
+    }
+    /// <summary>Verify unchanged existing bytes and flush their file data. This is a
+    /// current observation/flush, not proof of historical publication or restore freshness.
+    /// Callers must separately complete the required namespace/head protocol.</summary>
+    internal void Confirm(string path, byte[] expected)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        Paths.Safe(path);
+        Errors.Require(OperatingSystem.IsWindows(), "DURABILITY_UNCERTAIN", 6, "Existing-file confirmation requires the qualified Windows adapter.");
+        var drive = new DriveInfo(Path.GetPathRoot(path)!);
+        Errors.Require(drive.DriveType == DriveType.Fixed && drive.DriveFormat == "NTFS",
+            "DURABILITY_UNCERTAIN", 6, "Local NTFS is required for file confirmation.");
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read, 4096, FileOptions.WriteThrough);
+        Errors.Require(stream.Length == expected.Length, "RECOVERY_REQUIRED", 4, "Existing file length differs from its authenticated identity.");
+        var buffer = new byte[Math.Min(65536, Math.Max(1, expected.Length))];
+        int offset = 0;
+        while (offset < expected.Length)
+        {
+            int count = Math.Min(buffer.Length, expected.Length - offset);
+            stream.ReadExactly(buffer.AsSpan(0, count));
+            Errors.Require(buffer.AsSpan(0, count).SequenceEqual(expected.AsSpan(offset, count)),
+                "RECOVERY_REQUIRED", 4, "Existing bytes differ from authenticated evidence.");
+            offset += count;
+        }
+        Checkpoint("before-confirm-flush:" + Path.GetFileName(path));
+        stream.Flush(flushToDisk: true);
+        Checkpoint("after-confirm-flush:" + Path.GetFileName(path));
+    }
+    // Used only by the exclusively owned request journal. The immutable bytes are
+    // moved, never overwritten. The deterministic intermediate name permits exact
+    // restart reconciliation if either write-through rename loses its reply.
+    internal static string ConfirmationSource(string path)
+    {
+        Paths.Safe(path);
+        var pending = Path.Combine(Path.GetDirectoryName(path)!, ".confirm-" + Path.GetFileName(path));
+        Paths.Safe(pending);
+        bool original = File.Exists(path), interrupted = File.Exists(pending);
+        Errors.Require(!(original && interrupted), "RECOVERY_REQUIRED", 4, "Conflicting namespace-confirmation artifacts.");
+        return interrupted ? pending : path;
+    }
+    internal void ConfirmNamespace(string path, byte[] expected)
+    {
+        var pending = Path.Combine(Path.GetDirectoryName(path)!, ".confirm-" + Path.GetFileName(path));
+        var source = ConfirmationSource(path);
+        Confirm(source, expected);
+        if (source == path) Move(path, pending);
+        // Always verify the preserved object before completing its original name.
+        Confirm(pending, expected);
+        Move(pending, path);
+        Errors.Require(Paths.ReadBounded(path, expected.Length).AsSpan().SequenceEqual(expected),
+            "RECOVERY_REQUIRED", 4, "Namespace confirmation readback differs.");
     }
     public void Move(string source, string destination, bool replace = false)
     {
@@ -194,10 +286,28 @@ internal sealed class IdentityLease : IDisposable
     {
         keyName = key;
         lock (Active) Errors.Require(Active.Add(key), "DUPLICATE_INSTANCE", 4, "Instance already active in this process.");
-        try { mutex = new Mutex(false, (OperatingSystem.IsWindows() ? "Global\\" : "") + "UDDL-" + Binary.Hex(SHA256.HashData(Encoding.UTF8.GetBytes(key)))); }
-        catch { lock (Active) Active.Remove(key); throw; }
-        bool acquired; try { acquired = mutex.WaitOne(0); } catch (AbandonedMutexException) { acquired = true; }
-        if (!acquired) { mutex.Dispose(); lock (Active) Active.Remove(key); throw new LedgerException("DUPLICATE_INSTANCE",4,"Instance already active on this host."); }
+        Mutex? candidate = null;
+        bool transferred = false;
+        try
+        {
+            candidate = new Mutex(false, (OperatingSystem.IsWindows() ? "Global\\" : "") + "UDDL-" + Binary.Hex(SHA256.HashData(Encoding.UTF8.GetBytes(key))));
+            bool acquired;
+            try { acquired = candidate.WaitOne(0); }
+            catch (AbandonedMutexException) { acquired = true; }
+            Errors.Require(acquired, "DUPLICATE_INSTANCE", 4, "Instance already active on this host.");
+            mutex = candidate;
+            transferred = true;
+        }
+        finally
+        {
+            // Constructor failure, including WaitOne failure, owns no live
+            // instance. Release both the handle and process registration.
+            if (!transferred)
+            {
+                try { candidate?.Dispose(); }
+                finally { lock (Active) Active.Remove(key); }
+            }
+        }
     }
     public void Dispose() { mutex.ReleaseMutex(); mutex.Dispose(); lock (Active) Active.Remove(keyName); }
 }

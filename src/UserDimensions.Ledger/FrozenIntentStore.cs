@@ -1,17 +1,21 @@
 using System.Security.Cryptography;
+using System.Buffers.Binary;
 
 namespace UserDimensions.Ledger;
 
 // Private staging representation. The caller supplies a coherent expected snapshot, including
 // the original instance identity. No credential, registration or operational authority is inferred.
 internal sealed record IntentBinding(Guid Request, Guid Business, InstanceManifest Original, ulong Epoch);
-internal sealed record IntentEvent(Guid BlockId, byte[] Body);
+internal sealed record IntentEvent(Guid BlockId, byte[] Body, bool Compress = false);
 
 internal sealed class FrozenIntent
 {
     internal const int MaxEvents = 128, MaxBody = 64 * 1024, MaxTotal = 1024 * 1024;
+    internal const int MaxManifestBytes = 196 + MaxEvents * 53;
     internal Guid Request { get; }
+    internal Guid Business => new(manifest.AsSpan(24, 16), true);
     internal int Count => events.Length;
+    internal int EncodedSize => checked(total + manifest.Length);
     private readonly IntentEvent[] events;
     private readonly byte[] manifest;
     private readonly int total;
@@ -19,7 +23,8 @@ internal sealed class FrozenIntent
     private FrozenIntent(Guid request, IntentEvent[] events, byte[] manifest, int total)
         => (Request, this.events, this.manifest, this.total) = (request, events, manifest, total);
 
-    internal IntentEvent EventAt(int index) => new(events[index].BlockId, events[index].Body.ToArray());
+    internal Guid BlockAt(int index) => events[index].BlockId;
+    internal IntentEvent EventAt(int index) => new(events[index].BlockId, events[index].Body.ToArray(), events[index].Compress);
 
     internal static FrozenIntent Capture(IntentBinding binding, IntentEvent[] input)
     {
@@ -47,7 +52,10 @@ internal sealed class FrozenIntent
         // block IDs, lengths and SHA-256 of the exact uncompressed Protocol 1.03 bodies.
         using var bytes = new MemoryStream();
         using var m = new BinaryWriter(bytes);
-        m.Write("UDDLFIM1"u8);
+        // v1 remains byte-for-byte canonical for ordinary uncompressed requests.
+        // v2 binds per-event compression choices; it changes no signed wire format.
+        bool representations = entries.Any(e => e.Compress);
+        m.Write(representations ? "UDDLFIM2"u8 : "UDDLFIM1"u8);
         m.Write(Binary.GuidBytes(binding.Request));
         m.Write(Binary.GuidBytes(binding.Business));
         m.Write(Binary.GuidBytes(original.InstanceId));
@@ -61,14 +69,61 @@ internal sealed class FrozenIntent
             var e = entries[i];
             var body = e.Body.ToArray();
             _ = EventCodec.Decode(body);
-            entries[i] = new(e.BlockId, body);
+            entries[i] = new(e.BlockId, body, e.Compress);
             m.Write(Binary.GuidBytes(e.BlockId));
             m.Write(body.Length);
             m.Write(SHA256.HashData(body));
+            if (representations) m.Write(e.Compress ? (byte)1 : (byte)0);
         }
         return new(binding.Request, entries, bytes.ToArray(), total);
     }
 
+    // Decode the exact stored version instead of reconstructing a request from SQL or
+    // projection state. Every byte is checked against the trusted original instance.
+    internal static FrozenIntent Restore(byte[] manifest, byte[] payload, InstanceManifest original)
+    {
+        const int header = 196;
+        if (manifest.Length < header || manifest.Length > MaxManifestBytes || payload.Length > MaxTotal)
+            throw new LedgerException("INTENT_INVALID", 4, "Unsupported frozen intent framing.");
+        bool representations = manifest.AsSpan(0, 8).SequenceEqual("UDDLFIM2"u8);
+        if (!representations && !manifest.AsSpan(0, 8).SequenceEqual("UDDLFIM1"u8))
+            throw new LedgerException("INTENT_INVALID", 4, "Unsupported frozen intent version.");
+        int entry = representations ? 53 : 52;
+        var count = BinaryPrimitives.ReadInt32LittleEndian(manifest.AsSpan(192));
+        if (count is < 1 or > MaxEvents || manifest.Length != header + count * entry)
+            throw new LedgerException("INTENT_INVALID", 4, "Invalid frozen intent count.");
+        var expected = new InstanceManifest(new Guid(manifest.AsSpan(40, 16), true),
+            Binary.Hex(manifest.AsSpan(56, 32)),
+            new(Binary.Hex(manifest.AsSpan(88, 32)), Binary.Hex(manifest.AsSpan(120, 64))));
+        if (expected != original)
+            throw new LedgerException("IDENTITY_MISMATCH", 4, "Frozen intent belongs to another original identity or genesis.");
+        var binding = new IntentBinding(new Guid(manifest.AsSpan(8, 16), true),
+            new Guid(manifest.AsSpan(24, 16), true), expected,
+            BinaryPrimitives.ReadUInt64LittleEndian(manifest.AsSpan(184)));
+        var entries = new IntentEvent[count];
+        int offset = 0;
+        for (int i = 0; i < count; i++)
+        {
+            var position = header + i * entry;
+            int length = BinaryPrimitives.ReadInt32LittleEndian(manifest.AsSpan(position + 16));
+            if (length is < 1 or > MaxBody || length > payload.Length - offset)
+                throw new LedgerException("INTENT_INVALID", 4, "Invalid frozen body length.");
+            var body = payload.AsSpan(offset, length).ToArray();
+            if (!CryptographicOperations.FixedTimeEquals(SHA256.HashData(body), manifest.AsSpan(position + 20, 32)))
+                throw new LedgerException("INTENT_INVALID", 4, "Frozen body digest mismatch.");
+            byte compression = representations ? manifest[position + 52] : (byte)0;
+            if (compression > 1)
+                throw new LedgerException("INTENT_INVALID", 4, "Unsupported frozen representation option.");
+            entries[i] = new(new Guid(manifest.AsSpan(position, 16), true), body, compression == 1);
+            offset += length;
+        }
+        if (offset != payload.Length)
+            throw new LedgerException("INTENT_INVALID", 4, "Trailing frozen payload bytes.");
+        var restored = Capture(binding, entries);
+        if (!restored.manifest.AsSpan().SequenceEqual(manifest))
+            throw new LedgerException("INTENT_INVALID", 4, "Frozen manifest is not canonical.");
+        return restored;
+    }
     internal byte[] ManifestCopy() => manifest.ToArray();
     internal byte[] PayloadCopy()
     {

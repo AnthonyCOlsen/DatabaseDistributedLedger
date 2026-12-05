@@ -21,6 +21,169 @@
 #endif
 #include "vdbeInt.h"
 
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+#include "pager.h"
+#endif
+
+/*
+** Master list of UDDL's internal function exceptions. No application SQL
+** function is allowed, including calls with these names. Name, arity and
+** compiler origin select a rule; exact compiled-in FuncDef identity is also
+** required. No connection function replacement, aggregate or window qualifies.
+**
+** directEffect: 0 returns a value/error only; 1 is the existing private memory
+** reopen. schemaRewrite: 1 supplies edited schema SQL to an enclosing ALTER.
+** The rename/drop/quotefix helpers do NOT write a database by themselves.
+** Capture the enclosing retained logical DDL effects once; never create a
+** ledger event per helper invocation or per incidental sqlite_schema update.
+** These entries grant no publication, master or official-file write authority.
+*/
+#define UDDL_SCOPE(X) (1u << (X))
+static const struct UddlFunctionRule {
+  const char *zName;
+  i16 nDefArg;           /* Exact native definition signature (-1 for printf). */
+  u8 nArg;              /* Actual argument count used by the generated SQL. */
+  u8 directEffect;
+  u8 schemaRewrite;
+  u16 scopes;
+  u16 operations;        /* Enclosing logical operation, independent of scope. */
+  const char *zArguments; /* Roles fixed by the listed compiler SQL templates. */
+  const char *zReason;
+} aUddlFunctionRule[] = {
+  { "sqlite_rename_table", 7, 7, 0, 1, UDDL_SCOPE(UDDL_FUNC_RENAME_TABLE),
+    UDDL_SCOPE(UDDL_SCHEMA_RENAME_TABLE),
+    "database,object type/name,SQL,old/new table,temp flag", "Rename schema text" },
+  { "sqlite_rename_column", 9, 9, 0, 1, UDDL_SCOPE(UDDL_FUNC_RENAME_COLUMN),
+    UDDL_SCOPE(UDDL_SCHEMA_RENAME_COLUMN),
+    "SQL,object type/name,database,table,column,new name,quote/temp flags",
+    "Rename schema column text" },
+  { "sqlite_drop_column", 3, 3, 0, 1, UDDL_SCOPE(UDDL_FUNC_DROP_COLUMN),
+    UDDL_SCOPE(UDDL_SCHEMA_DROP_COLUMN),
+    "schema index,SQL,column index", "Remove column definition text" },
+  { "sqlite_rename_quotefix", 2, 2, 0, 1, UDDL_SCOPE(UDDL_FUNC_QUOTE_FIX),
+    UDDL_SCOPE(UDDL_SCHEMA_RENAME_COLUMN)|UDDL_SCOPE(UDDL_SCHEMA_DROP_COLUMN),
+    "database,SQL", "Normalize schema quoting before ALTER" },
+  { "sqlite_rename_test", 7, 7, 0, 0,
+    UDDL_SCOPE(UDDL_FUNC_SCHEMA_CHECK)|UDDL_SCOPE(UDDL_FUNC_RENAME_TABLE),
+    UDDL_SCOPE(UDDL_SCHEMA_RENAME_TABLE)|UDDL_SCOPE(UDDL_SCHEMA_RENAME_COLUMN)|
+    UDDL_SCOPE(UDDL_SCHEMA_DROP_COLUMN),
+    "database,SQL,object type/name,temp flag,diagnostic stage,DQS flag",
+    "Validate the affected schema before/after ALTER" },
+  { "substr", 2, 2, 0, 0,
+    UDDL_SCOPE(UDDL_FUNC_RENAME_TABLE)|UDDL_SCOPE(UDDL_FUNC_ADD_COLUMN),
+    UDDL_SCOPE(UDDL_SCHEMA_RENAME_TABLE)|UDDL_SCOPE(UDDL_SCHEMA_ADD_COLUMN),
+    "schema SQL or autoindex name,computed character offset",
+    "Splice schema SQL or retain autoindex-name suffix" },
+  { "length", 1, 1, 0, 0, UDDL_SCOPE(UDDL_FUNC_ADD_COLUMN),
+    UDDL_SCOPE(UDDL_SCHEMA_ADD_COLUMN),
+    "formatted schema SQL prefix", "Convert byte splice to character offset" },
+  { "printf", -1, 2, 0, 0, UDDL_SCOPE(UDDL_FUNC_ADD_COLUMN),
+    UDDL_SCOPE(UDDL_SCHEMA_ADD_COLUMN),
+    "compiler-generated precision format,schema SQL", "Truncate at byte offset" },
+  { "like", 2, 2, 0, 0,
+    UDDL_SCOPE(UDDL_FUNC_SCHEMA_CHECK)|UDDL_SCOPE(UDDL_FUNC_QUOTE_FIX),
+    UDDL_SCOPE(UDDL_SCHEMA_RENAME_TABLE)|UDDL_SCOPE(UDDL_SCHEMA_RENAME_COLUMN)|
+    UDDL_SCOPE(UDDL_SCHEMA_DROP_COLUMN),
+    "fixed pattern,schema SQL", "Exclude virtual schema objects" },
+  { "like", 3, 3, 0, 0,
+    UDDL_SCOPE(UDDL_FUNC_SCHEMA_CHECK)|UDDL_SCOPE(UDDL_FUNC_QUOTE_FIX)|
+    UDDL_SCOPE(UDDL_FUNC_RENAME_TABLE)|UDDL_SCOPE(UDDL_FUNC_RENAME_COLUMN),
+    UDDL_SCOPE(UDDL_SCHEMA_RENAME_TABLE)|UDDL_SCOPE(UDDL_SCHEMA_RENAME_COLUMN)|
+    UDDL_SCOPE(UDDL_SCHEMA_DROP_COLUMN),
+    "fixed pattern,catalog name,literal X escape",
+    "Filter internal catalog objects or identify autoindex names" },
+  { "sqlite_attach", 3, 3, 1, 0, UDDL_SCOPE(UDDL_FUNC_MEMDB_REOPEN), 1,
+    "private reopen filename,database name,key",
+    "Existing exact memory-reopen primitive; not general ATTACH" }
+};
+
+/* Derived identities, populated only during serialized built-in initialization.
+** The registry above is the sole policy. A later registration/hash entry cannot
+** enroll itself. Snapshot encoding/flags, callback and implementation data too
+** (notably the LIKE case/escape comparison implementation). */
+static struct UddlFunctionBinding {
+  const FuncDef *pDef;
+  void (*xFunc)(sqlite3_context*,int,sqlite3_value**);
+  void *pUserData;
+  u32 flags;
+} aUddlFunctionBinding[ArraySize(aUddlFunctionRule)];
+
+static void uddlBindBuiltinFunctions(void){
+  unsigned int i;
+  memset(aUddlFunctionBinding,0,sizeof(aUddlFunctionBinding));
+  for(i=0; i<ArraySize(aUddlFunctionRule); i++){
+    const struct UddlFunctionRule *rule = &aUddlFunctionRule[i];
+    const FuncDef *p, *found = 0;
+    if( rule->directEffect ) continue; /* Exact attach_func comparator below. */
+    p = sqlite3FunctionSearch(
+        SQLITE_FUNC_HASH(rule->zName[0],sqlite3Strlen30(rule->zName)),
+        rule->zName);
+    for(; p; p=p->pNext){
+      if( p->nArg==rule->nDefArg
+       && (p->funcFlags & SQLITE_FUNC_ENCMASK)==SQLITE_UTF8 ){
+        if( found ){ found=0; break; } /* Ambiguous native definition. */
+        found=p;
+      }
+    }
+    if( found && (found->funcFlags & SQLITE_FUNC_BUILTIN)!=0 ){
+      aUddlFunctionBinding[i].pDef=found;
+      aUddlFunctionBinding[i].xFunc=found->xSFunc;
+      aUddlFunctionBinding[i].pUserData=found->pUserData;
+      aUddlFunctionBinding[i].flags=found->funcFlags;
+    }
+  }
+}
+
+/* Called at resolution, code generation and execution. Origins belong to
+** expression/opcode objects, not an ambient permission around callbacks. */
+int sqlite3UddlFunctionAllowed(
+  sqlite3 *db, const FuncDef *pDef, int nArg, u8 eScope, u8 eSchema
+){
+  unsigned int i;
+  if( !pDef || eScope==UDDL_FUNC_NONE || eScope>UDDL_FUNC_MEMDB_REOPEN
+   || eSchema>UDDL_SCHEMA_RENAME_COLUMN
+   || !pDef->xSFunc || pDef->xFinalize || pDef->xValue || pDef->xInverse
+   || (pDef->funcFlags & SQLITE_FUNC_INLINE)!=0
+  ) return 0;
+  for(i=0; i<ArraySize(aUddlFunctionRule); i++){
+    const struct UddlFunctionRule *rule = &aUddlFunctionRule[i];
+    if( rule->nArg!=nArg || rule->nDefArg!=pDef->nArg
+     || (rule->scopes & UDDL_SCOPE(eScope))==0
+     || (rule->operations & UDDL_SCOPE(eSchema))==0
+     || sqlite3StrICmp(rule->zName,pDef->zName)!=0
+    ) continue;
+    if( rule->directEffect ){
+      return eScope==UDDL_FUNC_MEMDB_REOPEN && db->init.reopenMemdb
+          && sqlite3IsMemdbAttach(pDef);
+    }
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+    /* Only an installed, owned provisional connection may evaluate ALTER.
+    ** Fixture connections and the read-only loader do not gain this grant. */
+    if( db->publicationManaged!=3 || db->uddlConnection<=0
+     || !db->uddlIdentityKnown || db->nDb!=2 || !db->aDb[0].pBt
+    ) return 0;
+    {
+      int iDb;
+      for(iDb=0; iDb<db->nDb; iDb++){
+        Btree *bt = db->aDb[iDb].pBt;
+        if( bt && (sqlite3BtreeSharable(bt)
+          || !sqlite3PagerIsMemdb(sqlite3BtreePager(bt))) ) return 0;
+      }
+    }
+#else
+    return 0;
+#endif
+    return pDef==aUddlFunctionBinding[i].pDef
+        && pDef->xSFunc==aUddlFunctionBinding[i].xFunc
+        && pDef->pUserData==aUddlFunctionBinding[i].pUserData
+        && pDef->funcFlags==aUddlFunctionBinding[i].flags;
+  }
+  return 0;
+}
+#undef UDDL_SCOPE
+#endif /* SQLITE_ENABLE_UDDL_STEP2A */
+
 /*
 ** Return the collating function associated with a function.
 */
@@ -3555,6 +3718,9 @@ void sqlite3RegisterBuiltinFunctions(void){
   sqlite3RegisterDateTimeFunctions();
   sqlite3RegisterJsonFunctions();
   sqlite3InsertBuiltinFuncs(aBuiltinFunc, ArraySize(aBuiltinFunc));
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  uddlBindBuiltinFunctions();
+#endif
 
 #if 0  /* Enable to print out how the built-in functions are hashed */
   {

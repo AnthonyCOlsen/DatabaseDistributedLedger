@@ -2979,7 +2979,16 @@ int sqlite3BtreeClose(Btree *p){
   ** The call to sqlite3BtreeRollback() drops any table-locks held by
   ** this handle.
   */
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  {
+    int closeRc=sqlite3BtreeRollback(p, SQLITE_OK, 0);
+    if( p->db->publicationManaged==3 && closeRc!=SQLITE_OK ){
+      sqlite3UddlRememberNativeError(p->db,closeRc,1);
+    }
+  }
+#else
   sqlite3BtreeRollback(p, SQLITE_OK, 0);
+#endif
   sqlite3BtreeLeave(p);
 
   /* If there are still other outstanding references to the shared-btree
@@ -2994,7 +3003,16 @@ int sqlite3BtreeClose(Btree *p){
     ** Clean out and delete the BtShared object.
     */
     assert( !pBt->pCursor );
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+    {
+      int closeRc=sqlite3PagerClose(pBt->pPager, p->db);
+      if( p->db->publicationManaged==3 && closeRc!=SQLITE_OK ){
+        sqlite3UddlRememberNativeError(p->db,closeRc,1);
+      }
+    }
+#else
     sqlite3PagerClose(pBt->pPager, p->db);
+#endif
     if( pBt->xFreeSchema && pBt->pSchema ){
       pBt->xFreeSchema(pBt->pSchema);
     }
@@ -3841,25 +3859,43 @@ trans_begun:
 }
 int sqlite3BtreeBeginTrans(Btree *p, int wrflag, int *pSchemaVersion){
   BtShared *pBt;
+  int rc;
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  int uddlNew = p->inTrans!=TRANS_WRITE;
+  if( wrflag ){
+    if( p->db->publicationManaged==3 && p->db->aDb[0].pBt==p
+     && sqlite3PagerGetJournalMode(p->pBt->pPager)==PAGER_JOURNALMODE_OFF
+    ){
+      sqlite3_log(SQLITE_AUTH, "UDDL: provisional rollback journal required");
+      return SQLITE_AUTH;
+    }
+    rc = sqlite3UddlTracePrepare(p->db, p, p->db->nSavepoint);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+#endif
   if( p->sharable
    || p->inTrans==TRANS_NONE
    || (p->inTrans==TRANS_READ && wrflag!=0)
   ){
-    return btreeBeginTrans(p,wrflag,pSchemaVersion);
-  }
-  pBt = p->pBt;
-  if( pSchemaVersion ){
-    *pSchemaVersion = get4byte(&pBt->pPage1->aData[40]);
-  }
-  if( wrflag ){
-    /* This call makes sure that the pager has the correct number of
-    ** open savepoints. If the second parameter is greater than 0 and
-    ** the sub-journal is not already open, then it will be opened here.
-    */
-    return sqlite3PagerOpenSavepoint(pBt->pPager, p->db->nSavepoint);
+    rc = btreeBeginTrans(p,wrflag,pSchemaVersion);
   }else{
-    return SQLITE_OK;
+    pBt = p->pBt;
+    if( pSchemaVersion ){
+      *pSchemaVersion = get4byte(&pBt->pPage1->aData[40]);
+    }
+    if( wrflag ){
+      /* Materialize the pager's lazily opened explicit savepoints. */
+      rc = sqlite3PagerOpenSavepoint(pBt->pPager, p->db->nSavepoint);
+    }else{
+      rc = SQLITE_OK;
+    }
   }
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  if( wrflag && p->inTrans==TRANS_WRITE ){
+    sqlite3UddlTraceOpen(p->db, p, uddlNew, p->db->nSavepoint, rc);
+  }
+#endif
+  return rc;
 }
 
 #ifndef SQLITE_OMIT_AUTOVACUUM
@@ -4451,6 +4487,11 @@ int sqlite3BtreeCommitPhaseTwo(Btree *p, int bCleanup){
     assert( pBt->inTransaction==TRANS_WRITE );
     assert( pBt->nTransaction>0 );
     rc = sqlite3PagerCommitPhaseTwo(pBt->pPager);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+    /* bCleanup can mask a pager error for native cleanup. Retained-effects
+    ** evidence must still preserve that actual error independently. */
+    sqlite3UddlTraceBoundary(p->db, p, 0, 1, -1, rc);
+#endif
     if( rc!=SQLITE_OK && bCleanup==0 ){
       sqlite3BtreeLeave(p);
       return rc;
@@ -4560,6 +4601,9 @@ int sqlite3BtreeRollback(Btree *p, int tripCode, int writeOnly){
   int rc;
   BtShared *pBt = p->pBt;
   MemPage *pPage1;
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  int uddlWrite = p->inTrans==TRANS_WRITE;
+#endif
 
   assert( writeOnly==1 || writeOnly==0 );
   assert( tripCode==SQLITE_ABORT_ROLLBACK || tripCode==SQLITE_OK );
@@ -4599,6 +4643,9 @@ int sqlite3BtreeRollback(Btree *p, int tripCode, int writeOnly){
   }
 
   btreeEndTransaction(p);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  if( uddlWrite ) sqlite3UddlTraceBoundary(p->db, p, 1, 1, -1, rc);
+#endif
   sqlite3BtreeLeave(p);
   return rc;
 }
@@ -4635,7 +4682,17 @@ int sqlite3BtreeBeginStmt(Btree *p, int iStatement){
   ** SQL statements. It is illegal to open, release or rollback any
   ** such savepoints while the statement transaction savepoint is active.
   */
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  rc = sqlite3UddlTracePrepare(p->db, p, iStatement);
+  if( rc!=SQLITE_OK ){
+    sqlite3BtreeLeave(p);
+    return rc;
+  }
+#endif
   rc = sqlite3PagerOpenSavepoint(pBt->pPager, iStatement);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  sqlite3UddlTraceOpen(p->db, p, 0, iStatement, rc);
+#endif
   sqlite3BtreeLeave(p);
   return rc;
 }
@@ -4676,6 +4733,10 @@ int sqlite3BtreeSavepoint(Btree *p, int op, int iSavepoint){
       ** the transaction was started. Otherwise, it must be at least 1.  */
       assert( CORRUPT_DB || pBt->nPage>0 );
     }
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+    sqlite3UddlTraceBoundary(p->db, p, op==SAVEPOINT_ROLLBACK,
+                            0, iSavepoint, rc);
+#endif
     sqlite3BtreeLeave(p);
   }
   return rc;

@@ -831,8 +831,8 @@ static int sqlite3Prepare(
   }
 
   if( db->init.busy==0
-#ifdef SQLITE_ENABLE_UDDL_STEP2A
-      /* Retain the exact internal read so step can independently check it. */
+#if defined(SQLITE_ENABLE_UDDL_STEP2A) && !defined(SQLITE_ENABLE_UDDL_NATIVE)
+      /* Retain the exact fixture read so step can independently check it. */
       || sqlite3PublicationSchemaRead(db,zSql,nBytes)
 #endif
   ){
@@ -877,6 +877,54 @@ end_prepare:
   sqlite3ParseObjectReset(&sParse);
   return rc;
 }
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+/* Preparing a transaction-control statement does not read projected data.
+** Let SQLite parse its real grammar, including malformed/no-active COMMIT and
+** local rollback. This lexical classification grants NO execution permission:
+** the VM separately checks compiler-owned control opcodes, original frozen
+** custody, private storage, local state and active handles. Ordinary SQL,
+** BEGIN, EXPLAIN and nested compilation retain the read gate. */
+static int uddlLocalControlSql(
+  sqlite3 *db, const char *zSql, int nBytes, int *pControl
+){
+  char *copy;
+  const unsigned char *z;
+  int token, n;
+  *pControl=0;
+  /* exec() pins the same operation while its public prepare call acquires a
+  ** nested pin. Pin count is not authority to execute a control statement.
+  ** Permit its ordinary grammar here; LocalControl/FrozenStep and the VM
+  ** still check exact compiler opcodes, custody and active native handles.
+  ** Compilation during VM execution, parsing or unlocked I/O stays gated. */
+  if( db->publicationManaged!=3 || !db->uddlUsers
+   || db->uddlBusy || db->nVdbeExec || db->pParse ){
+    return SQLITE_OK;
+  }
+  if( nBytes<0 ) nBytes=sqlite3Strlen30(zSql);
+  if( nBytes>db->aLimit[SQLITE_LIMIT_SQL_LENGTH] ){
+    sqlite3ErrorWithMsg(db,SQLITE_TOOBIG,"statement too long");
+    return SQLITE_TOOBIG;
+  }
+  /* nBytes may describe a buffer without a terminator. Use the same bounded
+  ** private copy as the normal parser rather than read beyond that buffer. */
+  copy=sqlite3DbStrNDup(db,zSql,nBytes);
+  if( !copy ) return SQLITE_NOMEM_BKPT;
+  z=(const unsigned char*)copy;
+  while( *z ){
+    n=sqlite3GetToken(z,&token);
+    if( token==TK_SPACE || token==TK_SEMI ){
+      z+=n;
+      continue;
+    }
+    *pControl=token==TK_COMMIT || token==TK_END
+           || token==TK_RELEASE || token==TK_ROLLBACK;
+    break;
+  }
+  sqlite3DbFree(db,copy);
+  return SQLITE_OK;
+}
+#endif
+
 static int sqlite3LockAndPrepare(
   sqlite3 *db,              /* Database handle. */
   const char *zSql,         /* UTF-8 encoded SQL statement. */
@@ -897,7 +945,30 @@ static int sqlite3LockAndPrepare(
     return SQLITE_MISUSE_BKPT;
   }
   sqlite3_mutex_enter(db->mutex);
-#ifdef SQLITE_ENABLE_UDDL_STEP2A
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  rc=sqlite3UddlOperationEnter(db,1);
+  if( rc!=SQLITE_OK ){
+    sqlite3_mutex_leave(db->mutex);
+    return rc;
+  }
+  if( db->publicationManaged==3 && db->eOpenState!=SQLITE_STATE_OPEN ){
+    sqlite3UddlOperationLeave(db);
+    sqlite3LeaveMutexAndCloseZombie(db);
+    return SQLITE_MISUSE_BKPT;
+  }
+  {
+    int localControl=0;
+    rc=uddlLocalControlSql(db,zSql,nBytes,&localControl);
+    if( rc==SQLITE_OK && !localControl ) rc=sqlite3UddlReadBarrier(db);
+  }
+  if( rc!=SQLITE_OK ){
+    if( pzTail ) *pzTail=zSql;
+    sqlite3UddlOperationLeave(db);
+    sqlite3LeaveMutexAndCloseZombie(db);
+    return rc;
+  }
+#endif
+#if defined(SQLITE_ENABLE_UDDL_STEP2A) && !defined(SQLITE_ENABLE_UDDL_NATIVE)
   if( db->publicationManaged==1 && !sqlite3PublicationSchemaRead(db,zSql,nBytes) &&
       (db->publicationSchemaOp || !sqlite3PublicationStatement(zSql,nBytes)) ){
     db->publicationConsumed=1;
@@ -925,7 +996,12 @@ static int sqlite3LockAndPrepare(
   rc = sqlite3ApiExit(db, rc);
   assert( (rc&db->errMask)==rc );
   db->busyHandler.nBusy = 0;
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  sqlite3UddlOperationLeave(db);
+  sqlite3LeaveMutexAndCloseZombie(db);
+#else
   sqlite3_mutex_leave(db->mutex);
+#endif
   assert( rc==SQLITE_OK || (*ppStmt)==0 );
   return rc;
 }
@@ -1078,6 +1154,18 @@ static int sqlite3Prepare16(
   }
 
   sqlite3_mutex_enter(db->mutex);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  rc=sqlite3UddlOperationEnter(db,1);
+  if( rc!=SQLITE_OK ){
+    sqlite3_mutex_leave(db->mutex);
+    return rc;
+  }
+  if( db->publicationManaged==3 && db->eOpenState!=SQLITE_STATE_OPEN ){
+    sqlite3UddlOperationLeave(db);
+    sqlite3LeaveMutexAndCloseZombie(db);
+    return SQLITE_MISUSE_BKPT;
+  }
+#endif
   zSql8 = sqlite3Utf16to8(db, zSql, nBytes, SQLITE_UTF16NATIVE);
   if( zSql8 ){
     rc = sqlite3LockAndPrepare(db, zSql8, -1, prepFlags, 0, ppStmt, &zTail8);
@@ -1092,9 +1180,14 @@ static int sqlite3Prepare16(
     int chars_parsed = sqlite3Utf8CharLen(zSql8, (int)(zTail8-zSql8));
     *pzTail = (u8 *)zSql + sqlite3Utf16ByteLen(zSql, nBytes, chars_parsed);
   }
-  sqlite3DbFree(db, zSql8); 
+  sqlite3DbFree(db, zSql8);
   rc = sqlite3ApiExit(db, rc);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  sqlite3UddlOperationLeave(db);
+  sqlite3LeaveMutexAndCloseZombie(db);
+#else
   sqlite3_mutex_leave(db->mutex);
+#endif
   return rc;
 }
 

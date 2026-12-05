@@ -107,6 +107,15 @@ void sqlite3Vacuum(Parse *pParse, Token *pNm, Expr *pInto){
   int iDb = 0;
   if( v==0 ) goto build_vacuum_end;
   if( pParse->nErr ) goto build_vacuum_end;
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  /* Private physical rewrites are not logical ledger publication. */
+  if( pParse->db->publicationManaged==3 ){
+    sqlite3ErrorMsg(pParse,"UDDL: managed VACUUM is unsupported");
+    pParse->rc=SQLITE_AUTH;
+    sqlite3_log(SQLITE_AUTH,"UDDL: managed VACUUM is unsupported");
+    goto build_vacuum_end;
+  }
+#endif
   if( pNm ){
 #ifndef SQLITE_BUG_COMPATIBLE_20160819
     /* Default behavior:  Report an error if the argument to VACUUM is

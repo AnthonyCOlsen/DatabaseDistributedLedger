@@ -1285,6 +1285,100 @@ struct sqlite3_io_methods {
 #define SQLITE_FCNTL_BLOCK_ON_CONNECT       44
 #define SQLITE_FCNTL_FILESTAT               45
 
+/* UDDL fork extension, implemented by the connection rather than the VFS.
+** Pass sqlite3_uddl_request to sqlite3_file_control(db,"main",...,&request).
+** Initialize nByte=sizeof(request), iVersion=1 and eOperation. Request GUIDs
+** are 16 RFC network-order bytes. LOOKUP/RESUME require the original nonzero
+** GUID; they never execute SQL or create a replacement request. LOOKUP is
+** observation only. RESUME may finish the first local freeze and submission
+** of retained native effects only on the live originating connection when no
+** Capture call occurred; it first verifies unchanged private scratch with no
+** active VM. Missing/lost evidence does not grant this route. Once Capture was
+** attempted, RESUME uses only correlated recovery, never another first submit.
+** SUBMIT uses only an existing exact frozen request with durable local evidence
+** that its first submission has not begun. It never captures/reruns SQL or mints
+** a new key. Possible prior transmission requires LOOKUP/RESUME instead.
+** CANCEL requests a same-request pre-P fence, never post-P abandonment. It may
+** persist the originating connection's exact retained F first when no Capture
+** call occurred. No cancellation result authorizes new SQL or drops local F.
+** A successful call is observation success: inspect CANCELLATION_CONFIRMED
+** separately. A prepared request may instead report existing P/A/publication.
+** Cancellation does not alter local scratch, autocommit or statement state.
+** Pending cancellation requires same-request reconciliation; it is not zero.
+** SNAPSHOT needs no service I/O or allocation and returns the retained facts.
+** A successful control result means retrieval/operation success, not COMMIT.
+** rcNative is known only with SQLITE_UDDL_NATIVE_RESULT_KNOWN. Inspect flags
+** separately; actual autocommit is SQLite-owned. PREPARATION_CONFIRMED and
+** ACCEPTANCE_CONFIRMED preserve independently established historical P/A;
+** neither grants current signing authority or means publication succeeded.
+** EXECUTION_ABANDONED describes a request-specific reset disposition, not
+** pre-P cancellation or proof that no event was published. Only independently
+** confirmed ABANDONMENT_CONFIRMED permits terminal local scratch settlement.
+** It preserves earlier publication and errors; it is never COMMIT success.
+** LOCAL_SETTLE releases only qualified private scratch after historical A,
+** confirmed pre-P cancellation or confirmed abandonment. It neither deletes
+** the frozen request nor authorizes new SQL; active handles can refuse it.
+** Failed projection opens may
+** return a non-null sick handle supporting this control and close only.
+** No mode grants projector access, enrollment or canonical master authority.
+*/
+#define SQLITE_FCNTL_UDDL_REQUEST          1001
+#define SQLITE_UDDL_REQUEST_SNAPSHOT         1
+#define SQLITE_UDDL_REQUEST_LOOKUP           2
+#define SQLITE_UDDL_REQUEST_RESUME           3
+#define SQLITE_UDDL_REQUEST_RECONNECT        4
+#define SQLITE_UDDL_REQUEST_SUBMIT           5
+#define SQLITE_UDDL_REQUEST_CANCEL           6
+#define SQLITE_UDDL_REQUEST_DIAGNOSTICS      7
+#define SQLITE_UDDL_REQUEST_LOCAL_SETTLE     8
+#define SQLITE_UDDL_POSSIBLE_SUBMISSION      1
+#define SQLITE_UDDL_PUBLICATION_COMPLETE     2
+#define SQLITE_UDDL_FRESH_OBSERVATION         4
+#define SQLITE_UDDL_NATIVE_RESULT_KNOWN       8
+#define SQLITE_UDDL_PREPARATION_CONFIRMED    16
+#define SQLITE_UDDL_ACCEPTANCE_CONFIRMED     32
+#define SQLITE_UDDL_CANCELLATION_OBSERVED    64
+#define SQLITE_UDDL_CANCELLATION_CONFIRMED  128
+#define SQLITE_UDDL_EXECUTION_ABANDONED     256
+#define SQLITE_UDDL_ABANDONMENT_CONFIRMED   512
+#define SQLITE_UDDL_NEXT_NONE                0
+#define SQLITE_UDDL_NEXT_SUBMIT              1
+#define SQLITE_UDDL_NEXT_LOOKUP              2
+#define SQLITE_UDDL_NEXT_RESUME              3
+typedef struct sqlite3_uddl_request sqlite3_uddl_request;
+struct sqlite3_uddl_request {
+  int nByte;
+  int iVersion;
+  int eOperation;
+  unsigned int flags;
+  int rcNative;             /* Original native evaluation; never erased by I/O */
+  int rcService;            /* Last bridge operation result; separate from SQL */
+  int eNext;
+  int reserved;            /* Must be zero */
+  unsigned char requestId[16];
+  char diagnostic[80];     /* Bounded ASCII; no raw SQL, payload or secret */
+};
+/* Version 2 keeps the version-1 layout intact. Set base.iVersion=2 and
+** base.nByte=sizeof(sqlite3_uddl_request_v2). SNAPSHOT is allocation-free and
+** performs no I/O. DIAGNOSTICS retrieves retained errors for the same request.
+** Known/stored bits: 1 original, 2 final failure, 4 cleanup failure. Missing
+** bits mean unavailable evidence, never proof that an earlier error did not
+** occur. Diagnostic persistence is separate from service/publication facts. */
+typedef struct sqlite3_uddl_request_v2 sqlite3_uddl_request_v2;
+struct sqlite3_uddl_request_v2 {
+  sqlite3_uddl_request base;
+  int rcOriginal;
+  int rcFinal;
+  int rcCleanup;
+  unsigned int diagnosticKnown;
+  unsigned int diagnosticStored;
+  int rcDiagnostics;
+  int autoCommit;          /* Actual current local SQLite state */
+  int handleUsable;        /* Current native connection is open */
+  int rcLocal;             /* Last local-settlement operation result */
+  int localState;          /* 0 none, 1 retained F, 2 settled, 3 unproven cleanup */
+};
+
 /* deprecated names */
 #define SQLITE_GET_LOCKPROXYFILE      SQLITE_FCNTL_GET_LOCKPROXYFILE
 #define SQLITE_SET_LOCKPROXYFILE      SQLITE_FCNTL_SET_LOCKPROXYFILE
