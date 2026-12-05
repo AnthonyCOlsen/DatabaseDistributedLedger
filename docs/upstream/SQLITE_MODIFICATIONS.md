@@ -37,6 +37,23 @@ does not authorize architecture changes or additional implementation work.
 
 None at import.
 
+### 2026-12-05 — Owner clarification of product scope
+
+UDDL does not operate on traditional SQLite-format `.db` files. Native API
+compatibility applies to supported managed `.DLDB` operations. The dated entries
+below retain their original implementation scope and test receipts. Their
+"temporary" guard wording does not promise future ordinary-format support;
+future guard replacement concerns supported managed operations and permitted
+internal storage, not a route into traditional databases. Source TODO comments
+are not product authorization.
+
+Non-UDDL build results remain independent reference controls, not UDDL acceptance
+or a required alternate product. Preserve upstream tests and classify reuse,
+managed adaptations, phase deferrals and permanent scope exclusions under
+[SQLite Plan §13](../architecture/SQLite_Architecture_and_Implementation_Plan.md#13-upstream-sqlite-and-ledger-test-classification--owner-approved-policy).
+This clarification changes no source code or historical result and does not
+claim implementation completion or test execution.
+
 ### 2026-11-30 — Temporary strict storage safeguard
 
 Owner requested blocking unsupported native mutation paths and explicitly chose
