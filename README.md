@@ -59,7 +59,7 @@ To prevent duplicate or conflicting "latest override" paragraphs, keep **one nor
 
 ## Repository navigation
 
-[Documentation index](docs/README.md) · [Repository layout and commands](docs/development/REPOSITORY_LAYOUT.md) · [Independent QA](tests/IndependentQA/README.md) · [QA plans and reports](docs/qa/README.md)
+[Documentation index](docs/README.md) · [Repository layout and commands](docs/development/REPOSITORY_LAYOUT.md) · [Independent QA](tests/IndependentQA/README.md) · [QA plans and reports](docs/qa/README.md) · [How UDDL is developed](docs/operations/UDDL_HUMAN_GOVERNED_DEVELOPMENT_OVERVIEW.md)
 
 `third_party/sqlite/` is an intentionally maintained, modifiable fork. Its
 original imported baseline remains identifiable through Git provenance and

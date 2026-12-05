@@ -94,6 +94,8 @@ alone do not constitute independent QA or Owner acceptance.
 
 ## Human and AI collaboration
 
+See [How UDDL is developed](docs/operations/UDDL_HUMAN_GOVERNED_DEVELOPMENT_OVERVIEW.md) for the project’s human-governed development workflow.
+
 AI-assisted contributions are welcome. OpenAI ChatGPT and Codex have assisted
 with architecture, implementation, testing, documentation and review. Humans
 remain accountable for the changes they submit and approve, including checking
