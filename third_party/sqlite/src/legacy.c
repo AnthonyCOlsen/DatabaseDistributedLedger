@@ -17,6 +17,70 @@
 
 #include "sqliteInt.h"
 
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+/* exec owns the per-connection operation gate for its whole call. Drop its
+** additional db->mutex level around the normal public native entry points,
+** so their qualified completion boundary can release the final internal
+** database-mutex level for I/O. The operation pin retains db, including when
+** a callback calls close_v2. Do not replace finalization with extra step calls:
+** unread RETURNING rows must retain SQLite's actual completion semantics. */
+static int uddlExecPrepare(
+  sqlite3 *db, const char *sql, sqlite3_stmt **stmt, const char **tail
+){
+  int rc;
+  if( db->publicationManaged!=3 )
+    return sqlite3_prepare_v2(db,sql,-1,stmt,tail);
+  assert( db->uddlUsers>0 && !db->uddlBusy );
+  sqlite3_mutex_leave(db->mutex);
+  rc=sqlite3_prepare_v2(db,sql,-1,stmt,tail);
+  sqlite3_mutex_enter(db->mutex);
+  return rc;
+}
+static int uddlExecStep(sqlite3 *db, sqlite3_stmt *stmt){
+  int rc;
+  if( db->publicationManaged!=3 ) return sqlite3_step(stmt);
+  assert( db->uddlUsers>0 && !db->uddlBusy );
+  sqlite3_mutex_leave(db->mutex);
+  rc=sqlite3_step(stmt);
+  sqlite3_mutex_enter(db->mutex);
+  return rc;
+}
+static int uddlExecFinalize(sqlite3 *db, sqlite3_stmt *stmt, int callerError){
+  int rc;
+  if( db->publicationManaged!=3 ) return sqlite3VdbeFinalize((Vdbe*)stmt);
+  assert( db->uddlUsers>0 && !db->uddlBusy );
+  sqlite3_mutex_leave(db->mutex);
+  rc=sqlite3_finalize(stmt);
+  sqlite3_mutex_enter(db->mutex);
+  /* A callback ABORT does not alter retained native effects before finalize.
+  ** Record it afterward, independently of publication and cleanup failures. */
+  sqlite3UddlRememberNativeError(db,callerError,0);
+  if( callerError>0 && (callerError&255)!=SQLITE_ROW
+   && (callerError&255)!=SQLITE_DONE ){
+    sqlite3UddlRememberNativeError(db,rc,1);
+  }
+  sqlite3UddlFlushNativeErrors(db);
+  return rc;
+}
+static int uddlExecCallback(
+  sqlite3 *db, sqlite3_callback callback, void *arg,
+  int nCol, char **values, char **columns
+){
+  int rc;
+  if( db->publicationManaged!=3 ) return callback(arg,nCol,values,columns);
+  assert( db->uddlUsers>0 && !db->uddlBusy );
+  sqlite3_mutex_leave(db->mutex);
+  rc=callback(arg,nCol,values,columns);
+  sqlite3_mutex_enter(db->mutex);
+  return rc;
+}
+#else
+# define uddlExecPrepare(DB,SQL,STMT,TAIL) sqlite3_prepare_v2(DB,SQL,-1,STMT,TAIL)
+# define uddlExecStep(DB,STMT) sqlite3_step(STMT)
+# define uddlExecFinalize(DB,STMT,ERR) sqlite3VdbeFinalize((Vdbe*)STMT)
+# define uddlExecCallback(DB,CB,ARG,N,VAL,COL) CB(ARG,N,VAL,COL)
+#endif
+
 /*
 ** Execute SQL code.  Return one of the SQLITE_ success/failure
 ** codes.  Also write an error message into memory obtained from
@@ -44,13 +108,27 @@ int sqlite3_exec(
   if( zSql==0 ) zSql = "";
 
   sqlite3_mutex_enter(db->mutex);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  rc=sqlite3UddlOperationEnter(db,1);
+  if( rc!=SQLITE_OK ){
+    if( pzErrMsg ) *pzErrMsg=0;
+    sqlite3_mutex_leave(db->mutex);
+    return rc;
+  }
+  if( db->publicationManaged==3 && db->eOpenState!=SQLITE_STATE_OPEN ){
+    if( pzErrMsg ) *pzErrMsg=0;
+    sqlite3UddlOperationLeave(db);
+    sqlite3LeaveMutexAndCloseZombie(db);
+    return SQLITE_MISUSE_BKPT;
+  }
+#endif
   sqlite3Error(db, SQLITE_OK);
   while( rc==SQLITE_OK && zSql[0] ){
     int nCol = 0;
     char **azVals = 0;
 
     pStmt = 0;
-    rc = sqlite3_prepare_v2(db, zSql, -1, &pStmt, &zLeftover);
+    rc = uddlExecPrepare(db, zSql, &pStmt, &zLeftover);
     assert( rc==SQLITE_OK || pStmt==0 );
     if( rc!=SQLITE_OK ){
       continue;
@@ -64,7 +142,7 @@ int sqlite3_exec(
 
     while( 1 ){
       int i;
-      rc = sqlite3_step(pStmt);
+      rc = uddlExecStep(db, pStmt);
 
       /* Invoke the callback function if required */
       if( xCallback && (SQLITE_ROW==rc || 
@@ -95,12 +173,12 @@ int sqlite3_exec(
           }
           azVals[i] = 0;
         }
-        if( xCallback(pArg, nCol, azVals, azCols) ){
+        if( uddlExecCallback(db, xCallback, pArg, nCol, azVals, azCols) ){
           /* EVIDENCE-OF: R-38229-40159 If the callback function to
           ** sqlite3_exec() returns non-zero, then sqlite3_exec() will
           ** return SQLITE_ABORT. */
           rc = SQLITE_ABORT;
-          sqlite3VdbeFinalize((Vdbe *)pStmt);
+          uddlExecFinalize(db, pStmt, SQLITE_ABORT);
           pStmt = 0;
           sqlite3Error(db, SQLITE_ABORT);
           goto exec_out;
@@ -108,7 +186,7 @@ int sqlite3_exec(
       }
 
       if( rc!=SQLITE_ROW ){
-        rc = sqlite3VdbeFinalize((Vdbe *)pStmt);
+        rc = uddlExecFinalize(db, pStmt, SQLITE_OK);
         pStmt = 0;
         zSql = zLeftover;
         while( sqlite3Isspace(zSql[0]) ) zSql++;
@@ -121,7 +199,9 @@ int sqlite3_exec(
   }
 
 exec_out:
-  if( pStmt ) sqlite3VdbeFinalize((Vdbe *)pStmt);
+  if( pStmt ){
+    uddlExecFinalize(db, pStmt, db->mallocFailed ? SQLITE_NOMEM : rc);
+  }
   sqlite3DbFree(db, azCols);
 
   rc = sqlite3ApiExit(db, rc);
@@ -136,6 +216,11 @@ exec_out:
   }
 
   assert( (rc&db->errMask)==rc );
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  sqlite3UddlOperationLeave(db);
+  sqlite3LeaveMutexAndCloseZombie(db);
+#else
   sqlite3_mutex_leave(db->mutex);
+#endif
   return rc;
 }

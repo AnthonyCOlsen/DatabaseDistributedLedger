@@ -4074,6 +4074,9 @@ case OP_Savepoint: {
         if( (rc = sqlite3VdbeCheckFkDeferred(p))!=SQLITE_OK ){
           goto vdbe_return;
         }
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+        if( db->publicationManaged==3 ) p->uddlExplicitEnd=1;
+#endif
         db->autoCommit = 1;
         if( sqlite3VdbeHalt(p)==SQLITE_BUSY ){
           p->pc = (int)(pOp - aOp);
@@ -4082,6 +4085,18 @@ case OP_Savepoint: {
           goto vdbe_return;
         }
         rc = p->rc;
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+        if( p->uddlCommitState && rc ){
+          /* Detached accepted or confirmed-canceled work must not resurrect
+          ** the savepoint. Unresolved pre-A work keeps its stack and AC=0. */
+          if( p->uddlCommitState>=2 ){
+            sqlite3CloseSavepoints(db);
+            db->autoCommit=1;
+          }
+          rc=SQLITE_ERROR;
+          goto vdbe_return;
+        }
+#endif
         if( rc ){
           db->autoCommit = 0;
         }else{
@@ -4181,6 +4196,16 @@ case OP_AutoCommit: {
       assert( desiredAutoCommit==1 );
       sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK);
       db->autoCommit = 1;
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+      if( db->publicationManaged==3 && db->uddlRollbackRc!=SQLITE_OK ){
+        /* Native cleanup may end the local transaction yet still fail. Keep
+        ** that failure separate; neither AC=1 nor cleanup implies publication. */
+        rc=db->uddlRollbackRc;
+        db->uddlLocalRc=rc;
+        db->uddlLocalState=3;
+        goto abort_due_to_error;
+      }
+#endif
     }else if( desiredAutoCommit && db->nVdbeWrite>0 ){
       /* If this instruction implements a COMMIT and other VMs are writing
       ** return an error indicating that the other VMs must complete first.
@@ -4194,12 +4219,20 @@ case OP_AutoCommit: {
     }else{
       db->autoCommit = (u8)desiredAutoCommit;
     }
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+    if( db->publicationManaged==3 && desiredAutoCommit && !iRollback ){
+      p->uddlExplicitEnd=1;
+    }
+#endif
     if( sqlite3VdbeHalt(p)==SQLITE_BUSY ){
       p->pc = (int)(pOp - aOp);
       db->autoCommit = (u8)(1-desiredAutoCommit);
       p->rc = rc = SQLITE_BUSY;
       goto vdbe_return;
     }
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+    if( p->uddlCommitState!=1 )
+#endif
     sqlite3CloseSavepoints(db);
     if( p->rc==SQLITE_OK ){
       rc = SQLITE_DONE;
@@ -5902,6 +5935,9 @@ case OP_Insert: {
   const char *zDb;  /* database name - used by the update hook */
   Table *pTab;      /* Table structure - used by update and pre-update hooks */
   BtreePayload x;   /* Payload to be inserted */
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  UddlMutation *uddlEntry = 0;
+#endif
 
   pData = &aMem[pOp->p2];
   assert( pOp->p1>=0 && pOp->p1<p->nCursor );
@@ -5946,6 +5982,23 @@ case OP_Insert: {
   if( pOp->p5 & OPFLAG_ISNOOP ) break;
 #endif
 
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  if( !pC->isEphemeral ){
+    rc=sqlite3UddlTraceReserve(p,pC->iDb,UDDL_TRACE_INSERT,pC->pgnoRoot,
+                            x.nKey,(pOp->p5&OPFLAG_ISUPDATE)!=0,&uddlEntry);
+    if( rc!=SQLITE_OK ) goto abort_due_to_error;
+    if( uddlEntry && p->pUddlSchemaActive
+     && p->pUddlSchemaActive->schemaKind==UDDL_SCHEMA_DROP_COLUMN
+     && p->pUddlSchemaActive->execution==p->uddlExecution
+     && p->pUddlSchemaActive->root==pC->pgnoRoot && pC->iDb==0
+    ){
+      /* Native DROP COLUMN rewrites each retained row with OP_Insert without
+      ** OPFLAG_ISUPDATE. Record its proven identity-preserving role; do not
+      ** change the native opcode flags, hooks, changes count or B-tree work. */
+      uddlEntry->isUpdate=1;
+    }
+  }
+#endif
   assert( (pOp->p5 & OPFLAG_LASTROWID)==0 || (pOp->p5 & OPFLAG_NCHANGE)!=0 );
   if( pOp->p5 & OPFLAG_NCHANGE ){
     p->nChange++;
@@ -5966,6 +6019,9 @@ case OP_Insert: {
       (pOp->p5 & (OPFLAG_APPEND|OPFLAG_SAVEPOSITION|OPFLAG_PREFORMAT)),
       seekResult
   );
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  sqlite3UddlTraceFinish(uddlEntry,rc,0);
+#endif
   pC->deferredMoveto = 0;
   pC->cacheStatus = CACHE_STALE;
   colCacheCtr++;
@@ -6054,6 +6110,9 @@ case OP_Delete: {
   const char *zDb;
   Table *pTab;
   int opflags;
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  UddlMutation *uddlEntry = 0;
+#endif
 
   opflags = pOp->p2;
   assert( pOp->p1>=0 && pOp->p1<p->nCursor );
@@ -6132,7 +6191,30 @@ case OP_Delete: {
   }
 #endif
 
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  if( db->publicationManaged==3 && pC->iDb==0
+   && !pC->isEphemeral && pC->isTable ){
+    int keyKnown=sqlite3BtreeCursorIsValidNN(pC->uc.pCursor);
+    /* Delete itself may restore a moved cursor. Do not dereference an invalid
+    ** cursor or guess its key; retain an explicitly unknown address instead. */
+    rc=sqlite3UddlTraceReserve(p,0,UDDL_TRACE_DELETE,pC->pgnoRoot,
+          keyKnown ? sqlite3BtreeIntegerKey(pC->uc.pCursor) : 0,
+          (opflags&OPFLAG_ISUPDATE)!=0,&uddlEntry);
+    if( rc!=SQLITE_OK ) goto abort_due_to_error;
+    uddlEntry->rowidKnown=(u8)keyKnown;
+    if( opflags&OPFLAG_ISUPDATE ){
+      assert( pOp->p3>0 && pOp->p3<=p->nMem );
+      if( aMem[pOp->p3].flags&MEM_Int ){
+        uddlEntry->updateRowid=aMem[pOp->p3].u.i;
+        uddlEntry->updateRowidKnown=1;
+      }
+    }
+  }
+#endif
   rc = sqlite3BtreeDelete(pC->uc.pCursor, pOp->p5);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  sqlite3UddlTraceFinish(uddlEntry,rc,0);
+#endif
   pC->cacheStatus = CACHE_STALE;
   colCacheCtr++;
   pC->seekResult = 0;
@@ -7097,6 +7179,9 @@ case OP_IdxGE:  {       /* jump, ncycle */
 case OP_Destroy: {     /* out2 */
   int iMoved;
   int iDb;
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  UddlMutation *uddlEntry = 0;
+#endif
 
   sqlite3VdbeIncrWriteCounter(p, 0);
   assert( p->readOnly==0 );
@@ -7111,7 +7196,15 @@ case OP_Destroy: {     /* out2 */
     iDb = pOp->p3;
     assert( DbMaskTest(p->btreeMask, iDb) );
     iMoved = 0;  /* Not needed.  Only to silence a warning. */
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+    rc=sqlite3UddlTraceReserve(p,iDb,UDDL_TRACE_DESTROY,(u32)pOp->p1,
+                             0,0,&uddlEntry);
+    if( rc!=SQLITE_OK ) goto abort_due_to_error;
+#endif
     rc = sqlite3BtreeDropTable(db->aDb[iDb].pBt, pOp->p1, &iMoved);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+    sqlite3UddlTraceFinish(uddlEntry,rc,(u32)iMoved);
+#endif
     pOut->flags = MEM_Int;
     pOut->u.i = iMoved;
     if( rc ) goto abort_due_to_error;
@@ -7146,12 +7239,23 @@ case OP_Destroy: {     /* out2 */
 */
 case OP_Clear: {
   i64 nChange;
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  UddlMutation *uddlEntry = 0;
+#endif
 
   sqlite3VdbeIncrWriteCounter(p, 0);
   nChange = 0;
   assert( p->readOnly==0 );
   assert( DbMaskTest(p->btreeMask, pOp->p2) );
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  rc=sqlite3UddlTraceReserve(p,pOp->p2,UDDL_TRACE_CLEAR,(u32)pOp->p1,
+                           0,0,&uddlEntry);
+  if( rc!=SQLITE_OK ) goto abort_due_to_error;
+#endif
   rc = sqlite3BtreeClearTable(db->aDb[pOp->p2].pBt, (u32)pOp->p1, &nChange);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  sqlite3UddlTraceFinish(uddlEntry,rc,0);
+#endif
   if( pOp->p3 ){
     p->nChange += nChange;
     if( pOp->p3>0 ){
@@ -7201,6 +7305,9 @@ case OP_ResetSorter: {
 case OP_CreateBtree: {          /* out2 */
   Pgno pgno;
   Db *pDb;
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  UddlMutation *uddlEntry = 0;
+#endif
 
   sqlite3VdbeIncrWriteCounter(p, 0);
   pOut = out2Prerelease(p, pOp);
@@ -7211,7 +7318,15 @@ case OP_CreateBtree: {          /* out2 */
   assert( p->readOnly==0 );
   pDb = &db->aDb[pOp->p1];
   assert( pDb->pBt!=0 );
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  rc=sqlite3UddlTraceReserve(p,pOp->p1,UDDL_TRACE_CREATE,0,
+                           0,0,&uddlEntry);
+  if( rc!=SQLITE_OK ) goto abort_due_to_error;
+#endif
   rc = sqlite3BtreeCreateTable(pDb->pBt, &pgno, pOp->p3);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  sqlite3UddlTraceFinish(uddlEntry,rc,pgno);
+#endif
   if( rc ) goto abort_due_to_error;
   pOut->u.i = pgno;
   break;
@@ -8988,6 +9103,33 @@ case OP_MaxPgcnt: {            /* out2 */
 }
 #endif
 
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+/* Opcode: UddlSchema P1 P2 P3 P4 P5
+**
+** Begin a compiler-owned logical schema operation of kind P1 on schema P2.
+** P3 is its column ordinal or -1. P4 holds P5 bytes containing copied
+** table/new-name strings. This records private native execution provenance;
+** it does not allocate ledger identities, submit or publish.
+*/
+case OP_UddlSchema: {
+  assert( pOp->p4type==P4_DYNAMIC );
+  rc=sqlite3UddlTraceSchema(p,pOp->p1,pOp->p2,pOp->p3,pOp->p4.z,pOp->p5);
+  if( rc!=SQLITE_OK ) goto abort_due_to_error;
+  break;
+}
+
+/* Opcode: UddlSchemaEnd * * * * *
+**
+** Record the verified native target after the enclosing schema operation.
+** Normal rollback/savepoint and retained-effect qualification still apply.
+*/
+case OP_UddlSchemaEnd: {
+  rc=sqlite3UddlTraceSchemaEnd(p);
+  if( rc!=SQLITE_OK ) goto abort_due_to_error;
+  break;
+}
+#endif
+
 /* Opcode: Function P1 P2 P3 P4 *
 ** Synopsis: r[P3]=func(r[P2@NP])
 **
@@ -9039,17 +9181,26 @@ case OP_Function: {            /* group */
   int i;
   sqlite3_context *pCtx;
 
+  assert( pOp->p4type==P4_FUNCCTX );
+  pCtx = pOp->p4.pCtx;
 #ifdef SQLITE_ENABLE_UDDL_STEP2A
-  /* The exact internal memory-reopen primitive is required by deserialize.
-  ** Its private identity plus internal reopen state is not a SQL exception. */
-  if( !db->init.reopenMemdb
-   || !sqlite3IsMemdbAttach(pOp->p4.pCtx->pFunc)
+  /* Recheck the exact native identity, signature, role and opcode origin.
+  ** Never grant a connection-wide exception during helper execution. */
+  if( !sqlite3UddlFunctionAllowed(db, pCtx->pFunc, pCtx->argc,
+                                  pCtx->uddlFunctionScope,
+                                  pCtx->uddlSchemaOp) ){
+    goto uddl_function_unsupported;
+  }
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  if( pCtx->uddlFunctionScope!=UDDL_FUNC_MEMDB_REOPEN
+   && (!p->pUddlSchemaActive
+       || p->pUddlSchemaActive->schemaKind!=pCtx->uddlSchemaOp
+       || p->pUddlSchemaActive->execution!=p->uddlExecution)
   ){
     goto uddl_function_unsupported;
   }
 #endif
-  assert( pOp->p4type==P4_FUNCCTX );
-  pCtx = pOp->p4.pCtx;
+#endif
 
   /* If this function is inside of a trigger, the register array in aMem[]
   ** might change from one evaluation to the next.  The next block of code

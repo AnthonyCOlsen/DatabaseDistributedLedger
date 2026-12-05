@@ -402,6 +402,10 @@ struct sqlite3_context {
   u8 enc;                 /* Encoding to use for results */
   u8 skipFlag;            /* Skip accumulator loading if true */
   u16 argc;               /* Number of arguments */
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  u8 uddlFunctionScope;    /* Immutable compiler origin for this opcode. */
+  u8 uddlSchemaOp;         /* Must match the VM's active target record. */
+#endif
   sqlite3_value *argv[FLEXARRAY]; /* Argument set */
 };
 
@@ -480,6 +484,16 @@ struct Vdbe {
   ** initialized to zero or NULL */
 
   Op *aOp;                /* Space to hold the virtual machine's program */
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  u64 uddlExecution;       /* Non-reused connection-local execution number. */
+  UddlMutation *pUddlFirst, *pUddlLast;
+  UddlMutation *pUddlSchemaActive; /* Borrowed connection trace, never a GUID. */
+  int uddlBoundaryOp;      /* Compiler-owned COMMIT/RELEASE opcode address+1. */
+  u8 uddlExplicitEnd;      /* COMMIT or transaction RELEASE, not cleanup. */
+  u8 uddlCommitState;      /* 0 native, 1 retain, 2 A, 3 published, 4 terminal error. */
+  UddlImage *pUddlEmptyImage;
+  UddlEventBatch *pUddlEmptyBatch; /* No service request; owned until local end. */
+#endif
   int nOp;                /* Number of instructions in the program */
   int nOpAlloc;           /* Slots allocated for aOp[] */
   Mem *aColName;          /* Column names to return */

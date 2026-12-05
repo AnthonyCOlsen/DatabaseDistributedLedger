@@ -771,6 +771,15 @@ unsigned char *sqlite3_serialize(
 #endif
   sqlite3_mutex_enter(db->mutex);
 
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  /* Do not expose either a copied image or a borrowed memory pointer before
+  ** the same local view gate used by SQL. This path holds the connection mutex
+  ** and performs no service call or request-state change on refusal. */
+  if( sqlite3UddlEvaluationGuard(db)!=SQLITE_OK ){
+    if( piSize ) *piSize = -1;
+    goto serialize_out;
+  }
+#endif
   if( zSchema==0 ) zSchema = db->aDb[0].zDbSName;
   p = memdbFromDbSchema(db, zSchema);
   iDb = sqlite3FindDbName(db, zSchema);
@@ -862,7 +871,7 @@ int sqlite3_deserialize(
 
   sqlite3_mutex_enter(db->mutex);
 #ifdef SQLITE_ENABLE_UDDL_STEP2A
-  if( db->publicationManaged==1 ){
+  if( db->publicationManaged==1 || db->publicationManaged==3 ){
     /* UDDL-TODO: qualify rebinding without replacing captured managed state.
     ** Configuring state 2 is reserved for the existing projection loader. */
     rc = SQLITE_AUTH;

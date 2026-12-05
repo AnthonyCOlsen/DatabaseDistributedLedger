@@ -8,12 +8,17 @@ internal sealed record LedgerHistoryFailure(
     [property:JsonPropertyName("reason")] string Reason,
     [property:JsonPropertyName("path")] string Path);
 
-public sealed class LedgerInstance : IDisposable
+public sealed partial class LedgerInstance : IDisposable
 {
     public string Root { get; }
     public InstanceManifest Manifest { get; private set; }
     private readonly SigningIdentity identity;
-    private readonly IdentityLease rootLease, identityLease;
+    private readonly IdentityLease? rootLease;
+    private readonly MutationDatabaseTarget? serviceTarget;
+    private readonly bool managedServiceOwner;
+    private bool disposed;
+    private readonly int acquiringThread = Environment.CurrentManagedThreadId;
+    private readonly IDisposable? identityLease;
     private readonly DurableFiles files;
     public ResourceLimits Limits { get; private set; }
     public string? ConfigError { get; private set; }
@@ -22,14 +27,60 @@ public sealed class LedgerInstance : IDisposable
     private string KeyPath => Path.Combine(Root,"signing-key.v1.json");
     private string ConfigPath => Path.Combine(Root,"instance.config.json");
 
-    private LedgerInstance(string root, InstanceManifest manifest, SigningIdentity key, IdentityLease rootLease, DurableFiles files)
+    private LedgerInstance(string root, InstanceManifest manifest, SigningIdentity key, IdentityLease rootLease, DurableFiles files,
+        MutationIdentityOwnership? ownership = null, bool serviceOwner = false)
     {
         Root=root; Manifest=manifest; identity=key; this.rootLease=rootLease; this.files=files;
-        identityLease = new IdentityLease("identity:" + manifest.InstanceId.ToString("D"));
-        Limits = new();
-        try { Limits=LoadConfig(); } catch (LedgerException e) { ConfigError=e.Code; }
+        managedServiceOwner = serviceOwner || ownership is not null;
+        identityLease = ownership is null ? new IdentityLease("identity:" + manifest.InstanceId.ToString("D")) : ownership.Acquire(manifest, root);
+        try
+        {
+            Limits = new();
+            try { Limits=LoadConfig(); } catch (LedgerException e) { ConfigError=e.Code; }
+        }
+        catch
+        {
+            // Open still owns the key and root lease until this constructor returns.
+            // Only this additionally acquired identity lease is ours to unwind here.
+            identityLease.Dispose();
+            throw;
+        }
     }
+    // A registered client owns only proof capability. The service retains its
+    // root/identity leases and is the only event signer for this location.
+    private LedgerInstance(MutationDatabaseTarget target, SigningIdentity key, DurableFiles files)
+    {
+        Root = target.InstanceRoot;
+        Manifest = new(target.InstanceId, target.Signer, new(target.LedgerId, target.GenesisHash));
+        identity = key; this.files = files; serviceTarget = target;
+        Limits = new();
+        try { Limits = LoadConfig(); } catch (LedgerException e) { ConfigError = e.Code; }
+    }
+
     public static LedgerInstance Open(string root, DurableFiles? files = null)
+    {
+        root = Paths.Absolute(root);
+        if (OperatingSystem.IsWindows() && MutationLegacyRouting.Resolve(root) is { } target)
+        {
+            var key = MutationClientConnection.ReadOriginal(target);
+            try { return new(target, key, files ?? new()); }
+            catch { key.Dispose(); throw; }
+        }
+        return OpenCore(root, files, null);
+    }
+
+    // Internal service/administration owners acquire real exclusion directly.
+    // This route is never selected by a public client's service failure.
+    internal static LedgerInstance OpenOwned(string root, DurableFiles? files = null)
+        => OpenCore(root, files, null, serviceOwner: true);
+
+    internal static LedgerInstance OpenManaged(string root, DurableFiles files, MutationIdentityOwnership ownership)
+    {
+        ArgumentNullException.ThrowIfNull(ownership);
+        return OpenCore(root, files, ownership);
+    }
+
+    private static LedgerInstance OpenCore(string root, DurableFiles? files, MutationIdentityOwnership? ownership, bool serviceOwner = false)
     {
         root=Paths.Absolute(root); var lease = new IdentityLease("root:" + Normalize(root)); SigningIdentity? key=null;
         try
@@ -37,7 +88,7 @@ public sealed class LedgerInstance : IDisposable
             Errors.Require(File.Exists(Path.Combine(root,"instance.identity.json")) && File.Exists(Path.Combine(root,"signing-key.v1.json")),"RECOVERY_REQUIRED",4,"Original instance identity is missing.");
             var manifest=InstanceManifest.Decode(Paths.ReadBounded(Path.Combine(root,"instance.identity.json"),4096,"IDENTITY_MISMATCH"));
             key=SigningIdentity.Decode(Paths.ReadBounded(Path.Combine(root,"signing-key.v1.json"),4096,"IDENTITY_MISMATCH")); Match(manifest,key);
-            return new(root,manifest,key,lease,files ?? new());
+            return new(root,manifest,key,lease,files ?? new(),ownership,serviceOwner);
         }
         catch { key?.Dispose(); lease.Dispose(); throw; }
     }
@@ -58,41 +109,131 @@ public sealed class LedgerInstance : IDisposable
         files.Publish(Path.Combine(root,"instance.identity.json"),manifest.Encode()); return manifest;
     }
     private static void Match(InstanceManifest manifest, SigningIdentity key) => Errors.Require(manifest.InstanceId==key.InstanceId && manifest.PublicKey==Binary.Hex(key.PublicKey),"IDENTITY_MISMATCH",4,"Manifest and signing key do not match.");
-    public void Dispose() { identity.Dispose(); identityLease.Dispose(); rootLease.Dispose(); }
-    public void EnsureConfig() => Errors.Require(ConfigError==null,ConfigError ?? "CONFIG_CORRUPT",ConfigError=="RESOURCE_LIMIT"?5:4,"Configuration requires explicit repair.");
-    private ResourceLimits LoadConfig()
+    public void Dispose()
     {
-        if (!File.Exists(ConfigPath)) return new();
+        if (disposed) return;
+        // Refuse before erasing the key or marking disposal complete; the actual
+        // acquiring thread must remain able to release its native mutexes.
+        if (rootLease is not null && acquiringThread != Environment.CurrentManagedThreadId)
+            throw new InvalidOperationException("Ledger owner disposal requires its acquiring thread.");
+        disposed = true;
+        try { identity.Dispose(); }
+        finally { try { identityLease?.Dispose(); } finally { rootLease?.Dispose(); } }
+    }
+    private void RequireLocalOwnership()
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        Errors.Require(serviceTarget is null, "SERVICE_OPERATION_REQUIRED", 4,
+            "A registered database operation must use its owned Ledger Service route.");
+    }
+    private void RequireStandalonePublication()
+    {
+        RequireLocalOwnership();
+        if (!managedServiceOwner && OperatingSystem.IsWindows())
+            Errors.Require(MutationLegacyRouting.Resolve(Root) is null, "SERVICE_ROUTING_REQUIRED", 4,
+                "The location became registered; dispose this standalone handle and reopen through the Ledger Service.");
+    }
+    public void EnsureConfig()
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        Errors.Require(ConfigError==null,ConfigError ?? "CONFIG_CORRUPT",ConfigError=="RESOURCE_LIMIT"?5:4,"Configuration requires explicit repair.");
+    }
+    private ResourceLimits LoadConfig() => ReadRecoveryLimits(Root, Manifest.InstanceId);
+    internal static ResourceLimits ReadRecoveryLimits(string root, Guid instanceId)
+        => DecodeRecoveryLimits(ReadRecoveryConfiguration(root, instanceId), instanceId);
+
+    // Zero bytes is an internal sentinel for demonstrable absence, never an
+    // unreadable, vanished-after-observation, empty or invalid existing file.
+    internal static byte[] ReadRecoveryConfiguration(string root, Guid instanceId)
+    {
+        var configPath = Path.Combine(root, "instance.config.json");
+        if (!Paths.ExistsOrRefuse(configPath)) return Array.Empty<byte>();
+        var bytes = Paths.ReadBounded(configPath, 4096, "CONFIG_CORRUPT");
+        Errors.Require(bytes.Length != 0, "CONFIG_CORRUPT", 4, "Existing configuration is empty.");
+        _ = DecodeRecoveryLimits(bytes, instanceId);
+        return bytes;
+    }
+
+    internal static ResourceLimits DecodeRecoveryLimits(byte[] bytes, Guid instanceId)
+    {
+        if (bytes.Length == 0) return new();
         try
         {
-            using var doc=StrictJson.Parse(Paths.ReadBounded(ConfigPath,4096,"CONFIG_CORRUPT")); var r=doc.RootElement;
+            using var doc=StrictJson.Parse(bytes,4096); var r=doc.RootElement;
             StrictJson.Fields(r,"format","version","instance_guid","limits");
             Errors.Require(StrictJson.Text(r,"format")=="UDDL-INSTANCE-CONFIG" && StrictJson.Integer(r,"version")==1,"CONFIG_CORRUPT",4,"Unsupported config format.");
-            Errors.Require(StrictJson.Uuid(StrictJson.Text(r,"instance_guid"))==Manifest.InstanceId,"CONFIG_IDENTITY_MISMATCH",4,"Configuration belongs to another instance.");
+            Errors.Require(StrictJson.Uuid(StrictJson.Text(r,"instance_guid"))==instanceId,"CONFIG_IDENTITY_MISMATCH",4,"Configuration belongs to another instance.");
             var l=r.GetProperty("limits"); StrictJson.Fields(l,"max_raw_block_bytes","max_decompressed_event_bytes","max_inflight_import_bytes","per_block_timeout_seconds");
             var limits=new ResourceLimits(StrictJson.Integer(l,"max_raw_block_bytes"),StrictJson.Integer(l,"max_decompressed_event_bytes"),StrictJson.Integer(l,"max_inflight_import_bytes"),StrictJson.Integer(l,"per_block_timeout_seconds")); ValidateLimits(limits); return limits;
         }
         catch (LedgerException e) when (e.Code is not "CONFIG_IDENTITY_MISMATCH" and not "RESOURCE_LIMIT") { throw new LedgerException("CONFIG_CORRUPT",4,"Malformed or unsupported configuration."); }
     }
-    private static void ValidateLimits(ResourceLimits l)
+    internal static byte[] EncodeRecoveryConfiguration(Guid instanceId, ResourceLimits limits)
+    {
+        Errors.Require(instanceId != Guid.Empty, "CONFIG_IDENTITY_MISMATCH", 4, "Configuration requires an instance identity.");
+        ValidateLimits(limits);
+        var bytes = StrictJson.Write(new { format = "UDDL-INSTANCE-CONFIG", version = 1,
+            instance_guid = instanceId.ToString("D"), limits = new {
+                max_raw_block_bytes = limits.MaxRawBlockBytes,
+                max_decompressed_event_bytes = limits.MaxDecompressedEventBytes,
+                max_inflight_import_bytes = limits.MaxInflightImportBytes,
+                per_block_timeout_seconds = limits.PerBlockTimeoutSeconds } });
+        Errors.Require(bytes.Length <= 4096, "RESOURCE_LIMIT", 5, "Configuration exceeds its bounded reader.");
+        return bytes;
+    }
+
+    internal static void ValidateLimits(ResourceLimits l)
     {
         Errors.Require(l.MaxRawBlockBytes>=227 && l.MaxDecompressedEventBytes>=1 && l.MaxInflightImportBytes>=227 && l.PerBlockTimeoutSeconds>=1,"INVALID_ARGUMENT",2,"Invalid positive resource limit.");
         Errors.Require(l.MaxRawBlockBytes<=int.MaxValue && l.MaxDecompressedEventBytes<=int.MaxValue && l.MaxInflightImportBytes<=int.MaxValue && l.PerBlockTimeoutSeconds<=long.MaxValue/1000,"RESOURCE_LIMIT",5,"Requested limit exceeds this buffered implementation's enforceable platform bounds.");
     }
-    public object LimitFields() => new { max_raw_block_bytes=Limits.MaxRawBlockBytes, max_decompressed_event_bytes=Limits.MaxDecompressedEventBytes, max_inflight_import_bytes=Limits.MaxInflightImportBytes, per_block_timeout_seconds=Limits.PerBlockTimeoutSeconds };
+    public object LimitFields()
+    {
+        EnsureConfig();
+        if (serviceTarget is not null)
+        {
+            if (!OperatingSystem.IsWindows())
+                throw new LedgerException("SERVICE_OPERATION_REQUIRED", 4, "Registered configuration requires its installed service.");
+            Limits = MutationLegacyRouting.Configuration(serviceTarget, null);
+        }
+        return CapturedLimitFields();
+    }
     public void Configure(string name, long value)
     {
-        EnsureConfig(); var next=name switch {
+        EnsureConfig();
+        if (serviceTarget is not null)
+        {
+            if (!OperatingSystem.IsWindows())
+                throw new LedgerException("SERVICE_OPERATION_REQUIRED", 4, "Registered configuration requires its installed service.");
+            var change = new MutationConfigurationInput(name, value);
+            _ = change.Apply(Limits); // Known invalid values fail before any service invocation.
+            Limits = MutationLegacyRouting.Configuration(serviceTarget, change);
+            return;
+        }
+        RequireStandalonePublication(); var next=name switch {
             "max_raw_block_bytes" => Limits with { MaxRawBlockBytes=value }, "max_decompressed_event_bytes" => Limits with { MaxDecompressedEventBytes=value },
             "max_inflight_import_bytes" => Limits with { MaxInflightImportBytes=value }, "per_block_timeout_seconds" => Limits with { PerBlockTimeoutSeconds=value },
             _ => throw new LedgerException("INVALID_ARGUMENT",2,"Unknown Phase 1 limit.") };
         ValidateLimits(next);
-        var bytes=StrictJson.Write(new { format="UDDL-INSTANCE-CONFIG",version=1,instance_guid=Manifest.InstanceId.ToString("D"),limits=new {
-            max_raw_block_bytes=next.MaxRawBlockBytes,max_decompressed_event_bytes=next.MaxDecompressedEventBytes,max_inflight_import_bytes=next.MaxInflightImportBytes,per_block_timeout_seconds=next.PerBlockTimeoutSeconds } });
-        files.Publish(ConfigPath,bytes,File.Exists(ConfigPath)); Limits=next;
+        var bytes=EncodeRecoveryConfiguration(Manifest.InstanceId,next);
+        try
+        {
+            files.Publish(ConfigPath,bytes,File.Exists(ConfigPath));
+            Errors.Require(Paths.ReadBounded(ConfigPath,4096,"CONFIG_CORRUPT").AsSpan().SequenceEqual(bytes),
+                "DURABILITY_UNCERTAIN",6,"Configuration readback differs from the completed replacement.");
+            Limits=next;
+        }
+        catch
+        {
+            // Do not let this live owner use stale limits after a possible replace.
+            // Reopen/explicit configuration recovery must inspect the complete file.
+            ConfigError="CONFIG_PUBLICATION_UNCERTAIN";
+            throw;
+        }
     }
-    private List<(SignedBlock Block,string Path)> Inventory()
+    private List<(SignedBlock Block,string Path)> Inventory(bool allowMutationConfirmation = false)
     {
+        RequireLocalOwnership();
         EnsureConfig();
         var result = new List<(SignedBlock,string)>();
         var directory = Path.Combine(Root,"BLK");
@@ -129,7 +270,19 @@ public sealed class LedgerInstance : IDisposable
 
             var expected = BlockPath(block,path.EndsWith(".XBLK",StringComparison.Ordinal));
             if (!string.Equals(path,expected,OperatingSystem.IsWindows()?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal))
-                throw new LedgerException("RECOVERY_REQUIRED",4,"Block filename does not match verified bytes.",new LedgerHistoryFailure("LEDGER_HISTORY_CORRUPT",path));
+            {
+                // A service-owned namespace confirmation preserves the exact signed
+                // original under one deterministic temporary name. It is readable
+                // as known history only with independent authenticated custody.
+                // Ordinary Step 1 operations never recognize or repair this name.
+                var marker = Path.Combine(Path.GetDirectoryName(expected)!, ".confirm-" + Path.GetFileName(expected));
+                Errors.Require(allowMutationConfirmation && !block.IsGenesis &&
+                    path.EndsWith(".BLK", StringComparison.Ordinal) &&
+                    string.Equals(path, marker, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) &&
+                    !File.Exists(expected) && mutationConfirmationEvidence is not null &&
+                    mutationConfirmationEvidence(block),
+                    "RECOVERY_REQUIRED", 4, "Block filename lacks exact authenticated confirmation evidence.");
+            }
 
             resident += length*8 + block.EventBytes.LongLength*4;
             Errors.Require(resident <= Limits.MaxInflightImportBytes,"RESOURCE_LIMIT",5,"Decoded history exceeds configured memory.");
@@ -152,17 +305,18 @@ public sealed class LedgerInstance : IDisposable
             else if (path.EndsWith(".BLK",StringComparison.Ordinal) || path.EndsWith(".XBLK",StringComparison.Ordinal)) yield return path;
         }
     }
-    public string BlockPath(SignedBlock b, bool archive)
+    public string BlockPath(SignedBlock b, bool archive) => RetainedBlockPath(Root, b, archive);
+    internal static string RetainedBlockPath(string root, SignedBlock b, bool archive)
     {
         string directory, stamp;
         try
         {
             var date=DateTimeOffset.FromUnixTimeMilliseconds(b.Timestamp);
-            directory=Path.Combine(Root,"BLK",date.ToString("yyyy",CultureInfo.InvariantCulture),date.ToString("yyyyMM",CultureInfo.InvariantCulture),date.ToString("yyyyMMdd",CultureInfo.InvariantCulture));
+            directory=Path.Combine(root,"BLK",date.ToString("yyyy",CultureInfo.InvariantCulture),date.ToString("yyyyMM",CultureInfo.InvariantCulture),date.ToString("yyyyMMdd",CultureInfo.InvariantCulture));
             stamp=date.ToString("yyyyMMdd-HHmmssfff",CultureInfo.InvariantCulture)+"0";
         }
         catch (ArgumentOutOfRangeException)
-        { directory=Path.Combine(Root,"BLK","OUTOFRANGE"); stamp="T"+(unchecked((ulong)b.Timestamp)^0x8000000000000000UL).ToString("x16",CultureInfo.InvariantCulture); }
+        { directory=Path.Combine(root,"BLK","OUTOFRANGE"); stamp="T"+(unchecked((ulong)b.Timestamp)^0x8000000000000000UL).ToString("x16",CultureInfo.InvariantCulture); }
         return Path.Combine(directory,stamp+"-"+b.Id.ToString("D")+"-"+(archive?Binary.Hex(b.Signer):b.Hash)+(archive?".XBLK":".BLK"));
     }
     private AuthorizationSnapshot Reclassify(List<(SignedBlock Block,string Path)> inventory)
@@ -183,11 +337,24 @@ public sealed class LedgerInstance : IDisposable
         }
         return snapshot;
     }
-    public AuthorizationSnapshot Snapshot() => Reclassify(Inventory());
-    internal AuthorizationSnapshot EvaluateRetained() => AuthorizationReplay.Evaluate(Inventory().Select(x=>x.Block),Manifest.Binding);
+    public AuthorizationSnapshot Snapshot()
+    {
+        RequireStandalonePublication();
+        return Reclassify(Inventory());
+    }
+    internal AuthorizationSnapshot EvaluateRetained() => AuthorizationReplay.Evaluate(Inventory(allowMutationConfirmation: mutationConfirmationEvidence is not null).Select(x=>x.Block),Manifest.Binding);
     public BlockDisposition Import(byte[] raw, out bool duplicate)
     {
-        EnsureConfig(); var block=BlockCodec.Parse(raw,Limits);
+        EnsureConfig();
+        if (serviceTarget is not null)
+        {
+            if (!OperatingSystem.IsWindows())
+                throw new LedgerException("SERVICE_OPERATION_REQUIRED", 4, "Registered import requires its installed service.");
+            Limits.CheckRaw(raw.LongLength);
+            return MutationLegacyRouting.Import(serviceTarget, raw, out duplicate);
+        }
+        RequireStandalonePublication();
+        var block=BlockCodec.Parse(raw,Limits);
         Errors.Require(Manifest.Binding==null || block.LedgerId==Manifest.Binding.LedgerId,"LEDGER_IDENTITY_MISMATCH",4,"Imported block belongs to another ledger.");
         var inventory=Inventory(); duplicate=inventory.Any(x=>x.Block.Hash==block.Hash);
         if (block.IsGenesis)
@@ -233,6 +400,7 @@ public sealed class LedgerInstance : IDisposable
     }
     public SignedBlock InitializeLedger()
     {
+        RequireStandalonePublication();
         EnsureConfig(); Errors.Require(Manifest.Binding==null,"ALREADY_BOUND",4,"Instance already bound.");
         var inventory=Inventory(); Errors.Require(!inventory.Any(x=>x.Block.IsGenesis),"GENESIS_BINDING_INCOMPLETE",4,"Existing durable genesis requires explicit creation/join recovery.");
         var priorBlockRoot=Path.Combine(Root,"BLK");
@@ -242,6 +410,16 @@ public sealed class LedgerInstance : IDisposable
     }
     public SignedBlock RecoverGenesis(string ledger,string hash)
     {
+        if (serviceTarget is not null)
+        {
+            Errors.Require(ledger == serviceTarget.LedgerId && hash == serviceTarget.GenesisHash,
+                "GENESIS_CONFLICT", 4, "Registered recovery cannot replace its full original trust pin.");
+            if (!OperatingSystem.IsWindows()) throw new LedgerException("SERVICE_OPERATION_REQUIRED", 4,
+                "Registered genesis recovery requires its installed service.");
+            return MutationLegacyRouting.RecoverGenesis(serviceTarget);
+        }
+        // Standalone recovery retains its existing explicit trust-binding route.
+        RequireStandalonePublication();
         EnsureConfig(); StrictJson.Hex(ledger,32,"INVALID_ARGUMENT"); StrictJson.Hex(hash,64,"INVALID_ARGUMENT");
         Errors.Require(Manifest.Binding==null || Manifest.Binding==new LedgerBinding(ledger,hash),"GENESIS_CONFLICT",4,"Existing binding differs; recovery cannot replace trust.");
         var inventory=Inventory();
@@ -269,19 +447,36 @@ public sealed class LedgerInstance : IDisposable
         EnsureConfig(); StrictJson.Hex(ledger,32,"INVALID_ARGUMENT"); StrictJson.Hex(hash,64,"INVALID_ARGUMENT");
         Errors.Require(Manifest.Binding==null || Manifest.Binding.LedgerId==ledger,"LEDGER_IDENTITY_MISMATCH",4,"Instance is bound to another ledger.");
         Errors.Require(Manifest.Binding==null || Manifest.Binding.GenesisHash==hash,"GENESIS_CONFLICT",4,"Existing genesis trust pin cannot be replaced.");
+        Errors.Require(rawGenesis.Length == 227, "BAD_FRAME", 2, "Join requires one raw 227-byte genesis.");
+        rawGenesis = rawGenesis.ToArray(); // One bounded immutable capture for validation and import.
         Errors.Require(!rawGenesis.AsSpan().StartsWith("DDLB"u8),"BAD_FRAME",2,"Join requires raw signed genesis bytes, not a DDLB transport wrapper.");
         var genesis=BlockCodec.Parse(rawGenesis,Limits);
         Errors.Require(genesis.IsGenesis && rawGenesis.Length==227,"BAD_FRAME",2,"Join requires one raw 227-byte genesis.");
         Errors.Require(genesis.LedgerId==ledger,"LEDGER_IDENTITY_MISMATCH",4,"Supplied ledger ID differs from signed genesis.");
         Errors.Require(genesis.Hash==hash,"GENESIS_CONFLICT",4,"Supplied full signed-genesis SHA-512 differs.");
+        if (serviceTarget is not null)
+        {
+            // Registration already fixes the full original genesis binding.
+            // Rejoining confirms/imports those exact bytes through the owner;
+            // the proof-only client must not bind, checkpoint or reclassify locally.
+            Errors.Require(Manifest.Binding == new LedgerBinding(ledger, hash),
+                "GENESIS_CONFLICT", 4, "Registered join cannot establish or replace a trust pin.");
+            return Import(rawGenesis, out _).Block;
+        }
+        RequireStandalonePublication();
         Import(rawGenesis,out _); files.Checkpoint("genesis-durable-before-binding");
         if(Manifest.Binding==null) Bind(genesis); Snapshot(); return genesis;
     }
     private LedgerBinding Bound()
-    { EnsureConfig(); return Manifest.Binding ?? throw new LedgerException("ALREADY_BOUND",4,"A trusted ledger binding is required."); }
+    { RequireLocalOwnership(); EnsureConfig(); return Manifest.Binding ?? throw new LedgerException("ALREADY_BOUND",4,"A trusted ledger binding is required."); }
     public BlockDisposition Publish(byte[] eventBytes, Guid? blockId=null,bool compress=false)
     {
-        Bound(); CheckPublicationSize(eventBytes);
+        EnsureConfig(); CheckPublicationSize(eventBytes);
+        Errors.Require(EventCodec.Decode(eventBytes).Kind != 0x21, "BAD_EVENT", 2, "Revocation requires a signed consent package.");
+        if (serviceTarget is not null && OperatingSystem.IsWindows())
+            return MutationLegacyRouting.Publish(serviceTarget, eventBytes, blockId, compress);
+        RequireStandalonePublication();
+        Bound();
         Errors.Require(EventCodec.Decode(eventBytes).Kind!=0x21,"BAD_EVENT",2,"Revocation requires a signed consent package.");
         return PublishCore(eventBytes,blockId,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds,compress);
     }
@@ -349,8 +544,27 @@ public sealed class LedgerInstance : IDisposable
     internal BlockDisposition PublishForTesting(byte[] body,Guid? blockId=null,long? timestamp=null,bool compress=false) =>
         PublishCore(body,blockId,()=>timestamp ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),compress);
 
-    public RevocationConsent CreateRevocationConsent(byte[] outer,byte[] target) =>
-        CreateConsent(Guid.NewGuid(),DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),outer,target);
+    public RevocationConsent CreateRevocationConsent(byte[] outer,byte[] target)
+        => ConsentResult(outer, target, null).Consent;
+
+    // Recovery supplies a request correlation, never a block GUID or timestamp.
+    // It cannot initialize missing service intent or use standalone signing.
+    public RevocationConsent RecoverRevocationConsent(Guid originalRequest, byte[] outer, byte[] target)
+        => ConsentResult(outer, target, originalRequest).Consent;
+
+    internal (Guid? Request, RevocationConsent Consent) ConsentResult(byte[] outer, byte[] target, Guid? recoveryRequest)
+    {
+        EnsureConfig();
+        if (serviceTarget is not null && OperatingSystem.IsWindows())
+        {
+            var result = MutationLegacyRouting.Countersign(serviceTarget, outer, target, recoveryRequest);
+            return (result.Request, result.Consent);
+        }
+        Errors.Require(recoveryRequest is null, "SERVICE_ROUTING_REQUIRED", 4,
+            "Consent request recovery requires its original registered service location.");
+        RequireStandalonePublication();
+        return (null, CreateConsent(Guid.NewGuid(),DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),outer,target));
+    }
     private RevocationConsent CreateConsent(Guid id,long time,byte[] outer,byte[] target)
     {
         var binding=Bound(); var local=identity.PublicKey;
@@ -365,7 +579,21 @@ public sealed class LedgerInstance : IDisposable
         return new(binding.LedgerId,id,time,outer.ToArray(),target.ToArray(),local,identity.Sign(intent));
     }
     internal RevocationConsent CreateConsentForTesting(Guid id,long time,byte[] outer,byte[] target) => CreateConsent(id,time,outer,target);
-    public BlockDisposition PublishRevocationConsent(byte[] package) => PublishConsent(package,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds);
+    public BlockDisposition PublishRevocationConsent(byte[] package)
+    {
+        if (serviceTarget is not null && OperatingSystem.IsWindows())
+        {
+            EnsureConfig();
+            var consent = RevocationConsent.Parse(package);
+            Errors.Require(consent.LedgerId == serviceTarget.LedgerId && Binary.Hex(consent.OuterSigner) == PublicKey,
+                "LEDGER_IDENTITY_MISMATCH", 4, "Consent names another ledger or outer signer.");
+            var body = EventCodec.Encode(new(0x21, PublicKey: consent.Target, Countersigner: consent.Countersigner,
+                Countersignature: consent.Signature, ConsentTimestamp: consent.Timestamp));
+            return MutationLegacyRouting.Publish(serviceTarget, body, consent.BlockId, false);
+        }
+        RequireStandalonePublication();
+        return PublishConsent(package,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds);
+    }
     internal BlockDisposition PublishConsentForTesting(byte[] package,long time) => PublishConsent(package,()=>time);
     private BlockDisposition PublishConsent(byte[] package,Func<long> utc)
     {
@@ -387,6 +615,7 @@ public sealed class LedgerInstance : IDisposable
     }
     public SignedBlock Get(Guid id,string? ledger=null,string? hash=null)
     {
+        if (serviceTarget is not null) return ReadRegisteredHistory(ledger, new(id, hash)).Single();
         var snapshot=Snapshot(); var selected=SelectLedger(ledger,snapshot.Blocks); var matching=snapshot.Blocks.Where(x=>x.Block.LedgerId==selected && x.Block.Id==id).ToList();
         if (hash!=null)
         {
@@ -400,6 +629,8 @@ public sealed class LedgerInstance : IDisposable
     public (string LedgerId,List<SignedBlock> Blocks) SelectExport(string? ledger=null,Guid? id=null,string? hash=null,long? from=null,long? to=null)
     {
         Errors.Require((hash==null || id!=null) && (id==null || (from==null && to==null)) && (from==null || to==null || from<=to),"INVALID_ARGUMENT",2,"Incompatible export filters.");
+        if (serviceTarget is not null)
+            return (serviceTarget.LedgerId, ReadRegisteredHistory(ledger, new(id, hash, from, to)));
         var snapshot=Snapshot(); var selected=SelectLedger(ledger,snapshot.Blocks);
         if (id!=null) { var block=Get(id.Value,selected,hash); return (selected,[block]); }
         return (selected,SignedBlock.Ordered(snapshot.Blocks.Where(x=>x.Block.LedgerId==selected && x.Status=="retained").Select(x=>x.Block).Where(x=>(from==null || x.Timestamp>=from) && (to==null || x.Timestamp<=to))).ToList());
@@ -409,12 +640,41 @@ public sealed class LedgerInstance : IDisposable
     {
         EnsureConfig(); directory=Paths.Absolute(directory);
         Errors.Require(directory!=Root && !directory.StartsWith(Root+Path.DirectorySeparatorChar,OperatingSystem.IsWindows()?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal),"INVALID_ARGUMENT",2,"Backup must be separate from the instance root.");
-        files.Directory(directory);
-        foreach (var name in new[]{"signing-key.v1.json","instance.identity.json"})
+        // A registered client holds no lifetime root lease. Capture and validate
+        // the exact original pair before creating any backup output; never mix
+        // records from a changed location or regenerate an absent original.
+        var keyBytes = Paths.ReadBounded(KeyPath, 4096, "IDENTITY_MISMATCH");
+        var manifestBytes = Paths.ReadBounded(ManifestPath, 4096, "IDENTITY_MISMATCH");
+        var captured = InstanceManifest.Decode(manifestBytes);
+        using (var key = SigningIdentity.Decode(keyBytes))
         {
-            var data=Paths.ReadBounded(Path.Combine(Root,name),4096); var target=Path.Combine(directory,name);
-            if (File.Exists(target)) Errors.Require(Paths.ReadBounded(target,4096).AsSpan().SequenceEqual(data),"OUTPUT_EXISTS",4,"Existing backup member differs.");
-            else files.Publish(target,data);
+            Match(captured, key);
+            Errors.Require(captured == Manifest, "IDENTITY_MISMATCH", 4,
+                "Backup source differs from this handle's original identity and binding.");
+        }
+        Errors.Require(Paths.ReadBounded(KeyPath, 4096, "IDENTITY_MISMATCH").AsSpan().SequenceEqual(keyBytes) &&
+            Paths.ReadBounded(ManifestPath, 4096, "IDENTITY_MISMATCH").AsSpan().SequenceEqual(manifestBytes),
+            "IDENTITY_MISMATCH", 4, "Original backup records changed during capture.");
+        var members = new[] {
+            (Name: "signing-key.v1.json", Bytes: keyBytes),
+            (Name: "instance.identity.json", Bytes: manifestBytes)
+        };
+        // Validate existing members together before publishing either missing
+        // member. Interrupted no-overwrite publication still leaves resumable
+        // exact originals; it is not a backup of service request/recovery state.
+        foreach (var member in members)
+        {
+            var target = Path.Combine(directory, member.Name);
+            if (File.Exists(target)) Errors.Require(Paths.ReadBounded(target,4096).AsSpan().SequenceEqual(member.Bytes),
+                "OUTPUT_EXISTS",4,"Existing backup member differs.");
+        }
+        files.Directory(directory);
+        foreach (var member in members)
+        {
+            var target = Path.Combine(directory, member.Name);
+            if (File.Exists(target)) Errors.Require(Paths.ReadBounded(target,4096).AsSpan().SequenceEqual(member.Bytes),
+                "OUTPUT_EXISTS",4,"Existing backup member differs.");
+            else files.Publish(target,member.Bytes);
         }
     }
     public static InstanceManifest Recover(string root,string source,bool keyOnly=false,DurableFiles? files=null)

@@ -1,1 +1,11 @@
-<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType></PropertyGroup><ItemGroup><ProjectReference Include="../UserDimensions.Ledger/UserDimensions.Ledger.csproj"/></ItemGroup></Project>
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../UserDimensions.Ledger/UserDimensions.Ledger.csproj"/>
+    <!-- Historical synthetic fixture; QA links its unchanged source explicitly.
+         Production uses the installed service and frozen native request path. -->
+    <Compile Remove="Step2aCommand.cs"/>
+  </ItemGroup>
+</Project>

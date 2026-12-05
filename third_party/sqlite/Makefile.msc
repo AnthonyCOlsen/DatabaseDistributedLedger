@@ -1116,6 +1116,23 @@ REQ_FEATURE_FLAGS = $(REQ_FEATURE_FLAGS) -DSQLITE_MAX_TRIGGER_DEPTH=100
 REQ_FEATURE_FLAGS = $(REQ_FEATURE_FLAGS) -DSQLITE_WIN32_USE_UUID=1
 !ENDIF
 
+# UDDL's installed adapter is an explicit Windows x64 build selection. Keep the
+# ordinary SQLite build unchanged; the native role always includes storage guards.
+# STEP2A names the existing common guard selection; its fixture-only loader,
+# identifiers and publication route are excluded whenever UDDL_NATIVE is set.
+# Use a fresh output directory when changing this option (nmake does not track
+# compiler-option changes in existing object timestamps).
+!IFNDEF UDDL_NATIVE
+UDDL_NATIVE = 0
+!ENDIF
+!IF $(UDDL_NATIVE)!=0
+!IF "$(PLATFORM)"!="x64"
+!ERROR UDDL_NATIVE requires PLATFORM=x64 and the x64 Native Tools environment.
+!ENDIF
+REQ_FEATURE_FLAGS = $(REQ_FEATURE_FLAGS) -DSQLITE_ENABLE_UDDL_STEP2A=1 -DSQLITE_ENABLE_UDDL_NATIVE=1
+LTLIBS = $(LTLIBS) advapi32.lib
+!ENDIF
+
 # Add the required and optional SQLite compilation options into the command
 # lines used to invoke the MSVC code and resource compilers.
 #
@@ -1291,7 +1308,7 @@ LIBOBJS0 = vdbe.lo parse.lo alter.lo analyze.lo attach.lo auth.lo \
          fts5.lo \
          func.lo global.lo hash.lo \
          icu.lo insert.lo json.lo legacy.lo loadext.lo \
-         main.lo malloc.lo mem0.lo mem1.lo mem2.lo mem3.lo mem5.lo \
+         main.lo uddl.lo malloc.lo mem0.lo mem1.lo mem2.lo mem3.lo mem5.lo \
          memdb.lo memjournal.lo \
          mutex.lo mutex_noop.lo mutex_unix.lo mutex_w32.lo \
          notify.lo opcodes.lo os.lo os_kv.lo os_unix.lo os_win.lo \
@@ -1362,6 +1379,7 @@ SRC00 = \
   $(TOP)\src\legacy.c \
   $(TOP)\src\loadext.c \
   $(TOP)\src\main.c \
+  $(TOP)\src\uddl.c \
   $(TOP)\src\malloc.c \
   $(TOP)\src\mem0.c \
   $(TOP)\src\mem1.c \
@@ -2120,6 +2138,9 @@ loadext.lo:	$(TOP)\src\loadext.c $(HDR)
 
 main.lo:	$(TOP)\src\main.c $(HDR)
 	$(LTCOMPILE) $(CORE_COMPILE_OPTS) -c $(TOP)\src\main.c
+
+uddl.lo:	$(TOP)\src\uddl.c $(HDR)
+	$(LTCOMPILE) $(CORE_COMPILE_OPTS) -c $(TOP)\src\uddl.c
 
 malloc.lo:	$(TOP)\src\malloc.c $(HDR)
 	$(LTCOMPILE) $(CORE_COMPILE_OPTS) -c $(TOP)\src\malloc.c

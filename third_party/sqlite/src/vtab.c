@@ -573,6 +573,16 @@ static int vtabCallConstructor(
   int iDb;
   VtabCtx *pCtx;
 
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  /* Module constructors may perform effects outside the retained row/schema
+  ** capture. Refuse xConnect and xCreate, including eponymous modules and
+  ** schema-loaded tables, before invoking either callback on a managed handle. */
+  if( db->publicationManaged ){
+    *pzErr=sqlite3MPrintf(db,"UDDL: managed virtual tables are unsupported");
+    sqlite3_log(SQLITE_AUTH,"UDDL: managed virtual tables are unsupported");
+    return SQLITE_AUTH;
+  }
+#endif
   assert( IsVirtual(pTab) );
   azArg = (const char *const*)pTab->u.vtab.azArg;
 

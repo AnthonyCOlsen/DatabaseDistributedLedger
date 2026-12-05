@@ -1,0 +1,133 @@
+using System.Runtime.Versioning;
+using System.Text.Json;
+
+namespace UserDimensions.Ledger;
+
+// Separate Step 2 operational entry point. The finite accepted Step 1 command
+// parser and return schema remain unchanged. This runs an explicitly provisioned
+// host; installation and OS-account/storage provisioning are separate actions.
+public static class LedgerServiceManagement
+{
+    public static int Run(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken stop)
+    {
+        FiniteCommandOutput? finiteOutput = null;
+        try
+        {
+            if (args.Length > 1 && args[0] == "service" && args[1] is
+                "request-discover" or "request-lookup" or "recovery-inspect" or "reset-prepare" or "reset-abandon" or "reset-activate" or "client-provision" or "provision" or "registry-publish")
+                finiteOutput = new(stdout);
+            if (args.Length > 1 && args[0] == "service" && args[1] is "request-discover" or "request-lookup")
+            {
+                if (!OperatingSystem.IsWindows())
+                    throw new LedgerException("UNSUPPORTED_PLATFORM", 4, "Installed request observation currently requires Windows.");
+                return args[1] == "request-discover"
+                    ? MutationClientAdministration.Discover(args, finiteOutput!, stderr, stop)
+                    : MutationClientAdministration.Lookup(args, finiteOutput!, stderr, stop);
+            }
+            if (args.Length > 1 && args[0] == "service" && args[1] == "recovery-inspect")
+            {
+                if (!OperatingSystem.IsWindows())
+                    throw new LedgerException("UNSUPPORTED_PLATFORM", 4, "Offline service recovery inspection requires Windows.");
+                return MutationRecoveryInspection.Run(args, finiteOutput!, stderr, stop);
+            }
+            if (args.Length > 1 && args[0] == "service" && args[1] is "reset-prepare" or "reset-abandon" or "reset-activate")
+            {
+                if (!OperatingSystem.IsWindows())
+                    throw new LedgerException("UNSUPPORTED_PLATFORM", 4, "Offline reset phases require the installed Windows service identity.");
+                return MutationResetAdministration.Run(args, finiteOutput!, stderr, stop);
+            }
+            if (args.Length > 1 && args[0] == "service" && args[1] == "client-provision")
+            {
+                if (!OperatingSystem.IsWindows())
+                    throw new LedgerException("UNSUPPORTED_PLATFORM", 4, "Client provisioning currently requires Windows.");
+                return MutationClientAdministration.Provision(args, finiteOutput!, stderr, stop);
+            }
+            if (args.Length > 1 && args[0] == "service" && args[1] is "provision" or "registry-publish")
+            {
+                if (!OperatingSystem.IsWindows())
+                    throw new LedgerException("UNSUPPORTED_PLATFORM", 4, "Service administration currently requires Windows.");
+                return MutationServiceAdministration.Run(args, finiteOutput!, stderr, stop);
+            }
+            Errors.Require(args.Length == 4 && args[0] == "service" && (args[1] is "run" or "dispatch" or "dispatch-provision") &&
+                args[2] == "--registry", "INVALID_ARGUMENT", 2,
+                "Use ledgerctl service run|dispatch|dispatch-provision --registry ABS.");
+            if (!OperatingSystem.IsWindows())
+                throw new LedgerException("UNSUPPORTED_PLATFORM", 4, "The local service adapter currently requires Windows.");
+            if (args[1] is "dispatch" or "dispatch-provision")
+                return WindowsLedgerService.Dispatch(args[3], stdout, stderr, stop, args[1] == "dispatch-provision");
+            RunWindows(args[3], stdout, stderr, stop);
+            return 0;
+        }
+        catch (Exception e)
+        {
+            var failure = e as LedgerException;
+            string code = failure?.Code ?? (e is IOException or UnauthorizedAccessException ? "IO_ERROR" : "INTERNAL_ERROR");
+            // Do not echo registry content, credential bytes or private call data.
+            string operation = args.Length > 1 && args[0] == "service" && args[1] is
+                "request-discover" or "request-lookup" or "recovery-inspect" or "reset-prepare" or "reset-abandon" or "reset-activate" or "client-provision" or "provision" or
+                "registry-publish" or "run" or "dispatch" or "dispatch-provision"
+                    ? "service." + args[1] : "service.run";
+            // A finite command owns its receipt. If its output (or subsequent
+            // diagnostics) failed, do not append a contradictory second receipt
+            // or imply that the operation was never attempted.
+            if (finiteOutput?.Started != true)
+                stdout.WriteLine(JsonSerializer.Serialize(new { ok = false, operation, code }));
+            stderr.WriteLine(code + ": Service operation failed; existing request evidence is preserved.");
+            return failure?.ExitCode ?? 6;
+        }
+    }
+
+    // These finite command routes emit their single JSON receipt with WriteLine.
+    // Mark the attempt before calling the supplied writer: a partial write is
+    // already externally visible and cannot be retried as a fresh receipt.
+    // This wrapper does not own or close the caller's stream.
+    private sealed class FiniteCommandOutput(TextWriter inner) : TextWriter
+    {
+        internal bool Started { get; private set; }
+        public override System.Text.Encoding Encoding => inner.Encoding;
+        public override void WriteLine(string? value)
+        {
+            Started = true;
+            inner.WriteLine(value);
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    internal static void RunWindows(string registryPath, TextWriter stdout, TextWriter stderr, CancellationToken stop,
+        Action? listening = null, Action? progress = null)
+    {
+        stop.ThrowIfCancellationRequested();
+        var registry = MutationRegistry.Load(registryPath);
+        progress?.Invoke();
+        // The mutex is acquired and released synchronously on this same thread.
+        // The OS endpoint additionally requires FIRST_PIPE_INSTANCE and a protected
+        // owner; neither global mutex availability nor a PID is producer permission.
+        using (var lease = new IdentityLease("machine-ledger-service-v1"))
+        using (var host = registry.CreateHost())
+        {
+            progress?.Invoke();
+            bool degraded = false;
+            try { host.Activate().GetAwaiter().GetResult(); }
+            catch (Exception e) when (e is LedgerException or IOException or UnauthorizedAccessException)
+            {
+                // One unavailable independent location must not suppress healthy
+                // contexts. A later proof-bound call can reacquire a stopped
+                // location after confirmed cleanup; inactivity is not a permanent ban.
+                degraded = true;
+                stderr.WriteLine("LOCATION_UNAVAILABLE: One or more configured contexts could not activate.");
+            }
+            progress?.Invoke();
+            stdout.WriteLine(JsonSerializer.Serialize(new {
+                ok = true, operation = "service.host_created", registry_id = registry.Id,
+                contexts = host.RegisteredContextCount, configured_contexts = registry.Databases.Count, degraded,
+                publication = "not_implied", projection = "not_installed"
+            }));
+            // Run drains in-flight calls before returning. Host disposal then retires
+            // owners and releases all thread-affine keys/leases on their owner threads.
+            new MutationPipeServer(host).Run(stop, listening).GetAwaiter().GetResult();
+        }
+        // This terminal receipt follows pipe drain, context disposal and release
+        // of the machine owner. A cleanup failure cannot announce a clean stop.
+        stdout.WriteLine(JsonSerializer.Serialize(new { ok = true, operation = "service.stopped", registry_id = registry.Id }));
+    }
+}

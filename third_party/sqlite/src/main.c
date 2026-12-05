@@ -16,6 +16,10 @@
 */
 #include "sqliteInt.h"
 
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+static void uddlCloseDiagnostics(i64, i64, const u8*, int, int, int, u8);
+#endif
+
 #ifdef SQLITE_ENABLE_FTS3
 # include "fts3.h"
 #endif
@@ -1273,6 +1277,9 @@ static void disconnectAllVtab(sqlite3 *db){
 static int connectionIsBusy(sqlite3 *db){
   int j;
   assert( sqlite3_mutex_held(db->mutex) );
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  if( db->uddlBusy || db->uddlWaiters || db->uddlUsers ) return 1;
+#endif
   if( db->pVdbe ) return 1;
   for(j=0; j<db->nDb; j++){
     Btree *pBt = db->aDb[j].pBt;
@@ -1294,6 +1301,21 @@ static int sqlite3Close(sqlite3 *db, int forceZombie){
     return SQLITE_MISUSE_BKPT;
   }
   sqlite3_mutex_enter(db->mutex);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  {
+    int rc=sqlite3UddlOperationEnter(db,1);
+    if( rc!=SQLITE_OK ){
+      sqlite3_mutex_leave(db->mutex);
+      return rc;
+    }
+    /* Another closer may have won while this call waited without db->mutex. */
+    if( !sqlite3SafetyCheckSickOrOk(db) ){
+      sqlite3UddlOperationLeave(db);
+      sqlite3LeaveMutexAndCloseZombie(db);
+      return SQLITE_MISUSE_BKPT;
+    }
+  }
+#endif
   if( db->mTrace & SQLITE_TRACE_CLOSE ){
     db->trace.xV2(SQLITE_TRACE_CLOSE, db->pTraceArg, db, 0);
   }
@@ -1309,6 +1331,11 @@ static int sqlite3Close(sqlite3 *db, int forceZombie){
   ** some prepared statements internally.
   */
   sqlite3VtabRollback(db);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  /* Close no longer needs its operation pin. Keep db->mutex through the
+  ** lifetime check; recursive callers and unlocked waiters retain their pins. */
+  sqlite3UddlOperationLeave(db);
+#endif
 
   /* Legacy behavior (sqlite3_close() behavior) is to return
   ** SQLITE_BUSY if the connection can not be closed immediately.
@@ -1396,6 +1423,11 @@ int sqlite3_close_v2(sqlite3 *db){ return sqlite3Close(db,1); }
 void sqlite3LeaveMutexAndCloseZombie(sqlite3 *db){
   HashElem *i;                    /* Hash table iterator */
   int j;
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  i64 uddlConnection, uddlRequest;
+  u8 uddlGuid[16], uddlPending;
+  int uddlOriginal, uddlFinal, uddlCleanup;
+#endif
 
   /* If there are outstanding sqlite3_stmt or sqlite3_backup objects
   ** or if the connection has not yet been closed by sqlite3_close_v2(),
@@ -1496,6 +1528,32 @@ void sqlite3LeaveMutexAndCloseZombie(sqlite3 *db){
   if( db->xAutovacDestr ){
     db->xAutovacDestr(db->pAutovacPagesArg);
   }
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  /* Copy diagnostics only after native rollback/B-tree destruction. Persist
+  ** after freeing native locks/handle, but before dropping the managed owner.
+  ** No SQLite pointer or borrowed image escapes this close operation. */
+  uddlConnection=db->uddlConnection;
+  uddlRequest=db->uddlRequest;
+  memcpy(uddlGuid,db->uddlLast+36,sizeof(uddlGuid));
+  uddlOriginal=db->uddlOriginalRc;
+  uddlFinal=db->uddlFinalRc;
+  uddlCleanup=db->uddlCleanupRc;
+  uddlPending=(u8)(db->uddlDiagnosticKnown&~db->uddlDiagnosticStored&6);
+  db->uddlConnection=0;
+  sqlite3UddlIdentityMapFree(db->pUddlIdentityMap);
+  db->pUddlIdentityMap=0;
+  sqlite3UddlImageFree(db->pUddlBaseline);
+  db->pUddlBaseline=0;
+  sqlite3UddlTraceFree(db->pUddlTrace);
+  db->pUddlTrace=0;
+  sqlite3UddlEventBatchFree(db->pUddlFrozen);
+  db->pUddlFrozen=0;
+  sqlite3UddlImageFree(db->pUddlFrozenImage);
+  db->pUddlFrozenImage=0;
+  assert( db->uddlUsers==0 && db->uddlWaiters==0 );
+  sqlite3_mutex_free(db->pUddlOperationMutex);
+  db->pUddlOperationMutex=0;
+#endif
   sqlite3_mutex_leave(db->mutex);
   db->eOpenState = SQLITE_STATE_CLOSED;
   sqlite3_mutex_free(db->mutex);
@@ -1504,6 +1562,13 @@ void sqlite3LeaveMutexAndCloseZombie(sqlite3 *db){
     sqlite3_free(db->lookaside.pStart);
   }
   sqlite3_free(db);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  /* The final statement/backup has retired. No SQLite mutex or native handle
+  ** remains in use while managed transport cancellation/disposal runs. */
+  uddlCloseDiagnostics(uddlConnection,uddlRequest,uddlGuid,
+                       uddlOriginal,uddlFinal,uddlCleanup,uddlPending);
+  sqlite3UddlNativeClose(uddlConnection);
+#endif
 }
 
 /*
@@ -1518,6 +1583,9 @@ void sqlite3RollbackAll(sqlite3 *db, int tripCode){
   int inTrans = 0;
   int schemaChange;
   assert( sqlite3_mutex_held(db->mutex) );
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  if( db->publicationManaged==3 ) db->uddlRollbackRc=SQLITE_OK;
+#endif
   sqlite3BeginBenignMalloc();
 
   /* Obtain all b-tree mutexes before making any calls to BtreeRollback().
@@ -1535,7 +1603,18 @@ void sqlite3RollbackAll(sqlite3 *db, int tripCode){
       if( sqlite3BtreeTxnState(p)==SQLITE_TXN_WRITE ){
         inTrans = 1;
       }
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+      {
+        int rollbackRc=sqlite3BtreeRollback(p, tripCode, !schemaChange);
+        if( db->publicationManaged==3 && rollbackRc!=SQLITE_OK ){
+          if( db->uddlRollbackRc==SQLITE_OK ) db->uddlRollbackRc=rollbackRc;
+          sqlite3UddlRememberNativeError(db,rollbackRc,1);
+          if( db->pUddlFrozen ) db->uddlLocalState=3;
+        }
+      }
+#else
       sqlite3BtreeRollback(p, tripCode, !schemaChange);
+#endif
     }
   }
   sqlite3VtabRollback(db);
@@ -3385,7 +3464,9 @@ static const char *uriParameter(const char *zFilename, const char *zParam){
 ** sqlite3_open() and sqlite3_open16(). The database filename "zFilename" 
 ** is UTF-8 encoded.
 */
-#ifdef SQLITE_ENABLE_UDDL_STEP2A
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+static int uddlNativeLoad(sqlite3*, const char*);
+#elif defined(SQLITE_ENABLE_UDDL_STEP2A)
 static int publicationLoad(sqlite3*, const char*);
 #endif
 static int openDatabase(
@@ -3647,11 +3728,21 @@ static int openDatabase(
     size_t len = strlen(zOpen);
     if( len>=5 && sqlite3_stricmp(zOpen+len-5,".DLDB")==0 ){
       if( strcmp(zFilename,zOpen)!=0 || zVfs ||
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+          (flags&(SQLITE_OPEN_SHAREDCACHE|SQLITE_OPEN_MEMORY))!=0 ){
+#else
           (flags&(SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_SHAREDCACHE|SQLITE_OPEN_MEMORY))
              !=SQLITE_OPEN_READWRITE ){
+#endif
         sqlite3ErrorWithMsg(db, SQLITE_CANTOPEN, "unsupported managed projection open");
         goto opendb_out;
       }
+      /* Only the private evaluator is writable. CREATE never creates the
+      ** official path: the read-only snapshot loader requires an existing file. */
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+      flags &= ~SQLITE_OPEN_READONLY;
+      flags |= SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE;
+#endif
       flags |= SQLITE_OPEN_MEMORY|SQLITE_OPEN_PRIVATECACHE;
       db->temp_store = 2;
       db->publicationManaged = 2; /* Configuring, before the handle is returned. */
@@ -3747,9 +3838,17 @@ static int openDatabase(
   sqlite3_wal_autocheckpoint(db, SQLITE_DEFAULT_WAL_AUTOCHECKPOINT);
 #ifdef SQLITE_ENABLE_UDDL_STEP2A
   if( db->publicationManaged==2 && rc==SQLITE_OK ){
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+    rc = uddlNativeLoad(db,zOpen);
+    /* A failed projection open may still return a sick SQLite handle owning
+    ** authenticated request diagnostics. It never grants ordinary SQL use. */
+    if( db->uddlConnection ) db->publicationManaged=3;
+    if( rc!=SQLITE_OK ) sqlite3ErrorWithMsg(db,rc,"UDDL: native target unavailable");
+#else
     rc = publicationLoad(db,zOpen);
     if( rc!=SQLITE_OK ) sqlite3ErrorWithMsg(db,rc,"managed projection unavailable");
     else db->publicationManaged=1;
+#endif
   }
 #endif
 
@@ -4141,6 +4240,21 @@ int sqlite3_table_column_metadata(
 
   /* Ensure the database schema has been loaded */
   sqlite3_mutex_enter(db->mutex);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  /* Schema metadata is a read of the managed view too. Refuse before schema
+  ** initialization, without IPC, and leave no partial output on failure. */
+  rc = sqlite3UddlEvaluationGuard(db);
+  if( rc!=SQLITE_OK ){
+    if( pzDataType ) *pzDataType = 0;
+    if( pzCollSeq ) *pzCollSeq = 0;
+    if( pNotNull ) *pNotNull = 0;
+    if( pPrimaryKey ) *pPrimaryKey = 0;
+    if( pAutoinc ) *pAutoinc = 0;
+    rc = sqlite3ApiExit(db, rc);
+    sqlite3_mutex_leave(db->mutex);
+    return rc;
+  }
+#endif
   sqlite3BtreeEnterAll(db);
   rc = sqlite3Init(db, &zErrMsg);
   if( SQLITE_OK!=rc ){
@@ -4259,11 +4373,28 @@ int sqlite3_file_control(sqlite3 *db, const char *zDbName, int op, void *pArg){
   Btree *pBtree;
 
 #ifdef SQLITE_ENABLE_API_ARMOR
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  if( op==SQLITE_FCNTL_UDDL_REQUEST ){
+    /* SQLite returns a non-null sick handle for many failed opens. Only this
+    ** proof-bound recovery control may use it; normal SQL remains unavailable. */
+    if( !sqlite3SafetyCheckSickOrOk(db) ) return SQLITE_MISUSE_BKPT;
+  }else
+#endif
   if( !sqlite3SafetyCheckOk(db) ) return SQLITE_MISUSE_BKPT;
 #endif
   sqlite3_mutex_enter(db->mutex);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  if( op==SQLITE_FCNTL_UDDL_REQUEST ){
+    if( zDbName && sqlite3_stricmp(zDbName,"main")!=0 ) rc=SQLITE_NOTFOUND;
+    else rc=sqlite3UddlNativeControl(db,(sqlite3_uddl_request*)pArg);
+    /* The operation/waiter pins have now retired. Complete any deferred
+    ** close only after request output and diagnostics have been copied. */
+    sqlite3LeaveMutexAndCloseZombie(db);
+    return rc;
+  }
+#endif
 #ifdef SQLITE_ENABLE_UDDL_STEP2A
-  if( db->publicationManaged==1 ){
+  if( db->publicationManaged==1 || db->publicationManaged==3 ){
     /* UDDL-TODO: qualify individual controls before exposing managed storage. */
     sqlite3ErrorWithMsg(db, SQLITE_AUTH, "UDDL: file control is unsupported");
     sqlite3_mutex_leave(db->mutex);
@@ -5315,8 +5446,9 @@ const char *sqlite3_compileoption_get(int N){
 
 /* A supervised Windows launch supplies the pipe, server PID, request identity
 ** and a frozen, clean projection path. The server authenticates its own child.
-** This opt-in slice accepts a single parameterized INSERT on one private copy. */
-#ifdef SQLITE_ENABLE_UDDL_STEP2A
+** This opt-in slice accepts a single parameterized INSERT on one private copy.
+** Keep the historical fixture out of the installed native adapter entirely. */
+#if defined(SQLITE_ENABLE_UDDL_STEP2A) && !defined(SQLITE_ENABLE_UDDL_NATIVE)
 #include <windows.h>
 
 static int publicationHex(const char *name, unsigned char *out){
@@ -5475,3 +5607,1351 @@ int sqlite3PublicationSubmit(sqlite3 *db){
   return rc;
 }
 #endif
+
+/*
+** Private native-to-managed adapter host. Packaging places nethost.dll and the
+** Ledger assembly/dependencies/runtimeconfig beside this SQLite module. Runtime
+** discovery uses the installed Windows x64 .NET registration, not a request,
+** SQL setting, current directory or fixture environment variable.
+**
+** Function signatures follow the installed .NET hosting headers (hostfxr.h,
+** nethost.h and coreclr_delegates.h). No runtime or service is started by build.
+*/
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+#if !defined(SQLITE_ENABLE_UDDL_STEP2A)
+# error SQLITE_ENABLE_UDDL_NATIVE requires the UDDL storage guards
+#endif
+#if defined(_WIN32) && defined(_WIN64)
+#include <windows.h>
+
+typedef int (__cdecl *UddlManagedInvoke)(const void*,int,void*,int);
+typedef struct UddlHostParameters UddlHostParameters;
+struct UddlHostParameters {
+  size_t size;
+  const WCHAR *assembly;
+  const WCHAR *dotnetRoot;
+};
+typedef struct UddlInitializeParameters UddlInitializeParameters;
+struct UddlInitializeParameters {
+  size_t size;
+  const WCHAR *hostPath;
+  const WCHAR *dotnetRoot;
+};
+typedef int (WINAPI *UddlFindHost)(WCHAR*,size_t*,const UddlHostParameters*);
+typedef int (__cdecl *UddlInitialize)(const WCHAR*,const UddlInitializeParameters*,void**);
+typedef int (__cdecl *UddlRuntimeDelegate)(void*,int,void**);
+typedef int (__cdecl *UddlCloseHost)(void*);
+typedef int (WINAPI *UddlLoadAssembly)(const WCHAR*,const WCHAR*,const WCHAR*,
+                                     const WCHAR*,void*,void**);
+
+static INIT_ONCE uddlHostOnce = INIT_ONCE_STATIC_INIT;
+static UddlManagedInvoke uddlManagedInvoke;
+static int uddlHostResult = SQLITE_CANTOPEN;
+/* Process-lifetime modules: managed entry pointers cannot outlive their host. */
+static HMODULE uddlNetHostModule, uddlHostFxrModule;
+
+static int uddlHostPath(WCHAR *out, const WCHAR *directory, const WCHAR *leaf){
+  size_t a=wcslen(directory), b=wcslen(leaf);
+  if( a+b+1>=32768 ) return 0;
+  memcpy(out,directory,a*sizeof(WCHAR));
+  memcpy(out+a,leaf,(b+1)*sizeof(WCHAR));
+  return 1;
+}
+
+static BOOL CALLBACK uddlInitializeHost(PINIT_ONCE once, PVOID parameter,
+                                        PVOID *context){
+  WCHAR *memory=0, *directory, *path, *assembly, *configuration, *dotnet, *fxr;
+  HMODULE own=0;
+  DWORD n, bytes, type=0;
+  size_t capacity=32768;
+  UddlFindHost findHost;
+  UddlInitialize initialize;
+  UddlRuntimeDelegate getDelegate;
+  UddlCloseHost closeHost=0;
+  UddlLoadAssembly loadAssembly=0;
+  UddlHostParameters hp;
+  UddlInitializeParameters ip;
+  void *host=0;
+  int rc;
+  UNUSED_PARAMETER(once);
+  UNUSED_PARAMETER(parameter);
+  UNUSED_PARAMETER(context);
+  memory=sqlite3_malloc64(6*32768*sizeof(WCHAR));
+  if( !memory ){ uddlHostResult=SQLITE_NOMEM; return TRUE; }
+  directory=memory; path=directory+32768; assembly=path+32768;
+  configuration=assembly+32768; dotnet=configuration+32768; fxr=dotnet+32768;
+  if( !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|
+                         GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                         (const WCHAR*)&uddlInitializeHost,&own) ) goto done;
+  n=GetModuleFileNameW(own,directory,32768);
+  if( n==0 || n>=32768 ) goto done;
+  while( n>0 && directory[n-1]!=L'\\' ) n--;
+  if( n==0 ) goto done;
+  directory[n]=0;
+  if( !uddlHostPath(path,directory,L"nethost.dll") ||
+      !uddlHostPath(assembly,directory,L"UserDimensions.Ledger.dll") ||
+      !uddlHostPath(configuration,directory,L"UserDimensions.Ledger.runtimeconfig.json") ) goto done;
+  bytes=32768*sizeof(WCHAR);
+  if( RegGetValueW(HKEY_LOCAL_MACHINE,
+      L"SOFTWARE\\dotnet\\Setup\\InstalledVersions\\x64",L"InstallLocation",
+      RRF_RT_REG_SZ|RRF_SUBKEY_WOW6464KEY,&type,dotnet,&bytes)!=ERROR_SUCCESS ||
+      bytes<8 || bytes>32768*sizeof(WCHAR) || dotnet[1]!=L':' ||
+      (dotnet[2]!=L'\\' && dotnet[2]!=L'/') ) goto done;
+  dotnet[32767]=0;
+  uddlNetHostModule=LoadLibraryExW(path,0,
+      LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+  if( !uddlNetHostModule ) goto done;
+  findHost=(UddlFindHost)GetProcAddress(uddlNetHostModule,"get_hostfxr_path");
+  if( !findHost ) goto done;
+  hp.size=sizeof(hp); hp.assembly=assembly; hp.dotnetRoot=dotnet;
+  if( findHost(fxr,&capacity,&hp)!=0 || capacity<4 || capacity>32768 ||
+      fxr[1]!=L':' || (fxr[2]!=L'\\' && fxr[2]!=L'/') ) goto done;
+  fxr[32767]=0;
+  uddlHostFxrModule=LoadLibraryExW(fxr,0,
+      LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+  if( !uddlHostFxrModule ) goto done;
+  initialize=(UddlInitialize)GetProcAddress(uddlHostFxrModule,"hostfxr_initialize_for_runtime_config");
+  getDelegate=(UddlRuntimeDelegate)GetProcAddress(uddlHostFxrModule,"hostfxr_get_runtime_delegate");
+  closeHost=(UddlCloseHost)GetProcAddress(uddlHostFxrModule,"hostfxr_close");
+  if( !initialize || !getDelegate || !closeHost ) goto done;
+  ip.size=sizeof(ip); ip.hostPath=0; ip.dotnetRoot=dotnet;
+  rc=initialize(configuration,&ip,&host);
+  if( rc<0 || !host ) goto done;
+  /* hdt_load_assembly_and_get_function_pointer is value 5 in hostfxr.h. */
+  rc=getDelegate(host,5,(void**)&loadAssembly);
+  closeHost(host);
+  host=0;
+  if( rc<0 || !loadAssembly ) goto done;
+  rc=loadAssembly(assembly,
+       L"UserDimensions.Ledger.MutationNativeBridge, UserDimensions.Ledger",
+       L"Invoke",(const WCHAR*)-1,0,(void**)&uddlManagedInvoke);
+  if( rc==0 && uddlManagedInvoke ) uddlHostResult=SQLITE_OK;
+done:
+  if( host && closeHost ) closeHost(host);
+  sqlite3_free(memory);
+  /* Cache failure as well as success. Installation repair requires a fresh
+  ** client process; never fall back to an alternate untrusted loader path. */
+  if( uddlHostResult!=SQLITE_OK )
+    sqlite3_log(uddlHostResult,"UDDL: installed native adapter is unavailable");
+  return TRUE;
+}
+
+int sqlite3UddlBridgeInvoke(const unsigned char *input, int inputBytes,
+                           unsigned char *output, int outputBytes){
+  int rc, recorded, i;
+  if( !input || !output || inputBytes<32 || inputBytes>1048576+8192 ||
+      outputBytes<136 ) return SQLITE_MISUSE_BKPT;
+  memset(output,0,136);
+  if( !InitOnceExecuteOnce(&uddlHostOnce,uddlInitializeHost,0,0) )
+    return SQLITE_CANTOPEN;
+  if( uddlHostResult!=SQLITE_OK ) return uddlHostResult;
+  rc=uddlManagedInvoke(input,inputBytes,output,outputBytes);
+  if( rc==SQLITE_NOMEM && memcmp(output,"UDDLNR01",8)!=0 ){
+    memset(output,0,136);
+    return rc;
+  }
+  recorded=(int)((u32)output[8]|((u32)output[9]<<8)|
+                 ((u32)output[10]<<16)|((u32)output[11]<<24));
+  if( memcmp(output,"UDDLNR01",8)!=0 || recorded!=rc || rc<0
+   || rc==SQLITE_ROW || rc==SQLITE_DONE ) goto invalid_result;
+  for(i=56; i<136 && output[i]; i++){
+    if( !((output[i]>='A' && output[i]<='Z')
+       || (output[i]>='0' && output[i]<='9') || output[i]=='_') ){
+      goto invalid_result;
+    }
+  }
+  if( i==56 || i==136 ) goto invalid_result;
+  for(; i<136; i++) if( output[i] ) goto invalid_result;
+  if( rc!=SQLITE_OK )
+    sqlite3_log(rc,"UDDL: %s",(const char*)output+56);
+  return rc;
+invalid_result:
+  /* A rejected header must not subsequently promote custody/publication facts
+  ** merely because its GUID/flags happen to match. Callers retain their own
+  ** original snapshot/correlation separately, including after lost replies. */
+  memset(output,0,136);
+  sqlite3_log(SQLITE_IOERR,"UDDL: invalid native adapter result");
+  return SQLITE_IOERR;
+}
+#else
+int sqlite3UddlBridgeInvoke(const unsigned char *input, int inputBytes,
+                           unsigned char *output, int outputBytes){
+  UNUSED_PARAMETER(input);
+  UNUSED_PARAMETER(inputBytes);
+  /* Callers must never interpret uninitialized stack bytes as a receipt. */
+  if( output && outputBytes>=136 ) memset(output,0,136);
+  sqlite3_log(SQLITE_CANTOPEN,"UDDL: native adapter requires Windows x64");
+  return SQLITE_CANTOPEN;
+}
+#endif
+#endif /* SQLITE_ENABLE_UDDL_NATIVE */
+
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+/* Installed native connection lifecycle. Fixed-width framing is private to the
+** shipped component. This is not a publication or projector capability. */
+static void uddlPutLittle(u8 *p, u64 value, int n){
+  int i;
+  for(i=0; i<n; i++){ p[i]=(u8)value; value>>=8; }
+}
+static u64 uddlGetLittle(const u8 *p, int n){
+  u64 value=0;
+  int i;
+  for(i=n-1; i>=0; i--) value=(value<<8)|p[i];
+  return value;
+}
+static void uddlCallHeader(u8 *p, int operation, i64 connection,
+                           i64 request, int payloadBytes){
+  memcpy(p,"UDDLNA01",8);
+  uddlPutLittle(p+8,(u32)operation,4);
+  uddlPutLittle(p+12,(u64)connection,8);
+  uddlPutLittle(p+20,(u64)request,8);
+  uddlPutLittle(p+28,(u32)payloadBytes,4);
+}
+
+/* Connection-only replies cannot carry mutation custody or a next SQL action.
+** Validate the complete fixed header before retaining an owner or loading a
+** relational snapshot. These receipts still grant no read-generation access. */
+static int uddlConnectionResult(
+  const u8 *result, i64 connection, const char *code
+){
+  int i, n=sqlite3Strlen30(code);
+  if( connection<=0 || n<=0 || n>=80
+   || memcmp(result,"UDDLNR01",8)!=0
+   || uddlGetLittle(result+8,4)!=SQLITE_OK
+   || uddlGetLittle(result+12,8)!=0
+   || (i64)uddlGetLittle(result+20,8)!=connection
+   || uddlGetLittle(result+28,8)!=0
+   || uddlGetLittle(result+36,8)!=0
+   || uddlGetLittle(result+44,8)!=0
+   || uddlGetLittle(result+52,4)!=0
+   || memcmp(result+56,code,n)!=0 ) return 0;
+  for(i=56+n; i<136; i++) if( result[i] ) return 0;
+  return 1;
+}
+
+void sqlite3UddlNativeClose(i64 connection){
+  u8 call[32], result[136];
+  int rc;
+  if( connection<=0 ) return;
+  uddlCallHeader(call,10,connection,0,0);
+  /* Close only drops local handles and transport. It never submits, cancels
+  ** service custody, deletes intent, or repairs an uncertain request. */
+  rc=sqlite3UddlBridgeInvoke(call,sizeof(call),result,sizeof(result));
+  if( rc==SQLITE_OK
+   && !uddlConnectionResult(result,connection,"CONNECTION_CLOSED")
+   && !uddlConnectionResult(result,connection,"CLOSE_PENDING") ){
+    rc=SQLITE_IOERR;
+  }
+  /* Native destruction has already retired the handle. Log failed/unknown
+  ** adapter cleanup without claiming it completed or replaying the close. */
+  if( rc!=SQLITE_OK ) sqlite3_log(rc,"UDDL: local adapter close unconfirmed");
+}
+
+#if defined(_WIN32) && defined(_WIN64) && !defined(SQLITE_OMIT_DESERIALIZE)
+/* Read a bounded, clean projection snapshot without opening the official file
+** through a writable SQLite VFS. Keep the read handle until the complete copy
+** is acquired; Windows sharing denies a concurrent modifying/deleting handle.
+** WAL/journal recovery belongs to the future projector, never this loader. */
+static int uddlProjectionImage(sqlite3 *db, const char *path){
+  const WCHAR *suffix[]={L"-wal",L"-shm",L"-journal"};
+  WCHAR *wide=0, *side;
+  HANDLE file=INVALID_HANDLE_VALUE;
+  BY_HANDLE_FILE_INFORMATION info;
+  LARGE_INTEGER size;
+  u8 *image=0;
+  DWORD got, attributes, error;
+  int i, n, rc=SQLITE_CANTOPEN;
+  unsigned int deserializeFlags=SQLITE_DESERIALIZE_FREEONCLOSE;
+  sqlite3_int64 limit;
+  wide=sqlite3_malloc64(2*32768*sizeof(WCHAR));
+  if( !wide ) return SQLITE_NOMEM;
+  side=wide+32768;
+  n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,path,-1,wide,32768);
+  if( n<4 || n>32760 || wide[1]!=L':' || wide[2]!=L'\\' ) goto done;
+  file=CreateFileW(wide,GENERIC_READ,FILE_SHARE_READ,0,OPEN_EXISTING,
+                   FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,0);
+  if( file==INVALID_HANDLE_VALUE ) goto done;
+  if( !GetFileInformationByHandle(file,&info) ||
+      (info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) ) goto done;
+  for(i=0; i<ArraySize(suffix); i++){
+    size_t bytes=wcslen(suffix[i])+1;
+    memcpy(side,wide,(n-1)*sizeof(WCHAR));
+    memcpy(side+n-1,suffix[i],bytes*sizeof(WCHAR));
+    attributes=GetFileAttributesW(side);
+    error=GetLastError();
+    if( attributes!=INVALID_FILE_ATTRIBUTES ){
+      rc=SQLITE_BUSY;
+      sqlite3_log(rc,"UDDL: projection requires consistent projector recovery");
+      goto done;
+    }
+    if( error!=ERROR_FILE_NOT_FOUND ){
+      rc=SQLITE_CANTOPEN;
+      sqlite3_log(rc,"UDDL: projection sidecar state is unavailable");
+      goto done;
+    }
+  }
+  /* Explicit implementation bound, not a signed-protocol size or permission. */
+  limit=db->aLimit[SQLITE_LIMIT_LENGTH];
+  if( limit>67108864 ) limit=67108864;
+  if( !GetFileSizeEx(file,&size) ) goto done;
+  if( size.QuadPart<100 || size.QuadPart>limit ){
+    rc=SQLITE_TOOBIG;
+    goto done;
+  }
+  image=sqlite3_malloc64((sqlite3_uint64)size.QuadPart);
+  if( !image ){ rc=SQLITE_NOMEM; goto done; }
+  if( !ReadFile(file,image,(DWORD)size.QuadPart,&got,0) || got!=(DWORD)size.QuadPart ){
+    rc=SQLITE_IOERR_READ;
+    goto done;
+  }
+  if( memcmp(image,"UDDL database 1",16)!=0 ){
+    rc=SQLITE_NOTADB;
+    goto done;
+  }
+  if( image[18]!=1 || image[19]!=1 ){
+    rc=SQLITE_BUSY;
+    goto done;
+  }
+  memcpy(image,"SQLite format 3",16); /* Owned volatile bytes only. */
+  deserializeFlags |= (db->openFlags&SQLITE_OPEN_READONLY) ?
+                       SQLITE_DESERIALIZE_READONLY : SQLITE_DESERIALIZE_RESIZEABLE;
+  rc=sqlite3_deserialize(db,"main",image,size.QuadPart,size.QuadPart,deserializeFlags);
+  image=0; /* FREEONCLOSE transfers even on error. */
+done:
+  sqlite3_free(image);
+  if( file!=INVALID_HANDLE_VALUE && !CloseHandle(file) && rc==SQLITE_OK )
+    rc=SQLITE_IOERR_CLOSE;
+  sqlite3_free(wide);
+  return rc;
+}
+#endif
+
+static int uddlNativeLoad(sqlite3 *db, const char *path){
+#if defined(_WIN32) && defined(_WIN64) && !defined(SQLITE_OMIT_DESERIALIZE)
+  u8 *call, result[280], identityCall[32];
+  i64 connection=0;
+  int bytes, rc;
+  assert( sqlite3_mutex_held(db->mutex) );
+  assert( db->publicationManaged==2 && db->uddlConnection==0 );
+  db->pUddlOperationMutex=sqlite3MutexAlloc(SQLITE_MUTEX_RECURSIVE);
+  if( sqlite3GlobalConfig.bCoreMutex && !db->pUddlOperationMutex ) return SQLITE_NOMEM;
+  bytes=sqlite3Strlen30(path);
+  if( bytes<4 || bytes>128000 ) return SQLITE_CANTOPEN;
+  call=sqlite3_malloc64((sqlite3_uint64)bytes+32);
+  if( !call ) return SQLITE_NOMEM;
+  uddlCallHeader(call,1,0,0,bytes);
+  memcpy(call+32,path,bytes);
+  /* openDatabase has not returned db to its caller. No native connection
+  ** mutex is held while authenticated service registration is requested. */
+  sqlite3_mutex_leave(db->mutex);
+  rc=sqlite3UddlBridgeInvoke(call,bytes+32,result,sizeof(result));
+  sqlite3_mutex_enter(db->mutex);
+  sqlite3_free(call);
+  if( rc!=SQLITE_OK ) return rc;
+  connection=(i64)uddlGetLittle(result+20,8);
+  if( !uddlConnectionResult(result,connection,"CONNECTION_BOUND") ){
+    sqlite3_log(SQLITE_IOERR,"UDDL: invalid connection binding receipt");
+    return SQLITE_IOERR;
+  }
+  /* The returned SQLite handle owns the service connection even if its
+  ** projection cannot open. Same-request recovery must not require .DLDB.
+  ** openDatabase closes this owner on NOMEM; other failed opens return a
+  ** sick handle which the caller must close by normal SQLite convention. */
+  db->uddlConnection=connection;
+  memcpy(db->uddlLast,result,sizeof(db->uddlLast));
+  /* Obtain the exact original public tuple from the already-bound owner.
+  ** It is not a cached master decision and does not authenticate a projection.
+  ** The private operation rechecks original identity without another RPC. */
+  uddlCallHeader(identityCall,11,connection,0,0);
+  memset(result,0,sizeof(result));
+  sqlite3_mutex_leave(db->mutex);
+  rc=sqlite3UddlBridgeInvoke(identityCall,sizeof(identityCall),result,sizeof(result));
+  sqlite3_mutex_enter(db->mutex);
+  memcpy(db->uddlLast,result,sizeof(db->uddlLast));
+  if( rc!=SQLITE_OK ) return rc;
+  if( !uddlConnectionResult(result,connection,"ORIGINAL_IDENTITY_BOUND") ){
+    uddlPutLittle(db->uddlLast+8,SQLITE_IOERR,4);
+    return SQLITE_IOERR;
+  }
+  memcpy(db->uddlIdentity,result+136,sizeof(db->uddlIdentity));
+  db->uddlIdentityKnown=1;
+  rc=uddlProjectionImage(db,path);
+  if( rc==SQLITE_OK ){
+    char *schemaError=0;
+    /* Still in private opening mode, before applications can register hooks.
+    ** Load schema using SQLite itself, then capture read-only B-tree bytes.
+    ** No SQL permission or ledger identity is inferred from this baseline. */
+    sqlite3BtreeEnterAll(db);
+    rc=sqlite3Init(db,&schemaError);
+    sqlite3BtreeLeaveAll(db);
+    sqlite3DbFree(db,schemaError);
+    if( rc==SQLITE_OK ) rc=sqlite3UddlImageCapture(db,&db->pUddlBaseline);
+    if( rc==SQLITE_OK ){
+      rc=sqlite3UddlIdentityMapRead(db,db->pUddlBaseline,&db->pUddlIdentityMap);
+    }
+  }
+  if( rc!=SQLITE_OK ){
+    uddlPutLittle(db->uddlLast+8,(u32)rc,4);
+    memset(db->uddlLast+56,0,80);
+    memcpy(db->uddlLast+56,"PROJECTION_UNAVAILABLE",22);
+  }
+  return rc;
+#else
+  UNUSED_PARAMETER(db);
+  UNUSED_PARAMETER(path);
+  sqlite3_log(SQLITE_CANTOPEN,"UDDL: installed projection loader requires Windows x64 and deserialize");
+  return SQLITE_CANTOPEN;
+#endif
+}
+#endif /* SQLITE_ENABLE_UDDL_NATIVE */
+
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+/* Serialize installed native operation lifetimes separately from db->mutex.
+** An I/O owner may drop db->mutex, never this gate. Waiters first pin db and
+** drop db->mutex, so the returning I/O owner can reacquire it. This is local
+** connection coordination, not a service/instance or history lock. SQLite's
+** normal single-thread/NOMUTEX caller obligations remain in force.
+**
+** All callers enter with db->mutex held and leave with it held. Non-waiting
+** request controls return BUSY without changing custody. Recursive calls are
+** permitted only outside an unlocked I/O interval; reentry during that
+** interval must not reset/finalize the suspended native owner.
+*/
+int sqlite3UddlOperationEnter(sqlite3 *db, int wait){
+  int rc;
+  assert( sqlite3_mutex_held(db->mutex) );
+  if( db->publicationManaged!=3 ) return SQLITE_OK;
+  if( db->uddlUsers==0xffffffffu || db->uddlWaiters==0xffffffffu ) return SQLITE_BUSY;
+  rc=sqlite3_mutex_try(db->pUddlOperationMutex);
+  if( rc!=SQLITE_OK ){
+    if( !wait || rc!=SQLITE_BUSY ) return rc;
+    /* Do not wait while retaining an application-owned recursive level or
+    ** an unqualified provider's lock: the returning owner would deadlock. */
+    {
+      int depth=sqlite3UddlMutexDepth(db->mutex);
+      if( depth<0 || depth>1 ) return SQLITE_BUSY;
+    }
+    db->uddlWaiters++;
+    sqlite3_mutex_leave(db->mutex);
+    sqlite3_mutex_enter(db->pUddlOperationMutex);
+    sqlite3_mutex_enter(db->mutex);
+    assert( db->uddlWaiters>0 );
+    db->uddlWaiters--;
+  }
+  if( db->uddlBusy ){
+    sqlite3_mutex_leave(db->pUddlOperationMutex);
+    return SQLITE_BUSY;
+  }
+  db->uddlUsers++;
+  return SQLITE_OK;
+}
+void sqlite3UddlOperationLeave(sqlite3 *db){
+  assert( sqlite3_mutex_held(db->mutex) );
+  if( db->publicationManaged!=3 ) return;
+  assert( db->uddlUsers>0 );
+  db->uddlUsers--;
+  sqlite3_mutex_leave(db->pUddlOperationMutex);
+}
+
+/* Correlation survives failed recovery even when no managed request handle or
+** local F was obtained. None of those absences proves that the original request
+** was never submitted. This predicate preserves the recovery restriction; it
+** does not establish custody, publication, or a fresh service observation. */
+int sqlite3UddlHasRequest(sqlite3 *db){
+  int i;
+  assert( sqlite3_mutex_held(db->mutex) );
+  if( db->publicationManaged!=3 ) return 0;
+  if( db->pUddlFrozen || db->uddlRequest || db->uddlCaptureAttempted ) return 1;
+  for(i=36; i<52; i++) if( db->uddlLast[i] ) return 1;
+  return 0;
+}
+
+/* Read-side service refusal at an outer native API boundary. This routine
+** may perform bounded IPC, so callers must not hold B-tree locks or enter it
+** from a VM/callback/reprepare frame. The local operation owner pins db while
+** its connection mutex is released. It never changes request diagnostics,
+** runs SQL, settles scratch, or waits for accepted publication.
+**
+** There is deliberately no grant representation in this ABI yet. A reply
+** saying that a file/map exists cannot substitute for Step 3 finite-cut,
+** durable-progress and invalidation ownership through evaluation. */
+int sqlite3UddlReadBarrier(sqlite3 *db){
+  u8 call[32], result[136];
+  i64 connection;
+  int rc, depth, i, valid=0;
+  const char *code="READ_BARRIER_UNAVAILABLE";
+  assert( sqlite3_mutex_held(db->mutex) );
+  if( db->publicationManaged!=3 ) return SQLITE_OK;
+  if( db->eOpenState!=SQLITE_STATE_OPEN || sqlite3UddlHasRequest(db) ){
+    return sqlite3UddlEvaluationGuard(db);
+  }
+  depth=sqlite3UddlMutexDepth(db->mutex);
+  if( db->uddlUsers!=1 || db->uddlBusy || db->nVdbeExec
+   || depth<0 || depth>1 ){
+    return sqlite3UddlEvaluationGuard(db);
+  }
+  if( db->uddlConnection<=0 || !db->uddlIdentityKnown ){
+    sqlite3ErrorWithMsg(db,SQLITE_AUTH,"UDDL: original read binding unavailable");
+    return SQLITE_AUTH;
+  }
+  connection=db->uddlConnection;
+  uddlCallHeader(call,16,connection,0,0);
+  memset(result,0,sizeof(result));
+  db->uddlBusy=1;
+  sqlite3_mutex_leave(db->mutex);
+  rc=sqlite3UddlBridgeInvoke(call,sizeof(call),result,sizeof(result));
+  sqlite3_mutex_enter(db->mutex);
+  assert( db->uddlBusy && db->uddlConnection==connection );
+  db->uddlBusy=0;
+  if( memcmp(result,"UDDLNR01",8)==0
+   && (int)uddlGetLittle(result+8,4)==rc
+   && uddlGetLittle(result+12,8)==0
+   && (i64)uddlGetLittle(result+20,8)==connection
+   && uddlGetLittle(result+28,8)==0
+   && uddlGetLittle(result+36,8)==0
+   && uddlGetLittle(result+44,8)==0
+   && uddlGetLittle(result+52,4)==0 ){
+    for(i=56; i<136 && result[i]; i++){
+      if( !((result[i]>='A' && result[i]<='Z')
+         || (result[i]>='0' && result[i]<='9') || result[i]=='_') ) break;
+    }
+    valid=i>56 && i<136 && result[i]==0;
+    if( valid ) code=(const char*)result+56;
+  }
+  if( rc==SQLITE_OK || rc==SQLITE_ROW || rc==SQLITE_DONE || rc<0 ){
+    rc=SQLITE_IOERR;
+    code="READ_BARRIER_GRANT_UNQUALIFIED";
+  }
+  if( db->eOpenState!=SQLITE_STATE_OPEN ){
+    rc=SQLITE_MISUSE_BKPT;
+    code="READ_BARRIER_CONNECTION_CLOSED";
+  }else if( AtomicLoad(&db->u1.isInterrupted) && rc!=SQLITE_NOMEM ){
+    rc=SQLITE_INTERRUPT;
+    code="READ_BARRIER_INTERRUPTED";
+  }
+  sqlite3ErrorWithMsg(db,rc,"UDDL: %s",code);
+  sqlite3_log(rc,"UDDL: %s",code);
+  return rc;
+}
+
+/* All application evaluation entry points, including APIs which construct a
+** VM without prepare(), share this local admission gate. It also runs at the
+** retained-effects completion boundary: do not perform IPC, wait or release
+** native ownership here. A future qualified service-generation acquisition must
+** occur outside B-tree locks and leave independently validated local evidence.
+** Original identity and a private image alone do not establish that evidence. */
+int sqlite3UddlEvaluationGuard(sqlite3 *db){
+  int rc;
+  const char *message;
+  assert( sqlite3_mutex_held(db->mutex) );
+  if( db->publicationManaged!=3 ) return SQLITE_OK;
+  if( db->eOpenState!=SQLITE_STATE_OPEN ) return SQLITE_MISUSE_BKPT;
+  if( sqlite3UddlHasRequest(db) ){
+    rc=SQLITE_BUSY;
+    message="UDDL: resolve the original frozen request before new evaluation";
+  }else{
+    /* Outer API boundaries obtain a correlated service refusal separately.
+    ** This local completion/VM guard remains non-I/O and cannot manufacture a
+    ** positive generation from file existence or an unchanged private map. */
+    rc=SQLITE_BUSY;
+    message="UDDL: qualified projection read-generation admission is unavailable";
+  }
+  sqlite3ErrorWithMsg(db,rc,"%s",message);
+  sqlite3_log(rc,"%s",message);
+  return rc;
+}
+
+static int uddlZeroGuid(const u8 *p){
+  int i;
+  for(i=0; i<16; i++) if( p[i] ) return 0;
+  return 1;
+}
+/* UUIDs come from the managed platform generator, not SQL functions or
+** physical-address derivation. This has no service/persistence side effect.
+** The caller owns an immutable retained-state capture, with no active writer. */
+int sqlite3UddlAllocateIdentities(sqlite3 *db, int count, u8 *out){
+  u8 call[36], result[136+(2+2*UDDL_BATCH_EVENTS)*16];
+  int i, j, rc, keepMutex;
+  i64 connection;
+  assert( sqlite3_mutex_held(db->mutex) );
+  if( count<=0 || count>2+2*UDDL_BATCH_EVENTS || !out ) return SQLITE_MISUSE_BKPT;
+  if( db->publicationManaged!=3 || !db->uddlIdentityKnown || db->uddlConnection<=0 ) return SQLITE_AUTH;
+  if( !sqlite3UddlCaptureAllowed(db) || sqlite3UddlHasRequest(db) ){
+    return SQLITE_BUSY;
+  }
+  connection=db->uddlConnection;
+  uddlCallHeader(call,12,connection,0,4);
+  uddlPutLittle(call+32,(u32)count,4);
+  memset(result,0,sizeof(result));
+  /* This private operation only allocates random UUIDs in the already loaded
+  ** managed runtime: no disk, IPC, callback or signing. Keep native ownership
+  ** throughout precommit capture; never expose its selected mutable view.
+  ** Effect-capable bridge operations must release native locks separately. */
+  keepMutex=db->pUddlCaptureOwner!=0;
+  rc=sqlite3UddlOperationEnter(db,0);
+  if( rc!=SQLITE_OK ) return rc;
+  db->uddlBusy=1;
+  if( !keepMutex ) sqlite3_mutex_leave(db->mutex);
+  rc=sqlite3UddlBridgeInvoke(call,sizeof(call),result,136+16*count);
+  if( !keepMutex ) sqlite3_mutex_enter(db->mutex);
+  assert( db->uddlBusy );
+  db->uddlBusy=0;
+  sqlite3UddlOperationLeave(db);
+  if( rc!=SQLITE_OK ) return rc;
+  if( uddlGetLittle(result+12,8)!=0
+   || (i64)uddlGetLittle(result+20,8)!=connection
+   || uddlGetLittle(result+28,8)!=0 || !uddlZeroGuid(result+36)
+   || uddlGetLittle(result+52,4)!=(u64)count
+   || strcmp((const char*)result+56,"IDENTITIES_ALLOCATED")!=0 ) return SQLITE_IOERR;
+  for(i=0; i<count; i++){
+    const u8 *id=result+136+16*i;
+    if( uddlZeroGuid(id) || (id[6]&0xf0)!=0x40 || (id[8]&0xc0)!=0x80 ) return SQLITE_IOERR;
+    for(j=0; j<i; j++) if( memcmp(id,result+136+16*j,16)==0 ) return SQLITE_IOERR;
+  }
+  memcpy(out,result+136,(size_t)count*16);
+  return SQLITE_OK;
+}
+static void uddlControlOutput(sqlite3 *db, sqlite3_uddl_request *out,
+                              const u8 *result, int snapshot){
+  if( out->iVersion==2 ){
+    sqlite3_uddl_request_v2 *v2=(sqlite3_uddl_request_v2*)out;
+    v2->rcOriginal=db->uddlOriginalRc;
+    v2->rcFinal=db->uddlFinalRc;
+    v2->rcCleanup=db->uddlCleanupRc;
+    v2->diagnosticKnown=db->uddlDiagnosticKnown;
+    v2->diagnosticStored=db->uddlDiagnosticStored;
+    v2->rcDiagnostics=db->uddlDiagnosticRc;
+    v2->autoCommit=db->autoCommit;
+    v2->handleUsable=db->eOpenState==SQLITE_STATE_OPEN;
+    v2->rcLocal=db->uddlLocalRc;
+    v2->localState=db->uddlLocalState;
+  }
+  out->flags=(unsigned int)uddlGetLittle(result+16,4);
+  if( snapshot ) out->flags &= ~SQLITE_UDDL_FRESH_OBSERVATION;
+  out->rcNative=(int)uddlGetLittle(result+12,4);
+  out->rcService=(int)uddlGetLittle(result+8,4);
+  out->eNext=(int)uddlGetLittle(result+52,4);
+  memcpy(out->requestId,result+36,16);
+  memcpy(out->diagnostic,result+56,80);
+  out->diagnostic[79]=0;
+}
+static void uddlLocalError(u8 *result, int rc, const char *code){
+  u32 flags=(u32)uddlGetLittle(result+16,4);
+  memcpy(result,"UDDLNR01",8);
+  uddlPutLittle(result+8,(u32)rc,4);
+  uddlPutLittle(result+16,flags & ~SQLITE_UDDL_FRESH_OBSERVATION,4);
+  memset(result+56,0,80);
+  sqlite3_snprintf(80,(char*)result+56,"%s",code);
+}
+/* The header is validated before retention; read all flag bytes, including
+** terminal dispositions that no longer fit in its first byte. */
+u32 sqlite3UddlRequestFlags(sqlite3 *db){
+  assert( sqlite3_mutex_held(db->mutex) );
+  return (u32)uddlGetLittle(db->uddlLast+16,4);
+}
+static int uddlRequestResult(const u8 *result, i64 connection,
+                             i64 request, const u8 *guid){
+  u32 flags=(u32)uddlGetLittle(result+16,4);
+  if( (flags&SQLITE_UDDL_ABANDONMENT_CONFIRMED)!=0
+   && ((flags&SQLITE_UDDL_EXECUTION_ABANDONED)==0
+       || uddlGetLittle(result+52,4)!=SQLITE_UDDL_NEXT_NONE) ) return 0;
+  if( (flags&SQLITE_UDDL_EXECUTION_ABANDONED)!=0
+   && ((flags&SQLITE_UDDL_PREPARATION_CONFIRMED)==0
+       || (flags&(SQLITE_UDDL_CANCELLATION_OBSERVED|
+                   SQLITE_UDDL_PUBLICATION_COMPLETE))!=0) ) return 0;
+  if( (flags&SQLITE_UDDL_CANCELLATION_CONFIRMED)!=0
+   && (flags&SQLITE_UDDL_CANCELLATION_OBSERVED)==0 ) return 0;
+  if( (flags&SQLITE_UDDL_CANCELLATION_OBSERVED)!=0
+   && (flags&(SQLITE_UDDL_PREPARATION_CONFIRMED|
+              SQLITE_UDDL_ACCEPTANCE_CONFIRMED|SQLITE_UDDL_PUBLICATION_COMPLETE))!=0 ) return 0;
+  if( (flags&SQLITE_UDDL_ACCEPTANCE_CONFIRMED)!=0
+   && (flags&SQLITE_UDDL_PREPARATION_CONFIRMED)==0 ) return 0;
+  if( (flags&SQLITE_UDDL_PREPARATION_CONFIRMED)!=0
+   && (flags&SQLITE_UDDL_POSSIBLE_SUBMISSION)==0 ) return 0;
+  if( (flags&SQLITE_UDDL_PUBLICATION_COMPLETE)!=0
+   && (flags&SQLITE_UDDL_ACCEPTANCE_CONFIRMED)==0 ) return 0;
+  return memcmp(result,"UDDLNR01",8)==0 &&
+         (i64)uddlGetLittle(result+20,8)==connection &&
+         (i64)uddlGetLittle(result+28,8)==request &&
+         memcmp(result+36,guid,16)==0 &&
+         (uddlGetLittle(result+16,4) & ~1023u)==0 &&
+         uddlGetLittle(result+52,4)<=SQLITE_UDDL_NEXT_RESUME;
+}
+
+/* The native handle is already gone; these fixed copied values are the only
+** input. Close retains its native success/BUSY/deferred-destruction contract.
+** Diagnostic persistence is not submission, cancellation or publication. A
+** failed write is logged as unavailable evidence, never reported as stored. */
+static void uddlCloseDiagnostics(
+  i64 connection, i64 request, const u8 *guid,
+  int original, int final, int cleanup, u8 pending
+){
+  u8 call[40], result[152];
+  int bit, rc=SQLITE_OK;
+  if( !pending ) return;
+  if( connection<=0 || request<=0 || uddlZeroGuid(guid) ){
+    rc=SQLITE_NOTFOUND;
+  }else{
+    for(bit=2; bit<=4 && rc==SQLITE_OK; bit*=2){
+      int error=bit==2 ? final : cleanup;
+      int offset=bit==2 ? 140 : 144;
+      if( (pending&bit)==0 ) continue;
+      uddlCallHeader(call,13,connection,request,8);
+      uddlPutLittle(call+32,bit==2 ? 1 : 2,4);
+      uddlPutLittle(call+36,(u32)error,4);
+      memset(result,0,sizeof(result));
+      rc=sqlite3UddlBridgeInvoke(call,sizeof(call),result,sizeof(result));
+      if( rc==SQLITE_OK && (!uddlRequestResult(result,connection,request,guid)
+       || uddlGetLittle(result+136,4)!=(u32)original
+       || uddlGetLittle(result+offset,4)!=(u32)error
+       || uddlGetLittle(result+148,4)!=1) ){
+        rc=SQLITE_IOERR;
+      }
+    }
+  }
+  if( rc!=SQLITE_OK ){
+    sqlite3_log(rc,"UDDL: close-time native diagnostics were not confirmed stored; reconcile original request");
+  }
+}
+/* A newly recovered managed handle may initially know less than this native
+** owner. Preserve historical same-request facts across recovery/lost replies;
+** they never acquire the new reply's freshness or authorize signing. */
+static int uddlRetainRequestFacts(u8 *saved, u8 *result, int rc){
+  u32 oldFlags=(u32)uddlGetLittle(saved+16,4);
+  u32 flags=(u32)uddlGetLittle(result+16,4);
+  u32 durable=SQLITE_UDDL_PREPARATION_CONFIRMED|
+              SQLITE_UDDL_ACCEPTANCE_CONFIRMED|SQLITE_UDDL_PUBLICATION_COMPLETE|
+              SQLITE_UDDL_CANCELLATION_OBSERVED|SQLITE_UDDL_CANCELLATION_CONFIRMED|
+              SQLITE_UDDL_EXECUTION_ABANDONED|SQLITE_UDDL_ABANDONMENT_CONFIRMED;
+  if( !uddlZeroGuid(saved+36) && memcmp(saved+36,result+36,16)==0 ){
+    u32 native=(u32)uddlGetLittle(saved+12,4);
+    if( (flags&SQLITE_UDDL_FRESH_OBSERVATION)!=0 && (oldFlags&durable&~flags)!=0 ){
+      rc=SQLITE_IOERR;
+      uddlLocalError(result,rc,"REQUEST_EVIDENCE_REGRESSED");
+      flags &= ~SQLITE_UDDL_FRESH_OBSERVATION;
+    }
+    if( ((oldFlags|flags)&SQLITE_UDDL_CANCELLATION_OBSERVED)!=0
+     && ((oldFlags|flags)&(SQLITE_UDDL_PREPARATION_CONFIRMED|
+          SQLITE_UDDL_ACCEPTANCE_CONFIRMED|SQLITE_UDDL_PUBLICATION_COMPLETE))!=0 ){
+      uddlLocalError(saved,SQLITE_IOERR,"REQUEST_CUSTODY_CONFLICT");
+      memcpy(result,saved,136);
+      return SQLITE_IOERR;
+    }
+    if( ((oldFlags|flags)&SQLITE_UDDL_EXECUTION_ABANDONED)!=0
+     && ((oldFlags|flags)&(SQLITE_UDDL_CANCELLATION_OBSERVED|
+                          SQLITE_UDDL_PUBLICATION_COMPLETE))!=0 ){
+      uddlLocalError(saved,SQLITE_IOERR,"REQUEST_DISPOSITION_CONFLICT");
+      memcpy(result,saved,136);
+      return SQLITE_IOERR;
+    }
+    flags |= oldFlags&(durable|SQLITE_UDDL_POSSIBLE_SUBMISSION);
+    if( (flags&SQLITE_UDDL_ABANDONMENT_CONFIRMED)!=0 ){
+      uddlPutLittle(result+52,SQLITE_UDDL_NEXT_NONE,4);
+    }
+    if( (oldFlags&SQLITE_UDDL_NATIVE_RESULT_KNOWN)!=0
+     && ((flags&SQLITE_UDDL_NATIVE_RESULT_KNOWN)==0
+          || (native!=SQLITE_OK && native!=SQLITE_DONE)) ){
+      memcpy(result+12,saved+12,4);
+      flags |= SQLITE_UDDL_NATIVE_RESULT_KNOWN;
+    }
+    if( (flags&SQLITE_UDDL_POSSIBLE_SUBMISSION)!=0
+     && uddlGetLittle(result+52,4)==SQLITE_UDDL_NEXT_SUBMIT ){
+      uddlPutLittle(result+52,SQLITE_UDDL_NEXT_LOOKUP,4);
+    }
+    uddlPutLittle(result+16,flags,4);
+  }
+  memcpy(saved,result,136);
+  return rc;
+}
+/* Read the fixed diagnostic trailer only after a validated same-request
+** operation. Preserve locally observed errors if their persistence failed. */
+static int uddlAcceptNativeDiagnostics(sqlite3 *db, const u8 *result){
+  int original=(int)uddlGetLittle(result+136,4);
+  int final=(int)uddlGetLittle(result+140,4);
+  int cleanup=(int)uddlGetLittle(result+144,4);
+  u32 stored=(u32)uddlGetLittle(result+148,4);
+  int values[3], i;
+  values[0]=original; values[1]=final; values[2]=cleanup;
+  if( stored>1 ) return SQLITE_IOERR;
+  for(i=0; i<3; i++){
+    int primary=values[i]&255;
+    if( values[i]<0 || primary==SQLITE_ROW
+     || (i>0 && values[i]!=0 && (primary==SQLITE_OK || primary==SQLITE_DONE)) ){
+      return SQLITE_IOERR;
+    }
+  }
+  if( ((db->uddlDiagnosticKnown&1)!=0 && db->uddlOriginalRc!=original)
+   || (db->uddlFinalRc && final && db->uddlFinalRc!=final)
+   || (db->uddlCleanupRc && cleanup && db->uddlCleanupRc!=cleanup)
+   || ((db->uddlDiagnosticStored&2)!=0 && final!=db->uddlFinalRc)
+   || ((db->uddlDiagnosticStored&4)!=0 && cleanup!=db->uddlCleanupRc) ){
+    return SQLITE_IOERR;
+  }
+  db->uddlOriginalRc=original;
+  db->uddlDiagnosticKnown|=1;
+  if( final ){ db->uddlFinalRc=final; db->uddlDiagnosticKnown|=2; }
+  if( cleanup ){ db->uddlCleanupRc=cleanup; db->uddlDiagnosticKnown|=4; }
+  if( stored ){
+    db->uddlDiagnosticStored|=1;
+    if( final && final==db->uddlFinalRc ) db->uddlDiagnosticStored|=2;
+    if( cleanup && cleanup==db->uddlCleanupRc ) db->uddlDiagnosticStored|=4;
+  }
+  return SQLITE_OK;
+}
+void sqlite3UddlRememberNativeError(sqlite3 *db, int error, int cleanup){
+  int *at, bit=cleanup ? 4 : 2;
+  assert( sqlite3_mutex_held(db->mutex) );
+  if( db->publicationManaged!=3 || !db->pUddlFrozen || error<=0
+   || (error&255)==SQLITE_OK || (error&255)==SQLITE_ROW
+   || (error&255)==SQLITE_DONE ) return;
+  at=cleanup ? &db->uddlCleanupRc : &db->uddlFinalRc;
+  if( !*at ){
+    *at=error;
+    db->uddlDiagnosticKnown|=(u8)bit;
+    db->uddlDiagnosticStored&=(u8)~bit;
+  }
+}
+/* Persist separately from local state changes. The fixed header survives OOM,
+** absent managed handles and failed writes. No submission, SQL or local
+** retirement is retried here. A diagnostic failure never erases service facts. */
+void sqlite3UddlFlushNativeErrors(sqlite3 *db){
+  u8 call[40], result[152], guid[16];
+  i64 connection, request;
+  int bit, depth, rc=SQLITE_OK;
+  assert( sqlite3_mutex_held(db->mutex) );
+  if( db->publicationManaged!=3 || !db->pUddlFrozen
+   || (db->uddlDiagnosticKnown&~db->uddlDiagnosticStored&6)==0 ) return;
+  depth=sqlite3UddlMutexDepth(db->mutex);
+  if( !db->uddlUsers || db->uddlBusy || depth<0 || depth>1 ){
+    db->uddlDiagnosticRc=SQLITE_BUSY;
+    return;
+  }
+  connection=db->uddlConnection;
+  request=db->uddlRequest;
+  if( connection<=0 || request<=0 ){
+    db->uddlDiagnosticRc=SQLITE_NOTFOUND;
+    return;
+  }
+  memcpy(guid,db->pUddlFrozen->request,16);
+  for(bit=2; bit<=4 && rc==SQLITE_OK; bit*=2){
+    if( (db->uddlDiagnosticKnown&~db->uddlDiagnosticStored&bit)==0 ) continue;
+    uddlCallHeader(call,13,connection,request,8);
+    uddlPutLittle(call+32,bit==2 ? 1 : 2,4);
+    uddlPutLittle(call+36,(u32)(bit==2 ? db->uddlFinalRc : db->uddlCleanupRc),4);
+    memset(result,0,sizeof(result));
+    db->uddlBusy=1;
+    sqlite3_mutex_leave(db->mutex);
+    rc=sqlite3UddlBridgeInvoke(call,sizeof(call),result,sizeof(result));
+    sqlite3_mutex_enter(db->mutex);
+    assert( db->uddlBusy && db->uddlConnection==connection && db->uddlRequest==request );
+    db->uddlBusy=0;
+    if( rc==SQLITE_OK ){
+      if( !uddlRequestResult(result,connection,request,guid) ) rc=SQLITE_IOERR;
+      else rc=uddlAcceptNativeDiagnostics(db,result);
+      if( rc==SQLITE_OK && (db->uddlDiagnosticStored&bit)==0 ) rc=SQLITE_IOERR;
+    }
+  }
+  db->uddlDiagnosticRc=rc;
+}
+/* Discard only this connection's provisional scratch after exact historical A
+** or confirmed pre-P cancellation/abandonment. Neither an unconfirmed
+** disposition, P alone nor a lost reply suffices.
+** This does not delete F, retire a request, release service guards, grant new
+** SQL, or claim publication. Baseline/replay reconciliation remains separate. */
+static int uddlLocalSettle(sqlite3 *db){
+  int i, rc=SQLITE_OK;
+  u32 flags=(u32)uddlGetLittle(db->uddlLast+16,4);
+  assert( sqlite3_mutex_held(db->mutex) && db->uddlUsers>0 );
+  if( !db->pUddlFrozen ){
+    return db->autoCommit && db->nVdbeActive==0 ? SQLITE_OK : SQLITE_BUSY;
+  }
+  if( db->uddlLocalState==2 ) return SQLITE_OK;
+  if( db->uddlLocalState==3 || (db->pUddlTrace && db->pUddlTrace->uncertain) ){
+    return SQLITE_ABORT;
+  }
+  if( db->nVdbeActive || db->nStatement || !db->uddlIdentityKnown
+   || (flags&(SQLITE_UDDL_ACCEPTANCE_CONFIRMED|SQLITE_UDDL_CANCELLATION_CONFIRMED|
+              SQLITE_UDDL_ABANDONMENT_CONFIRMED))==0 ){
+    return SQLITE_BUSY;
+  }
+  if( memcmp(db->pUddlFrozen->request,db->uddlLast+36,16)!=0 ) return SQLITE_AUTH;
+  for(i=0; i<db->nDb; i++){
+    Btree *bt=db->aDb[i].pBt;
+    if( bt && (sqlite3BtreeSharable(bt) || !sqlite3PagerIsMemdb(sqlite3BtreePager(bt))) ){
+      return SQLITE_AUTH;
+    }
+  }
+  sqlite3RollbackAll(db,SQLITE_ABORT_ROLLBACK);
+  rc=db->uddlRollbackRc;
+  for(i=0; rc==SQLITE_OK && i<db->nDb; i++){
+    if( sqlite3BtreeTxnState(db->aDb[i].pBt)==SQLITE_TXN_WRITE ) rc=SQLITE_ABORT;
+  }
+  if( rc==SQLITE_OK ){
+    sqlite3CloseSavepoints(db);
+    db->nStatement=0;
+    db->autoCommit=1;
+    db->uddlLocalState=2;
+  }else{
+    db->uddlLocalState=3;
+    sqlite3UddlRememberNativeError(db,rc,1);
+  }
+  sqlite3UddlFlushNativeErrors(db);
+  return rc;
+}
+/* Both public recovery controls and a qualified frozen COMMIT use this
+** operation-owned path. It never evaluates SQL or settles native scratch.
+** Caller guards remain separate: recovery controls cannot nest a native call. */
+static int uddlRequestActionOwned(sqlite3 *db, int operation, const u8 guid[16]){
+  u8 call[48], result[152], saved[136];
+  i64 connection, request;
+  int rc=SQLITE_OK, recovered=0;
+  assert( sqlite3_mutex_held(db->mutex) );
+  assert( db->uddlUsers && !db->uddlBusy );
+  assert( sqlite3UddlMutexDepth(db->mutex)>=0
+       && sqlite3UddlMutexDepth(db->mutex)<=1 );
+  memcpy(saved,db->uddlLast,sizeof(saved));
+  connection=db->uddlConnection;
+  request=db->uddlRequest;
+  db->uddlBusy=1;
+  /* connectionIsBusy pins db through close_v2. All request bytes used by the
+  ** unlocked operation live on this stack; another call cannot replace them. */
+  sqlite3_mutex_leave(db->mutex);
+  if( operation==SQLITE_UDDL_REQUEST_RECONNECT ){
+    uddlCallHeader(call,6,connection,0,0);
+    memset(result,0,sizeof(result));
+    rc=sqlite3UddlBridgeInvoke(call,32,result,sizeof(result));
+    /* Reconnect changes transport only. It must not erase request facts. */
+    if( rc==SQLITE_OK && !uddlConnectionResult(result,connection,"RETRIEVED") ){
+      rc=SQLITE_IOERR;
+      uddlLocalError(saved,rc,"RECONNECT_RESULT_INVALID");
+    }else if( memcmp(result,"UDDLNR01",8)==0 ){
+      uddlLocalError(saved,rc,(const char*)result+56);
+    }else{
+      uddlLocalError(saved,rc,"RECONNECT_RESULT_UNAVAILABLE");
+    }
+  }else{
+    if( request==0 ){
+      uddlCallHeader(call,8,connection,0,16);
+      memcpy(call+32,guid,16);
+      memset(result,0,sizeof(result));
+      rc=sqlite3UddlBridgeInvoke(call,sizeof(call),result,sizeof(result));
+      if( rc==SQLITE_OK ){
+        request=(i64)uddlGetLittle(result+28,8);
+        if( request<=0 || !uddlRequestResult(result,connection,request,guid) ){
+          rc=SQLITE_IOERR;
+          request=0;
+        }else{
+          recovered=1;
+          rc=uddlRetainRequestFacts(saved,result,rc);
+        }
+      }
+      if( rc!=SQLITE_OK ){
+        memcpy(saved+36,guid,16); /* Keep the caller's exact correlation. */
+        uddlLocalError(saved,rc,memcmp(result,"UDDLNR01",8)==0 ?
+                       (const char*)result+56 : "REQUEST_RECOVERY_UNAVAILABLE");
+      }
+    }
+    if( rc==SQLITE_OK
+     && (operation==SQLITE_UDDL_REQUEST_SUBMIT
+         || operation==SQLITE_UDDL_REQUEST_RESUME) ){
+      /* Recovery may just have supplied the first managed handle for retained
+      ** F. Preserve this native owner's pending errors before any continuation
+      ** can become acceptance-capable. The operation still pins db throughout. */
+      sqlite3_mutex_enter(db->mutex);
+      assert( db->uddlBusy && db->uddlConnection==connection );
+      db->uddlRequest=request;
+      db->uddlBusy=0;
+      db->uddlDiagnosticRc=SQLITE_OK;
+      sqlite3UddlFlushNativeErrors(db);
+      rc=db->uddlDiagnosticRc;
+      if( rc==SQLITE_OK
+       && (db->uddlDiagnosticKnown&~db->uddlDiagnosticStored&6)!=0 ){
+        rc=SQLITE_IOERR;
+      }
+      db->uddlBusy=1;
+      sqlite3_mutex_leave(db->mutex);
+      if( rc!=SQLITE_OK ){
+        uddlLocalError(saved,rc,"NATIVE_DIAGNOSTICS_UNCONFIRMED");
+      }
+    }
+    if( rc==SQLITE_OK ){
+      uddlCallHeader(call,operation==SQLITE_UDDL_REQUEST_DIAGNOSTICS ? 14 :
+                          operation==SQLITE_UDDL_REQUEST_CANCEL ? 15 :
+                          operation==SQLITE_UDDL_REQUEST_SUBMIT ? 3 :
+                          operation==SQLITE_UDDL_REQUEST_LOOKUP ? 4 : 5,
+                     connection,request,0);
+      memset(result,0,sizeof(result));
+    rc=sqlite3UddlBridgeInvoke(call,32,result,sizeof(result));
+      if( uddlRequestResult(result,connection,request,guid) ){
+        /* A managed error also carries the last known native result/snapshot.
+        ** Missing result bytes cannot erase the independently retained facts. */
+        rc=uddlRetainRequestFacts(saved,result,rc);
+      }else{
+        if( rc==SQLITE_OK ) rc=SQLITE_IOERR;
+        uddlLocalError(saved,rc,"REQUEST_RESULT_UNAVAILABLE");
+      }
+    }
+  }
+  sqlite3_mutex_enter(db->mutex);
+  assert( db->uddlBusy );
+  if( recovered ) db->uddlRequest=request;
+  if( (operation==SQLITE_UDDL_REQUEST_SUBMIT
+       || operation==SQLITE_UDDL_REQUEST_RESUME)
+   && AtomicLoad(&db->u1.isInterrupted) ){
+    sqlite3UddlRememberNativeError(db,SQLITE_INTERRUPT,0);
+    if( rc==SQLITE_OK ) rc=SQLITE_INTERRUPT;
+    if( (db->uddlDiagnosticKnown&1)!=0
+     && (db->uddlOriginalRc==SQLITE_OK || db->uddlOriginalRc==SQLITE_DONE) ){
+      int error=db->uddlFinalRc ? db->uddlFinalRc : db->uddlCleanupRc;
+      if( error ) uddlPutLittle(saved+12,(u32)error,4);
+    }
+  }
+  if( operation==SQLITE_UDDL_REQUEST_DIAGNOSTICS ){
+    db->uddlDiagnosticRc=rc;
+    if( rc==SQLITE_OK ){
+      db->uddlDiagnosticRc=uddlAcceptNativeDiagnostics(db,result);
+      if( db->uddlDiagnosticRc!=SQLITE_OK ){
+        rc=db->uddlDiagnosticRc;
+        uddlLocalError(saved,rc,"NATIVE_DIAGNOSTICS_INVALID");
+      }
+    }
+  }
+  memcpy(db->uddlLast,saved,sizeof(saved));
+  db->uddlBusy=0;
+  return rc;
+}
+/* Resume only the original frozen request. In particular a lost Capture or
+** Submit reply cannot create a new first-Submit capability. Managed Resume
+** observes the same request before taking any allowed continuation action. */
+int sqlite3UddlResumeFrozen(sqlite3 *db){
+  int depth=sqlite3UddlMutexDepth(db->mutex);
+  if( db->publicationManaged!=3 || db->uddlConnection<=0
+   || !db->uddlIdentityKnown || !db->pUddlFrozen
+   || !db->pUddlFrozenImage || !db->uddlCaptureAttempted
+   || db->uddlLocalState!=1 || !db->uddlFrozenExplicit
+   || memcmp(db->pUddlFrozen->request,db->uddlLast+36,16)!=0 ){
+    return SQLITE_AUTH;
+  }
+  if( !db->uddlUsers || db->uddlBusy || !db->pUddlCaptureOwner
+   || depth<0 || depth>1 || !sqlite3UddlCaptureAllowed(db) ) return SQLITE_BUSY;
+  return uddlRequestActionOwned(db,SQLITE_UDDL_REQUEST_RESUME,
+                               db->pUddlFrozen->request);
+}
+static int uddlCaptureRequest(sqlite3*, const UddlEventBatch*, int, int);
+/* Resume a completed native freeze whose first bridge call demonstrably never
+** occurred. No SQL/VM is restarted and no replacement key or event is created.
+** A lost Capture reply must instead use the existing correlated recovery path.
+** This operation leaves scratch, statements and actual autocommit untouched. */
+static int uddlCaptureRetained(sqlite3 *db, int cancel){
+  int i, rc;
+  assert( sqlite3_mutex_held(db->mutex) && db->uddlUsers>0 );
+  if( db->eOpenState!=SQLITE_STATE_OPEN || !db->uddlIdentityKnown
+   || !db->pUddlFrozen || !db->pUddlFrozenImage || db->uddlCaptureAttempted
+   || db->uddlRequest || (db->uddlDiagnosticKnown&1)==0
+   || memcmp(db->pUddlFrozen->request,db->uddlLast+36,16)!=0
+   || uddlGetLittle(db->uddlLast+16,4)!=SQLITE_UDDL_NATIVE_RESULT_KNOWN
+   || (i64)uddlGetLittle(db->uddlLast+20,8)!=db->uddlConnection ){
+    return SQLITE_AUTH;
+  }
+  if( db->uddlBusy || db->pUddlCaptureOwner || db->nVdbeActive
+   || db->nVdbeRead || db->nVdbeWrite || db->nStatement ) return SQLITE_BUSY;
+  for(i=0; i<db->nDb; i++){
+    Btree *bt=db->aDb[i].pBt;
+    if( bt && (sqlite3BtreeSharable(bt)
+        || !sqlite3PagerIsMemdb(sqlite3BtreePager(bt))
+        || (i!=0 && sqlite3BtreeTxnState(bt)==SQLITE_TXN_WRITE)) ){
+      return SQLITE_AUTH;
+    }
+  }
+  cancel=cancel || AtomicLoad(&db->u1.isInterrupted);
+  if( !cancel ){
+    if( db->uddlLocalState!=1
+     || sqlite3BtreeTxnState(db->aDb[0].pBt)!=SQLITE_TXN_WRITE ){
+      return SQLITE_ABORT;
+    }
+    rc=sqlite3UddlVerifyFrozenImage(db);
+    if( rc!=SQLITE_OK ){
+      if( rc==SQLITE_ABORT ){
+        db->uddlLocalState=3;
+        sqlite3UddlRememberNativeError(db,rc,0);
+      }
+      return rc;
+    }
+  }
+  /* Explicit cancellation needs exact F, not fresh evaluation. Even when local
+  ** cleanup is restricted, its durable P/C disposition remains independently
+  ** observable. Never clear that local restriction here. */
+  return uddlCaptureRequest(db,db->pUddlFrozen,db->uddlOriginalRc,cancel);
+}
+int sqlite3UddlNativeControl(sqlite3 *db, sqlite3_uddl_request *out){
+  u8 saved[136], guid[16];
+  int operation, rc=SQLITE_OK;
+  assert( sqlite3_mutex_held(db->mutex) );
+  if( !out || (out->iVersion!=1 && out->iVersion!=2) || out->reserved )
+    return SQLITE_MISUSE_BKPT;
+  {
+    int required=out->iVersion==1 ? sizeof(*out) : sizeof(sqlite3_uddl_request_v2);
+    if( out->nByte<required ) return SQLITE_RANGE; /* No partial header. */
+    if( out->nByte!=required ) return SQLITE_MISUSE_BKPT;
+  }
+  operation=out->eOperation;
+  if( operation<SQLITE_UDDL_REQUEST_SNAPSHOT || operation>SQLITE_UDDL_REQUEST_LOCAL_SETTLE )
+    return SQLITE_MISUSE_BKPT;
+  if( db->publicationManaged!=3 || db->uddlConnection<=0 ) return SQLITE_NOTFOUND;
+  if( operation==SQLITE_UDDL_REQUEST_SNAPSHOT ){
+    /* The snapshot remains available during I/O and after allocation failure.
+    ** Historical evidence is not a fresh response or current applicability. */
+    uddlControlOutput(db,out,db->uddlLast,1);
+    return SQLITE_OK;
+  }
+  memcpy(saved,db->uddlLast,sizeof(saved));
+  memcpy(guid,out->requestId,16);
+  if( db->uddlBusy || db->uddlUsers ){
+    uddlLocalError(saved,SQLITE_BUSY,"NATIVE_CALL_ACTIVE");
+    uddlControlOutput(db,out,saved,1);
+    return SQLITE_BUSY;
+  }
+  if( operation!=SQLITE_UDDL_REQUEST_RECONNECT && uddlZeroGuid(guid) ){
+    uddlLocalError(saved,SQLITE_MISUSE,"ORIGINAL_REQUEST_REQUIRED");
+    uddlControlOutput(db,out,saved,1);
+    return SQLITE_MISUSE_BKPT;
+  }
+  if( operation!=SQLITE_UDDL_REQUEST_RECONNECT &&
+      !uddlZeroGuid(saved+36) && memcmp(guid,saved+36,16)!=0 ){
+    uddlLocalError(saved,SQLITE_BUSY,"DIFFERENT_REQUEST_USE_SEPARATE_CONNECTION");
+    uddlControlOutput(db,out,saved,1);
+    return SQLITE_BUSY;
+  }
+  if( (operation==SQLITE_UDDL_REQUEST_SUBMIT || operation==SQLITE_UDDL_REQUEST_CANCEL)
+   && db->nVdbeWrite!=0 ){
+    /* This public recovery route cannot freeze or settle an executing writer.
+    ** Native completion has its own qualified retained-effects owner. */
+    uddlLocalError(saved,SQLITE_BUSY,"NATIVE_WRITER_ACTIVE");
+    uddlControlOutput(db,out,saved,1);
+    return SQLITE_BUSY;
+  }
+  {
+    int depth=sqlite3UddlMutexDepth(db->mutex);
+    if( depth<0 || depth>1 ){
+      uddlLocalError(saved,SQLITE_BUSY,"NATIVE_MUTEX_SCOPE_UNQUALIFIED");
+      uddlControlOutput(db,out,saved,1);
+      return SQLITE_BUSY;
+    }
+  }
+  rc=sqlite3UddlOperationEnter(db,0);
+  if( rc!=SQLITE_OK ){
+    uddlLocalError(saved,rc,"NATIVE_OPERATION_ACTIVE");
+    uddlControlOutput(db,out,saved,1);
+    return rc;
+  }
+  if( operation==SQLITE_UDDL_REQUEST_LOCAL_SETTLE ){
+    rc=uddlLocalSettle(db);
+    db->uddlLocalRc=rc;
+    memcpy(saved,db->uddlLast,sizeof(saved));
+    uddlLocalError(saved,rc,rc==SQLITE_OK ? "LOCAL_SETTLED_NOT_PUBLICATION" :
+                   "LOCAL_SETTLEMENT_RESTRICTED");
+    uddlControlOutput(db,out,saved,1);
+    sqlite3UddlOperationLeave(db);
+    return rc;
+  }
+  if( (operation==SQLITE_UDDL_REQUEST_RESUME
+       || operation==SQLITE_UDDL_REQUEST_CANCEL)
+   && db->pUddlFrozen && !db->uddlCaptureAttempted ){
+    rc=uddlCaptureRetained(db,operation==SQLITE_UDDL_REQUEST_CANCEL);
+    if( rc!=SQLITE_OK && !db->uddlCaptureAttempted ){
+      uddlLocalError(db->uddlLast,rc,"NATIVE_CAPTURE_NOT_SUBMITTED");
+    }
+  }else{
+    rc=uddlRequestActionOwned(db,operation,guid);
+  }
+  memcpy(saved,db->uddlLast,sizeof(saved));
+  uddlControlOutput(db,out,saved,0);
+  if( rc!=SQLITE_OK ) sqlite3_log(rc,"UDDL: %s",out->diagnostic);
+  sqlite3UddlOperationLeave(db);
+  return rc;
+}
+#endif /* SQLITE_ENABLE_UDDL_NATIVE */
+
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+/* Submit only an already owned, bounded retained-effects batch. The completion
+** controller installs pUddlFrozen/Image before calling, closes its cursors,
+** drops B-tree locks, and retains its operation owner. This function never
+** executes SQL or commits/rolls back scratch. It is not an admission API.
+**
+** Capture may have persisted F even if its reply is unavailable. Once invoked,
+** keep the exact original request and require correlated recovery; never make
+** another batch/key or infer permission to repeat first submission. */
+static int uddlCaptureRequest(
+  sqlite3 *db, const UddlEventBatch *batch, int nativeResult, int cancelRequested
+){
+  u8 *call=0, result[136], saved[136], submit[32];
+  i64 connection, request=0;
+  int i, j, total=0, bytes, offset, depth, rc, cancel=0;
+  assert( sqlite3_mutex_held(db->mutex) );
+  if( db->publicationManaged!=3 || db->uddlConnection<=0
+   || !db->uddlIdentityKnown || !batch || db->pUddlFrozen!=batch
+   || !db->pUddlFrozenImage ) return SQLITE_MISUSE_BKPT;
+  if( !db->uddlUsers || db->uddlBusy || db->uddlRequest
+   || db->uddlCaptureAttempted
+   || (!uddlZeroGuid(db->uddlLast+36)
+       && memcmp(db->uddlLast+36,batch->request,16)!=0) ) return SQLITE_BUSY;
+  depth=sqlite3UddlMutexDepth(db->mutex);
+  if( depth<0 || depth>1 || !sqlite3UddlCaptureAllowed(db) ) return SQLITE_BUSY;
+  if( nativeResult<0 || (nativeResult&255)==SQLITE_ROW
+   || batch->nEvent<=0 || batch->nEvent>UDDL_BATCH_EVENTS
+   || uddlZeroGuid(batch->request) || uddlZeroGuid(batch->business) ) return SQLITE_MISUSE_BKPT;
+  for(i=0; i<batch->nEvent; i++){
+    const UddlEventBody *event=&batch->aEvents[i];
+    if( !event->aBody || event->nBody<=0 || event->nBody>65536
+     || event->nBody>1048576-total || uddlZeroGuid(event->blockId) ) return SQLITE_TOOBIG;
+    for(j=0; j<i; j++){
+      if( memcmp(event->blockId,batch->aEvents[j].blockId,16)==0 ) return SQLITE_CONSTRAINT;
+    }
+    total+=event->nBody;
+  }
+  if( total!=batch->nBytes ) return SQLITE_MISUSE_BKPT;
+  if( (db->uddlDiagnosticKnown&1)!=0 && db->uddlOriginalRc!=nativeResult ){
+    return SQLITE_MISUSE_BKPT;
+  }
+  bytes=72+20*batch->nEvent+total;
+  connection=db->uddlConnection;
+  /* Reserve the fixed diagnostics before allocation or traffic. On failure,
+  ** this exact in-memory batch is known not to have called Capture yet. */
+  memset(saved,0,sizeof(saved));
+  memcpy(saved,"UDDLNR01",8);
+  uddlPutLittle(saved+12,(u32)nativeResult,4);
+  uddlPutLittle(saved+16,SQLITE_UDDL_NATIVE_RESULT_KNOWN,4);
+  uddlPutLittle(saved+20,(u64)connection,8);
+  memcpy(saved+36,batch->request,16);
+  uddlPutLittle(saved+52,SQLITE_UDDL_NEXT_RESUME,4);
+  db->uddlOriginalRc=nativeResult;
+  /* A retry before the first Capture may already have observed a native
+  ** final/cleanup error. Retain those categories; do not reset them to success. */
+  db->uddlDiagnosticKnown|=1;
+  db->uddlDiagnosticStored&=(u8)~1;
+  db->uddlDiagnosticRc=SQLITE_OK;
+  call=sqlite3_malloc64((sqlite3_uint64)bytes);
+  if( !call ){
+    uddlLocalError(saved,SQLITE_NOMEM,"NATIVE_CAPTURE_NOT_SUBMITTED");
+    memcpy(db->uddlLast,saved,sizeof(saved));
+    return SQLITE_NOMEM;
+  }
+  uddlCallHeader(call,2,connection,0,bytes-32);
+  memcpy(call+32,batch->request,16);
+  memcpy(call+48,batch->business,16);
+  uddlPutLittle(call+64,(u32)nativeResult,4);
+  uddlPutLittle(call+68,(u32)batch->nEvent,4);
+  offset=72;
+  for(i=0; i<batch->nEvent; i++){
+    const UddlEventBody *event=&batch->aEvents[i];
+    memcpy(call+offset,event->blockId,16);
+    uddlPutLittle(call+offset+16,(u32)event->nBody,4);
+    memcpy(call+offset+20,event->aBody,event->nBody);
+    offset+=20+event->nBody;
+  }
+  assert( offset==bytes );
+  uddlPutLittle(saved+52,SQLITE_UDDL_NEXT_LOOKUP,4);
+  uddlLocalError(saved,SQLITE_BUSY,"NATIVE_FREEZE_ACTIVE");
+  memcpy(db->uddlLast,saved,sizeof(saved));
+  db->uddlCaptureAttempted=1;
+  db->uddlBusy=1;
+  sqlite3_mutex_leave(db->mutex);
+  rc=sqlite3UddlBridgeInvoke(call,bytes,result,sizeof(result));
+  sqlite3_free(call);
+  request=(i64)uddlGetLittle(result+28,8);
+  if( request>0 && uddlRequestResult(result,connection,request,batch->request) ){
+    rc=uddlRetainRequestFacts(saved,result,rc);
+  }else{
+    request=0;
+    if( rc==SQLITE_OK ) rc=SQLITE_IOERR;
+    uddlLocalError(saved,rc,"NATIVE_FREEZE_UNRESOLVED");
+  }
+  if( rc==SQLITE_OK ){
+    /* Only the exact local freeze receipt grants this one first Submit call.
+    ** Neither a recovered handle nor absence of a send marker recreates it. */
+    if( uddlGetLittle(saved+16,4)!=SQLITE_UDDL_NATIVE_RESULT_KNOWN
+     || uddlGetLittle(saved+52,4)!=SQLITE_UDDL_NEXT_SUBMIT
+     || (int)uddlGetLittle(saved+12,4)!=nativeResult ){
+      rc=SQLITE_IOERR;
+      uddlLocalError(saved,rc,"NATIVE_FREEZE_RECEIPT_INVALID");
+    }else{
+      sqlite3_mutex_enter(db->mutex);
+      assert( db->uddlBusy && db->uddlConnection==connection );
+      db->uddlRequest=request;
+      db->uddlDiagnosticStored|=1; /* Exact successful frozen-spool receipt. */
+      memcpy(db->uddlLast,saved,sizeof(saved));
+      db->uddlBusy=0;
+      if( AtomicLoad(&db->u1.isInterrupted) ){
+        sqlite3UddlRememberNativeError(db,SQLITE_INTERRUPT,0);
+      }
+      /* Keep the existing operation owner while persisting any native errors
+      ** observed before/during Capture. Unknown diagnostics cannot be discarded
+      ** before the first acceptance-capable submission. */
+      sqlite3UddlFlushNativeErrors(db);
+      rc=db->uddlDiagnosticRc;
+      if( rc==SQLITE_OK
+       && (db->uddlDiagnosticKnown&~db->uddlDiagnosticStored&6)!=0 ){
+        rc=SQLITE_IOERR;
+      }
+      cancel=cancelRequested || AtomicLoad(&db->u1.isInterrupted)!=0;
+      db->uddlBusy=1;
+      if( rc==SQLITE_OK ){
+        if( !cancel ){
+          uddlPutLittle(saved+16,SQLITE_UDDL_NATIVE_RESULT_KNOWN|
+                                 SQLITE_UDDL_POSSIBLE_SUBMISSION,4);
+        }
+        uddlPutLittle(saved+52,SQLITE_UDDL_NEXT_LOOKUP,4);
+        uddlLocalError(saved,SQLITE_BUSY,cancel ?
+                       "NATIVE_CANCELLATION_ACTIVE" : "NATIVE_SUBMISSION_ACTIVE");
+      }else{
+        uddlLocalError(saved,rc,"NATIVE_DIAGNOSTICS_UNCONFIRMED");
+      }
+      memcpy(db->uddlLast,saved,sizeof(saved));
+      sqlite3_mutex_leave(db->mutex);
+      if( rc==SQLITE_OK ){
+        /* Interrupt observed before submission uses the existing same-request
+        ** P/C winner. A cancellation receipt never means publication success;
+        ** a racing P/A or lost response is preserved, not silently abandoned. */
+        uddlCallHeader(submit,cancel ? 15 : 3,connection,request,0);
+        rc=sqlite3UddlBridgeInvoke(submit,sizeof(submit),result,sizeof(result));
+        if( uddlRequestResult(result,connection,request,batch->request) ){
+          rc=uddlRetainRequestFacts(saved,result,rc);
+        }else{
+          if( rc==SQLITE_OK ) rc=SQLITE_IOERR;
+          uddlLocalError(saved,rc,cancel ?
+                         "NATIVE_CANCELLATION_UNRESOLVED" : "NATIVE_SUBMISSION_UNRESOLVED");
+        }
+        if( cancel ){
+          if( !cancelRequested && rc==SQLITE_OK ) rc=SQLITE_INTERRUPT;
+        }else if( rc==SQLITE_OK && (uddlGetLittle(saved+16,4)&
+                    SQLITE_UDDL_PUBLICATION_COMPLETE)==0 ){
+          rc=SQLITE_ERROR;
+          uddlLocalError(saved,rc,"NATIVE_PUBLICATION_INCOMPLETE");
+        }
+      }
+    }
+  }
+  sqlite3_mutex_enter(db->mutex);
+  assert( db->uddlBusy && db->uddlConnection==connection );
+  assert( db->pUddlFrozen==batch && db->uddlCaptureAttempted );
+  if( request>0 ) db->uddlRequest=request;
+  /* An interrupt during service I/O does not retract P/A or a durable subset.
+  ** Retain it as a native error and leave original-request reconciliation live. */
+  if( AtomicLoad(&db->u1.isInterrupted) ){
+    sqlite3UddlRememberNativeError(db,SQLITE_INTERRUPT,0);
+    if( rc==SQLITE_OK ) rc=SQLITE_INTERRUPT;
+  }
+  if( nativeResult==SQLITE_OK || nativeResult==SQLITE_DONE ){
+    int error=db->uddlFinalRc ? db->uddlFinalRc : db->uddlCleanupRc;
+    if( error ) uddlPutLittle(saved+12,(u32)error,4);
+  }
+  memcpy(db->uddlLast,saved,sizeof(saved));
+  db->uddlBusy=0;
+  return rc;
+}
+int sqlite3UddlCaptureSubmit(
+  sqlite3 *db, const UddlEventBatch *batch, int nativeResult
+){
+  return uddlCaptureRequest(db,batch,nativeResult,0);
+}
+#endif /* SQLITE_ENABLE_UDDL_NATIVE */

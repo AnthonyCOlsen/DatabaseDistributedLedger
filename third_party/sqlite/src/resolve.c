@@ -1161,21 +1161,25 @@ static int resolveExprStep(Walker *pWalker, Expr *pExpr){
 #ifndef SQLITE_OMIT_WINDOWFUNC
       Window *pWin = (IsWindowFunc(pExpr) ? pExpr->y.pWin : 0);
 #endif
-#ifdef SQLITE_ENABLE_UDDL_STEP2A
-      /* UDDL-TODO: function calls are unsupported, including inline and
-      ** window optimizations that would never reach an OP_Function. */
-      sqlite3ErrorMsg(pParse, "%s", UDDL_FUNCTION_ERROR);
-      pParse->rc = SQLITE_AUTH;
-      pNC->nNcErr++;
-      sqlite3_log(SQLITE_AUTH, "%s", UDDL_FUNCTION_ERROR);
-      return WRC_Abort;
-#endif
       assert( !ExprHasProperty(pExpr, EP_xIsSelect|EP_IntValue) );
       assert( pExpr->pLeft==0 || pExpr->pLeft->op==TK_ORDER );
       pList = pExpr->x.pList;
       n = pList ? pList->nExpr : 0;
       zId = pExpr->u.zToken;
       pDef = sqlite3FindFunction(pParse->db, zId, n, enc, 0);
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+      /* Check before LIKE, inline, aggregate or window optimizations.
+      ** A matching name or internal-function PRAGMA is not an exception. */
+      if( !sqlite3UddlFunctionAllowed(pParse->db, pDef, n,
+                                      pExpr->uddlFunctionScope,
+                                      pExpr->uddlSchemaOp) ){
+        sqlite3ErrorMsg(pParse, "%s", UDDL_FUNCTION_ERROR);
+        pParse->rc = SQLITE_AUTH;
+        pNC->nNcErr++;
+        sqlite3_log(SQLITE_AUTH, "%s", UDDL_FUNCTION_ERROR);
+        return WRC_Abort;
+      }
+#endif
       if( pDef==0 ){
         pDef = sqlite3FindFunction(pParse->db, zId, -2, enc, 0);
         if( pDef==0 ){

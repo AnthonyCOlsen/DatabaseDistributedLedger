@@ -1,0 +1,47 @@
+namespace UserDimensions.Ledger;
+
+// Read-only location observation. It never creates an official database or
+// sidecar. A confirmed missing projection is distinct from inaccessible storage:
+// accepted ledger work remains independent of Step 3 reconstruction.
+internal static class MutationLocation
+{
+    internal static bool ProjectionMissing(string databasePath)
+    {
+        try
+        {
+            Paths.Safe(databasePath);
+            using var file = new FileStream(databasePath, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            _ = file.Length;
+            return false;
+        }
+        catch (FileNotFoundException)
+        {
+            try
+            {
+                var parent = Path.GetDirectoryName(databasePath) ?? throw new IOException("No parent.");
+                Paths.Safe(parent);
+                // Enumeration distinguishes an accessible parent from File.Exists
+                // returning false on access denial. The result is an observation,
+                // not permission to create or overwrite a destination.
+                using var entries = Directory.EnumerateFileSystemEntries(parent).GetEnumerator();
+                _ = entries.MoveNext();
+                if ((File.GetAttributes(parent) & FileAttributes.Directory) == 0)
+                    throw new IOException("Parent is not a directory.");
+                return true;
+            }
+            catch (Exception e) when (e is LedgerException or IOException or UnauthorizedAccessException)
+            {
+                throw Unavailable();
+            }
+        }
+        catch (Exception e) when (e is LedgerException or IOException or UnauthorizedAccessException)
+        {
+            throw Unavailable();
+        }
+    }
+
+    private static LedgerException Unavailable() => new("LOCATION_UNAVAILABLE", 4,
+        "Database location is inaccessible or cannot be validated; a later valid call must revalidate it before maintenance resumes.");
+}
+

@@ -1709,14 +1709,7 @@ static int valueFromFunction(
   ExprList *pList = 0;            /* Function arguments */
   int i;                          /* Iterator variable */
 
-#ifdef SQLITE_ENABLE_UDDL_STEP2A
-  /* STAT4 can evaluate functions while preparing a statement, outside VDBE. */
-  *ppVal = 0;
-  sqlite3ErrorMsg(pCtx->pParse, "%s", UDDL_FUNCTION_ERROR);
-  pCtx->pParse->rc = SQLITE_AUTH;
-  sqlite3_log(SQLITE_AUTH, "%s", UDDL_FUNCTION_ERROR);
-  return SQLITE_AUTH;
-#endif
+
   assert( pCtx!=0 );
   assert( (p->flags & EP_TokenOnly)==0 );
   assert( ExprUseXList(p) );
@@ -1724,6 +1717,18 @@ static int valueFromFunction(
   if( pList ) nVal = pList->nExpr;
   assert( !ExprHasProperty(p, EP_IntValue) );
   pFunc = sqlite3FindFunction(db, p->u.zToken, nVal, enc, 0);
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  /* STAT4 must not execute a schema helper during planning. A qualified
+  ** internal expression remains available for its guarded VM evaluation;
+  ** application expressions still fail before any callback is invoked. */
+  *ppVal = 0;
+  if( sqlite3UddlFunctionAllowed(db,pFunc,nVal,p->uddlFunctionScope,
+                                 p->uddlSchemaOp) ) return SQLITE_OK;
+  sqlite3ErrorMsg(pCtx->pParse, "%s", UDDL_FUNCTION_ERROR);
+  pCtx->pParse->rc = SQLITE_AUTH;
+  sqlite3_log(SQLITE_AUTH, "%s", UDDL_FUNCTION_ERROR);
+  return SQLITE_AUTH;
+#endif
 #ifdef SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION
   if( pFunc==0 ) return SQLITE_OK;
 #endif
