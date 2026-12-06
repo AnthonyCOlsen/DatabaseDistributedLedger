@@ -1,0 +1,61 @@
+name: Managed discovery smoke
+on:
+  push:
+    branches: [qa/step2-managed-discovery-smoke]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    if: github.repository == 'AnthonyCOlsen/DatabaseDistributedLedger' && github.run_attempt == 1
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      DOTNET_INSTALL_DIR: C:\Program Files\dotnet
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      UDDL_SMOKE_RECEIPT: ${{ runner.temp }}\2026-12-05-UDDL-smoke-${{ github.run_id }}-${{ github.run_attempt }}.json
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          path: candidate
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify candidate
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $pin='77ef987cd68bd9457548fe940da30ad3725c394b'
+          $parent=git -C candidate rev-parse HEAD^
+          if($LASTEXITCODE -ne 0 -or $parent -cne $pin){throw 'Wrong parent'}
+          $files=@('.github/workflows/step2-managed-discovery-smoke.yml','tests/IndependentQA/run-managed-discovery.ps1')
+          $actual=@(git -C candidate diff --name-only $pin HEAD)
+          if($LASTEXITCODE -ne 0 -or @(Compare-Object ($actual|Sort-Object) ($files|Sort-Object)).Count){throw 'Wrong scope'}
+          foreach($f in $files){
+            $p=Join-Path candidate $f
+            $b=[IO.File]::ReadAllBytes((Resolve-Path $p))
+            $u=New-Object Text.UTF8Encoding($false,$true)
+            $t=$u.GetString($b)
+            if($f.EndsWith('.yml')){$t=$t.Replace(([string][char]13+[char]10),[string][char]10);$b=$u.GetBytes($t)}
+            if($t.Contains([string][char]13) -or -not $t.EndsWith([string][char]10) -or $t.StartsWith([string][char]65279)){throw 'Encoding'}
+            Write-Output "$f bytes=$($b.Length) sha256=$([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($b)).Replace('-',''))"
+          }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 77ef987cd68bd9457548fe940da30ad3725c394b
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          global-json-file: source/global.json
+      - name: One guest smoke
+        shell: powershell
+        run: |
+          & ./candidate/tests/IndependentQA/run-managed-discovery.ps1 -Src "$env:GITHUB_WORKSPACE\source"
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: redacted-discovery-receipt
+          path: ${{ env.UDDL_SMOKE_RECEIPT }}
+          if-no-files-found: warn
+          retention-days: 7
