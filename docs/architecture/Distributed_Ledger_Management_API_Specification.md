@@ -170,6 +170,8 @@ A Phase 1 block's reported disposition uses `retained`, `pending`, `quarantined`
 
 ## 5. SQL behavior, read barriers, and errors
 
+**Managed-only scope — Owner clarification, 2026-12-05:** The native API and SQL compatibility requirements below concern supported managed `.DLDB` operations. UDDL does not open or operate on traditional SQLite-format `.db` databases, including through attachment or an ordinary-engine fallback. Reject unsupported targets through native error reporting without changing their contents; preserve existing managed-target validation and official-storage protections. A filename suffix alone does not establish format or authority. This decision does not freeze a new error code, authorize an import/conversion API, or change internal provisional-storage permissions.
+
 **Owner-selected native statement completion (2026-12-03):**
 
 Stopping consumption of returned rows does not constitute mutation cancellation. For supported statements, preserve SQLite's native statement-finalization and transaction semantics when `sqlite3_reset()` or `sqlite3_finalize()` ends the current execution. Within an explicit transaction, retain the statement's surviving provisional effects for subsequent COMMIT or ROLLBACK, subject to normal statement errors and conflict-resolution behavior; resetting or finalizing one statement must not implicitly commit the enclosing transaction.
