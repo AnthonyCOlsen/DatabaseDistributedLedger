@@ -1,3 +1,5 @@
+![UDDL Header Image](docs/diagrams/UDDL_Header.png)
+
 # Database Distributed Ledger
 
 **Created and directed by Anthony Charles Olsen, developed with AI assistance.**
