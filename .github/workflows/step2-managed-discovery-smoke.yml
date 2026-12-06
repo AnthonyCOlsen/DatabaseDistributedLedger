@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   smoke:
-    if: github.repository == 'AnthonyCOlsen/DatabaseDistributedLedger' && github.run_attempt == 1
+    if: github.repository == 'AnthonyCOlsen/DatabaseDistributedLedger' && github.run_attempt == 1 && github.event.before == '912ef7312b0c2ca5fa07e0791aeeead15707e516'
     runs-on: windows-2025
     timeout-minutes: 15
     env:
@@ -18,7 +18,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: candidate
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - name: Verify candidate
         shell: powershell
@@ -26,10 +26,12 @@ jobs:
           $ErrorActionPreference='Stop'
           $pin='77ef987cd68bd9457548fe940da30ad3725c394b'
           $parent=git -C candidate rev-parse HEAD^
-          if($LASTEXITCODE -ne 0 -or $parent -cne $pin){throw 'Wrong parent'}
+          if($LASTEXITCODE -ne 0 -or $parent -cne '912ef7312b0c2ca5fa07e0791aeeead15707e516'){throw 'Wrong parent'}
           $files=@('.github/workflows/step2-managed-discovery-smoke.yml','tests/IndependentQA/run-managed-discovery.ps1')
           $actual=@(git -C candidate diff --name-only $pin HEAD)
           if($LASTEXITCODE -ne 0 -or @(Compare-Object ($actual|Sort-Object) ($files|Sort-Object)).Count){throw 'Wrong scope'}
+          $scriptPath=Join-Path candidate 'tests/IndependentQA/run-managed-discovery.ps1'
+          if((Get-FileHash -LiteralPath $scriptPath -Algorithm SHA256).Hash -ine '6d18dcc9df34f606d00b6701834204e6bb1c6ed14159e3d44ce363831de18c2a'){throw 'Wrong reviewed script hash'}
           foreach($f in $files){
             $p=Join-Path candidate $f
             $b=[IO.File]::ReadAllBytes((Resolve-Path $p))
