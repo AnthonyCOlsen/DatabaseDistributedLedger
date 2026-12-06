@@ -6,19 +6,18 @@ permissions:
   contents: read
 jobs:
   smoke:
-    if: github.repository == 'AnthonyCOlsen/DatabaseDistributedLedger' && github.run_attempt == 1 && github.event.before == '912ef7312b0c2ca5fa07e0791aeeead15707e516'
+    if: github.repository == 'AnthonyCOlsen/DatabaseDistributedLedger' && github.run_attempt == 1 && github.event.before == '252975477a22bb32e13be2bfb3adb15e4827c9c1'
     runs-on: windows-2025
     timeout-minutes: 15
     env:
       DOTNET_INSTALL_DIR: C:\Program Files\dotnet
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
-      UDDL_SMOKE_RECEIPT: ${{ runner.temp }}\2026-12-05-UDDL-smoke-${{ github.run_id }}-${{ github.run_attempt }}.json
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ github.sha }}
           path: candidate
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - name: Verify candidate
         shell: powershell
@@ -26,7 +25,7 @@ jobs:
           $ErrorActionPreference='Stop'
           $pin='77ef987cd68bd9457548fe940da30ad3725c394b'
           $parent=git -C candidate rev-parse HEAD^
-          if($LASTEXITCODE -ne 0 -or $parent -cne '912ef7312b0c2ca5fa07e0791aeeead15707e516'){throw 'Wrong parent'}
+          if($LASTEXITCODE -ne 0 -or $parent -cne '252975477a22bb32e13be2bfb3adb15e4827c9c1'){throw 'Wrong parent'}
           $files=@('.github/workflows/step2-managed-discovery-smoke.yml','tests/IndependentQA/run-managed-discovery.ps1')
           $actual=@(git -C candidate diff --name-only $pin HEAD)
           if($LASTEXITCODE -ne 0 -or @(Compare-Object ($actual|Sort-Object) ($files|Sort-Object)).Count){throw 'Wrong scope'}
@@ -51,6 +50,8 @@ jobs:
           global-json-file: source/global.json
       - name: One guest smoke
         shell: powershell
+        env:
+          UDDL_SMOKE_RECEIPT: ${{ runner.temp }}\2026-12-05-UDDL-smoke-${{ github.run_id }}-${{ github.run_attempt }}.json
         run: |
           & ./candidate/tests/IndependentQA/run-managed-discovery.ps1 -Src "$env:GITHUB_WORKSPACE\source"
           exit $LASTEXITCODE
@@ -58,6 +59,6 @@ jobs:
         if: always()
         with:
           name: redacted-discovery-receipt
-          path: ${{ env.UDDL_SMOKE_RECEIPT }}
+          path: ${{ runner.temp }}\2026-12-05-UDDL-smoke-${{ github.run_id }}-${{ github.run_attempt }}.json
           if-no-files-found: warn
           retention-days: 7
