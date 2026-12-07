@@ -113,7 +113,7 @@ The current approved signed block version is two bytes `01 03` for **1.03** with
 3. Trusted ledger-to-SQLite projector, read consistency, `.STAT`, recovery, full replay.
 4. Best-effort push and periodic `TREE.HASH`-assisted peer reconciliation.
 
-Normal `.BLK` inventory is independent of local-only historical `.XBLK` archives; archived blocks never propagate until later reauthorized and restored. Configurable projection delay defaults to 0 seconds. Exact `TREE.HASH` byte grammar and peer protocol remain for Phase 4. All SQLite upstream tests are preserved; Windows 11 is initial QA acceptance platform. Project Manager coordinates work; Developer owns code, QA tests, Architect design docs and Security reviews.
+Normal `.BLK` inventory is independent of local-only historical `.XBLK` archives; archived blocks never propagate until later reauthorized and restored. Step 3 configurable projection delay defaults to 60 seconds and accepts whole seconds from 0 through 2,592,000 (30 days). This is the Owner's December 7, 2026 design decision, not a claim of implemented projector configuration. Exact `TREE.HASH` byte grammar and peer protocol remain for Phase 4. All SQLite upstream tests are preserved; Windows 11 is initial QA acceptance platform. Project Manager coordinates work; Developer owns code, QA tests, Architect design docs and Security reviews.
 
 **Repository:** https://github.com/AnthonyCOlsen/DatabaseDistributedLedger
 
