@@ -80,11 +80,12 @@ internal sealed class WindowsLedgerService
                 // service identity/profile, not the installer user's identity.
                 exitCode = MutationServiceAdministration.Run(
                     ["service", "provision", "--registry", registry],
-                    stdout, stderr, stop.Token, Progress);
+                    stdout, stderr, stop.Token, Progress, installed: true);
             }
             else
             {
-                LedgerServiceManagement.RunWindows(registry, stdout, stderr, stop.Token, Ready, Progress);
+                // An installed normal service cannot change role through its registry.
+                LedgerServiceManagement.RunWindows(registry, stdout, stderr, stop.Token, Ready, Progress, installed: true);
                 exitCode = 0;
             }
         }

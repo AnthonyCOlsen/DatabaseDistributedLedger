@@ -49,6 +49,19 @@ if(args.Length==1 && args[0]=="--frozen-intent-store") { Tests.RunFrozenIntentSt
 if(args.Length==1 && args[0]=="--qa015-d01") { Tests.RunMissingGenesis(); return Tests.Finish(); }
 if(args.Length==1 && args[0]=="--pre-signing") { Tests.RunPreSigningRecovery(); return Tests.Finish(); }
 if(args.Length==1 && args[0]=="--qa014") { Tests.RunQa014Resolution(); return Tests.Finish(); }
+if (args is ["--ledger-endpoint" or "--ledger-endpoint-live", ..])
+{
+    if (args.Length != 2)
+    {
+        Console.Error.WriteLine("Usage: --ledger-endpoint|--ledger-endpoint-live FIXTURE_DIRECTORY");
+        Console.Error.WriteLine("Native SQLite DLL selection requires the matching-build and fixture preflight, which is not implemented.");
+        return 2;
+    }
+    if (!OperatingSystem.IsWindows()) return 2;
+    Console.WriteLine("Managed regression checks only. Native disposable-host exercise and fixture preflight were NOT RUN.");
+    Tests.RunLedgerEndpoint(args[1], args[0] == "--ledger-endpoint-live");
+    return Tests.Finish();
+}
 Tests.RunProtocol();
 Tests.RunIdentity();
 Tests.RunIntegration();

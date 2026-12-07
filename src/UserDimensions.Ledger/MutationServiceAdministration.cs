@@ -9,7 +9,8 @@ namespace UserDimensions.Ledger;
 [SupportedOSPlatform("windows")]
 internal static class MutationServiceAdministration
 {
-    internal static int Run(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken stop, Action? progress = null)
+    internal static int Run(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken stop, Action? progress = null,
+        bool installed = false)
     {
         bool possibleEffect = false;
         string operation = args.Length > 1 ? args[1] : "invalid";
@@ -26,8 +27,11 @@ internal static class MutationServiceAdministration
             stop.ThrowIfCancellationRequested();
             // Same lease as the running service: offline administration cannot
             // change a live context or compete with another administrative writer.
-            using var owner = new IdentityLease("machine-ledger-service-v1");
             var registry = MutationRegistry.Load(args[3]);
+            Errors.Require(!installed || registry.Disposable is null, "SERVICE_REGISTRY_INVALID", 4,
+                "The installed service requires its normal host scope.");
+            using var owner = registry.AcquireHost();
+            if (provision || registry.Disposable is not null) registry.RequireServiceIdentity();
             progress?.Invoke();
             bool catalogSetup = provision && registry.AutomaticLocations is not null && registry.Databases.Count == 0;
             // Fresh catalog roots do not exist yet. Their separate bounded setup
@@ -40,10 +44,6 @@ internal static class MutationServiceAdministration
                 // Current-user DPAPI must bind first provision to the identity
                 // the installed service will actually use. An administrator's
                 // interactive token is not an interchangeable service identity.
-                var serviceSid = MutationInstalledClient.ServicePrincipal();
-                using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
-                Errors.Require(identity.User?.Value == serviceSid, "SERVICE_IDENTITY_REQUIRED", 4,
-                    "First provision must execute as the configured Ledger Service identity.");
                 if (catalogSetup)
                 {
                     MutationCatalogSetup.Provision(registry, args[3], new(), () => {
@@ -62,6 +62,7 @@ internal static class MutationServiceAdministration
                 {
                     var registration = registry.Databases[0];
                     using var ledger = OpenOriginal(registration);
+                    using var signingOwner = MutationIdentityOwnership.AcquireSigner(registration.Target.Signer);
                     progress?.Invoke();
                     _ = ledger.EvaluateRetained(); // Authenticate pinned retained history before first write.
                     progress?.Invoke();
@@ -80,6 +81,8 @@ internal static class MutationServiceAdministration
             {
                 var output = Paths.Absolute(args[5]);
                 RequireSeparateConfiguration(output, registry);
+                registry.Disposable?.RequireBelow(output, "registry");
+                registry.ExcludedDisposable?.RequireOutside(output);
                 MutationServiceStorage.ValidatePrivateRoot(Path.GetDirectoryName(output)!, requireProtected: true);
                 Errors.Require(!File.Exists(output) && !Directory.Exists(output), "OUTPUT_EXISTS", 4,
                     "Registry publication requires a new destination; existing snapshots are never overwritten.");
@@ -87,6 +90,7 @@ internal static class MutationServiceAdministration
                 {
                     stop.ThrowIfCancellationRequested();
                     using var ledger = OpenOriginal(registration);
+                    using var signingOwner = MutationIdentityOwnership.AcquireSigner(registration.Target.Signer);
                     if (registration.AllowFirstSetup)
                         MutationServiceStorage.ValidateFirstSetup(ledger, registration.Target,
                             registration.ServiceRoot, registration.CheckpointRoot);

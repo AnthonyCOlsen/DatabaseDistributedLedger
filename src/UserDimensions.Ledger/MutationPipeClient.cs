@@ -1,8 +1,10 @@
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
 
 namespace UserDimensions.Ledger;
 
@@ -30,7 +32,8 @@ internal sealed class MutationPipeClient : IDisposable
     private readonly SemaphoreSlim calls = new(1);
     private int disposed, connected;
 
-    internal MutationPipeClient(MutationDatabaseTarget target, MutationDatabaseProofSigner signer, string trustedServiceSid)
+    internal MutationPipeClient(MutationDatabaseTarget target, MutationDatabaseProofSigner signer, string trustedServiceSid,
+        string pipeName = MutationPipeEndpoint.Default)
     {
         this.target = MutationCallBinding.Create(target, MutationCallOperation.Identity, Guid.NewGuid()).Target;
         this.signer = signer ?? throw new ArgumentNullException(nameof(signer));
@@ -38,7 +41,7 @@ internal sealed class MutationPipeClient : IDisposable
         // Generic write also requests CreateNewInstance on Windows pipes.
         // Request exactly the existing client grant so ordinary local callers
         // can connect without acquiring the service-only endpoint capability.
-        pipe = new NamedPipeClientStream(".", MutationPipeServer.PipeName, MutationPipeServer.ClientAccess,
+        pipe = new NamedPipeClientStream(".", MutationPipeEndpoint.Validate(pipeName), MutationPipeServer.ClientAccess,
             PipeOptions.Asynchronous, TokenImpersonationLevel.Identification, HandleInheritability.None);
     }
 
@@ -46,17 +49,23 @@ internal sealed class MutationPipeClient : IDisposable
     {
         var security = pipe.GetAccessControl();
         var descriptor = new RawSecurityDescriptor(security.GetSecurityDescriptorBinaryForm(), 0);
-        Errors.Require(Equals(security.GetOwner(typeof(SecurityIdentifier)), service) &&
+        Errors.Require(GetNamedPipeServerProcessId(pipe.SafePipeHandle, out uint process) && process != 0 &&
+            Equals(descriptor.Owner, service) &&
             security.AreAccessRulesProtected && descriptor.DiscretionaryAcl is not null &&
             (descriptor.ControlFlags & ControlFlags.DiscretionaryAclPresent) != 0,
-            "SERVICE_PEER_UNTRUSTED", 4, "The local endpoint does not match its installed service identity.");
-        const PipeAccessRights privileged = PipeAccessRights.CreateNewInstance |
-            PipeAccessRights.ChangePermissions | PipeAccessRights.TakeOwnership;
-        foreach (PipeAccessRule rule in security.GetAccessRules(true, true, typeof(SecurityIdentifier)))
-            Errors.Require(rule.AccessControlType != AccessControlType.Allow ||
-                (rule.PipeAccessRights & privileged) == 0 || rule.IdentityReference == service,
+            "SERVICE_PEER_UNTRUSTED", 4, "The live local endpoint does not match its provisioned service identity.");
+        const int privileged = (int)(PipeAccessRights.CreateNewInstance |
+            PipeAccessRights.ChangePermissions | PipeAccessRights.TakeOwnership) | 0x50000000; // GENERIC_WRITE | GENERIC_ALL
+        foreach (GenericAce ace in descriptor.DiscretionaryAcl!)
+            Errors.Require(ace is QualifiedAce rule && (rule.AceQualifier == AceQualifier.AccessDenied ||
+                (rule.AceQualifier == AceQualifier.AccessAllowed &&
+                 ((rule.AccessMask & privileged) == 0 || rule.SecurityIdentifier == service))),
                 "SERVICE_PEER_UNTRUSTED", 4, "The local endpoint permits another identity to replace its service.");
     }
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint process);
 
     internal Task<MutationPipeReply> Locate(Guid correlation, CancellationToken stop)
         => Exchange(MutationCallBinding.Create(target, MutationCallOperation.Route, correlation), null, null, stop);

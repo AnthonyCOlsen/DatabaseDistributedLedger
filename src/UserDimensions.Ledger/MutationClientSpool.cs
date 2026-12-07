@@ -16,21 +16,25 @@ internal sealed partial class MutationClientSpool
     private readonly MutationDatabaseTarget target;
     private readonly InstanceManifest original;
     private readonly DurableFiles files;
+    private readonly MutationDisposableHost? disposable;
     private const int MaxSlots = 1024;
 
-    internal MutationClientSpool(string root, MutationDatabaseTarget target, DurableFiles files)
+    internal MutationClientSpool(string root, MutationDatabaseTarget target, DurableFiles files,
+        MutationDisposableHost? disposable = null)
     {
         this.root = Paths.Absolute(root);
         this.target = MutationCallBinding.Create(target, MutationCallOperation.Identity, Guid.NewGuid()).Target;
         original = new(target.InstanceId, target.Signer, new(target.LedgerId, target.GenesisHash));
         this.files = files ?? throw new ArgumentNullException(nameof(files));
+        this.disposable = disposable;
         RequireSeparateRoot(this.root, this.target);
         ValidateRoot();
     }
 
     // Explicit initialization of a pre-created protected, empty client root.
     // Never initializes an existing spool on open or repairs an incomplete one.
-    internal static void ProvisionEmpty(string root, MutationDatabaseTarget target, DurableFiles files)
+    internal static void ProvisionEmpty(string root, MutationDatabaseTarget target, DurableFiles files,
+        MutationDisposableHost? disposable = null)
     {
         root = Paths.Absolute(root);
         target = MutationCallBinding.Create(target, MutationCallOperation.Identity, Guid.NewGuid()).Target;
@@ -40,12 +44,12 @@ internal sealed partial class MutationClientSpool
             "Client initialization requires an explicitly supplied empty private root.");
         // No-overwrite publication is the initialization claim. Concurrent or
         // interrupted initialization is preserved and cannot silently become open.
-        files.Publish(Path.Combine(root, "provision"), Binding(target));
+        files.Publish(Path.Combine(root, "provision"), Binding(target, disposable));
         foreach (var name in new[] { "intents", "owners", "transmissions" })
             files.Directory(Path.Combine(root, name));
         files.Publish(Path.Combine(root, "owners", "index.lock"), []);
-        files.Publish(Path.Combine(root, "binding"), Binding(target));
-        _ = new MutationClientSpool(root, target, files);
+        files.Publish(Path.Combine(root, "binding"), Binding(target, disposable));
+        _ = new MutationClientSpool(root, target, files, disposable);
     }
 
     private static void RequireSeparateRoot(string root, MutationDatabaseTarget target)
@@ -57,13 +61,20 @@ internal sealed partial class MutationClientSpool
                 "INVALID_ARGUMENT", 2, "Client recovery storage must be separate from the database and support tree.");
     }
 
-    private byte[] Binding() => Binding(target);
-    private static byte[] Binding(MutationDatabaseTarget target)
+    private byte[] Binding() => Binding(target, disposable);
+    internal static byte[] Binding(MutationDatabaseTarget target, MutationDisposableHost? disposable)
     {
         using var bytes = new MemoryStream();
         using var w = new BinaryWriter(bytes, Binary.Utf8, true);
-        w.Write("UDDL-CLIENT-SPOOL-v1"u8);
+        w.Write(disposable is null ? "UDDL-CLIENT-SPOOL-v1"u8 : "UDDL-CLIENT-SPOOL-v2"u8);
         MutationCallBinding.WriteTarget(w, target);
+        if (disposable is not null)
+        {
+            w.Write(Binary.GuidBytes(disposable.Id));
+            w.Write(disposable.PipeName);
+            w.Write(disposable.Principal);
+            w.Write(disposable.Root);
+        }
         return bytes.ToArray();
     }
 
@@ -73,7 +84,7 @@ internal sealed partial class MutationClientSpool
         var binding = Path.Combine(root, "binding");
         MutationServiceStorage.ValidatePrivateFile(binding);
         Errors.Require(Paths.ReadBounded(binding, 256 * 1024).AsSpan().SequenceEqual(Binding()),
-            "CLIENT_CORRELATION_INVALID", 4, "Client spool belongs to another original target.");
+            "CLIENT_CORRELATION_INVALID", 4, "Client spool belongs to another original host or target.");
         foreach (var name in new[] { "intents", "owners", "transmissions" })
             MutationServiceStorage.ValidatePrivateRoot(Path.Combine(root, name));
     }
@@ -113,7 +124,7 @@ internal sealed partial class MutationClientSpool
     internal Lease Open(Guid request)
     {
         ValidateRoot();
-        var owner = Acquire(request);
+        var owner = Acquire(request, out _, allowAllocation: disposable is null);
         try
         {
             var slot = Path.Combine(root, "intents", request.ToString("N"));
@@ -135,7 +146,14 @@ internal sealed partial class MutationClientSpool
     internal IDisposable Reference(Guid request)
     {
         ValidateRoot();
-        return Acquire(request);
+        return Acquire(request, out _, allowAllocation: disposable is null);
+    }
+
+    internal void RequireKnownRequest(Guid request)
+    {
+        using var index = AcquireIndex(FileAccess.Read);
+        Errors.Require(ReadOwnerIndex().Contains(request), "CLIENT_CORRELATION_INVALID", 4,
+            "The original request has no retained association with this host.");
     }
 
     // Discovery enumerates stable references, including a reference whose F was
@@ -166,19 +184,22 @@ internal sealed partial class MutationClientSpool
     // Short index ownership coordinates bounded reference allocation/recovery.
     // No service traffic, payload reading or transaction-lifetime work occurs
     // under it. Request-owner acquisition is nonblocking before index release.
-    private FileStream AcquireIndex()
+    private FileStream AcquireIndex(FileAccess access = FileAccess.ReadWrite)
     {
         var path = Path.Combine(root, "owners", "index.lock");
         MutationServiceStorage.ValidatePrivateFile(path);
-        return new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        return new FileStream(path, FileMode.Open, access, FileShare.None);
     }
 
     private byte[] ReferenceRecord(Guid request)
     {
         var bytes = new byte[56];
-        "UDDLCOR1"u8.CopyTo(bytes);
+        (disposable is null ? "UDDLCOR1"u8 : "UDDLCOR2"u8).CopyTo(bytes);
         Binary.GuidBytes(request).CopyTo(bytes, 8);
-        StrictJson.Hex(MutationCallBinding.TargetDigest(target), 32).CopyTo(bytes, 24);
+        var digest = disposable is null
+            ? StrictJson.Hex(MutationCallBinding.TargetDigest(target), 32)
+            : SHA256.HashData(Binding());
+        digest.CopyTo(bytes, 24);
         return bytes;
     }
 
@@ -244,9 +265,7 @@ internal sealed partial class MutationClientSpool
         return ids;
     }
 
-    private FileStream Acquire(Guid request) => Acquire(request, out _);
-
-    private FileStream Acquire(Guid request, out bool allocated)
+    private FileStream Acquire(Guid request, out bool allocated, bool allowAllocation = true)
     {
         allocated = false;
         Errors.Require(request != Guid.Empty, "INVALID_ARGUMENT", 2, "Request identity is required.");
@@ -257,6 +276,8 @@ internal sealed partial class MutationClientSpool
         var ids = ReadOwnerIndex(reconcile: true);
         if (!ids.Contains(request))
         {
+            Errors.Require(allowAllocation, "CLIENT_CORRELATION_INVALID", 4,
+                "The original request has no retained association with this host.");
             Errors.Require(ids.Count < MaxSlots, "RESOURCE_LIMIT", 5, "Client correlation capacity exhausted.");
             files.Publish(path, ReferenceRecord(request));
             Errors.Require(ReadReference(path) == request, "CLIENT_CORRELATION_INVALID", 4,

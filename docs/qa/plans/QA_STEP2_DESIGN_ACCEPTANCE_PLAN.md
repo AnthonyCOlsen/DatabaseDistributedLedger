@@ -61,6 +61,12 @@ All sequences use future authorized synthetic fixtures and the real supported ca
 
 **Observability gaps:** Context generation/acquisition/release and disposal evidence, exact native result mappings, trustworthy custody checkpoints and independently established durability must be available on the exact future candidate. Missing observability is BLOCKED/NOT RUN, never PASS inferred from endpoint hashes or absence of a block. No new instrumentation, scripts, execution, protocol or identity policy is authorized here.
 
+### Disposable Ledger named-pipe checklist — PLANNED / NOT RUN
+
+The matching-build and fixture designation preflight is unimplemented and **NOT RUN**. It is required before any live disposable-host exercise. The endpoint regression commands accept a synthetic fixture directory only. The managed bridge ABI and the optional synthetic peer check provide managed regression coverage.
+
+Apply the [SQLite Plan §0.6 pairing, isolation and refusal checklist](../../architecture/SQLite_Architecture_and_Implementation_Plan.md#06-identity-proof-location-lifecycle-and-rebuild-integration) to the existing direct-native, concurrency and retained-recovery cases S2-A03, S2-T07, S2-F04/F05, TX-12 and FT-06. Use matching current client and host builds through completion of Steps 1–4. Verify the intended loaded SQLite DLL and protected disposable designation before native open. Include an independently designated disposable target with missing or conflicting routing and verify refusal without a connection to the normal pipe. Record build and runtime evidence separately and preserve existing case IDs and historical results.
+
 ### QA evidence methodology
 
 - **Oracle A — signed history:** independent protocol 1.03 fixture parser + Ed25519 and SHA-512 verification; validate raw block identity, signer, authorization, timestamp, event-kind/column/row GUIDs, typed values, immutable durable bytes and no duplicate publications.

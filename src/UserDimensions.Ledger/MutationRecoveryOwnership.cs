@@ -1,5 +1,4 @@
 using System.Runtime.Versioning;
-using System.Security.Principal;
 
 namespace UserDimensions.Ledger;
 
@@ -58,13 +57,10 @@ internal sealed class MutationRecoveryOwnership : IDisposable
     private void Acquire(string registryPath, string databasePath, CancellationToken stop, string? originalTargetDigest)
     {
         stop.ThrowIfCancellationRequested();
-        Own(new IdentityLease("machine-ledger-service-v1"));
         var registry = MutationRegistry.Load(registryPath);
-        using var identity = WindowsIdentity.GetCurrent();
-        Errors.Require(identity.User?.Value == MutationInstalledClient.ServicePrincipal(),
-            "SERVICE_IDENTITY_REQUIRED", 4, "Recovery requires the installed Ledger Service identity.");
-        MutationAdmissionCatalog? catalog = registry.AutomaticLocations is null ? null :
-            new(registry.Id, registry.ServicePrincipal, registry.AutomaticLocations, registry.Databases);
+        Own(registry.AcquireHost());
+        registry.RequireServiceIdentity();
+        var catalog = registry.OpenCatalog();
         var registrations = registry.Databases.Concat(
             catalog?.Registrations ?? Array.Empty<MutationDatabaseRegistration>()).ToArray();
         // Structural validation only. No host operation, catalog confirmation,
@@ -92,7 +88,11 @@ internal sealed class MutationRecoveryOwnership : IDisposable
         Registration = registration;
         stop.ThrowIfCancellationRequested();
         Own(new IdentityLease("root:" + Target.InstanceRoot.ToUpperInvariant()));
-        if (acquireIdentity) Own(new IdentityLease("identity:" + Target.InstanceId.ToString("D")));
+        if (acquireIdentity)
+        {
+            Own(new IdentityLease("identity:" + Target.InstanceId.ToString("D")));
+            Own(MutationIdentityOwnership.AcquireSigner(Target.Signer));
+        }
         Own(new IdentityLease("mutation-service:" + Registration.ServiceRoot.ToUpperInvariant()));
         Paths.Safe(Target.InstanceRoot);
         var manifestPath = Path.Combine(Target.InstanceRoot, "instance.identity.json");
