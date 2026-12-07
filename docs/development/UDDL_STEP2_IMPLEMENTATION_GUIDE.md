@@ -53,7 +53,7 @@ The client persists frozen intent/possible submission. Calls prove target/operat
 
 ## Managed file inventory
 
-Under [src/UserDimensions.Ledger](../../src/UserDimensions.Ledger/); listed Mutation*, LedgerServiceManagement and WindowsLedgerService files were added in PR 31.
+Under [src/UserDimensions.Ledger](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/tree/bfe3792aa098136dbafe9fe861d41b9ca6048532/src/UserDimensions.Ledger); listed Mutation*, LedgerServiceManagement and WindowsLedgerService files were added in PR 31.
 
 | Files | Role |
 | --- | --- |

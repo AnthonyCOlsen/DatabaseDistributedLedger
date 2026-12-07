@@ -28,7 +28,7 @@ flowchart TD
 
 Publication validates binding/event inputs and retained history, creates and signs a candidate, then checks candidate-specific canonical authorization before import/persistence. Matching retained originals follow the existing-publication path. Import/Join verify existing bytes; InitializeLedger creates genesis. SQL, projection and networking were outside Step 1.
 
-Core files are under [src/UserDimensions.Ledger](../../src/UserDimensions.Ledger/):
+Core files are under [src/UserDimensions.Ledger](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/tree/bfe3792aa098136dbafe9fe861d41b9ca6048532/src/UserDimensions.Ledger):
 
 | File | Role |
 | --- | --- |

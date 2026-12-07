@@ -23,7 +23,41 @@ def method(text,marker):
 
 
 def verify(root,output):
-    paths=['src/UserDimensions.Ledger/'+x+'.cs' for x in ('LedgerInstance','Management','Persistence','Protocol')]
+    ledger_path = 'src/UserDimensions.Ledger/LedgerInstance.cs'
+    flat_paths = [
+        'src/UserDimensions.Ledger/Management.cs',
+        'src/UserDimensions.Ledger/Persistence.cs',
+        'src/UserDimensions.Ledger/Protocol.cs',
+    ]
+    grouped_paths = [
+        'src/UserDimensions.Ledger/Management/Management.cs',
+        'src/UserDimensions.Ledger/Storage/Persistence.cs',
+        'src/UserDimensions.Ledger/Protocol/Protocol.cs',
+    ]
+
+    def present(path):
+        entry = root / path
+        return entry.exists() or entry.is_symlink()
+
+    flat_present = [present(path) for path in flat_paths]
+    grouped_present = [present(path) for path in grouped_paths]
+    if all(flat_present) and not any(grouped_present):
+        paths = [ledger_path, *flat_paths]
+    elif all(grouped_present) and not any(flat_present):
+        paths = [ledger_path, *grouped_paths]
+    else:
+        raise ValueError(
+            'Unsupported Ledger source layout: expected exactly one complete '
+            'flat or grouped layout without partial, mixed or duplicate paths.'
+        )
+
+    inputs = [root / path for path in paths]
+    if not all(path.is_file() for path in inputs):
+        raise ValueError('Ledger source layout contains a missing or non-file input.')
+    if any(path.samefile(other)
+           for index, path in enumerate(inputs)
+           for other in inputs[:index]):
+        raise ValueError('Ledger source layout contains duplicate file inputs.')
     raw={p:(root/p).read_text(encoding='utf-8-sig') for p in paths};code={p:clean(t) for p,t in raw.items()}
     ledger=code[paths[0]];management=code[paths[1]];persistence=code[paths[2]];protocol=code[paths[3]]
     core=method(ledger,'private BlockDisposition PublishCore(');retry=method(ledger,'private BlockDisposition? ExistingPublication(')
