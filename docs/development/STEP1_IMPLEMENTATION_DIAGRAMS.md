@@ -97,12 +97,12 @@ are managed/portable; Linux/macOS storage and locking remain unqualified.
 
 | Source | Main implementation responsibilities |
 | --- | --- |
-| [Management.cs](../../src/UserDimensions.Ledger/Management.cs) | CLI/API envelopes, parser, finite dispatch, inline raw/DDLB reader, batch accounting, diagnostics |
+| [Management.cs](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/blob/83cbcb5ec7933d1d83cb61a9712353c169ba7788/src/UserDimensions.Ledger/Management.cs) | CLI/API envelopes, parser, finite dispatch, inline raw/DDLB reader, batch accounting, diagnostics |
 | [LedgerInstance.cs](../../src/UserDimensions.Ledger/LedgerInstance.cs) | `Inventory`, `Import`, `PublishCore`, `Reclassify`, genesis/binding, configuration, retrieval/export selection, identity recovery; also `Ddlb.Encode` |
-| [Authorization.cs](../../src/UserDimensions.Ledger/Authorization.cs) | `AuthorizationReplay.Evaluate`, `BlockDisposition`, `AuthorizationSnapshot` |
-| [Protocol.cs](../../src/UserDimensions.Ledger/Protocol.cs) | `BlockCodec`, `EventCodec`, `Cursor`, `Signing`, `Lzma2`, `Binary`, limits and ledger exceptions |
-| [RevocationConsent.cs](../../src/UserDimensions.Ledger/RevocationConsent.cs) | consent parsing, signature/role checks and checked signed-time interval |
-| [Persistence.cs](../../src/UserDimensions.Ledger/Persistence.cs) | `DurableFiles`, `Paths`, `StrictJson`, `InstanceManifest`, `SigningIdentity`, `IdentityLease` |
+| [Authorization.cs](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/blob/83cbcb5ec7933d1d83cb61a9712353c169ba7788/src/UserDimensions.Ledger/Authorization.cs) | `AuthorizationReplay.Evaluate`, `BlockDisposition`, `AuthorizationSnapshot` |
+| [Protocol.cs](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/blob/83cbcb5ec7933d1d83cb61a9712353c169ba7788/src/UserDimensions.Ledger/Protocol.cs) | `BlockCodec`, `EventCodec`, `Cursor`, `Signing`, `Lzma2`, `Binary`, limits and ledger exceptions |
+| [RevocationConsent.cs](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/blob/83cbcb5ec7933d1d83cb61a9712353c169ba7788/src/UserDimensions.Ledger/RevocationConsent.cs) | consent parsing, signature/role checks and checked signed-time interval |
+| [Persistence.cs](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/blob/83cbcb5ec7933d1d83cb61a9712353c169ba7788/src/UserDimensions.Ledger/Persistence.cs) | `DurableFiles`, `Paths`, `StrictJson`, `InstanceManifest`, `SigningIdentity`, `IdentityLease` |
 
 `Ddlb` is an encoder, not an import service: incoming DDLB parsing lives inside
 `Management.Import`. QA checkpoints require explicit injected dependencies; normal
@@ -158,7 +158,7 @@ original bytes and report uncertainty rather than claim success.
 
 Sources: [LedgerInstance.cs](../../src/UserDimensions.Ledger/LedgerInstance.cs)
 (`Publish`, `PublishCore`, `ExistingPublication`, `PublishConsent`, `Import`),
-[Management.cs](../../src/UserDimensions.Ledger/Management.cs) (`Execute`).
+[Management.cs](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/blob/83cbcb5ec7933d1d83cb61a9712353c169ba7788/src/UserDimensions.Ledger/Management.cs) (`Execute`).
 
 ### 3b. Incoming blocks and DDLB batches
 
@@ -195,7 +195,7 @@ as a group. Exact archived duplicates stay `.XBLK`: they do not count as newly
 persisted blocks or become exportable. New unauthorized/unresolved input is
 rejected, not directly saved as an archive.
 
-Sources: [Management.cs](../../src/UserDimensions.Ledger/Management.cs) (`Import`,
+Sources: [Management.cs](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/blob/83cbcb5ec7933d1d83cb61a9712353c169ba7788/src/UserDimensions.Ledger/Management.cs) (`Import`,
 `ReadItem`, `ImportResult`), [LedgerInstance.cs](../../src/UserDimensions.Ledger/LedgerInstance.cs)
 (`ImportBuffered`, `Import`, `RequireIncomingAuthority`).
 
@@ -244,7 +244,7 @@ it is not general missing-history repair or network retrieval.
 
 Sources: [LedgerInstance.cs](../../src/UserDimensions.Ledger/LedgerInstance.cs)
 (`Initialize`, `InitializeLedger`, `Join`, `Bind`, `RecoverGenesis`, `Recover`),
-[Persistence.cs](../../src/UserDimensions.Ledger/Persistence.cs)
+[Persistence.cs](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/blob/83cbcb5ec7933d1d83cb61a9712353c169ba7788/src/UserDimensions.Ledger/Persistence.cs)
 (`SigningIdentity`, `InstanceManifest`).
 
 ## 5. Authorization and late-arriving history
@@ -283,8 +283,8 @@ rejected/classified by the existing gates; there is no implemented GUID arbitrat
 `SignedBlock.Ordered` uses timestamp, raw GUID and signer, with full hash as a final
 deterministic tie-break; conflicting retained GUID variants already fail the
 accepted-history conflict check. This is authorization replay, not SQLite row/schema
-projection. Sources: [Authorization.cs](../../src/UserDimensions.Ledger/Authorization.cs),
-[Protocol.cs](../../src/UserDimensions.Ledger/Protocol.cs) (`SignedBlock.Ordered`),
+projection. Sources: [Authorization.cs](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/blob/83cbcb5ec7933d1d83cb61a9712353c169ba7788/src/UserDimensions.Ledger/Authorization.cs),
+[Protocol.cs](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/blob/83cbcb5ec7933d1d83cb61a9712353c169ba7788/src/UserDimensions.Ledger/Protocol.cs) (`SignedBlock.Ordered`),
 [LedgerInstance.cs](../../src/UserDimensions.Ledger/LedgerInstance.cs) (`Reclassify`).
 
 ## 6. Actual storage layout and relationships
@@ -329,7 +329,7 @@ plus pending/quarantined archives; disputed and opaque counts remain zero.
 
 Sources: [LedgerInstance.cs](../../src/UserDimensions.Ledger/LedgerInstance.cs)
 (`BlockPath`, `Configure`, `Get`, `SelectExport`),
-[Persistence.cs](../../src/UserDimensions.Ledger/Persistence.cs)
+[Persistence.cs](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/blob/83cbcb5ec7933d1d83cb61a9712353c169ba7788/src/UserDimensions.Ledger/Persistence.cs)
 (`DurableFiles`, `InstanceManifest`, `SigningIdentity`). No secret or real test key
 material is included in this guide.
 
@@ -380,8 +380,8 @@ but no automatic peer repair of missing/corrupt history; that remains Step 4.
 
 Sources: [LedgerInstance.cs](../../src/UserDimensions.Ledger/LedgerInstance.cs)
 (`Open`, `Inventory`, `Snapshot`, `RecoverGenesis`, `Recover`),
-[Management.cs](../../src/UserDimensions.Ledger/Management.cs) (`OpenForOperation`,
-`Status`), [Persistence.cs](../../src/UserDimensions.Ledger/Persistence.cs)
+[Management.cs](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/blob/83cbcb5ec7933d1d83cb61a9712353c169ba7788/src/UserDimensions.Ledger/Management.cs) (`OpenForOperation`,
+`Status`), [Persistence.cs](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/blob/83cbcb5ec7933d1d83cb61a9712353c169ba7788/src/UserDimensions.Ledger/Persistence.cs)
 (`DurableFiles`).
 
 ## Reading and maintaining the diagrams
