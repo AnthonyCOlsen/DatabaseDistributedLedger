@@ -18,14 +18,14 @@ licenses, [third-party notices](THIRD_PARTY_NOTICES.txt) and
 
 An MIT-licensed open-source distributed signed ledger that derives relational state from immutable authenticated history. **The ledger is authoritative; SQLite `.DLDB` is a rebuildable projection.** Independent masters publish offline, and replicas may verify/relay blocks.
 
-**Status (2026-11-18; Step 1 final Security clearance):** **Step 1 — Standalone Signed Ledger: ACCEPTED AND CLOSED** on Windows 11 at the exact production commit recorded below. Step 2 — Native SQLite SQL Interception is **ready for planning and separate implementation authorization**; no Step 2 implementation is authorized by this documentation update. Steps 3–4 remain deferred. This is not a claim that the full SQLite-integrated distributed database has been implemented or released. Baseline: internally maintained **SQLite 3.54.1** fork with official upstream source provenance in the SQLite architecture plan; C#/.NET 10 application components. PostgreSQL/AI-task adapter obligations are historical. **Owner-approved signed-block protocol: 1.03 (`0x0103`)** with the 32-byte genesis-key ledger ID, exact 165-byte `DDL-REVOKE-v3` consent, and Version 2 identity manifest. Historical 1.01 (`0x0101`) and 1.00 (`0x0001`) are incompatible; no released historical ledger migration is required.
+**Project status (2026-12-07):** **Step 1 — Standalone Signed Ledger: ACCEPTED AND CLOSED** on Windows 11 at the exact production commit recorded below. **Step 2 — Native SQLite SQL Interception: initial development complete; testing underway.** Earlier increments passed targeted checks, but the latest disposable Ledger host changes ([PR #37](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/pull/37)) received source-only review and have not been built or tested on Windows. Step 2 has not been accepted. The Step 3 projector and Step 4 peer synchronization remain planned. Baseline: internally maintained **SQLite 3.54.1** fork with official upstream source provenance in the SQLite architecture plan; C#/.NET 10 application components. PostgreSQL/AI-task adapter obligations are historical. **Owner-approved signed-block protocol: 1.03 (`0x0103`)** with the 32-byte genesis-key ledger ID, exact 165-byte `DDL-REVOKE-v3` consent, and Version 2 identity manifest. Historical 1.01 (`0x0101`) and 1.00 (`0x0001`) are incompatible; no released historical ledger migration is required.
 
 ## System Architecture
 
 ![UDDL Complete System Architecture](docs/diagrams/UDDL_Complete_System_Architecture.png)
 Editable diagram source: [diagrams.net (.drawio)](docs/diagrams/UDDL_Complete_System_Architecture.drawio).
 
-**Database write and read lifecycle:** [View the lifecycle diagram](docs/diagrams/UDDL_Database_Write_Read_Lifecycle.png) — how SELECT reads projected SQLite state, SQL mutations become signed ledger events, and the Step 3 projector alone writes `.DLDB`. Steps 2–4 are planned, not implemented. Editable diagram source: [diagrams.net (.drawio)](docs/diagrams/UDDL_Database_Write_Read_Lifecycle.drawio).
+**Database write and read lifecycle:** [View the lifecycle diagram](docs/diagrams/UDDL_Database_Write_Read_Lifecycle.png) — how SELECT reads projected SQLite state, SQL mutations become signed ledger events, and the Step 3 projector alone writes `.DLDB`. The diagram shows the intended lifecycle: Step 2’s initial development is complete and testing is underway; projection and peer synchronization remain planned. Editable diagram source: [diagrams.net (.drawio)](docs/diagrams/UDDL_Database_Write_Read_Lifecycle.drawio).
 
 **Multi-master synchronization (planned Step 4):** [View diagram](docs/diagrams/UDDL_Multi_Master_Synchronization.png) — offline masters, peer block exchange, TREE.HASH comparison, independent validation and eventual convergence. Editable diagram source: [diagrams.net (.drawio)](docs/diagrams/UDDL_Multi_Master_Synchronization.drawio).
 
@@ -49,11 +49,11 @@ Editable diagram source: [diagrams.net (.drawio)](docs/diagrams/UDDL_Complete_Sy
 | **QA-016 final** | **READY** — 52 candidate PASS, 6 source PASS, 76 reference PASS, 0 failures/blockers; 331 validated receipts |
 | **Formal dispositions** | Architect **READY**; Developer **READY**; QA **READY**; Owner **ACCEPTED**; Security **READY** (final formal disposition; no outstanding Step 1 Security issues) |
 | **Initial qualification scope** | Windows 11; Linux/macOS portability remains required by design, not yet independently qualified |
-| **Next phase** | **Step 2 — Native SQLite SQL Interception**, ready for planning; implementation **not authorized** until a separate PM/Owner directive |
+| **Next phase at Step 1 closeout (2026-11-18)** | **Step 2 — Native SQLite SQL Interception** was ready for planning and required separate implementation authorization. See the current project status above. |
 
 **Accepted qualifications, not unexecuted blockers:** FI-07/FI-15 use Owner-approved observable pre/post/ERROR replacement checks (11 PASS, 0 FAIL reported in QA-012); their original unobservable OS-internal checkpoints remain **REPLACED/UNEXECUTED**, never retroactively marked PASS. `FI09-LIVE-RESULT-SNAPSHOT` is **NOT OBSERVED — OWNER-APPROVED EQUIVALENT EVIDENCE** using the accepted paired observations; no invented literal-snapshot PASS. These results do not establish actual physical-power-loss durability or qualification of other operating systems. Automatic recovery of missing/corrupted signed history from peers is **Step 4**, not a Step 1 acceptance condition. Preserve all historical QA reports and their limitations; the accepted SHA and QA evidence SHA above are the exact milestone baseline for later regressions.
 
-**Security closure record:** At the time of Owner acceptance, the formal Security disposition was still pending; Security subsequently issued final **READY** for the same accepted production commit. Step 1 is now **ACCEPTED AND CLOSED** with Architect, Developer, QA, Security and Owner responsibilities complete. This does not authorize Step 2 implementation.
+**Security closure record:** At the time of Owner acceptance, the formal Security disposition was still pending; Security subsequently issued final **READY** for the same accepted production commit. Step 1 is now **ACCEPTED AND CLOSED** with Architect, Developer, QA, Security and Owner responsibilities complete. That Step 1 decision did not itself authorize Step 2 implementation.
 
 ## Documentation ownership and maintenance
 
@@ -109,7 +109,7 @@ The current approved signed block version is two bytes `01 03` for **1.03** with
 ## Delivery order
 
 1. **Step 1 — ACCEPTED AND CLOSED (2026-11-18):** Independent ledger, identity, approved Version 1.03 codec, durable `.BLK`, import/export and management.
-2. **Step 2 — ready for planning; implementation authorization pending:** Native SQLite SQL interception: master mutations publish signed blocks or fail without touching official `.DLDB`.
+2. **Step 2 — initial development complete; testing underway:** Native SQLite SQL interception for signed ledger publication without direct writes to the official `.DLDB` projection. See the [Step 2 implementation guide](docs/development/UDDL_STEP2_IMPLEMENTATION_GUIDE.md).
 3. Trusted ledger-to-SQLite projector, read consistency, `.STAT`, recovery, full replay.
 4. Best-effort push and periodic `TREE.HASH`-assisted peer reconciliation.
 
