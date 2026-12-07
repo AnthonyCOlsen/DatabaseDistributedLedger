@@ -10,12 +10,27 @@ namespace UserDimensions.Ledger;
 // existing session or erase any request, retirement or freshness evidence.
 [SupportedOSPlatform("windows")]
 internal sealed record MutationRegistry(Guid Id, string ServicePrincipal,
-    IReadOnlyList<MutationDatabaseRegistration> Databases, MutationAdmissionRoots? AutomaticLocations = null)
+    IReadOnlyList<MutationDatabaseRegistration> Databases, MutationAdmissionRoots? AutomaticLocations = null,
+    MutationDisposableHost? Disposable = null, MutationDisposableHost? ExcludedDisposable = null)
 {
+    internal string PipeName => Disposable?.PipeName ?? MutationPipeEndpoint.Default;
+
+    internal IdentityLease AcquireHost() => new(Disposable is null
+        ? "machine-ledger-service-v1"
+        : "machine-ledger-disposable-v1");
+
+    internal void RequireServiceIdentity()
+    {
+        if (Disposable is not null) Disposable.RequireService();
+        else Errors.Require(ServicePrincipal == MutationInstalledClient.ServicePrincipal(),
+            "SERVICE_IDENTITY_REQUIRED", 4, "This operation requires the installed Ledger Service identity.");
+    }
+
     // Canonical administrative snapshot, separate from signed protocol bytes.
     internal byte[] Encode()
     {
-        int version = AutomaticLocations is not null ? 3 : Databases.Any(r => r.AllowFirstSetup) ? 2 : 1;
+        int version = Disposable is not null ? 4 :
+            AutomaticLocations is not null ? 3 : Databases.Any(r => r.AllowFirstSetup) ? 2 : 1;
         var value = new Dictionary<string, object?> {
             ["format"] = "UDDL-SERVICE-REGISTRY", ["version"] = version, ["registry_id"] = Id.ToString("D"),
             ["service_principal"] = ServicePrincipal,
@@ -34,6 +49,8 @@ internal sealed record MutationRegistry(Guid Id, string ServicePrincipal,
         };
         if (AutomaticLocations is { } roots)
             value.Add("automatic_locations", new { service_parent = roots.ServiceParent, checkpoint_parent = roots.CheckpointParent });
+        if (Disposable is { } disposable)
+            value.Add("endpoint", new { pipe_name = disposable.PipeName });
         return StrictJson.Write(value);
     }
 
@@ -41,10 +58,13 @@ internal sealed record MutationRegistry(Guid Id, string ServicePrincipal,
     // retained routes; host activation separately confirms namespace evidence.
     internal MutationHost CreateHost()
     {
-        MutationAdmissionCatalog? catalog = AutomaticLocations is null ? null : new(Id, ServicePrincipal, AutomaticLocations, Databases);
+        var catalog = OpenCatalog();
         return new MutationHost(Databases.Concat(catalog?.Registrations ?? Array.Empty<MutationDatabaseRegistration>()),
             catalog, resolveGenerations: true);
     }
+
+    internal MutationAdmissionCatalog? OpenCatalog()
+        => AutomaticLocations is null ? null : new(Id, ServicePrincipal, AutomaticLocations, Databases, ExcludedDisposable);
 
     internal static MutationRegistry Load(string path)
     {
@@ -55,14 +75,33 @@ internal sealed record MutationRegistry(Guid Id, string ServicePrincipal,
         var root = doc.RootElement;
         long version = StrictJson.Integer(root, "version");
         if (version == 3) StrictJson.Fields(root, "format", "version", "registry_id", "service_principal", "databases", "automatic_locations");
+        else if (version == 4) StrictJson.Fields(root, "format", "version", "registry_id", "service_principal", "databases", "endpoint");
         else StrictJson.Fields(root, "format", "version", "registry_id", "service_principal", "databases");
         Errors.Require(StrictJson.Text(root, "format") == "UDDL-SERVICE-REGISTRY" &&
-            version is 1 or 2 or 3, "SERVICE_REGISTRY_INVALID", 4,
+            version is 1 or 2 or 3 or 4, "SERVICE_REGISTRY_INVALID", 4,
             "Unsupported service registry.");
         var id = StrictJson.Uuid(StrictJson.Text(root, "registry_id"));
         var principal = StrictJson.Text(root, "service_principal");
-        Errors.Require(id != Guid.Empty && principal == WindowsIdentity.GetCurrent().User?.Value,
+        using var current = WindowsIdentity.GetCurrent();
+        Errors.Require(id != Guid.Empty && principal == current.User?.Value,
             "SERVICE_REGISTRY_INVALID", 4, "Registry belongs to another service identity.");
+        MutationDisposableHost? disposable = null, excludedDisposable = null;
+        if (version == 4)
+        {
+            var endpoint = root.GetProperty("endpoint");
+            StrictJson.Fields(endpoint, "pipe_name");
+            disposable = MutationDisposableHost.Require(MutationPipeEndpoint.Validate(StrictJson.Text(endpoint, "pipe_name")));
+            Errors.Require(id == disposable.Id && principal == disposable.Principal,
+                "SERVICE_REGISTRY_INVALID", 4, "Registry differs from the independently provisioned disposable host.");
+            disposable.RequireBelow(path, "registry");
+        }
+        else
+        {
+            excludedDisposable = MutationDisposableHost.Read();
+            Errors.Require(excludedDisposable is null || principal != excludedDisposable.Principal,
+                "SERVICE_IDENTITY_REQUIRED", 4, "The disposable service identity cannot activate the normal host.");
+            excludedDisposable?.RequireOutside(path);
+        }
         var rows = root.GetProperty("databases");
         Errors.Require(rows.ValueKind == JsonValueKind.Array && rows.GetArrayLength() <= 64 && (rows.GetArrayLength() > 0 || version == 3),
             "RESOURCE_LIMIT", 5, "Registry requires at most 64 explicit bindings and either a binding or automatic location configuration.");
@@ -80,8 +119,21 @@ internal sealed record MutationRegistry(Guid Id, string ServicePrincipal,
                 StrictJson.Text(t, "ledger_id"), StrictJson.Text(t, "genesis_hash"));
             // Structural validation does not open credentials or grant authority.
             target = MutationCallBinding.Create(target, MutationCallOperation.Identity, id).Target;
-            registrations.Add(new(target, Paths.Absolute(StrictJson.Text(row, "service_root")),
-                Paths.Absolute(StrictJson.Text(row, "checkpoint_root")), automatic));
+            var serviceRoot = Paths.Absolute(StrictJson.Text(row, "service_root"));
+            var checkpointRoot = Paths.Absolute(StrictJson.Text(row, "checkpoint_root"));
+            if (disposable is not null)
+            {
+                Errors.Require(!automatic, "SERVICE_REGISTRY_INVALID", 4,
+                    "Disposable locations require explicit offline provisioning.");
+                disposable.RequireBelow(target.DatabasePath, "database");
+                disposable.RequireBelow(target.InstanceRoot, "database");
+                disposable.RequireBelow(serviceRoot, "service");
+                disposable.RequireBelow(checkpointRoot, "checkpoints");
+            }
+            if (excludedDisposable is not null)
+                foreach (var location in new[] { target.DatabasePath, target.InstanceRoot, serviceRoot, checkpointRoot })
+                    excludedDisposable.RequireOutside(location);
+            registrations.Add(new(target, serviceRoot, checkpointRoot, automatic));
         }
         // Host construction performs the whole-set overlap/dependency validation
         // before any location owner starts. Load does not provision state; a v2
@@ -93,7 +145,9 @@ internal sealed record MutationRegistry(Guid Id, string ServicePrincipal,
             StrictJson.Fields(roots, "service_parent", "checkpoint_parent");
             automaticRoots = new(Paths.Absolute(StrictJson.Text(roots, "service_parent")),
                 Paths.Absolute(StrictJson.Text(roots, "checkpoint_parent")));
+            excludedDisposable?.RequireOutside(automaticRoots.ServiceParent);
+            excludedDisposable?.RequireOutside(automaticRoots.CheckpointParent);
         }
-        return new(id, principal, registrations.AsReadOnly(), automaticRoots);
+        return new(id, principal, registrations.AsReadOnly(), automaticRoots, disposable, excludedDisposable);
     }
 }

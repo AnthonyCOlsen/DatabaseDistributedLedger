@@ -5,6 +5,21 @@ using Microsoft.Win32.SafeHandles;
 
 namespace UserDimensions.Ledger;
 
+[SupportedOSPlatform("windows")]
+internal sealed record MutationClientRoute(string Principal, MutationDisposableHost? Disposable = null)
+{
+    internal MutationPipeClient Connect(MutationDatabaseTarget target, MutationDatabaseProofSigner signer)
+    {
+        if (Disposable is { } disposable)
+        {
+            Errors.Require(MutationDisposableHost.Read() == disposable, "SERVICE_CONFIGURATION_UNAVAILABLE", 4,
+                "The original disposable host trust has changed.");
+            disposable.RequireClient(target);
+        }
+        return new(target, signer, Principal, Disposable?.PipeName ?? MutationPipeEndpoint.Default);
+    }
+}
+
 // Read the installed SCM identity; neither pipe replies nor application-supplied
 // environment variables select the service principal. This changes no SCM state.
 // The installer/host administrator remains responsible for protecting service
@@ -43,26 +58,54 @@ internal static class MutationInstalledClient
     internal static MutationClientConnection Open(string databasePath)
     {
         var target = Target(databasePath);
-        var sid = ServicePrincipal();
-        // First-use correlation precedes the native connection's Identity call.
-        // No acceptance-capable traffic or SQL replay is used to set up a spool.
-        MutationClientSetup.Ensure(target);
-        return MutationClientConnection.Open(target, SpoolRoot(target), sid);
+        return Open(target, Resolve(target));
     }
 
-    // Explicit read-only service inquiry. It neither opens/repairs a client spool
-    // nor creates an execution reference. Missing client F/diagnostics remain
+    internal static MutationClientConnection Open(MutationDatabaseTarget target, MutationClientRoute route)
+    {
+        // First-use correlation precedes the native connection's Identity call.
+        // No acceptance-capable traffic or SQL replay is used to set up a spool.
+        MutationClientSetup.Ensure(target, route);
+        return MutationClientConnection.Open(target, SpoolRoot(target), route);
+    }
+
+    internal static MutationClientRoute Resolve(MutationDatabaseTarget target)
+        => ResolveIfInstalled(target) ?? throw Error("The Ledger Service is not installed.");
+
+    internal static MutationClientRoute? ResolveIfInstalled(MutationDatabaseTarget target)
+    {
+        var selection = MutationPipeEndpoint.ReadSelection(target.DatabasePath);
+        if (selection is not null && selection != MutationPipeEndpoint.Default)
+        {
+            var disposable = MutationDisposableHost.Require(selection);
+            disposable.RequireClient(target);
+            MutationClientSetup.RequireOriginalRoute(target, disposable);
+            return new(disposable.Principal, disposable);
+        }
+        MutationClientSetup.RequireOriginalRoute(target, disposable: null);
+        var reserved = MutationDisposableHost.Read();
+        reserved?.RequireOutside(target.DatabasePath);
+        reserved?.RequireOutside(target.InstanceRoot);
+        var principal = selection is null ? ServicePrincipalIfInstalled() : ServicePrincipal();
+        return principal is null ? null : new(principal);
+    }
+
+    // Explicit read-only service inquiry. It verifies retained client routing
+    // without repairing storage or creating an execution reference. Missing client F/diagnostics remain
     // unknown; only the authenticated retained service observation is returned.
-    internal static async Task<MutationPipeReply> Inquire(MutationDatabaseTarget target, string trustedServiceSid,
+    internal static async Task<MutationPipeReply> Inquire(MutationDatabaseTarget target, MutationClientRoute route,
         MutationCallOperation operation, Guid originalOrCorrelation, CancellationToken stop)
     {
         Errors.Require(operation is MutationCallOperation.Lookup or MutationCallOperation.Discover,
             "INVALID_ARGUMENT", 2, "Read-only inquiry supports only Lookup or Discover.");
         target = MutationCallBinding.Create(target, operation, originalOrCorrelation).Target;
         stop.ThrowIfCancellationRequested();
+        MutationClientSetup.RequireOriginalRoute(target, route.Disposable,
+            operation == MutationCallOperation.Lookup ? originalOrCorrelation : null,
+            requireSpool: route.Disposable is not null);
         using var identity = MutationClientConnection.ReadOriginal(target);
         var signer = new MutationDatabaseProofSigner(identity, target);
-        using var pipe = new MutationPipeClient(target, signer, trustedServiceSid);
+        using var pipe = route.Connect(target, signer);
         // No automatic Identity/Prepare/Resume, retry or fallback. In particular,
         // an unknown service location cannot be registered by this read-only path.
         return await (operation == MutationCallOperation.Lookup

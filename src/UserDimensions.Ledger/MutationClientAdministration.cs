@@ -27,10 +27,10 @@ internal static class MutationClientAdministration
                 "Use service request-discover --database ABS.");
             stop.ThrowIfCancellationRequested();
             var target = MutationInstalledClient.Target(args[3]);
-            var sid = MutationInstalledClient.ServicePrincipal();
+            var route = MutationInstalledClient.Resolve(target);
             try
             {
-                using var localClient = MutationClientConnection.Open(target, MutationInstalledClient.SpoolRoot(target), sid);
+                using var localClient = MutationClientConnection.Open(target, MutationInstalledClient.SpoolRoot(target), route);
                 local = localClient.DiscoverLocal();
             }
             catch (Exception e) when (e is LedgerException or IOException or UnauthorizedAccessException or
@@ -42,7 +42,7 @@ internal static class MutationClientAdministration
             stop.ThrowIfCancellationRequested();
             var request = Guid.NewGuid(); // Read-only discovery correlation, never a mutation request.
             correlation = request;
-            var reply = MutationInstalledClient.Inquire(target, sid, MutationCallOperation.Discover, request, stop).GetAwaiter().GetResult();
+            var reply = MutationInstalledClient.Inquire(target, route, MutationCallOperation.Discover, request, stop).GetAwaiter().GetResult();
             Errors.Require(reply.Request == request && reply.Operation == MutationCallOperation.Discover &&
                 !reply.PossibleSubmission, "SERVICE_RESPONSE_INVALID", 4,
                 "Discovery does not match its read-only original call.");
@@ -100,8 +100,8 @@ internal static class MutationClientAdministration
             original = request;
             stop.ThrowIfCancellationRequested();
             var target = MutationInstalledClient.Target(args[3]);
-            var sid = MutationInstalledClient.ServicePrincipal();
-            var reply = MutationInstalledClient.Inquire(target, sid, MutationCallOperation.Lookup, request, stop).GetAwaiter().GetResult();
+            var route = MutationInstalledClient.Resolve(target);
+            var reply = MutationInstalledClient.Inquire(target, route, MutationCallOperation.Lookup, request, stop).GetAwaiter().GetResult();
             Errors.Require(reply.Request == request && reply.Operation == MutationCallOperation.Lookup,
                 "REQUEST_CONFLICT", 4, "Lookup cannot change the original request or operation.");
             code = reply.Code;
@@ -166,13 +166,13 @@ internal static class MutationClientAdministration
                 "Use service client-provision --database ABS.");
             stop.ThrowIfCancellationRequested();
             var target = MutationInstalledClient.Target(args[3]);
-            var sid = MutationInstalledClient.ServicePrincipal();
+            var route = MutationInstalledClient.Resolve(target);
             var root = MutationInstalledClient.SpoolRoot(target);
-            MutationClientSetup.Ensure(target, requireNew: true, beforeWrite: () => {
+            MutationClientSetup.Ensure(target, route, requireNew: true, beforeWrite: () => {
                 stop.ThrowIfCancellationRequested();
                 possibleEffect = true;
             });
-            using var verified = MutationClientConnection.Open(target, root, sid);
+            using var verified = MutationClientConnection.Open(target, root, route);
             receipt = new {
                 ok = true, operation = "service.client-provision",
                 target_digest = MutationCallBinding.TargetDigest(target),

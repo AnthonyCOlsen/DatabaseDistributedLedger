@@ -11,30 +11,30 @@ internal sealed class MutationClientConnection : IDisposable
     private readonly MutationDatabaseTarget target;
     private readonly SigningIdentity identity;
     private readonly MutationDatabaseProofSigner proof;
-    private readonly string serviceSid;
+    private readonly MutationClientRoute route;
     private readonly MutationClientSpool spool;
     private MutationPipeClient client;
     private bool active, disposed, keyDisposed;
     private MutationRegistration? binding;
 
     private MutationClientConnection(MutationDatabaseTarget target, SigningIdentity identity,
-        string serviceSid, MutationClientSpool spool)
+        MutationClientRoute route, MutationClientSpool spool)
     {
-        this.target = target; this.identity = identity; this.serviceSid = serviceSid; this.spool = spool;
+        this.target = target; this.identity = identity; this.route = route; this.spool = spool;
         proof = new(identity, target);
-        client = new(target, proof, serviceSid);
+        client = route.Connect(target, proof);
     }
 
-    internal static MutationClientConnection Open(MutationDatabaseTarget target, string clientRoot, string trustedServiceSid)
+    internal static MutationClientConnection Open(MutationDatabaseTarget target, string clientRoot, MutationClientRoute route)
     {
         target = MutationCallBinding.Create(target, MutationCallOperation.Identity, Guid.NewGuid()).Target;
-        // The installed client configuration supplies trustedServiceSid, never a
-        // peer response. Normal open cannot provision or repair a missing spool.
+        // Protected provisioning supplies the route. Opening this connection
+        // cannot provision or repair a missing spool.
         var identity = ReadOriginal(target);
         try
         {
-            var spool = new MutationClientSpool(clientRoot, target, new());
-            return new(target, identity, trustedServiceSid, spool);
+            var spool = new MutationClientSpool(clientRoot, target, new(), route.Disposable);
+            return new(target, identity, route, spool);
         }
         catch { identity.Dispose(); throw; }
     }
@@ -285,7 +285,7 @@ internal sealed class MutationClientConnection : IDisposable
             VerifyOriginal();
             // Explicit reconnect changes only the transport. No SQL, Prepare or
             // Resume is sent, and no stored request/key/payload is replaced.
-            var next = new MutationPipeClient(target, proof, serviceSid);
+            var next = route.Connect(target, proof);
             try { client.Dispose(); }
             catch { next.Dispose(); throw; }
             client = next;

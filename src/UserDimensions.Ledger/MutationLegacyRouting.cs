@@ -8,14 +8,17 @@ namespace UserDimensions.Ledger;
 internal static class MutationLegacyRouting
 {
     internal static MutationDatabaseTarget? Resolve(string root)
+        => ResolveRoute(root)?.Target;
+
+    private static (MutationDatabaseTarget Target, MutationClientRoute Route)? ResolveRoute(string root)
     {
         root = Paths.Absolute(root);
         var manifest = InstanceManifest.Decode(Paths.ReadBounded(
             Path.Combine(root, "instance.identity.json"), 4096, "IDENTITY_MISMATCH"));
         if (manifest.Binding is null) return null; // Unbound Step 1 bootstrap.
         var target = MutationInstalledClient.Target(root + ".DLDB");
-        var principal = MutationInstalledClient.ServicePrincipalIfInstalled();
-        if (principal is null)
+        var route = MutationInstalledClient.ResolveIfInstalled(target);
+        if (route is null)
         {
             // Intact standalone compatibility only. Residual enrollment evidence
             // may not become permission to sign after service uninstall/loss.
@@ -31,19 +34,19 @@ internal static class MutationLegacyRouting
             return null;
         }
         using var key = MutationClientConnection.ReadOriginal(target);
-        using var client = new MutationPipeClient(target, new MutationDatabaseProofSigner(key, target), principal);
+        using var client = route.Connect(target, new MutationDatabaseProofSigner(key, target));
         var reply = client.Locate(Guid.NewGuid(), CancellationToken.None).GetAwaiter().GetResult();
         Errors.Require(reply.Retrieved && reply.Location is not null, reply.Code, 4,
             "Authoritative service routing is unavailable; no direct signing is permitted.");
-        return reply.Location!.Registered ? target : null;
+        Errors.Require(route.Disposable is null || reply.Location!.Registered,
+            "SERVICE_ROUTING_REQUIRED", 4, "Disposable service has no matching registered destination.");
+        return reply.Location!.Registered ? (target, route) : null;
     }
 
     internal static SignedBlock RecoverGenesis(MutationDatabaseTarget target)
     {
         using var key = MutationClientConnection.ReadOriginal(target);
-        using var client = new MutationPipeClient(target, new MutationDatabaseProofSigner(key, target),
-            MutationInstalledClient.ServicePrincipalIfInstalled() ??
-                throw new LedgerException("SERVICE_CONFIGURATION_UNAVAILABLE", 4, "Installed service identity is unavailable."));
+        using var client = MutationInstalledClient.Resolve(target).Connect(target, new MutationDatabaseProofSigner(key, target));
         var reply = client.RecoverGenesis(CancellationToken.None).GetAwaiter().GetResult();
         if (!reply.Retrieved)
             throw new LedgerException(reply.Code, reply.PossibleSubmission ? 6 : 4,
@@ -59,9 +62,7 @@ internal static class MutationLegacyRouting
     {
         var input = MutationHistoryInput.Export(selection);
         using var key = MutationClientConnection.ReadOriginal(target);
-        using var client = new MutationPipeClient(target, new MutationDatabaseProofSigner(key, target),
-            MutationInstalledClient.ServicePrincipalIfInstalled() ??
-                throw new LedgerException("SERVICE_CONFIGURATION_UNAVAILABLE", 4, "Installed service identity is unavailable."));
+        using var client = MutationInstalledClient.Resolve(target).Connect(target, new MutationDatabaseProofSigner(key, target));
         var reply = client.ReadHistory(input, CancellationToken.None).GetAwaiter().GetResult();
         if (!reply.Retrieved)
         {
@@ -80,9 +81,7 @@ internal static class MutationLegacyRouting
     {
         if (change is not null) _ = change.Encode();
         using var key = MutationClientConnection.ReadOriginal(target);
-        using var client = new MutationPipeClient(target, new MutationDatabaseProofSigner(key, target),
-            MutationInstalledClient.ServicePrincipalIfInstalled() ??
-                throw new LedgerException("SERVICE_CONFIGURATION_UNAVAILABLE", 4, "Installed service identity is unavailable."));
+        using var client = MutationInstalledClient.Resolve(target).Connect(target, new MutationDatabaseProofSigner(key, target));
         var reply = client.Configuration(change, CancellationToken.None).GetAwaiter().GetResult();
         if (!reply.Retrieved)
             throw new LedgerException(reply.Code, reply.PossibleSubmission ? 6 : 4,
@@ -100,9 +99,7 @@ internal static class MutationLegacyRouting
         try
         {
             using var key = MutationClientConnection.ReadOriginal(target);
-            using var client = new MutationPipeClient(target, new MutationDatabaseProofSigner(key, target),
-                MutationInstalledClient.ServicePrincipalIfInstalled() ??
-                    throw new LedgerException("SERVICE_CONFIGURATION_UNAVAILABLE", 4, "Installed service identity is unavailable."));
+            using var client = MutationInstalledClient.Resolve(target).Connect(target, new MutationDatabaseProofSigner(key, target));
             var reply = client.ImportHistory(incoming, CancellationToken.None).GetAwaiter().GetResult();
             Require(reply);
             var imported = reply.Imported ?? throw new LedgerException("SERVICE_RESPONSE_INVALID", 6, "Import receipt is unavailable.");
@@ -123,9 +120,7 @@ internal static class MutationLegacyRouting
     internal static IReadOnlyList<MutationBlockStatus> Classify(MutationDatabaseTarget target, MutationHistoryInput selection)
     {
         using var key = MutationClientConnection.ReadOriginal(target);
-        using var client = new MutationPipeClient(target, new MutationDatabaseProofSigner(key, target),
-            MutationInstalledClient.ServicePrincipalIfInstalled() ??
-                throw new LedgerException("SERVICE_CONFIGURATION_UNAVAILABLE", 4, "Installed service identity is unavailable."));
+        using var client = MutationInstalledClient.Resolve(target).Connect(target, new MutationDatabaseProofSigner(key, target));
         var reply = client.ClassifyHistory(selection, CancellationToken.None).GetAwaiter().GetResult();
         Require(reply);
         return reply.Classifications?.Blocks ??
@@ -136,9 +131,7 @@ internal static class MutationLegacyRouting
     {
         // Existing registration only: status must not enroll a new location.
         using var key = MutationClientConnection.ReadOriginal(target);
-        using var client = new MutationPipeClient(target, new MutationDatabaseProofSigner(key, target),
-            MutationInstalledClient.ServicePrincipalIfInstalled() ??
-                throw new LedgerException("SERVICE_CONFIGURATION_UNAVAILABLE", 4, "Installed service identity is unavailable."));
+        using var client = MutationInstalledClient.Resolve(target).Connect(target, new MutationDatabaseProofSigner(key, target));
         var reply = client.Status(Guid.NewGuid(), CancellationToken.None).GetAwaiter().GetResult();
         Require(reply);
         return reply.Status ?? throw new LedgerException("SERVICE_RESPONSE_INVALID", 4, "Advisory status is unavailable.");
@@ -157,9 +150,10 @@ internal static class MutationLegacyRouting
         // GUID. Return it on every failure so an absent reply cannot mint another.
         try
         {
-            Errors.Require(Resolve(target.InstanceRoot) is { } current && MutationCallBinding.SameTarget(current, target),
+            var current = ResolveRoute(target.InstanceRoot);
+            Errors.Require(current is { } resolved && MutationCallBinding.SameTarget(resolved.Target, target),
                 "SERVICE_ROUTING_REQUIRED", 4, "The original registered destination is unavailable.");
-            using var client = MutationInstalledClient.Open(target.DatabasePath);
+            using var client = MutationInstalledClient.Open(target, current!.Value.Route);
             Require(client.Identity(Guid.NewGuid(), CancellationToken.None).GetAwaiter().GetResult());
             MutationClientSpool.Lease original;
             if (client.DiscoverLocal().Contains(block))
@@ -231,9 +225,10 @@ internal static class MutationLegacyRouting
         _ = input.Encode(target);
         try
         {
-            Errors.Require(Resolve(target.InstanceRoot) is { } current && MutationCallBinding.SameTarget(current, target),
+            var current = ResolveRoute(target.InstanceRoot);
+            Errors.Require(current is { } resolved && MutationCallBinding.SameTarget(resolved.Target, target),
                 "SERVICE_ROUTING_REQUIRED", 4, "The original registered destination is unavailable.");
-            using var client = MutationInstalledClient.Open(target.DatabasePath);
+            using var client = MutationInstalledClient.Open(target, current!.Value.Route);
             Require(client.Identity(Guid.NewGuid(), CancellationToken.None).GetAwaiter().GetResult());
             var reply = client.CountersignConsent(request, input, recoveryRequest.HasValue,
                 CancellationToken.None).GetAwaiter().GetResult();

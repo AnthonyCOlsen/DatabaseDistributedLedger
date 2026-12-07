@@ -94,17 +94,24 @@ public static class LedgerServiceManagement
 
     [SupportedOSPlatform("windows")]
     internal static void RunWindows(string registryPath, TextWriter stdout, TextWriter stderr, CancellationToken stop,
-        Action? listening = null, Action? progress = null)
+        Action? listening = null, Action? progress = null, bool installed = false)
     {
         stop.ThrowIfCancellationRequested();
         var registry = MutationRegistry.Load(registryPath);
+        Errors.Require(!installed || registry.Disposable is null, "SERVICE_REGISTRY_INVALID", 4,
+            "The installed service requires its normal host scope.");
         progress?.Invoke();
         // The mutex is acquired and released synchronously on this same thread.
         // The OS endpoint additionally requires FIRST_PIPE_INSTANCE and a protected
         // owner; neither global mutex availability nor a PID is producer permission.
-        using (var lease = new IdentityLease("machine-ledger-service-v1"))
-        using (var host = registry.CreateHost())
+        using (var lease = registry.AcquireHost())
         {
+            if (registry.Disposable is not null) registry.RequireServiceIdentity();
+            using var host = registry.CreateHost();
+            var server = new MutationPipeServer(host, registry.PipeName);
+            // Reserve the exclusive endpoint before activating any context.
+            // A conflicting pipe name must not trigger recovery or first use.
+            using var listener = server.Bind();
             progress?.Invoke();
             bool degraded = false;
             try { host.Activate().GetAwaiter().GetResult(); }
@@ -124,7 +131,7 @@ public static class LedgerServiceManagement
             }));
             // Run drains in-flight calls before returning. Host disposal then retires
             // owners and releases all thread-affine keys/leases on their owner threads.
-            new MutationPipeServer(host).Run(stop, listening).GetAwaiter().GetResult();
+            server.Run(listener, stop, listening).GetAwaiter().GetResult();
         }
         // This terminal receipt follows pipe drain, context disposal and release
         // of the machine owner. A cleanup failure cannot announce a clean stop.

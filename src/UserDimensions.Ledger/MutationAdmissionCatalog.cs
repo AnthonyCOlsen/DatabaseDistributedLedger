@@ -14,14 +14,16 @@ internal sealed class MutationAdmissionCatalog
     private readonly Guid registry;
     private readonly string principal;
     private readonly MutationAdmissionRoots roots;
+    private readonly MutationDisposableHost? excludedDisposable;
     private readonly DurableFiles files = new();
     private readonly Dictionary<string, MutationDatabaseRegistration> retained;
     internal IReadOnlyList<MutationDatabaseRegistration> Registrations => retained.Values.ToArray();
 
     internal MutationAdmissionCatalog(Guid registry, string principal, MutationAdmissionRoots roots,
-        IEnumerable<MutationDatabaseRegistration> configured)
+        IEnumerable<MutationDatabaseRegistration> configured, MutationDisposableHost? excludedDisposable = null)
     {
         this.registry = registry; this.principal = principal;
+        this.excludedDisposable = excludedDisposable;
         this.roots = new(Paths.Absolute(roots.ServiceParent), Paths.Absolute(roots.CheckpointParent));
         Errors.Require(!Overlaps(this.roots.ServiceParent, this.roots.CheckpointParent),
             "SERVICE_BINDING_MISMATCH", 4, "Automatic service and checkpoint parents must be independent.");
@@ -48,6 +50,8 @@ internal sealed class MutationAdmissionCatalog
     {
         RequireOutsideParents(target.DatabasePath);
         RequireOutsideParents(target.InstanceRoot);
+        excludedDisposable?.RequireOutside(target.DatabasePath);
+        excludedDisposable?.RequireOutside(target.InstanceRoot);
         string slot = MutationCallBinding.TargetDigest(target);
         var registration = new MutationDatabaseRegistration(target,
             Path.Combine(roots.ServiceParent, slot), Path.Combine(roots.CheckpointParent, slot), true);

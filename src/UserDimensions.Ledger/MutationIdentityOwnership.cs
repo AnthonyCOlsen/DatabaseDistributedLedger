@@ -67,13 +67,12 @@ internal sealed class MutationIdentityOwnership : IDisposable
             "IDENTITY_MISMATCH", 4, "Opened identity differs from its service ownership registration.");
         if (!active.TryGetValue(manifest.InstanceId, out var entry))
         {
-            var lease = new IdentityLease("identity:" + manifest.InstanceId.ToString("D"));
+            entry = new Entry(manifest);
             try
             {
-                entry = new Entry(lease);
                 active.Add(manifest.InstanceId, entry);
             }
-            catch { lease.Dispose(); throw; }
+            catch { entry.Dispose(); throw; }
         }
         Errors.Require(entry.Borrowers < MaxLocations, "RESOURCE_LIMIT", 5, "Identity borrow capacity exceeded.");
         var location = expected!.DatabasePath;
@@ -106,18 +105,34 @@ internal sealed class MutationIdentityOwnership : IDisposable
         List<Exception>? failures = null;
         foreach (var entry in active.Values)
         {
-            try { entry.Lease.Dispose(); }
+            try { entry.Dispose(); }
             catch (Exception e) { (failures ??= new()).Add(e); }
         }
         if (failures is not null) throw new AggregateException("Shared identity ownership did not fully release.", failures);
         active.Clear();
     }
 
-    private sealed class Entry(IdentityLease lease)
+    internal static IdentityLease AcquireSigner(string signer) => new("ledger-signer:" + signer);
+
+    private sealed class Entry : IDisposable
     {
-        internal readonly IdentityLease Lease = lease;
+        private readonly IdentityLease identity;
+        private readonly IdentityLease signer;
         internal int Borrowers;
         internal readonly HashSet<string> Locations = new(StringComparer.OrdinalIgnoreCase);
+
+        internal Entry(InstanceManifest manifest)
+        {
+            identity = new IdentityLease("identity:" + manifest.InstanceId.ToString("D"));
+            try { signer = AcquireSigner(manifest.PublicKey); }
+            catch { identity.Dispose(); throw; }
+        }
+
+        public void Dispose()
+        {
+            try { signer.Dispose(); }
+            finally { identity.Dispose(); }
+        }
     }
 
     private sealed class Borrow(MutationIdentityOwnership owner, Entry entry, string location) : IDisposable

@@ -13,16 +13,18 @@ namespace UserDimensions.Ledger;
 // provisioning or service activation is implicit in construction. The owning
 // service supplies its already validated registry/host and drains it afterwards.
 [SupportedOSPlatform("windows")]
-internal sealed class MutationPipeServer(MutationHost host)
+internal sealed class MutationPipeServer(MutationHost host, string pipeName = MutationPipeEndpoint.Default)
 {
-    internal const string PipeName = "uddl-ledger-service-v1";
     // Shared exact client mask: data/attribute access and security-descriptor
     // readback, never CreateNewInstance, ChangePermissions or TakeOwnership.
     internal const PipeAccessRights ClientAccess = PipeAccessRights.ReadWrite;
     private const int MaxClients = 32, BufferBytes = 16384;
+    private readonly string endpoint = MutationPipeEndpoint.Validate(pipeName);
     private int running;
 
-    private static NamedPipeServerStream CreateListener(bool first)
+    internal NamedPipeServerStream Bind() => CreateListener(first: true);
+
+    private NamedPipeServerStream CreateListener(bool first)
     {
         var sid = WindowsIdentity.GetCurrent().User ?? throw new UnauthorizedAccessException("Missing service identity.");
         var security = new PipeSecurity();
@@ -45,7 +47,7 @@ internal sealed class MutationPipeServer(MutationHost host)
             // Byte stream, overlapped, reject remote clients. Keep one listener
             // alive while replacing another so FIRST_PIPE_INSTANCE owns the name
             // for the full server lifetime. Clients never get CreateNewInstance.
-            var handle = CreateNamedPipeW(@"\\.\pipe\" + PipeName,
+            var handle = CreateNamedPipeW(@"\\.\pipe\" + endpoint,
                 3u | 0x40000000u | (first ? 0x00080000u : 0u), 8u,
                 MaxClients + 1, BufferBytes, BufferBytes, 0, ref attributes);
             if (handle.IsInvalid)
@@ -60,17 +62,16 @@ internal sealed class MutationPipeServer(MutationHost host)
         finally { pin.Free(); }
     }
 
-    internal async Task Run(CancellationToken stop, Action? listening = null)
+    internal async Task Run(NamedPipeServerStream boundListener, CancellationToken stop, Action? listening = null)
     {
         if (Interlocked.Exchange(ref running, 1) != 0) throw new InvalidOperationException("Endpoint can run only once.");
         using var shutdown = CancellationTokenSource.CreateLinkedTokenSource(stop);
         stop = shutdown.Token;
         using var clients = new SemaphoreSlim(MaxClients);
         var active = new List<Task>();
-        NamedPipeServerStream? listener = null;
+        NamedPipeServerStream? listener = boundListener;
         try
         {
-            listener = CreateListener(first: true);
             listening?.Invoke();
             while (!stop.IsCancellationRequested)
             {
