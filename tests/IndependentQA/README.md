@@ -1,7 +1,7 @@
 # Independent QA
 
-Independent QA ownership and expectations remain separate from Developer
-regressions; both can be run through the shared `scripts/test.ps1` command.
+Independent QA has its own runs and evidence. `scripts/test.ps1` runs the current
+Developer regressions.
 
 | Folder | Contents |
 | --- | --- |
@@ -16,6 +16,6 @@ planning documents, reports and compact published evidence. Historical outcomes
 and qualifications remain unchanged. [Repository layout](../../docs/development/REPOSITORY_LAYOUT.md)
 explains current commands and local storage.
 
-New current regressions use `scripts/test.ps1` from the repository root. Historical
-launchers are not automatically retargeted to a new implementation. Ordinary
-PowerShell outside Codex remains required for Windows filesystem acceptance.
+Use the [historical independent QA launcher](../../docs/qa/README.md#historical-independent-qa)
+with the verified historical checkout. Ordinary PowerShell outside Codex remains
+required for Windows filesystem acceptance.
