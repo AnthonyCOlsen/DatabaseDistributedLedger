@@ -1,6 +1,19 @@
 using System.Security.Cryptography;
 using UserDimensions.Ledger;
 
+if (args is ["--linux-local-persistence", var persistenceRoot])
+{
+    if (!OperatingSystem.IsLinux() || !Path.IsPathFullyQualified(persistenceRoot) ||
+        File.Exists(persistenceRoot) || Directory.Exists(persistenceRoot) ||
+        !Directory.Exists(Path.GetDirectoryName(persistenceRoot)))
+    {
+        Console.Error.WriteLine("Supply an unused absolute test root under an existing Linux ext4 directory.");
+        return 2;
+    }
+    Tests.RunLinuxLocalPersistence(persistenceRoot);
+    return Tests.Finish();
+}
+
 if (args.Length > 0 && args[0] is "--start-restart-fixture" or "--recover-stored-fixture"
         or "--cut-before-progress" or "--observe-before-progress")
 {

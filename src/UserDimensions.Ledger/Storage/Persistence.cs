@@ -57,6 +57,11 @@ public sealed class DurableFiles(Action<string>? checkpoint = null)
         if (System.IO.Directory.Exists(path)) return;
         var parent = Path.GetDirectoryName(path)!; Directory(parent);
         var temporary = Path.Combine(parent, ".uddl-dir-" + Guid.NewGuid().ToString("N") + ".tmp");
+        if (OperatingSystem.IsLinux())
+        {
+            LinuxDurableFiles.PublishDirectory(path, temporary, Checkpoint);
+            return;
+        }
         System.IO.Directory.CreateDirectory(temporary); Move(temporary, path);
     }
     // Step 2's exclusive owner has already bound this deterministic empty staging
@@ -91,6 +96,11 @@ public sealed class DurableFiles(Action<string>? checkpoint = null)
         if (!replace) Errors.Require(!File.Exists(path), "OUTPUT_EXISTS", 4, "Destination already exists.");
         Directory(Path.GetDirectoryName(path)!);
         var temporary = Path.Combine(Path.GetDirectoryName(path)!, ".uddl-" + Guid.NewGuid().ToString("N") + ".tmp");
+        if (OperatingSystem.IsLinux())
+        {
+            LinuxDurableFiles.Publish(path, temporary, bytes, replace, Checkpoint);
+            return;
+        }
         Checkpoint("before-write:" + Path.GetFileName(path));
         // Temp remnants are preserved on failure for explicit diagnosis/recovery.
         using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
@@ -109,11 +119,24 @@ public sealed class DurableFiles(Action<string>? checkpoint = null)
     {
         ArgumentNullException.ThrowIfNull(expected);
         Paths.Safe(path);
+        if (OperatingSystem.IsLinux())
+        {
+            LinuxDurableFiles.Confirm(path, expected, Checkpoint);
+            return;
+        }
         Errors.Require(OperatingSystem.IsWindows(), "DURABILITY_UNCERTAIN", 6, "Existing-file confirmation requires the qualified Windows adapter.");
         var drive = new DriveInfo(Path.GetPathRoot(path)!);
         Errors.Require(drive.DriveType == DriveType.Fixed && drive.DriveFormat == "NTFS",
             "DURABILITY_UNCERTAIN", 6, "Local NTFS is required for file confirmation.");
         using var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read, 4096, FileOptions.WriteThrough);
+        VerifyExistingBytes(stream, expected);
+        Checkpoint("before-confirm-flush:" + Path.GetFileName(path));
+        stream.Flush(flushToDisk: true);
+        Checkpoint("after-confirm-flush:" + Path.GetFileName(path));
+    }
+
+    internal static void VerifyExistingBytes(FileStream stream, byte[] expected)
+    {
         Errors.Require(stream.Length == expected.Length, "RECOVERY_REQUIRED", 4, "Existing file length differs from its authenticated identity.");
         var buffer = new byte[Math.Min(65536, Math.Max(1, expected.Length))];
         int offset = 0;
@@ -125,9 +148,6 @@ public sealed class DurableFiles(Action<string>? checkpoint = null)
                 "RECOVERY_REQUIRED", 4, "Existing bytes differ from authenticated evidence.");
             offset += count;
         }
-        Checkpoint("before-confirm-flush:" + Path.GetFileName(path));
-        stream.Flush(flushToDisk: true);
-        Checkpoint("after-confirm-flush:" + Path.GetFileName(path));
     }
     // Used only by the exclusively owned request journal. The immutable bytes are
     // moved, never overwritten. The deterministic intermediate name permits exact
@@ -155,7 +175,13 @@ public sealed class DurableFiles(Action<string>? checkpoint = null)
     }
     public void Move(string source, string destination, bool replace = false)
     {
-        Paths.Safe(source); Paths.Safe(destination); Directory(Path.GetDirectoryName(destination)!);
+        Paths.Safe(source); Paths.Safe(destination);
+        if (OperatingSystem.IsLinux())
+        {
+            LinuxDurableFiles.Move(source, destination, replace, Directory, Checkpoint);
+            return;
+        }
+        Directory(Path.GetDirectoryName(destination)!);
         Checkpoint("before-rename:" + Path.GetFileName(destination));
         if (OperatingSystem.IsWindows())
         {
