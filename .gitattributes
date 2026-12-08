@@ -1,4 +1,4 @@
-third_party/sqlite/** -text
+src/sqlite/** -text
 tests/IndependentQA/** -text whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
 docs/qa/reports/** -text
 docs/qa/evidence/** -text

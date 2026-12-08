@@ -8,7 +8,7 @@ Tony Olsen is the Project Owner. The Coordinator routes work and consolidates re
 - [Management API Specification](docs/architecture/Distributed_Ledger_Management_API_Specification.md): management API, CLI, errors and durability acknowledgments.
 - [SQLite Plan](docs/architecture/SQLite_Architecture_and_Implementation_Plan.md): native integration, storage, physical write protection and phase boundaries.
 - [QA Test Plan](docs/qa/QA_TEST_PLAN.md) and [QA plans](docs/qa/plans/): QA contracts and plans. Preserve reports and exact acceptance revisions as historical evidence.
-- [Contributing](CONTRIBUTING.md): ownership, review, portability and repository practices. Preserve and follow nested AGENTS.md instructions where scoped, including [the SQLite fork instructions](third_party/sqlite/AGENTS.md).
+- [Contributing](CONTRIBUTING.md): ownership, review, portability and repository practices. Preserve and follow nested AGENTS.md instructions where scoped, including [the SQLite fork instructions](src/sqlite/AGENTS.md).
 
 The README is an overview. Issues track work and evidence; they do not supersede specs. Record confirmed decisions by ID, date, exact scope and Owner evidence. Update the owning spec only when authorized. Surface conflicts, missing records and conditional decisions; never infer approval.
 

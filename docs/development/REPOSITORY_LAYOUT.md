@@ -5,7 +5,8 @@ Protocol 1.03, SQLite and acceptance expectations are unchanged. The first commi
 contains only 100% Git renames; the next contains path/tooling/index updates.
 
 ```text
-src/                         managed production projects (unchanged)
+src/                         production source
+  sqlite/                    maintained SQLite fork with a tagged upstream baseline
 tests/UserDimensions.Ledger.Tests/   Developer regressions
 tests/IndependentQA/
   runners/                   PowerShell historical suite entry points
@@ -21,7 +22,6 @@ docs/
   archive/                   historical Developer/QA records
   upstream/                  SQLite provenance and maintenance
 scripts/                     build, shared path discovery, combined tests
-third_party/sqlite/          maintained, modifiable fork; upstream baseline tracked in Git
 artifacts/                   ignored, reproducible builds and tool caches
 local/qa/                    ignored, retained test receipts and disposable instances
 local-notes/                 ignored personal notes

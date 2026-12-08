@@ -117,7 +117,7 @@ not an additional license restriction on downstream use.
 
 ## SQLite fork policy
 
-`third_party/sqlite/` is an intentionally maintained, modifiable UDDL fork.
+`src/sqlite/` is an intentionally maintained, modifiable UDDL fork.
 The imported SQLite 3.54.1 baseline is preserved in Git through
 `sqlite/upstream-3.54.1` and the [provenance record](docs/upstream/SQLITE_PROVENANCE.md).
 Preserving that reference does not freeze the working fork. Approved UDDL work
