@@ -276,12 +276,13 @@ public sealed partial class LedgerInstance : IDisposable
                 // as known history only with independent authenticated custody.
                 // Ordinary Step 1 operations never recognize or repair this name.
                 var marker = Path.Combine(Path.GetDirectoryName(expected)!, ".confirm-" + Path.GetFileName(expected));
-                Errors.Require(allowMutationConfirmation && !block.IsGenesis &&
+                if (!(allowMutationConfirmation && !block.IsGenesis &&
                     path.EndsWith(".BLK", StringComparison.Ordinal) &&
                     string.Equals(path, marker, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) &&
                     !File.Exists(expected) && mutationConfirmationEvidence is not null &&
-                    mutationConfirmationEvidence(block),
-                    "RECOVERY_REQUIRED", 4, "Block filename lacks exact authenticated confirmation evidence.");
+                    mutationConfirmationEvidence(block)))
+                    throw new LedgerException("RECOVERY_REQUIRED", 4, "Block filename lacks exact authenticated confirmation evidence.",
+                        new LedgerHistoryFailure("LEDGER_HISTORY_CORRUPT", path));
             }
 
             resident += length*8 + block.EventBytes.LongLength*4;
@@ -529,11 +530,11 @@ public sealed partial class LedgerInstance : IDisposable
     }
     private BlockDisposition PublishCore(byte[] body,Guid? id,Func<long> utc,bool compress=false)
     {
-        files.Checkpoint("publication-entered");
         var binding=Bound(); CheckPublicationSize(body);
         // Verify retained history before acquiring a fresh timestamp or signing.
         var inventory=Inventory();
         if(id!=null && ExistingPublication(id.Value,body,inventory) is {} original) return original;
+        files.Checkpoint("publication-entered");
         var raw=identity.CreateBlock(binding.LedgerId,id ?? Guid.NewGuid(),utc(),body,compress);
         var candidate=BlockCodec.Parse(raw,Limits);
         var state=AuthorizationReplay.Evaluate(inventory.Select(x=>x.Block).Where(x=>x.Id!=candidate.Id).Append(candidate),binding).Blocks.Single(x=>x.Block.Hash==candidate.Hash);
