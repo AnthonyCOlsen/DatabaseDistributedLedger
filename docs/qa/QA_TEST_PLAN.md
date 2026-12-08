@@ -112,6 +112,22 @@ historical authority before accepting them. No valid replacement means no claim 
 complete authoritative history. Corrupted pinned-genesis and archived-XBLK recovery
 need appropriate future coverage; do not invent Step 1 automatic retrieval duties.
 
+### 3.1 Step 3 application/projector lifecycle observations (planned, NOT RUN)
+
+Owner direction dated 2026-12-07 extends the existing P-01–P-06 / X-01–X-04 coverage; it does not replace historical results or claim new execution. Controlling clauses: Technical Design sections 0.4–0.5, Management API sections 0.5–0.6/12.1, and SQLite Plan sections 0.6/19.1–19.2. QA retains ownership of executable cases and detailed ID mapping.
+
+| Scenario | Independent observable acceptance |
+| --- | --- |
+| Registered, genuinely missing `.DLDB`; retained valid identity/support/history | Normal known-path application open authenticates and invokes trusted reconstruction. Verify original identity/genesis and signed bytes unchanged; correct canonical rows/schema, transactional checkpoint and advisory `.STAT`; no usable header-only/empty placeholder. |
+| Missing-file negative controls | Access denial, locked/unavailable storage, corrupt existing image, identity/genesis mismatch, unrelated destination or unresolved WAL/journal artifacts do not enter blind create/overwrite. Missing required authenticated history yields truthful restricted recovery, not invented completeness. |
+| Application offline; location still accessible | Authenticated block maintenance continues without a projector, reverse connection or application launch. Confirm retained exact blocks and backlog, then startup authentication and eventual eligible projection. Exercise local history in Step 3; actual peer receipt/repair belongs to N-01–N-03 / COR-03 in Step 4. |
+| Duplex notification and missed delivery | Through the actual native client/service path, observe bounded context-correct hints after eligibility. Drop, duplicate, delay/coalesce or miss hints; startup/periodic reconciliation still reaches the correct checkpoint without duplicate logical effects. Hints alone never prove success or confer write/authority permissions. |
+| Loss/reconnect during projection and possible submission/P/A | Observe no service-initiated reconnect, no new work through the unavailable context, safe accounting/fencing before writer transfer, and retained original request/destination/custody. P never signs before A. Reconnect does not rerun SQL, clear dispositions or infer zero. |
+| Multiple targets and applications | One process with two databases and two processes with one target receive only correctly bound notifications. At most one official projector writer acts per physical target/alias; other independently safe locations progress. Same key or Ledger ID alone does not redirect a context or establish shared uncertainty. |
+| Crash/restart and readiness | Interrupt initialization, replay, coupled image/progress commit and `.STAT` regeneration. Observe refusal of partial/inconsistent state, sidecar-aware recovery, unchanged authenticated history, and correct data/checkpoint after readiness. Preserve existing active-cursor/handle rules without selecting default wait or mandatory reopen. |
+
+Use native results, authenticated retained history, projection status/checkpoints and independently queried rows/schema as separate evidence. Record loaded module identities and transient official-file/sidecar effects; endpoint hashes alone are insufficient. Verify delay boundaries/default/range and setting-change rescans with test-only simulated projection time, bounded status observation and deadlines rather than arbitrary sleeps. No Step 1 reacceptance, Step 2 projector authority, new public API or implementation authorization is implied.
+
 ## 4. Fault qualification dispositions (historical outcomes preserved)
 
 | Observation | Historical record | Current Owner-approved disposition / evidence |
