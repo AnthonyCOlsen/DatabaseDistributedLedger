@@ -104,7 +104,7 @@ $native = Join-Path $OutputRoot 'native'
 $managed = Join-Path $OutputRoot 'managed'
 $package = Join-Path $OutputRoot 'package'
 foreach ($directory in @($native, $managed, $package)) { [IO.Directory]::CreateDirectory($directory) | Out-Null }
-$top = Join-Path $repo 'third_party\sqlite'
+$top = Join-Path $repo 'src\sqlite'
 Invoke-BuildTool $nmake @('/nologo', '/f', (Join-Path $top 'Makefile.msc'), ('TOP=' + $top),
     'PLATFORM=x64', 'UDDL_NATIVE=1', 'USE_CRT_DLL=0', 'OPTIMIZATIONS=0',
     'USE_RC=0', 'OPTS=-DSQLITE_ENABLE_API_ARMOR=1 -DSQLITE_ENABLE_STAT4=1', 'dll') $native (Join-Path $OutputRoot 'native-build')

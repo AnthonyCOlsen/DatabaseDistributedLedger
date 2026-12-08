@@ -35,7 +35,7 @@ build materials, AGENTS.md, and license notices are retained unchanged.
 No extra packaging directory, downloaded archive, or generated build product
 is part of the source commit.
 
-The root `.gitattributes` rule `third_party/sqlite/** -text` disables Git text
+The original root `.gitattributes` rule `third_party/sqlite/** -text` disabled Git text
 normalization for this tree, including when `core.autocrlf=true`. Unrelated
 project files and global Git configuration were not changed.
 
@@ -129,7 +129,7 @@ commands, output and artifact identities are captured here.
 
 ## Public domain and third-party notices
 
-Preserve `third_party/sqlite/LICENSE.md` and all original per-file notices.
+Preserve [the fork license](../../src/sqlite/LICENSE.md) and all original per-file notices.
 SQLite core, public tests, extensions and CLI are public domain as described
 in that file and https://www.sqlite.org/copyright.html. This import does not
 relicense upstream code under the project's MIT license.
@@ -146,7 +146,9 @@ domain merely because the SQLite engine is public domain.
 
 ## Maintenance boundary
 
-The tagged source is the immutable comparison baseline. Subsequent changes
+The maintained fork lives at `src/sqlite/`. The root `.gitattributes` rule
+`src/sqlite/** -text` preserves the fork's bytes during checkout and staging.
+The upstream tag retains the immutable baseline at its original path. Subsequent changes
 belong in ordinary downstream commits and the modification/upgrade logs.
 Do not alter upstream manifests to conceal modifications. Future source
 changes must retain applicable notices. Exact upstream bytes can be checked

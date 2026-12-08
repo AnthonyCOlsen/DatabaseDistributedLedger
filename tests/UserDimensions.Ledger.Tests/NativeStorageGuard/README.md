@@ -20,7 +20,7 @@ Do not overwrite a previous evidence directory. Replace the timestamp token.
     set "BUILD=%REPO%\artifacts\native-storage-guard-YYYYMMDD-HHMMSS"
     mkdir "%BUILD%"
     cd /d "%BUILD%"
-    nmake /f "%REPO%\third_party\sqlite\Makefile.msc" TOP="%REPO%\third_party\sqlite" sqlite3.c
+    nmake /f "%REPO%\src\sqlite\Makefile.msc" TOP="%REPO%\src\sqlite" sqlite3.c
     cl /nologo /W3 /O2 /I"%BUILD%" /DSQLITE_ENABLE_UDDL_STEP2A /DEXPECT_UDDL "%REPO%\tests\UserDimensions.Ledger.Tests\NativeStorageGuard\storage-guard.c" sqlite3.c /Fe:guard-uddl.exe
     guard-uddl.exe "%BUILD%\strict-fixture"
     cl /nologo /W3 /O2 /I"%BUILD%" "%REPO%\tests\UserDimensions.Ledger.Tests\NativeStorageGuard\storage-guard.c" sqlite3.c /Fe:guard-control.exe

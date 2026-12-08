@@ -26,7 +26,7 @@ trim_trailing_whitespace = false
 
 # Retain upstream file encodings/whitespace on save. The working fork is modifiable;
 # deliberate formatting changes remain permitted as part of reviewed UDDL work.
-[third_party/sqlite/**]
+[src/sqlite/**]
 charset = unset
 insert_final_newline = unset
 trim_trailing_whitespace = unset

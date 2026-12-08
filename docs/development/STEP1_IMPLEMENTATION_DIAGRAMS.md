@@ -37,7 +37,7 @@ flowchart TB
     DEV["tests/UserDimensions.Ledger.Tests<br/>Developer console regressions"] --> LIB
     QA["tests/IndependentQA<br/>reference fixtures, CLI runners, QA adapters"] --> CLI
     QA -->|"QA-only managed adapters"| LIB
-    SQL["third_party/sqlite<br/>Pristine SQLite 3.54.1 source<br/>No Step 1 runtime binding"]
+    SQL["SQLite 3.54.1 baseline<br/>Imported at third_party/sqlite in Step 1<br/>No Step 1 runtime binding"]
     subgraph Future["Approved later phases - not implemented here"]
         S2["Step 2: native SQL interception"]
         S3["Step 3: SQLite projector and STAT manager"]

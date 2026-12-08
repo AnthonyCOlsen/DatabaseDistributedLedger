@@ -93,7 +93,7 @@ Inherited Protocol/Authorization/RevocationConsent remain unchanged. Journals/fr
 
 ## Native fork inventory
 
-Under [third_party/sqlite/src](../../third_party/sqlite/src/), including earlier guards:
+Under [src/sqlite/src](../../src/sqlite/src/), including earlier guards:
 
 | Files | Changed responsibility |
 | --- | --- |
@@ -116,7 +116,7 @@ Under [third_party/sqlite/src](../../third_party/sqlite/src/), including earlier
 
 The registry separates direct effects from schema rewrites: rename/drop/quotefix return text. substr/length/printf/like require exact internal origins/definitions; application calls remain denied. Rejections use SQLite errors/log callbacks where implemented. No stored-procedure engine was added.
 
-`third_party/sqlite/Makefile.msc`, `main.mk`, `tool/mksqlite3c.tcl` select/include native support. Headers/opcodes/amalgamation are generated. Unchanged parser/pager/WAL code is context, not a projector.
+`src/sqlite/Makefile.msc`, `main.mk`, `tool/mksqlite3c.tcl` select/include native support. Headers/opcodes/amalgamation are generated. Unchanged parser/pager/WAL code is context, not a projector.
 
 ## Packaging and earlier fixtures
 
