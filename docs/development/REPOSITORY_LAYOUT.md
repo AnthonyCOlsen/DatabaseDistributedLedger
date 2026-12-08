@@ -54,24 +54,17 @@ all Developer regressions with fresh instances under `local/qa`.
 pwsh -NoProfile -File ./scripts/build.ps1 -Test
 ```
 
-The combined command builds/tests the Developer suite, compiles QA adapters and
-runs current independent tests, reference checks and source-order checks. It
-preserves the two suites' results separately. Synthetic test blocks/keys are
-created, corrupted or interrupted only inside new disposable instances. Existing
-receipts and antivirus settings are unchanged.
+The default test command builds Release and runs the current Developer
+regressions. It needs the .NET SDK pinned in `global.json` and the solution's
+locked packages. It reports the Developer result and marks independent
+historical QA as NOT RUN. A build or regression failure returns a nonzero exit.
 
 ```powershell
-pwsh -NoProfile -File ./scripts/test.ps1 -RunContext OrdinaryWindowsPowerShell -PythonExe 'C:\path\to\python.exe'
+pwsh -NoProfile -File ./scripts/test.ps1
 ```
 
-Use `CodexSandboxPreflight` only for agent preflights; it does not establish an
-ordinary-Windows qualification. Original unavailable OS-internal FI-07/FI-15
-checkpoints remain replaced/not executed; their observable replacements run.
-FI09's literal live-result snapshot remains not observed with approved paired
-evidence. Older missing-hook/policy declarations are reported separately as
-superseded or out of Step 1 scope, never converted into new PASS results.
-Historical launchers retain exact candidate guards; they are not a command to
-run every old acceptance campaign against arbitrary new HEADs.
+Use the [historical independent QA procedure](../qa/README.md#historical-independent-qa)
+for an explicit run against the original compatible checkout.
 
 `Repository.Paths.ps1` finds the solution marker rather than assuming `.git` is a
 directory. It resolves inputs across the new folders and understands the current
@@ -96,6 +89,6 @@ absolute receipts are still valid. Future ordinary test outputs use `local/qa`;
 future build outputs use `artifacts`. `local-notes/` is now a shared ignore rule in
 addition to the original local exclude. The `.vs/` exclusion remains intact.
 
-See the [validation report](REPOSITORY_LAYOUT_VALIDATION_20261119.md) for actual
-test results and the [shared handoff](REPOSITORY_LAYOUT_HANDOFF.md) for a prompt
-the Owner can forward to the other project chats.
+See the [historical validation report](REPOSITORY_LAYOUT_VALIDATION_20261119.md)
+and [historical handoff](REPOSITORY_LAYOUT_HANDOFF.md) for the original layout run
+and its commands.
