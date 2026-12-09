@@ -19,14 +19,14 @@ internal sealed partial class MutationCheckpoints
     private CompactBase? ReadBase(MutationCheckpointKind kind, Guid id)
     {
         var slot = Slot(kind, id);
-        if (!MutationServiceStorage.ExistsOrRefuse(slot)) return null;
-        MutationServiceStorage.ValidatePrivateRoot(slot);
+        if (!Paths.ExistsOrRefuse(slot)) return null;
+        MutationPrivateStorage.ValidatePrivateRoot(slot);
         var path = Path.Combine(slot, BaseName);
-        var source = MutationServiceStorage.ConfirmationSourceOrRefuse(path);
-        if (!MutationServiceStorage.ExistsOrRefuse(source)) return null;
+        var source = MutationPrivateStorage.ConfirmationSourceOrRefuse(path);
+        if (!Paths.ExistsOrRefuse(source)) return null;
         Errors.Require(kind == MutationCheckpointKind.History, "CHECKPOINT_INVALID", 4,
             "A compact base is not supported for this checkpoint kind.");
-        MutationServiceStorage.ValidatePrivateFile(source);
+        MutationPrivateStorage.ValidatePrivateFile(source);
         var bytes = Paths.ReadBounded(source, MaxBaseBytes);
         Errors.Require(bytes.Length >= 309 && CryptographicOperations.FixedTimeEquals(bytes.AsSpan(^32),
             HMACSHA256.HashData(key, bytes.AsSpan(..^32))), "CHECKPOINT_INVALID", 4,
@@ -99,35 +99,35 @@ internal sealed partial class MutationCheckpoints
         files.ConfirmNamespace(Path.Combine(slot, BaseName), compact.Bytes);
         var archive = Path.Combine(slot, "retired");
         files.Directory(archive);
-        MutationServiceStorage.ValidatePrivateRoot(archive);
+        MutationPrivateStorage.ValidatePrivateRoot(archive);
         archive = Path.Combine(archive, compact.NextSequence.ToString("D10", CultureInfo.InvariantCulture));
         files.Directory(archive);
-        MutationServiceStorage.ValidatePrivateRoot(archive);
+        MutationPrivateStorage.ValidatePrivateRoot(archive);
         for (int i = compact.FirstSequence; i < compact.NextSequence; i++)
         {
             var path = Path.Combine(slot, Name(i));
             var destination = Path.Combine(archive, Name(i));
-            var source = MutationServiceStorage.ConfirmationSourceOrRefuse(path);
-            if (!MutationServiceStorage.ExistsOrRefuse(source))
+            var source = MutationPrivateStorage.ConfirmationSourceOrRefuse(path);
+            if (!Paths.ExistsOrRefuse(source))
             {
                 // Absence alone never proves that retirement completed.
-                MutationServiceStorage.ValidatePrivateFile(destination);
+                MutationPrivateStorage.ValidatePrivateFile(destination);
                 var retained = Paths.ReadBounded(destination, RecordSize);
                 Errors.Require(retained.Length == RecordSize && SHA256.HashData(retained).AsSpan()
                     .SequenceEqual(compact.CoveredDigests[i - compact.FirstSequence]),
                     "CHECKPOINT_INVALID", 4, "Retired checkpoint evidence is missing or differs.");
                 continue;
             }
-            MutationServiceStorage.ValidatePrivateFile(source);
+            MutationPrivateStorage.ValidatePrivateFile(source);
             var bytes = Paths.ReadBounded(source, RecordSize);
             Errors.Require(bytes.Length == RecordSize && SHA256.HashData(bytes).AsSpan()
                 .SequenceEqual(compact.CoveredDigests[i - compact.FirstSequence]),
                 "CHECKPOINT_INVALID", 4, "Covered checkpoint bytes differ; preserve them.");
-            Errors.Require(!MutationServiceStorage.ExistsOrRefuse(destination),
+            Errors.Require(!Paths.ExistsOrRefuse(destination),
                 "CHECKPOINT_CONFLICT", 4, "Both active and retired evidence exist; preserve both.");
             files.ConfirmNamespace(path, bytes);
             files.Move(path, destination);
-            MutationServiceStorage.ValidatePrivateFile(destination);
+            MutationPrivateStorage.ValidatePrivateFile(destination);
             Errors.Require(Paths.ReadBounded(destination, RecordSize).AsSpan().SequenceEqual(bytes),
                 "CHECKPOINT_UNKNOWN", 6, "Retired checkpoint readback differs.");
         }
@@ -141,12 +141,12 @@ internal sealed partial class MutationCheckpoints
     {
         var archive = Path.Combine(Slot(kind, id), "retired");
         files.Directory(archive);
-        MutationServiceStorage.ValidatePrivateRoot(archive);
+        MutationPrivateStorage.ValidatePrivateRoot(archive);
         var path = Path.Combine(archive, "base-" + Binary.Hex(SHA256.HashData(previous.Bytes)));
-        var source = MutationServiceStorage.ConfirmationSourceOrRefuse(path);
-        if (MutationServiceStorage.ExistsOrRefuse(source))
+        var source = MutationPrivateStorage.ConfirmationSourceOrRefuse(path);
+        if (Paths.ExistsOrRefuse(source))
         {
-            MutationServiceStorage.ValidatePrivateFile(source);
+            MutationPrivateStorage.ValidatePrivateFile(source);
             Errors.Require(Paths.ReadBounded(source, MaxBaseBytes).AsSpan().SequenceEqual(previous.Bytes),
                 "CHECKPOINT_CONFLICT", 4, "Retained compact base differs.");
         }
@@ -159,7 +159,7 @@ internal sealed partial class MutationCheckpoints
                 Errors.Require(++count <= 65536, "RESOURCE_LIMIT", 5,
                     "Checkpoint archive inventory exceeds the bounded recovery scan.");
                 if (!IsPublishTemporary(Path.GetFileName(candidate))) continue;
-                MutationServiceStorage.ValidatePrivateFile(candidate);
+                MutationPrivateStorage.ValidatePrivateFile(candidate);
                 Errors.Require(temporary is null &&
                     Paths.ReadBounded(candidate, MaxBaseBytes).AsSpan().SequenceEqual(previous.Bytes),
                     "CHECKPOINT_CONFLICT", 4, "Preserved-base temporary is ambiguous, incomplete or different.");
@@ -173,7 +173,7 @@ internal sealed partial class MutationCheckpoints
             }
         }
         files.ConfirmNamespace(path, previous.Bytes);
-        MutationServiceStorage.ValidatePrivateFile(path);
+        MutationPrivateStorage.ValidatePrivateFile(path);
         Errors.Require(Paths.ReadBounded(path, MaxBaseBytes).AsSpan().SequenceEqual(previous.Bytes),
             "CHECKPOINT_UNKNOWN", 6, "Preserved compact base failed exact readback.");
     }

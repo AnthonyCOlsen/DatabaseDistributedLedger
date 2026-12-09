@@ -1,9 +1,9 @@
 using System.Security.Cryptography;
 using UserDimensions.Ledger;
 
-if (OperatingSystem.IsLinux() && args is ["--linux-proof-worker", var proofRoot, var socketPath, var id, var signer, var request])
+if (OperatingSystem.IsLinux() && args is ["--linux-proof-worker", var proofRoot, var socketPath, var request])
 {
-    Tests.RunProofWorker(proofRoot, socketPath, Guid.Parse(id), signer, Guid.Parse(request)).GetAwaiter().GetResult();
+    Tests.RunProofWorker(proofRoot, socketPath, Guid.Parse(request)).GetAwaiter().GetResult();
     return 0;
 }
 

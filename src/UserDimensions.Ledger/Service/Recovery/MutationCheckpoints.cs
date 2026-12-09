@@ -14,6 +14,7 @@ internal sealed record MutationCheckpointView(MutationCheckpointValue? Committed
 // by a durable commit record AFTER exact local persistence. Transition records
 // are immutable; history may promote an authenticated compact base and retain
 // its covered records outside the bounded active chain. Other kinds do not compact.
+[SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
 internal sealed partial class MutationCheckpoints : IDisposable
 {
@@ -35,13 +36,13 @@ internal sealed partial class MutationCheckpoints : IDisposable
         key = credential.ToArray();
         try
         {
-            MutationServiceStorage.ValidatePrivateRoot(this.root, requireProtected: true);
+            MutationPrivateStorage.ValidatePrivateRoot(this.root, requireProtected: true);
             var identityPath = Path.Combine(this.root, "identity");
-            MutationServiceStorage.ValidatePrivateFile(identityPath);
+            MutationPrivateStorage.ValidatePrivateFile(identityPath);
             Errors.Require(Paths.ReadBounded(identityPath, 72).AsSpan().SequenceEqual(Identity(binding, key)),
                 "CHECKPOINT_IDENTITY_MISMATCH", 4, "Independent checkpoint belongs to another service credential or original identity.");
             foreach (var kind in new[] { "requests", "registrations", "history" })
-                MutationServiceStorage.ValidatePrivateRoot(Path.Combine(this.root, kind));
+                MutationPrivateStorage.ValidatePrivateRoot(Path.Combine(this.root, kind));
         }
         catch { CryptographicOperations.ZeroMemory(key); throw; }
     }
@@ -89,8 +90,8 @@ internal sealed partial class MutationCheckpoints : IDisposable
         CheckOwner();
         var directory = Path.Combine(root, "reset-activations");
         Paths.Safe(directory);
-        if (!MutationServiceStorage.ExistsOrRefuse(directory)) return new(null, null);
-        MutationServiceStorage.ValidatePrivateRoot(directory);
+        if (!Paths.ExistsOrRefuse(directory)) return new(null, null);
+        MutationPrivateStorage.ValidatePrivateRoot(directory);
         Errors.Require(Identities(MutationCheckpointKind.ResetActivation).All(id => id == originalId),
             "RESET_ACTIVATION_CONFLICT", 4, "Activation witness contains another original identity.");
         return Read(MutationCheckpointKind.ResetActivation, originalId);
@@ -108,8 +109,8 @@ internal sealed partial class MutationCheckpoints : IDisposable
         CheckOwner();
         var directory = Path.Combine(root, "resets");
         Paths.Safe(directory);
-        if (!MutationServiceStorage.ExistsOrRefuse(directory)) return new(null, null);
-        MutationServiceStorage.ValidatePrivateRoot(directory);
+        if (!Paths.ExistsOrRefuse(directory)) return new(null, null);
+        MutationPrivateStorage.ValidatePrivateRoot(directory);
         var ids = Identities(MutationCheckpointKind.Reset);
         Errors.Require(ids.All(id => id == originalId), "RESET_MAPPING_CONFLICT", 4,
             "Reset witness contains an unrelated original identity.");
@@ -128,8 +129,8 @@ internal sealed partial class MutationCheckpoints : IDisposable
         CheckOwner();
         var directory = Path.Combine(root, "reset-requests");
         Paths.Safe(directory);
-        if (!MutationServiceStorage.ExistsOrRefuse(directory)) return new(null, null);
-        MutationServiceStorage.ValidatePrivateRoot(directory);
+        if (!Paths.ExistsOrRefuse(directory)) return new(null, null);
+        MutationPrivateStorage.ValidatePrivateRoot(directory);
         return Read(MutationCheckpointKind.ResetRequest, request);
     }
 
@@ -138,7 +139,7 @@ internal sealed partial class MutationCheckpoints : IDisposable
         CheckOwner();
         var directory = Path.Combine(root, "reset-requests");
         Paths.Safe(directory);
-        if (!MutationServiceStorage.ExistsOrRefuse(directory)) return Array.Empty<Guid>();
+        if (!Paths.ExistsOrRefuse(directory)) return Array.Empty<Guid>();
         return Identities(MutationCheckpointKind.ResetRequest);
     }
 
@@ -154,8 +155,8 @@ internal sealed partial class MutationCheckpoints : IDisposable
         CheckOwner();
         var directory = Path.Combine(root, "reset-abandonments");
         Paths.Safe(directory);
-        if (!MutationServiceStorage.ExistsOrRefuse(directory)) return new(null, null);
-        MutationServiceStorage.ValidatePrivateRoot(directory);
+        if (!Paths.ExistsOrRefuse(directory)) return new(null, null);
+        MutationPrivateStorage.ValidatePrivateRoot(directory);
         return Read(MutationCheckpointKind.ResetAbandonment, request);
     }
 
@@ -164,7 +165,7 @@ internal sealed partial class MutationCheckpoints : IDisposable
         CheckOwner();
         var directory = Path.Combine(root, "reset-abandonments");
         Paths.Safe(directory);
-        return MutationServiceStorage.ExistsOrRefuse(directory)
+        return Paths.ExistsOrRefuse(directory)
             ? Identities(MutationCheckpointKind.ResetAbandonment) : Array.Empty<Guid>();
     }
 
@@ -180,8 +181,8 @@ internal sealed partial class MutationCheckpoints : IDisposable
         CheckOwner();
         var directory = Path.Combine(root, "reset-consents");
         Paths.Safe(directory);
-        if (!MutationServiceStorage.ExistsOrRefuse(directory)) return new(null, null);
-        MutationServiceStorage.ValidatePrivateRoot(directory);
+        if (!Paths.ExistsOrRefuse(directory)) return new(null, null);
+        MutationPrivateStorage.ValidatePrivateRoot(directory);
         return Read(MutationCheckpointKind.ResetConsent, request);
     }
 
@@ -190,7 +191,7 @@ internal sealed partial class MutationCheckpoints : IDisposable
         CheckOwner();
         var directory = Path.Combine(root, "reset-consents");
         Paths.Safe(directory);
-        return MutationServiceStorage.ExistsOrRefuse(directory)
+        return Paths.ExistsOrRefuse(directory)
             ? Identities(MutationCheckpointKind.ResetConsent) : Array.Empty<Guid>();
     }
 
@@ -206,8 +207,8 @@ internal sealed partial class MutationCheckpoints : IDisposable
         CheckOwner();
         var directory = Path.Combine(root, "reset-originals");
         Paths.Safe(directory);
-        if (!MutationServiceStorage.ExistsOrRefuse(directory)) return new(null, null);
-        MutationServiceStorage.ValidatePrivateRoot(directory);
+        if (!Paths.ExistsOrRefuse(directory)) return new(null, null);
+        MutationPrivateStorage.ValidatePrivateRoot(directory);
         Errors.Require(Identities(MutationCheckpointKind.ResetOriginal).All(id => id == originalId),
             "RESET_ORIGINAL_CONFLICT", 4, "Original recovery witness contains an unrelated identity.");
         return Read(MutationCheckpointKind.ResetOriginal, originalId);
@@ -225,7 +226,7 @@ internal sealed partial class MutationCheckpoints : IDisposable
         CheckOwner();
         var directory = Path.Combine(root, "consents");
         Paths.Safe(directory);
-        if (!MutationServiceStorage.ExistsOrRefuse(directory)) return new(null, null);
+        if (!Paths.ExistsOrRefuse(directory)) return new(null, null);
         return Read(MutationCheckpointKind.Consent, request);
     }
 
@@ -234,7 +235,7 @@ internal sealed partial class MutationCheckpoints : IDisposable
         CheckOwner();
         var directory = Path.Combine(root, "consents");
         Paths.Safe(directory);
-        return MutationServiceStorage.ExistsOrRefuse(directory)
+        return Paths.ExistsOrRefuse(directory)
             ? Identities(MutationCheckpointKind.Consent) : Array.Empty<Guid>();
     }
 
@@ -276,9 +277,9 @@ internal sealed partial class MutationCheckpoints : IDisposable
     {
         compaction = null;
         var slot = Slot(kind, id);
-        if (!MutationServiceStorage.ExistsOrRefuse(slot))
+        if (!Paths.ExistsOrRefuse(slot))
             return (new(null, null), new());
-        MutationServiceStorage.ValidatePrivateRoot(slot);
+        MutationPrivateStorage.ValidatePrivateRoot(slot);
         var compact = ReadBase(kind, id);
         var names = new HashSet<string>(StringComparer.Ordinal);
         string? temporaryName = null;
@@ -288,11 +289,11 @@ internal sealed partial class MutationCheckpoints : IDisposable
             var name = Path.GetFileName(path);
             if (name == "retired" && compact is not null)
             {
-                MutationServiceStorage.ValidatePrivateRoot(path);
+                MutationPrivateStorage.ValidatePrivateRoot(path);
                 continue; // Covered evidence is not current authority or recovery input.
             }
             if (Directory.Exists(path)) throw new InvalidDataException("Invalid checkpoint inventory.");
-            MutationServiceStorage.ValidatePrivateFile(path);
+            MutationPrivateStorage.ValidatePrivateFile(path);
             if (IsPublishTemporary(name))
             {
                 if (temporaryName is not null) throw new InvalidDataException("Multiple unconfirmed checkpoint artifacts.");
@@ -399,8 +400,8 @@ internal sealed partial class MutationCheckpoints : IDisposable
     internal MutationCheckpointValue? ReadInitial(MutationCheckpointKind kind, Guid id)
     {
         var slot = Slot(kind, id);
-        if (!MutationServiceStorage.ExistsOrRefuse(slot)) return null;
-        MutationServiceStorage.ValidatePrivateRoot(slot);
+        if (!Paths.ExistsOrRefuse(slot)) return null;
+        MutationPrivateStorage.ValidatePrivateRoot(slot);
         var compact = ReadBase(kind, id);
         if (compact is not null) return compact.Initial;
         var (_, records) = ReadCore(kind, id);
@@ -426,7 +427,7 @@ internal sealed partial class MutationCheckpoints : IDisposable
     {
         CheckOwner();
         var directory = Path.Combine(root, DirectoryName(kind));
-        MutationServiceStorage.ValidatePrivateRoot(directory);
+        MutationPrivateStorage.ValidatePrivateRoot(directory);
         var ids = new List<Guid>();
         foreach (var path in Directory.EnumerateFileSystemEntries(directory))
         {
@@ -434,7 +435,7 @@ internal sealed partial class MutationCheckpoints : IDisposable
             if (ids.Count >= 1024 || !Directory.Exists(path) || !Guid.TryParseExact(name, "N", out var id) ||
                 id == Guid.Empty || name != id.ToString("N"))
                 throw new InvalidDataException("Checkpoint catalog has unknown or excessive entries.");
-            MutationServiceStorage.ValidatePrivateRoot(path);
+            MutationPrivateStorage.ValidatePrivateRoot(path);
             ids.Add(id);
         }
         return ids.AsReadOnly();
@@ -458,8 +459,8 @@ internal sealed partial class MutationCheckpoints : IDisposable
     // Never replace a final record or discard a partial/conflicting temporary.
     private void PublishOrConfirmRecord(string path, byte[] expected)
     {
-        var source = MutationServiceStorage.ConfirmationSourceOrRefuse(path);
-        if (MutationServiceStorage.ExistsOrRefuse(source))
+        var source = MutationPrivateStorage.ConfirmationSourceOrRefuse(path);
+        if (Paths.ExistsOrRefuse(source))
         {
             files.ConfirmNamespace(path, expected);
             return;
@@ -468,7 +469,7 @@ internal sealed partial class MutationCheckpoints : IDisposable
         foreach (var candidate in Directory.EnumerateFileSystemEntries(Path.GetDirectoryName(path)!))
         {
             if (!IsPublishTemporary(Path.GetFileName(candidate))) continue;
-            MutationServiceStorage.ValidatePrivateFile(candidate);
+            MutationPrivateStorage.ValidatePrivateFile(candidate);
             Errors.Require(temporary is null && Paths.ReadBounded(candidate, RecordSize).AsSpan().SequenceEqual(expected),
                 "CHECKPOINT_CONFLICT", 4, "The unresolved checkpoint artifact differs from this exact transition.");
             temporary = candidate;
@@ -512,7 +513,7 @@ internal sealed partial class MutationCheckpoints : IDisposable
         var compact = ReadBase(kind, id);
         if (compact is not null) RetireCovered(kind, id, compact);
         var slot = Slot(kind, id);
-        if (!MutationServiceStorage.ExistsOrRefuse(slot))
+        if (!Paths.ExistsOrRefuse(slot))
         {
             Errors.Require(Identities(kind).Count < 1024, "RESOURCE_LIMIT", 5, "Checkpoint catalog capacity exhausted.");
             files.Directory(slot);

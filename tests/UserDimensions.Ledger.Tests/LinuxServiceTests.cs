@@ -79,7 +79,7 @@ internal static partial class Tests
             Throws("SERVICE_CONFIGURATION_UNAVAILABLE", () => LedgerInstance.Open(dir));
         });
 
-        Check("Linux Unix socket authenticates the kernel peer and per-request database proof",
+        Check("Linux Unix socket authenticates the peer, per-call proof and reopened registration checkpoint",
             () => RunSocketCheck(root).GetAwaiter().GetResult());
     }
 
@@ -93,13 +93,17 @@ internal static partial class Tests
         var endpoint = new LinuxMutationEndpoint(socketPath, uid, hostLock);
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var stop = deadline.Token;
-        using var identity = SigningIdentity.Create();
-        var target = new MutationDatabaseTarget(Path.Combine(root, "db.DLDB"), Path.Combine(root, "db"),
-            identity.InstanceId, Binary.Hex(identity.PublicKey), new string('a', 64), new string('b', 128));
+        var database = Path.Combine(root, "db.DLDB");
+        var databaseRoot = Path.Combine(root, "db");
+        LedgerInstance.Initialize(databaseRoot);
+        using (var ledger = LedgerInstance.Open(databaseRoot)) ledger.InitializeLedger();
+        var target = MutationOriginalIdentity.Target(database);
+        using var identity = MutationOriginalIdentity.ReadOriginal(target);
+        var registered = ReadProofRegistration(root, target, provision: true);
         var request = Guid.NewGuid();
         var start = new ProcessStartInfo("dotnet") { UseShellExecute = false, RedirectStandardOutput = true };
         foreach (var arg in new[] { typeof(Tests).Assembly.Location, "--linux-proof-worker", root, socketPath,
-            identity.InstanceId.ToString("D"), target.Signer, request.ToString("D") }) start.ArgumentList.Add(arg);
+            request.ToString("D") }) start.ArgumentList.Add(arg);
         using var worker = Process.Start(start) ?? throw new IOException("Unable to start proof verifier");
         try
         {
@@ -114,7 +118,14 @@ internal static partial class Tests
                 new LinuxMutationEndpoint(socketPath, uid == 1 ? 2u : 1u, hostLock).Connect(stop).GetAwaiter().GetResult());
             var reply = await endpoint.Identity(target, new(identity, target), request, stop);
             await worker.WaitForExitAsync(stop);
-            Assert(worker.ExitCode == 0 && reply.Retrieved && reply.Request == request && reply.Registration?.Target == target);
+            Assert(worker.ExitCode == 0 && reply.Retrieved && reply.Request == request && reply.Registration?.Target == target &&
+                reply.Registration.Registration == registered);
+            var record = Path.Combine(root, "service-private", "registrations", target.InstanceId.ToString("N") + ".registration");
+            var damaged = File.ReadAllBytes(record);
+            damaged[^1] ^= 1;
+            new DurableFiles().Publish(record, damaged, replace: true);
+            Throws("REGISTRATION_UNTRUSTED", () => ReadProofRegistration(root, target, provision: false));
+            Assert(File.ReadAllBytes(record).SequenceEqual(damaged));
             Throws("SERVICE_BINDING_MISMATCH", () => MutationCallBinding.Create(target with {
                 InstanceRoot = Path.Combine(root, "DB") }, MutationCallOperation.Identity, request));
         }
@@ -125,12 +136,11 @@ internal static partial class Tests
     }
 
     [SupportedOSPlatform("linux")]
-    internal static async Task RunProofWorker(string root, string socketPath, Guid instance, string publicKey, Guid request)
+    internal static async Task RunProofWorker(string root, string socketPath, Guid request)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var stop = deadline.Token;
-        var target = new MutationDatabaseTarget(Path.Combine(root, "db.DLDB"), Path.Combine(root, "db"),
-            instance, publicKey, new string('a', 64), new string('b', 128));
+        var target = MutationOriginalIdentity.Target(Path.Combine(root, "db.DLDB"));
         var binding = MutationCallBinding.Create(target, MutationCallOperation.Identity, request);
         var endpoint = new LinuxMutationEndpoint(socketPath, LinuxServicePaths.EffectiveUid(),
             Path.Combine(root, "service-private", "host.lock"));
@@ -147,12 +157,34 @@ internal static partial class Tests
         var actual = MutationCallBinding.Create(invocation.Target, invocation.Operation, invocation.Request);
         Assert(challenges.Consume(actual, invocation.Proof!).Binding.Matches(binding));
         Throws("DATABASE_PROOF_REQUIRED", () => challenges.Consume(actual, invocation.Proof!));
-        var registration = new MutationRegistration(target.InstanceId, "UDDL-DATABASE-KEY-v1", MutationCallBinding.TargetDigest(target), 1);
+        var registration = ReadProofRegistration(root, target, provision: false);
         await Respond(invocation, new MutationRoutedRegistration(target, registration, true));
 
         Task Respond(MutationPipeProtocol.Call call, object data) => MutationPipeProtocol.Write(stream,
             JsonSerializer.SerializeToUtf8Bytes(new { version = 1, request_id = call.Request, operation = (int)call.Operation,
                 binding = MutationPipeProtocol.ReplyBinding(call), ok = true, data, error = (object?)null }), stop);
+    }
 
+    [SupportedOSPlatform("linux")]
+    private static MutationRegistration ReadProofRegistration(string root, MutationDatabaseTarget target, bool provision)
+    {
+        var service = Path.Combine(root, "service-private");
+        var checkpoint = Path.Combine(root, "checkpoint-private");
+        var registrations = Path.Combine(service, "registrations");
+        var requests = Path.Combine(service, "requests");
+        var original = InstanceManifest.Decode(Paths.ReadBounded(Path.Combine(target.InstanceRoot, "instance.identity.json"), 4096));
+        var files = new DurableFiles();
+        if (provision)
+        {
+            files.Directory(registrations);
+            files.Directory(requests);
+            MutationCredential.Provision(service, original, files);
+        }
+        using var credential = MutationCredential.Open(service, original);
+        if (provision) MutationCheckpoints.Provision(checkpoint, original, credential.Key, files);
+        using var witness = new MutationCheckpoints(checkpoint, original, credential.Key, files);
+        var records = new MutationRegistrations(registrations, original, () => credential.Key.ToArray(), files, witness);
+        if (provision) records.RegisterDatabase(target, requests);
+        return records.AuthenticateDatabase(target);
     }
 }
