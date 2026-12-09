@@ -37,7 +37,7 @@ public sealed partial class LedgerInstance
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         if (serviceTarget is null) return null;
-        if (!OperatingSystem.IsWindows())
+        if (!MutationClientPlatform.Supported)
             throw new LedgerException("SERVICE_OPERATION_REQUIRED", 4,
                 "Registered advisory status requires its installed service.");
         return MutationLegacyRouting.Status(serviceTarget);

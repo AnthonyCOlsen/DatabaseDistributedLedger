@@ -5,6 +5,7 @@ namespace UserDimensions.Ledger;
 // Client adapter lifetime owner. Does not open LedgerInstance, take the service's
 // identity lease, sign events or claim publication from a transport success.
 [SupportedOSPlatform("windows")]
+[SupportedOSPlatform("linux")]
 internal sealed class MutationClientConnection : IDisposable
 {
     private readonly object gate = new();
@@ -33,7 +34,7 @@ internal sealed class MutationClientConnection : IDisposable
         var identity = ReadOriginal(target);
         try
         {
-            var spool = new MutationClientSpool(clientRoot, target, new(), route.Disposable);
+            var spool = new MutationClientSpool(clientRoot, target, new(), route);
             return new(target, identity, route, spool);
         }
         catch { identity.Dispose(); throw; }

@@ -26,6 +26,9 @@ internal sealed class LinuxMutationEndpoint
         this.hostLockPath = hostLockPath;
     }
 
+    internal uint ServiceUid => serviceUid;
+    internal string SocketPath => path;
+
     internal static LinuxMutationEndpoint Installed()
     {
         const string profile = "/etc/uddl/service.json";
@@ -175,7 +178,7 @@ internal sealed class LinuxMutationEndpoint
         }
     }
 
-    private static bool ProfileDirectoryPresent()
+    internal static bool ProfileDirectoryPresent()
     {
         // Only explicit absence under /etc permits standalone discovery.
         try { _ = File.GetAttributes("/etc/uddl"); return true; }

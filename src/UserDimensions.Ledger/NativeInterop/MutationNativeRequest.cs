@@ -5,6 +5,7 @@ namespace UserDimensions.Ledger;
 // Internal adapter ownership only; no native/public API or producer permission.
 // A retained-only owner cannot satisfy the original native completion contract.
 [SupportedOSPlatform("windows")]
+[SupportedOSPlatform("linux")]
 internal abstract class MutationNativeRequest : IDisposable
 {
     internal abstract Guid Request { get; }
@@ -26,6 +27,7 @@ internal abstract class MutationNativeRequest : IDisposable
 // spool retains the original GUID under cross-process ownership before traffic.
 // Only the authenticated service establishes its own retained-intent facts.
 [SupportedOSPlatform("windows")]
+[SupportedOSPlatform("linux")]
 internal sealed class MutationRetainedNativeRequest : MutationNativeRequest
 {
     private readonly MutationClientConnection connection;

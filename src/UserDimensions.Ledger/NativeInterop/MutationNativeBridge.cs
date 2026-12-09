@@ -10,6 +10,7 @@ namespace UserDimensions.Ledger;
 // ledger-signing API. Every operational call uses the normal authenticated pipe.
 // Buffers are caller-owned and bounded. No managed exception may cross the ABI.
 [SupportedOSPlatform("windows")]
+[SupportedOSPlatform("linux")]
 public static class MutationNativeBridge
 {
     private const int Header = 32, ResultSize = 136, MaximumInput = FrozenIntent.MaxTotal + 8192;
@@ -20,9 +21,10 @@ public static class MutationNativeBridge
     private static long nextHandle;
     private static int opening;
 
-    private enum Operation { Open = 1, Capture, Submit, Lookup, Resume, Reconnect, CloseRequest, Recover, Snapshot, Close, OriginalIdentity, AllocateIdentities, RetainNativeError, NativeDiagnostics, Cancel, ReadBarrier }
+    private enum Operation { Open = 1, Capture, Submit, Lookup, Resume, Reconnect, CloseRequest, Recover, Snapshot, Close, OriginalIdentity, AllocateIdentities, RetainNativeError, NativeDiagnostics, Cancel, ReadBarrier, ProjectionPreflight }
 
     [SupportedOSPlatform("windows")]
+    [SupportedOSPlatform("linux")]
     private sealed class Connection(MutationClientConnection client)
     {
         internal readonly MutationClientConnection Client = client;
@@ -104,9 +106,9 @@ public static class MutationNativeBridge
                 result = new byte[ResultSize + 16];
                 "UDDLNR01"u8.CopyTo(result);
             }
-            if (OperatingSystem.IsLinux())
+            if (OperatingSystem.IsLinux() && BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(8)) == (int)Operation.ProjectionPreflight)
             {
-                Errors.Require(BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(8)) == (int)Operation.Open &&
+                Errors.Require(
                     BinaryPrimitives.ReadInt64LittleEndian(bytes.AsSpan(12)) == 0 &&
                     BinaryPrimitives.ReadInt64LittleEndian(bytes.AsSpan(20)) == 0 &&
                     bytes.Length > Header && bytes.Length - Header <= 128000, "NATIVE_CALL_INVALID", 2,
@@ -121,7 +123,7 @@ public static class MutationNativeBridge
                 Code(result, reply.Retrieved ? "PROJECTION_UNAVAILABLE" : reply.Code);
                 rc = CantOpen;
             }
-            else if (OperatingSystem.IsWindows()) rc = Run(bytes, result);
+            else if (MutationClientPlatform.Supported) rc = Run(bytes, result);
             else throw new LedgerException("UNSUPPORTED_PLATFORM", 4, "Unsupported native adapter platform.");
         }
         catch (OutOfMemoryException) { rc = NoMemory; if (result is not null) Code(result, "CLIENT_ALLOCATION_FAILED"); }
@@ -163,7 +165,7 @@ public static class MutationNativeBridge
                 rc = Misuse;
                 Code(result, "NATIVE_CALL_INVALID");
             }
-            else if (!OperatingSystem.IsWindows())
+            else if (!MutationClientPlatform.Supported)
                 Code(result, "UNSUPPORTED_PLATFORM");
             else
             {
@@ -231,6 +233,7 @@ public static class MutationNativeBridge
     }
 
     [SupportedOSPlatform("windows")]
+    [SupportedOSPlatform("linux")]
     private static int Run(byte[] bytes, byte[] result)
     {
         var operation = (Operation)BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(8));
@@ -402,6 +405,7 @@ public static class MutationNativeBridge
     }
 
     [SupportedOSPlatform("windows")]
+    [SupportedOSPlatform("linux")]
     private static int Open(byte[] bytes, byte[] result)
     {
         Errors.Require(bytes.Length > Header && bytes.Length - Header <= 128000, "NATIVE_CALL_INVALID", 2,
@@ -447,6 +451,7 @@ public static class MutationNativeBridge
     }
 
     [SupportedOSPlatform("windows")]
+    [SupportedOSPlatform("linux")]
     private static int Capture(Connection connection, long connectionId, byte[] bytes, byte[] result, bool recover)
     {
         Errors.Require(connection.Requests.Count < MaxRequests, "RESOURCE_LIMIT", 5, "Native request bound reached.");
@@ -521,6 +526,7 @@ public static class MutationNativeBridge
     }
 
     [SupportedOSPlatform("windows")]
+    [SupportedOSPlatform("linux")]
     private static int Close(long id, byte[] result)
     {
         Connection connection;

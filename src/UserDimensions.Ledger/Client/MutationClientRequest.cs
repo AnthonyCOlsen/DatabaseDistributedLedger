@@ -95,6 +95,7 @@ internal static class MutationClientEvidence
 }
 
 [SupportedOSPlatform("windows")]
+[SupportedOSPlatform("linux")]
 internal sealed class MutationClientRequest : MutationNativeRequest
 {
     private readonly MutationClientConnection connection;

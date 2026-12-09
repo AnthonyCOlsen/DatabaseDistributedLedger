@@ -10,23 +10,24 @@ namespace UserDimensions.Ledger;
 // A one-use live preparation permits the first transmission; restart never
 // upgrades observed files into that capability.
 [SupportedOSPlatform("windows")]
+[SupportedOSPlatform("linux")]
 internal sealed partial class MutationClientSpool
 {
     private readonly string root;
     private readonly MutationDatabaseTarget target;
     private readonly InstanceManifest original;
     private readonly DurableFiles files;
-    private readonly MutationDisposableHost? disposable;
+    private readonly MutationClientRoute? route;
     private const int MaxSlots = 1024;
 
     internal MutationClientSpool(string root, MutationDatabaseTarget target, DurableFiles files,
-        MutationDisposableHost? disposable = null)
+        MutationClientRoute? route = null)
     {
         this.root = Paths.Absolute(root);
         this.target = MutationCallBinding.Create(target, MutationCallOperation.Identity, Guid.NewGuid()).Target;
         original = new(target.InstanceId, target.Signer, new(target.LedgerId, target.GenesisHash));
         this.files = files ?? throw new ArgumentNullException(nameof(files));
-        this.disposable = disposable;
+        this.route = route;
         RequireSeparateRoot(this.root, this.target);
         ValidateRoot();
     }
@@ -34,7 +35,7 @@ internal sealed partial class MutationClientSpool
     // Explicit initialization of a pre-created protected, empty client root.
     // Never initializes an existing spool on open or repairs an incomplete one.
     internal static void ProvisionEmpty(string root, MutationDatabaseTarget target, DurableFiles files,
-        MutationDisposableHost? disposable = null)
+        MutationClientRoute? route = null)
     {
         root = Paths.Absolute(root);
         target = MutationCallBinding.Create(target, MutationCallOperation.Identity, Guid.NewGuid()).Target;
@@ -44,24 +45,39 @@ internal sealed partial class MutationClientSpool
             "Client initialization requires an explicitly supplied empty private root.");
         // No-overwrite publication is the initialization claim. Concurrent or
         // interrupted initialization is preserved and cannot silently become open.
-        files.Publish(Path.Combine(root, "provision"), Binding(target, disposable));
+        files.Publish(Path.Combine(root, "provision"), RouteBinding(target, route));
         foreach (var name in new[] { "intents", "owners", "transmissions" })
             files.Directory(Path.Combine(root, name));
         files.Publish(Path.Combine(root, "owners", "index.lock"), []);
-        files.Publish(Path.Combine(root, "binding"), Binding(target, disposable));
-        _ = new MutationClientSpool(root, target, files, disposable);
+        files.Publish(Path.Combine(root, "binding"), RouteBinding(target, route));
+        _ = new MutationClientSpool(root, target, files, route);
     }
 
     private static void RequireSeparateRoot(string root, MutationDatabaseTarget target)
     {
         foreach (var other in new[] { target.InstanceRoot, target.DatabasePath })
-            Errors.Require(!root.Equals(other, StringComparison.OrdinalIgnoreCase) &&
-                !root.StartsWith(other + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) &&
-                !other.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase),
+            Errors.Require(!root.Equals(other, Paths.Comparison) &&
+                !root.StartsWith(other + Path.DirectorySeparatorChar, Paths.Comparison) &&
+                !other.StartsWith(root + Path.DirectorySeparatorChar, Paths.Comparison),
                 "INVALID_ARGUMENT", 2, "Client recovery storage must be separate from the database and support tree.");
     }
 
-    private byte[] Binding() => Binding(target, disposable);
+    private byte[] Binding() => RouteBinding(target, route);
+    private static byte[] RouteBinding(MutationDatabaseTarget target, MutationClientRoute? route)
+    {
+        if (OperatingSystem.IsWindows()) return Binding(target, route?.Disposable);
+        if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException();
+        var unix = route?.Unix ?? throw new LedgerException("CLIENT_CORRELATION_INVALID", 4, "Linux client route is missing.");
+        using var bytes = new MemoryStream();
+        using var writer = new BinaryWriter(bytes, Binary.Utf8, true);
+        writer.Write("UDDL-CLIENT-SPOOL-v3"u8);
+        MutationCallBinding.WriteTarget(writer, target);
+        writer.Write(unix.ServiceUid);
+        writer.Write(unix.SocketPath);
+        return bytes.ToArray();
+    }
+
+    [SupportedOSPlatform("windows")]
     internal static byte[] Binding(MutationDatabaseTarget target, MutationDisposableHost? disposable)
     {
         using var bytes = new MemoryStream();
@@ -124,7 +140,7 @@ internal sealed partial class MutationClientSpool
     internal Lease Open(Guid request)
     {
         ValidateRoot();
-        var owner = Acquire(request, out _, allowAllocation: disposable is null);
+        var owner = Acquire(request, out _, allowAllocation: route?.Disposable is null);
         try
         {
             var slot = Path.Combine(root, "intents", request.ToString("N"));
@@ -146,7 +162,7 @@ internal sealed partial class MutationClientSpool
     internal IDisposable Reference(Guid request)
     {
         ValidateRoot();
-        return Acquire(request, out _, allowAllocation: disposable is null);
+        return Acquire(request, out _, allowAllocation: route?.Disposable is null);
     }
 
     internal void RequireKnownRequest(Guid request)
@@ -194,9 +210,9 @@ internal sealed partial class MutationClientSpool
     private byte[] ReferenceRecord(Guid request)
     {
         var bytes = new byte[56];
-        (disposable is null ? "UDDLCOR1"u8 : "UDDLCOR2"u8).CopyTo(bytes);
+        (route?.Unix is not null ? "UDDLCOR3"u8 : route?.Disposable is null ? "UDDLCOR1"u8 : "UDDLCOR2"u8).CopyTo(bytes);
         Binary.GuidBytes(request).CopyTo(bytes, 8);
-        var digest = disposable is null
+        var digest = route?.Unix is null && route?.Disposable is null
             ? StrictJson.Hex(MutationCallBinding.TargetDigest(target), 32)
             : SHA256.HashData(Binding());
         digest.CopyTo(bytes, 24);

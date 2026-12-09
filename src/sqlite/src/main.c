@@ -6134,7 +6134,7 @@ static int uddlNativeLoad(sqlite3 *db, const char *path){
   if( bytes<4 || bytes>128000 ) return SQLITE_CANTOPEN;
   call=sqlite3_malloc64((sqlite3_uint64)bytes+32);
   if( !call ) return SQLITE_NOMEM;
-  uddlCallHeader(call,1,0,0,bytes);
+  uddlCallHeader(call,17,0,0,bytes); /* ProjectionPreflight: no connection allocation. */
   memcpy(call+32,path,bytes);
   sqlite3_mutex_leave(db->mutex);
   rc=sqlite3UddlBridgeInvoke(call,bytes+32,result,sizeof(result));

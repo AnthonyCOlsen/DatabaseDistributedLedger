@@ -6,6 +6,7 @@ namespace UserDimensions.Ledger;
 // First-use local correlation only. No service request, producer permission or
 // publication is created here. Existing/incomplete spools never initialize again.
 [SupportedOSPlatform("windows")]
+[SupportedOSPlatform("linux")]
 internal static class MutationClientSetup
 {
     private const string ParentMarker = "client-request-parent.v1";
@@ -25,8 +26,8 @@ internal static class MutationClientSetup
             "The current user's local application directory must already exist.");
         // Same nonblocking ownership order for native open and explicit setup.
         // No asynchronous work occurs while these thread-affine leases are held.
-        using var parentOwner = Acquire("client-spool-parent:" + parent.ToUpperInvariant());
-        using var owner = Acquire("client-spool:" + root.ToUpperInvariant());
+        using var parentOwner = Acquire("client-spool-parent:" + Paths.LeaseName(parent));
+        using var owner = Acquire("client-spool:" + Paths.LeaseName(root));
         bool applicationExists = Exists(application);
         bool parentExists = applicationExists && Exists(parent);
         bool rootExists = parentExists && Exists(root);
@@ -34,21 +35,20 @@ internal static class MutationClientSetup
         {
             Errors.Require(!requireNew, "OUTPUT_EXISTS", 4,
                 "Existing client storage must reopen without initialization.");
-            _ = new MutationClientSpool(root, target, new(), route.Disposable);
+            _ = new MutationClientSpool(root, target, new(), route);
             return;
         }
         foreach (var path in new[] { target.DatabasePath, target.InstanceRoot })
             Errors.Require(!Overlaps(application, path), "INVALID_ARGUMENT", 2,
                 "Client setup must remain outside the database and its support tree.");
-        using var identity = WindowsIdentity.GetCurrent();
-        var sid = identity.User?.Value ?? throw new UnauthorizedAccessException("No client identity.");
+        var sid = MutationServiceStorage.ServicePrincipal();
         var parentBytes = StrictJson.Write(new {
             format = "UDDL-CLIENT-SETUP-PARENT", version = 1,
             principal = sid, application_root = application, spool_parent = parent
         });
         var marker = Path.Combine(application, ParentMarker);
         var reservation = Reservation(application, target);
-        var reservationBytes = ReservationBytes(target, sid, root, route.Disposable);
+        var reservationBytes = ReservationBytes(target, sid, root, route);
         Errors.Require(parentBytes.Length <= 128 * 1024 && reservationBytes.Length <= 128 * 1024,
             "RESOURCE_LIMIT", 5, "Client setup evidence exceeds its bound.");
         var files = new DurableFiles();
@@ -83,7 +83,16 @@ internal static class MutationClientSetup
         beforeWrite?.Invoke();
         if (!applicationExists)
         {
-            MutationServiceStorage.CreatePrivateRoot(application, files);
+            if (OperatingSystem.IsLinux())
+            {
+                var uid = LinuxServicePaths.EffectiveUid();
+                LinuxServicePaths.RequireParents(application, uid);
+                Errors.Require(LinuxServicePaths.Inspect(local).Owner == uid, "CLIENT_CONFIGURATION_UNAVAILABLE", 4,
+                    "The local application directory must belong to the client.");
+                files.Directory(application);
+                LinuxServicePaths.RequirePrivateRoot(application);
+            }
+            else MutationServiceStorage.CreatePrivateRoot(application, files);
             files.Publish(marker, parentBytes);
             files.ConfirmNamespace(marker, parentBytes);
             MutationServiceStorage.CreatePrivateRoot(parent, files);
@@ -93,13 +102,13 @@ internal static class MutationClientSetup
         MutationServiceStorage.ValidatePrivateFile(reservation);
         files.ConfirmNamespace(reservation, reservationBytes);
         MutationServiceStorage.CreatePrivateRoot(root, files);
-        MutationClientSpool.ProvisionEmpty(root, target, files, route.Disposable);
-        _ = new MutationClientSpool(root, target, files, route.Disposable);
+        MutationClientSpool.ProvisionEmpty(root, target, files, route);
+        _ = new MutationClientSpool(root, target, files, route);
     }
 
     // Lookup and legacy routing cannot forget a disposable association simply
     // because a database setting or the primary spool is missing.
-    internal static void RequireOriginalRoute(MutationDatabaseTarget target, MutationDisposableHost? disposable,
+    internal static void RequireOriginalRoute(MutationDatabaseTarget target, MutationClientRoute? route,
         Guid? request = null, bool requireSpool = false)
     {
         var root = MutationInstalledClient.SpoolRoot(target);
@@ -114,16 +123,15 @@ internal static class MutationClientSetup
             {
                 var source = DurableFiles.ConfirmationSource(reservation);
                 MutationServiceStorage.ValidatePrivateFile(source);
-                using var identity = WindowsIdentity.GetCurrent();
-                var sid = identity.User?.Value ?? throw new UnauthorizedAccessException("No client identity.");
+                var sid = MutationServiceStorage.ServicePrincipal();
                 Errors.Require(Paths.ReadBounded(source, 128 * 1024).AsSpan().SequenceEqual(
-                    ReservationBytes(target, sid, root, disposable)), "CLIENT_CORRELATION_INVALID", 4,
+                    ReservationBytes(target, sid, root, route)), "CLIENT_CORRELATION_INVALID", 4,
                     "The retained client setup belongs to another original host or target.");
             }
             if (Exists(parent) && Exists(root))
             {
-                var spool = new MutationClientSpool(root, target, new(), disposable);
-                if (disposable is not null && request is { } original) spool.RequireKnownRequest(original);
+                var spool = new MutationClientSpool(root, target, new(), route);
+                if (route?.Disposable is not null && request is { } original) spool.RequireKnownRequest(original);
                 return;
             }
         }
@@ -135,9 +143,17 @@ internal static class MutationClientSetup
         => Path.Combine(application, "client-setup-" + MutationCallBinding.TargetDigest(target) + ".v1");
 
     private static byte[] ReservationBytes(MutationDatabaseTarget target, string sid, string root,
-        MutationDisposableHost? disposable)
+        MutationClientRoute? route)
     {
         var digest = MutationCallBinding.TargetDigest(target);
+        if (OperatingSystem.IsLinux())
+        {
+            var unix = route?.Unix ?? throw new LedgerException("CLIENT_CORRELATION_INVALID", 4, "Linux client route is missing.");
+            return StrictJson.Write(new { format = "UDDL-CLIENT-FIRST-SETUP", version = 3, principal = sid,
+                target_digest = digest, spool_root = root, service_uid = unix.ServiceUid, socket_path = unix.SocketPath });
+        }
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+        var disposable = route?.Disposable;
         if (disposable is null)
             return StrictJson.Write(new {
                 format = "UDDL-CLIENT-FIRST-SETUP", version = 1, principal = sid,
@@ -161,9 +177,9 @@ internal static class MutationClientSetup
     }
 
     private static bool Overlaps(string a, string b)
-        => a.Equals(b, StringComparison.OrdinalIgnoreCase) ||
-           a.StartsWith(Path.TrimEndingDirectorySeparator(b) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
-           b.StartsWith(Path.TrimEndingDirectorySeparator(a) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+        => a.Equals(b, Paths.Comparison) ||
+           a.StartsWith(Path.TrimEndingDirectorySeparator(b) + Path.DirectorySeparatorChar, Paths.Comparison) ||
+           b.StartsWith(Path.TrimEndingDirectorySeparator(a) + Path.DirectorySeparatorChar, Paths.Comparison);
 
     private static bool Exists(string path)
     {

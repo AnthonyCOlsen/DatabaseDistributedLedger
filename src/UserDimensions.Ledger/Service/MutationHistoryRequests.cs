@@ -103,7 +103,7 @@ public sealed partial class LedgerInstance
         EnsureConfig();
         if (serviceTarget is not null)
         {
-            if (!OperatingSystem.IsWindows())
+            if (!MutationClientPlatform.Supported)
                 throw new LedgerException("SERVICE_OPERATION_REQUIRED", 4, "Registered classification requires its installed service.");
             return MutationLegacyRouting.Classify(serviceTarget, MutationHistoryInput.Select(keys))
                 .ToDictionary(x => x.Hash, StringComparer.Ordinal);

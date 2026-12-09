@@ -37,42 +37,84 @@ internal static partial class Tests
         FrozenIntent? intent = null;
         byte[]? originalBytes = null;
         bool terminateBySignal = true;
-        await WithHost(async () =>
+        var clientDirectory = Path.Combine(root, "client-data");
+        files.Directory(clientDirectory);
+        var previousData = Environment.GetEnvironmentVariable("XDG_DATA_HOME");
+        try
         {
-            var permission = await endpoint.Identity(target, signer, Guid.NewGuid(), stop);
-            Assert(permission.Retrieved && permission.Registration is not null);
-            var body = EventCodec.Encode(new(0x11, Guid.NewGuid()));
-            intent = FrozenIntent.Capture(new(Guid.NewGuid(), Guid.NewGuid(), original, permission.Registration!.Registration.Epoch),
-                [new(Guid.NewGuid(), body)]);
-            var prepared = await Exchange(MutationCallOperation.Prepare, intent);
-            Assert(MutationPipeResults.Observe(prepared, intent).PreparationConfirmed);
-            // Drop the reply after writing the authenticated invocation. Poll only
-            // the original request; do not infer submission from the disconnect.
-            using (var lost = await endpoint.Connect(stop))
-            {
-                var resume = MutationCallBinding.Create(target, MutationCallOperation.Resume, intent.Request, intent);
-                await SendInvocation(lost, resume, intent);
-            }
-            MutationRequestObservation outcome;
-            do
-            {
-                outcome = MutationPipeResults.Observe(await Exchange(MutationCallOperation.Lookup, intent), intent);
-                if (!outcome.PublicationComplete) await Task.Delay(25, stop);
-            } while (!outcome.PublicationComplete);
-            Assert(outcome.AcceptanceConfirmed && outcome.Events.Count == 1);
-            originalBytes = await ReadEvent(intent);
-        });
-        Assert(!Paths.ExistsOrRefuse(address));
-        terminateBySignal = false;
-        await WithHost(async () =>
+            Environment.SetEnvironmentVariable("XDG_DATA_HOME", clientDirectory);
+            Assert(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData) == clientDirectory);
+            await CheckHostLifetimes();
+        }
+        finally { Environment.SetEnvironmentVariable("XDG_DATA_HOME", previousData); }
+
+        async Task CheckHostLifetimes()
         {
-            var observed = MutationPipeResults.Observe(await Exchange(MutationCallOperation.Lookup, intent!), intent!);
-            Assert(observed.PublicationComplete && observed.Events.Count == 1);
-            Assert((await ReadEvent(intent!)).SequenceEqual(originalBytes!));
-            var again = MutationPipeResults.Observe(await Exchange(MutationCallOperation.Resume, intent!), intent!);
-            Assert(again.PublicationComplete && again.Events.Single().Hash == observed.Events.Single().Hash);
-        });
-        Assert(!Paths.ExistsOrRefuse(address) && !Paths.ExistsOrRefuse(database));
+            var route = new MutationClientRoute(MutationServiceStorage.ServicePrincipal(), Unix: endpoint);
+            var clientRequest = Guid.NewGuid();
+            string? clientEventHash = null;
+            await WithHost(async () =>
+            {
+                MutationClientSetup.Ensure(target, route, requireNew: true);
+                using (var client = MutationInstalledClient.Open(target, route))
+                {
+                    Assert((await client.Identity(Guid.NewGuid(), stop)).Retrieved);
+                    using var captured = client.CaptureRequest(clientRequest, Guid.NewGuid(),
+                        [new(Guid.NewGuid(), EventCodec.Encode(new(0x11, Guid.NewGuid())))], 101);
+                    var published = await captured.Submit(stop);
+                    if (!published.PublicationComplete || !published.AcceptanceConfirmed)
+                        throw new IOException("Linux client publication failed: " + published.Code);
+                    clientEventHash = published.Observation!.Events.Single().Hash;
+                }
+                var permission = await endpoint.Identity(target, signer, Guid.NewGuid(), stop);
+                Assert(permission.Retrieved && permission.Registration is not null);
+                var body = EventCodec.Encode(new(0x11, Guid.NewGuid()));
+                intent = FrozenIntent.Capture(new(Guid.NewGuid(), Guid.NewGuid(), original, permission.Registration!.Registration.Epoch),
+                    [new(Guid.NewGuid(), body)]);
+                var prepared = await Exchange(MutationCallOperation.Prepare, intent);
+                Assert(MutationPipeResults.Observe(prepared, intent).PreparationConfirmed);
+                // Drop the reply after writing the authenticated invocation. Poll only
+                // the original request; do not infer submission from the disconnect.
+                using (var lost = await endpoint.Connect(stop))
+                {
+                    var resume = MutationCallBinding.Create(target, MutationCallOperation.Resume, intent.Request, intent);
+                    await SendInvocation(lost, resume, intent);
+                }
+                MutationRequestObservation outcome;
+                do
+                {
+                    outcome = MutationPipeResults.Observe(await Exchange(MutationCallOperation.Lookup, intent), intent);
+                    if (!outcome.PublicationComplete) await Task.Delay(25, stop);
+                } while (!outcome.PublicationComplete);
+                Assert(outcome.AcceptanceConfirmed && outcome.Events.Count == 1);
+                originalBytes = await ReadEvent(intent);
+            });
+            Assert(!Paths.ExistsOrRefuse(address));
+            terminateBySignal = false;
+            await WithHost(async () =>
+            {
+                var different = new LinuxMutationEndpoint(address + "x", LinuxServicePaths.EffectiveUid(), ownerFile);
+                try
+                {
+                    MutationClientSetup.RequireOriginalRoute(target, route with { Unix = different });
+                    throw new IOException("Client storage accepted a different service socket");
+                }
+                catch (LedgerException e) when (e.Code == "CLIENT_CORRELATION_INVALID") { }
+                using (var client = MutationInstalledClient.Open(target, route))
+                {
+                    Assert(client.DiscoverLocal().SequenceEqual([clientRequest]));
+                    using var recovered = client.RecoverRequest(clientRequest);
+                    var result = await recovered.Lookup(stop);
+                    Assert(result.PublicationComplete && result.Observation!.Events.Single().Hash == clientEventHash);
+                }
+                var observed = MutationPipeResults.Observe(await Exchange(MutationCallOperation.Lookup, intent!), intent!);
+                Assert(observed.PublicationComplete && observed.Events.Count == 1);
+                Assert((await ReadEvent(intent!)).SequenceEqual(originalBytes!));
+                var again = MutationPipeResults.Observe(await Exchange(MutationCallOperation.Resume, intent!), intent!);
+                Assert(again.PublicationComplete && again.Events.Single().Hash == observed.Events.Single().Hash);
+            });
+            Assert(!Paths.ExistsOrRefuse(address) && !Paths.ExistsOrRefuse(database));
+        }
 
         async Task<byte[]> ReadEvent(FrozenIntent frozen)
         {

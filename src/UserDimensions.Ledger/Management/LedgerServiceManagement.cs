@@ -18,8 +18,8 @@ public static class LedgerServiceManagement
                 finiteOutput = new(stdout);
             if (args.Length > 1 && args[0] == "service" && args[1] is "request-discover" or "request-lookup")
             {
-                if (!OperatingSystem.IsWindows())
-                    throw new LedgerException("UNSUPPORTED_PLATFORM", 4, "Installed request observation currently requires Windows.");
+                if (!MutationClientPlatform.Supported)
+                    throw new LedgerException("UNSUPPORTED_PLATFORM", 4, "Installed request observation requires a supported local transport.");
                 return args[1] == "request-discover"
                     ? MutationClientAdministration.Discover(args, finiteOutput!, stderr, stop)
                     : MutationClientAdministration.Lookup(args, finiteOutput!, stderr, stop);
@@ -38,8 +38,8 @@ public static class LedgerServiceManagement
             }
             if (args.Length > 1 && args[0] == "service" && args[1] == "client-provision")
             {
-                if (!OperatingSystem.IsWindows())
-                    throw new LedgerException("UNSUPPORTED_PLATFORM", 4, "Client provisioning currently requires Windows.");
+                if (!MutationClientPlatform.Supported)
+                    throw new LedgerException("UNSUPPORTED_PLATFORM", 4, "Client provisioning requires a supported local transport.");
                 return MutationClientAdministration.Provision(args, finiteOutput!, stderr, stop);
             }
             if (args.Length > 1 && args[0] == "service" && args[1] is "provision" or "registry-publish")

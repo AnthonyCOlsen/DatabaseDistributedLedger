@@ -23,15 +23,18 @@ internal sealed record MutationPipeReply(bool Retrieved, Guid Request, MutationC
 // The installed host supplies its trusted service SID and the original narrow
 // database proof signer. Neither is learned from the untrusted pipe's response.
 [SupportedOSPlatform("windows")]
+[SupportedOSPlatform("linux")]
 internal sealed class MutationPipeClient : IDisposable
 {
     private readonly MutationDatabaseTarget target;
     private readonly MutationDatabaseProofSigner signer;
-    private readonly SecurityIdentifier service;
-    private readonly NamedPipeClientStream pipe;
+    private readonly SecurityIdentifier? service;
+    private readonly LinuxMutationEndpoint? unix;
+    private Stream? transport;
     private readonly SemaphoreSlim calls = new(1);
     private int disposed, connected;
 
+    [SupportedOSPlatform("windows")]
     internal MutationPipeClient(MutationDatabaseTarget target, MutationDatabaseProofSigner signer, string trustedServiceSid,
         string pipeName = MutationPipeEndpoint.Default)
     {
@@ -41,11 +44,20 @@ internal sealed class MutationPipeClient : IDisposable
         // Generic write also requests CreateNewInstance on Windows pipes.
         // Request exactly the existing client grant so ordinary local callers
         // can connect without acquiring the service-only endpoint capability.
-        pipe = new NamedPipeClientStream(".", MutationPipeEndpoint.Validate(pipeName), MutationPipeServer.ClientAccess,
+        transport = new NamedPipeClientStream(".", MutationPipeEndpoint.Validate(pipeName), MutationPipeServer.ClientAccess,
             PipeOptions.Asynchronous, TokenImpersonationLevel.Identification, HandleInheritability.None);
     }
 
-    private void ValidatePeer()
+    [SupportedOSPlatform("linux")]
+    internal MutationPipeClient(MutationDatabaseTarget target, MutationDatabaseProofSigner signer, LinuxMutationEndpoint unix)
+    {
+        this.target = MutationCallBinding.Create(target, MutationCallOperation.Identity, Guid.NewGuid()).Target;
+        this.signer = signer;
+        this.unix = unix;
+    }
+
+    [SupportedOSPlatform("windows")]
+    private void ValidatePeer(NamedPipeClientStream pipe)
     {
         var security = pipe.GetAccessControl();
         var descriptor = new RawSecurityDescriptor(security.GetSecurityDescriptorBinaryForm(), 0);
@@ -179,10 +191,26 @@ internal sealed class MutationPipeClient : IDisposable
             deadline.CancelAfter(TimeSpan.FromSeconds(30));
             if (Volatile.Read(ref connected) == 0)
             {
-                await pipe.ConnectAsync(deadline.Token).ConfigureAwait(false);
-                ValidatePeer();
+                if (OperatingSystem.IsLinux())
+                {
+                    var stream = await unix!.Connect(deadline.Token).ConfigureAwait(false);
+                    Interlocked.Exchange(ref transport, stream);
+                    if (Volatile.Read(ref disposed) != 0)
+                    {
+                        Interlocked.Exchange(ref transport, null)?.Dispose();
+                        throw new ObjectDisposedException(nameof(MutationPipeClient));
+                    }
+                }
+                else if (OperatingSystem.IsWindows())
+                {
+                    var windows = (NamedPipeClientStream?)transport ?? throw new ObjectDisposedException(nameof(MutationPipeClient));
+                    await windows.ConnectAsync(deadline.Token).ConfigureAwait(false);
+                    ValidatePeer(windows);
+                }
+                else throw new PlatformNotSupportedException();
                 Volatile.Write(ref connected, 1);
             }
+            var pipe = transport ?? throw new ObjectDisposedException(nameof(MutationPipeClient));
             var challengeBytes = MutationPipeProtocol.EncodeCall(call, intent, null, consentRequest?.Input, historyInput, configuration);
             await MutationPipeProtocol.Write(pipe, challengeBytes, deadline.Token).ConfigureAwait(false);
             var challengeReply = MutationPipeProtocol.DecodeReply(await MutationPipeProtocol.Read(pipe, deadline.Token).ConfigureAwait(false),
@@ -271,7 +299,7 @@ internal sealed class MutationPipeClient : IDisposable
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref disposed, 1) == 0) pipe.Dispose();
+        if (Interlocked.Exchange(ref disposed, 1) == 0) Interlocked.Exchange(ref transport, null)?.Dispose();
         // Do not dispose the semaphore while a canceled exchange owns it. Closing
         // the pipe never rolls back a service request or removes client evidence.
     }

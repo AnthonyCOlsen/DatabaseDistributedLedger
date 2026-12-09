@@ -60,7 +60,9 @@ public sealed partial class LedgerInstance : IDisposable
     public static LedgerInstance Open(string root, DurableFiles? files = null)
     {
         root = Paths.Absolute(root);
-        if (OperatingSystem.IsWindows() && MutationLegacyRouting.Resolve(root) is { } target)
+        if (OperatingSystem.IsLinux()) LinuxDurableFiles.RequireInstanceStorage(root);
+        if (MutationClientPlatform.Supported && (!OperatingSystem.IsLinux() || LinuxMutationEndpoint.ProfileDirectoryPresent()) &&
+            MutationLegacyRouting.Resolve(root) is { } target)
         {
             var key = MutationClientConnection.ReadOriginal(target);
             try { return new(target, key, files ?? new()); }
@@ -202,7 +204,7 @@ public sealed partial class LedgerInstance : IDisposable
         EnsureConfig();
         if (serviceTarget is not null)
         {
-            if (!OperatingSystem.IsWindows())
+            if (!MutationClientPlatform.Supported)
                 throw new LedgerException("SERVICE_OPERATION_REQUIRED", 4, "Registered configuration requires its installed service.");
             Limits = MutationLegacyRouting.Configuration(serviceTarget, null);
         }
@@ -213,7 +215,7 @@ public sealed partial class LedgerInstance : IDisposable
         EnsureConfig();
         if (serviceTarget is not null)
         {
-            if (!OperatingSystem.IsWindows())
+            if (!MutationClientPlatform.Supported)
                 throw new LedgerException("SERVICE_OPERATION_REQUIRED", 4, "Registered configuration requires its installed service.");
             var change = new MutationConfigurationInput(name, value);
             _ = change.Apply(Limits); // Known invalid values fail before any service invocation.
@@ -359,7 +361,7 @@ public sealed partial class LedgerInstance : IDisposable
         EnsureConfig();
         if (serviceTarget is not null)
         {
-            if (!OperatingSystem.IsWindows())
+            if (!MutationClientPlatform.Supported)
                 throw new LedgerException("SERVICE_OPERATION_REQUIRED", 4, "Registered import requires its installed service.");
             Limits.CheckRaw(raw.LongLength);
             return MutationLegacyRouting.Import(serviceTarget, raw, out duplicate);
@@ -425,7 +427,7 @@ public sealed partial class LedgerInstance : IDisposable
         {
             Errors.Require(ledger == serviceTarget.LedgerId && hash == serviceTarget.GenesisHash,
                 "GENESIS_CONFLICT", 4, "Registered recovery cannot replace its full original trust pin.");
-            if (!OperatingSystem.IsWindows()) throw new LedgerException("SERVICE_OPERATION_REQUIRED", 4,
+            if (!MutationClientPlatform.Supported) throw new LedgerException("SERVICE_OPERATION_REQUIRED", 4,
                 "Registered genesis recovery requires its installed service.");
             return MutationLegacyRouting.RecoverGenesis(serviceTarget);
         }
@@ -484,7 +486,7 @@ public sealed partial class LedgerInstance : IDisposable
     {
         EnsureConfig(); CheckPublicationSize(eventBytes);
         Errors.Require(EventCodec.Decode(eventBytes).Kind != 0x21, "BAD_EVENT", 2, "Revocation requires a signed consent package.");
-        if (serviceTarget is not null && OperatingSystem.IsWindows())
+        if (serviceTarget is not null && MutationClientPlatform.Supported)
             return MutationLegacyRouting.Publish(serviceTarget, eventBytes, blockId, compress);
         RequireStandalonePublication();
         Bound();
@@ -566,7 +568,7 @@ public sealed partial class LedgerInstance : IDisposable
     internal (Guid? Request, RevocationConsent Consent) ConsentResult(byte[] outer, byte[] target, Guid? recoveryRequest)
     {
         EnsureConfig();
-        if (serviceTarget is not null && OperatingSystem.IsWindows())
+        if (serviceTarget is not null && MutationClientPlatform.Supported)
         {
             var result = MutationLegacyRouting.Countersign(serviceTarget, outer, target, recoveryRequest);
             return (result.Request, result.Consent);
@@ -592,7 +594,7 @@ public sealed partial class LedgerInstance : IDisposable
     internal RevocationConsent CreateConsentForTesting(Guid id,long time,byte[] outer,byte[] target) => CreateConsent(id,time,outer,target);
     public BlockDisposition PublishRevocationConsent(byte[] package)
     {
-        if (serviceTarget is not null && OperatingSystem.IsWindows())
+        if (serviceTarget is not null && MutationClientPlatform.Supported)
         {
             EnsureConfig();
             var consent = RevocationConsent.Parse(package);
