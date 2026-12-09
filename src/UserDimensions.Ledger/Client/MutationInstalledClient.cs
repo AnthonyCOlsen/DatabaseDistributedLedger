@@ -30,19 +30,7 @@ internal static class MutationInstalledClient
     private const uint ScManagerConnect = 1, ServiceQueryConfig = 1;
     private const int ErrorInsufficientBuffer = 122, MaxConfiguration = 64 * 1024;
 
-    internal static MutationDatabaseTarget Target(string databasePath)
-    {
-        databasePath = Paths.Absolute(databasePath);
-        var support = Path.Combine(Path.GetDirectoryName(databasePath)!,
-            Path.GetFileNameWithoutExtension(databasePath));
-        var manifest = InstanceManifest.Decode(Paths.ReadBounded(
-            Path.Combine(support, "instance.identity.json"), 4096, "IDENTITY_MISMATCH"));
-        Errors.Require(manifest.Binding is not null, "RECOVERY_REQUIRED", 4,
-            "Native open requires the original pinned database identity.");
-        var target = new MutationDatabaseTarget(databasePath, support, manifest.InstanceId, manifest.PublicKey,
-            manifest.Binding!.LedgerId, manifest.Binding.GenesisHash);
-        return MutationCallBinding.Create(target, MutationCallOperation.Identity, Guid.NewGuid()).Target;
-    }
+    internal static MutationDatabaseTarget Target(string databasePath) => MutationOriginalIdentity.Target(databasePath);
 
     internal static string SpoolRoot(MutationDatabaseTarget target)
     {

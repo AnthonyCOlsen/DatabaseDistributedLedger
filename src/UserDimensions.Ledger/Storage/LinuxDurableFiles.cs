@@ -159,6 +159,10 @@ internal static class LinuxDurableFiles
             const int lockExclusive = 2, lockNonblocking = 4;
             if (Flock(handle, lockExclusive | lockNonblocking) != 0)
                 throw Io("lock replacement destination", path, Marshal.GetLastPInvokeError());
+            var locked = ReadStat(handle, "", AtEmptyPath, path);
+            var named = ReadStat(parent, name, AtNoFollow, path);
+            if (locked.MountId != named.MountId || locked.Inode != named.Inode)
+                throw Uncertain("The replacement destination changed before its lock was acquired.", path);
             return handle;
         }
         catch

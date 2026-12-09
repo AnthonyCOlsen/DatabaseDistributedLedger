@@ -104,9 +104,25 @@ public static class MutationNativeBridge
                 result = new byte[ResultSize + 16];
                 "UDDLNR01"u8.CopyTo(result);
             }
-            if (!OperatingSystem.IsWindows())
-                throw new LedgerException("UNSUPPORTED_PLATFORM", 4, "Installed native adapter requires Windows.");
-            rc = Run(bytes, result);
+            if (OperatingSystem.IsLinux())
+            {
+                Errors.Require(BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(8)) == (int)Operation.Open &&
+                    BinaryPrimitives.ReadInt64LittleEndian(bytes.AsSpan(12)) == 0 &&
+                    BinaryPrimitives.ReadInt64LittleEndian(bytes.AsSpan(20)) == 0 &&
+                    bytes.Length > Header && bytes.Length - Header <= 128000, "NATIVE_CALL_INVALID", 2,
+                    "Linux preflight requires an original database open.");
+                var path = Binary.Utf8.GetString(bytes, Header, bytes.Length - Header);
+                Errors.Require(!path.Contains('\0'), "NATIVE_CALL_INVALID", 2, "Native path contains a terminator.");
+                var endpoint = LinuxMutationEndpoint.Installed();
+                var target = MutationOriginalIdentity.Target(path);
+                using var original = MutationOriginalIdentity.ReadOriginal(target);
+                var reply = endpoint.Identity(target, new(original, target), Guid.NewGuid(), CancellationToken.None)
+                    .GetAwaiter().GetResult();
+                Code(result, reply.Retrieved ? "PROJECTION_UNAVAILABLE" : reply.Code);
+                rc = CantOpen;
+            }
+            else if (OperatingSystem.IsWindows()) rc = Run(bytes, result);
+            else throw new LedgerException("UNSUPPORTED_PLATFORM", 4, "Unsupported native adapter platform.");
         }
         catch (OutOfMemoryException) { rc = NoMemory; if (result is not null) Code(result, "CLIENT_ALLOCATION_FAILED"); }
         catch (Exception e)

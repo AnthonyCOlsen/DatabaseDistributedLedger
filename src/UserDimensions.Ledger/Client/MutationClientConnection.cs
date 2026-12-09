@@ -39,24 +39,7 @@ internal sealed class MutationClientConnection : IDisposable
         catch { identity.Dispose(); throw; }
     }
 
-    internal static SigningIdentity ReadOriginal(MutationDatabaseTarget target)
-    {
-        var manifestPath = Path.Combine(target.InstanceRoot, "instance.identity.json");
-        var keyPath = Path.Combine(target.InstanceRoot, "signing-key.v1.json");
-        var manifest = InstanceManifest.Decode(Paths.ReadBounded(manifestPath, 4096, "IDENTITY_MISMATCH"));
-        Errors.Require(manifest.InstanceId == target.InstanceId && manifest.PublicKey == target.Signer &&
-            manifest.Binding?.LedgerId == target.LedgerId && manifest.Binding?.GenesisHash == target.GenesisHash,
-            "IDENTITY_MISMATCH", 4, "Client target differs from the original identity and genesis.");
-        var key = SigningIdentity.Decode(Paths.ReadBounded(keyPath, 4096, "IDENTITY_MISMATCH"));
-        try
-        {
-            Errors.Require(key.InstanceId == target.InstanceId && Binary.Hex(key.PublicKey) == target.Signer &&
-                InstanceManifest.Decode(Paths.ReadBounded(manifestPath, 4096, "IDENTITY_MISMATCH")) == manifest,
-                "IDENTITY_MISMATCH", 4, "Original client identity is missing or changed.");
-            return key;
-        }
-        catch { key.Dispose(); throw; }
-    }
+    internal static SigningIdentity ReadOriginal(MutationDatabaseTarget target) => MutationOriginalIdentity.ReadOriginal(target);
 
     internal static void VerifyTargetIdentity(MutationDatabaseTarget target)
     {

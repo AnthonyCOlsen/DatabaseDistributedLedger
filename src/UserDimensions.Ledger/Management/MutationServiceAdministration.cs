@@ -41,7 +41,7 @@ internal static class MutationServiceAdministration
             {
                 Errors.Require(catalogSetup || registry.Databases.Count == 1, "INVALID_ARGUMENT", 2,
                     "Provision one explicit location or an empty automatic catalog per operation.");
-                // Current-user DPAPI must bind first provision to the identity
+                // Protected storage must bind first provision to the identity
                 // the installed service will actually use. An administrator's
                 // interactive token is not an interchangeable service identity.
                 if (catalogSetup)

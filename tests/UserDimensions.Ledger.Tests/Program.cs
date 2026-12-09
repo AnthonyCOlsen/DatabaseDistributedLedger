@@ -1,6 +1,12 @@
 using System.Security.Cryptography;
 using UserDimensions.Ledger;
 
+if (OperatingSystem.IsLinux() && args is ["--linux-proof-worker", var proofRoot, var socketPath, var id, var signer, var request])
+{
+    Tests.RunProofWorker(proofRoot, socketPath, Guid.Parse(id), signer, Guid.Parse(request)).GetAwaiter().GetResult();
+    return 0;
+}
+
 if (args is ["--linux-local-persistence", var persistenceRoot])
 {
     if (!OperatingSystem.IsLinux() || !Path.IsPathFullyQualified(persistenceRoot) ||

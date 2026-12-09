@@ -76,7 +76,7 @@ internal sealed class WindowsLedgerService
             if (provisionOnly)
             {
                 // One explicit location or automatic catalog setup, no endpoint and
-                // no normal-host activation. DPAPI runs under the configured
+                // no normal-host activation. Provisioning runs under the configured
                 // service identity/profile, not the installer user's identity.
                 exitCode = MutationServiceAdministration.Run(
                     ["service", "provision", "--registry", registry],

@@ -90,6 +90,8 @@ public sealed partial class LedgerInstance : IDisposable
             Errors.Require(File.Exists(Path.Combine(root,"instance.identity.json")) && File.Exists(Path.Combine(root,"signing-key.v1.json")),"RECOVERY_REQUIRED",4,"Original instance identity is missing.");
             var manifest=InstanceManifest.Decode(Paths.ReadBounded(Path.Combine(root,"instance.identity.json"),4096,"IDENTITY_MISMATCH"));
             key=SigningIdentity.Decode(Paths.ReadBounded(Path.Combine(root,"signing-key.v1.json"),4096,"IDENTITY_MISMATCH")); Match(manifest,key);
+            if (OperatingSystem.IsLinux() && !serviceOwner && ownership is null)
+                LinuxMutationEndpoint.RequireStandalone(root, manifest, key);
             return new(root,manifest,key,lease,files ?? new(),ownership,serviceOwner);
         }
         catch { key?.Dispose(); lease.Dispose(); throw; }
@@ -135,6 +137,8 @@ public sealed partial class LedgerInstance : IDisposable
     private void RequireStandalonePublication()
     {
         RequireLocalOwnership();
+        if (!managedServiceOwner && OperatingSystem.IsLinux())
+            LinuxMutationEndpoint.RequireStandalone(Root, Manifest, identity);
         if (!managedServiceOwner && OperatingSystem.IsWindows())
             Errors.Require(MutationLegacyRouting.Resolve(Root) is null, "SERVICE_ROUTING_REQUIRED", 4,
                 "The location became registered; dispose this standalone handle and reopen through the Ledger Service.");

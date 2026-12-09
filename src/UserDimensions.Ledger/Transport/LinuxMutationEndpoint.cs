@@ -13,8 +13,9 @@ internal sealed class LinuxMutationEndpoint
 {
     private readonly string path;
     private readonly uint serviceUid;
+    private readonly string hostLockPath;
 
-    internal LinuxMutationEndpoint(string socketPath, uint expectedServiceUid)
+    internal LinuxMutationEndpoint(string socketPath, uint expectedServiceUid, string hostLockPath)
     {
         Errors.Require(Path.IsPathFullyQualified(socketPath) && socketPath == Path.GetFullPath(socketPath) &&
             Path.GetFileName(socketPath).Length > 0 && !socketPath.Contains('\0') &&
@@ -22,6 +23,7 @@ internal sealed class LinuxMutationEndpoint
             "SERVICE_CONFIGURATION_UNAVAILABLE", 4, "A canonical local socket path and dedicated service UID are required.");
         path = socketPath;
         serviceUid = expectedServiceUid;
+        this.hostLockPath = hostLockPath;
     }
 
     internal static LinuxMutationEndpoint Installed()
@@ -35,16 +37,30 @@ internal sealed class LinuxMutationEndpoint
         StrictJson.Fields(json, "version", "service_uid", "socket_path");
         var uid = StrictJson.Integer(json, "service_uid");
         Require(StrictJson.Integer(json, "version") == 1 && uid is > 0 and < uint.MaxValue);
-        return new(StrictJson.Text(json, "socket_path"), (uint)uid);
+        return new(StrictJson.Text(json, "socket_path"), (uint)uid, "/run/uddl/private/normal-host.lock");
     }
 
-    internal Socket Bind()
+    internal sealed class Listener(Socket socket, FileStream hostLock) : IDisposable
+    {
+        internal Task<NetworkStream> Accept(CancellationToken stop) => AcceptPeer(socket, stop);
+        public void Dispose()
+        {
+            try { socket.Dispose(); }
+            finally { hostLock.Dispose(); }
+        }
+    }
+
+    internal Listener Bind()
     {
         Require(LinuxServicePaths.EffectiveUid() == serviceUid);
         LinuxServicePaths.RequireParents(path, serviceUid);
-        var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        // Protected, pre-existing stable inode: changing the socket path does
+        // not select another normal host. Never unlink or regenerate this file.
+        var hostLock = LinuxServicePaths.AcquireHostLock(hostLockPath);
+        Socket? listener = null;
         try
         {
+            listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
             listener.Bind(new UnixDomainSocketEndPoint(path));
             RequireSocket();
             // Ordinary local users may connect. Only the service controls the
@@ -52,9 +68,9 @@ internal sealed class LinuxMutationEndpoint
             File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite |
                 UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.OtherRead | UnixFileMode.OtherWrite);
             listener.Listen(32);
-            return listener;
+            return new Listener(listener, hostLock);
         }
-        catch { listener.Dispose(); throw; }
+        catch { listener?.Dispose(); hostLock.Dispose(); throw; }
     }
 
     internal async Task<NetworkStream> Connect(CancellationToken stop)
@@ -73,10 +89,43 @@ internal sealed class LinuxMutationEndpoint
 
     // Read-only installed-client entry. Every exchange validates its kernel
     // peer before sending a target, then consumes a request-bound challenge.
-    internal async Task<MutationPipeReply> Identity(MutationDatabaseTarget target, MutationDatabaseProofSigner signer,
-        Guid request, CancellationToken stop)
+    internal Task<MutationPipeReply> Identity(MutationDatabaseTarget target, MutationDatabaseProofSigner signer,
+        Guid request, CancellationToken stop) => Query(target, signer, MutationCallOperation.Identity, request, stop);
+
+    internal static void RequireStandalone(string root, InstanceManifest original, SigningIdentity key)
     {
-        var call = MutationCallBinding.Create(target, MutationCallOperation.Identity, request);
+        if (original.Binding is not null && ProfileDirectoryPresent())
+        {
+            var endpoint = Installed();
+            var target = MutationOriginalIdentity.Target(root + ".DLDB");
+            var reply = endpoint.Query(target, new(key, target), MutationCallOperation.Route, Guid.NewGuid(),
+                CancellationToken.None).GetAwaiter().GetResult();
+            Errors.Require(reply.Retrieved && reply.Location is { Registered: false },
+                "SERVICE_ROUTING_REQUIRED", 4, "Standalone signing requires an authenticated unregistered location.");
+        }
+        // Loss of host provisioning cannot turn a retained enrollment into
+        // permission to sign directly, including on an already open handle.
+        int count = 0;
+        foreach (var path in Directory.EnumerateFileSystemEntries(root))
+        {
+            Errors.Require(++count <= 4096, "RESOURCE_LIMIT", 5, "Standalone routing inventory exceeds its bound.");
+            Paths.Safe(path);
+            Errors.Require(!Path.GetFileName(path).StartsWith("mutation-service", StringComparison.OrdinalIgnoreCase),
+                "SERVICE_CONFIGURATION_UNAVAILABLE", 4, "Retained service enrollment requires its original host.");
+        }
+    }
+
+    private static bool ProfileDirectoryPresent()
+    {
+        // Only explicit absence under /etc permits standalone discovery.
+        try { _ = File.GetAttributes("/etc/uddl"); return true; }
+        catch (FileNotFoundException) { return false; }
+    }
+
+    private async Task<MutationPipeReply> Query(MutationDatabaseTarget target, MutationDatabaseProofSigner signer,
+        MutationCallOperation operation, Guid request, CancellationToken stop)
+    {
+        var call = MutationCallBinding.Create(target, operation, request);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
         deadline.CancelAfter(TimeSpan.FromSeconds(30));
         using var stream = await Connect(deadline.Token).ConfigureAwait(false);
@@ -89,10 +138,13 @@ internal sealed class LinuxMutationEndpoint
         await MutationPipeProtocol.Write(stream, MutationPipeProtocol.EncodeCall(call, null, proof), deadline.Token).ConfigureAwait(false);
         var reply = MutationPipeProtocol.DecodeReply(await MutationPipeProtocol.Read(stream, deadline.Token).ConfigureAwait(false),
             call, challenge: false);
-        return reply.Retrieved ? reply with { Registration = MutationPipeResults.Registration(reply.Data!.Value, call.Target) } : reply;
+        if (!reply.Retrieved) return reply;
+        return operation == MutationCallOperation.Identity
+            ? reply with { Registration = MutationPipeResults.Registration(reply.Data!.Value, call.Target) }
+            : reply with { Location = MutationPipeResults.Location(reply.Data!.Value, call.Target, request) };
     }
 
-    internal static async Task<NetworkStream> Accept(Socket listener, CancellationToken stop)
+    private static async Task<NetworkStream> AcceptPeer(Socket listener, CancellationToken stop)
     {
         var socket = await listener.AcceptAsync(stop).ConfigureAwait(false);
         try

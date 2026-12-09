@@ -5736,14 +5736,144 @@ done:
   return TRUE;
 }
 
+#elif defined(__linux__) && defined(__x86_64__)
+#include <dlfcn.h>
+#define UDDL_LINUX_PATH_BYTES 4096
+#include <pthread.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#ifndef SQLITE_UDDL_LINUX_DOTNET_ROOT
+# define SQLITE_UDDL_LINUX_DOTNET_ROOT "/usr/share/dotnet"
+#endif
+typedef int (*UddlManagedInvoke)(const void*,int,void*,int);
+typedef struct UddlLinuxParameters {
+  size_t size;
+  const char *assemblyOrHost;
+  const char *dotnetRoot;
+} UddlLinuxParameters;
+static pthread_once_t uddlHostOnce = PTHREAD_ONCE_INIT;
+static UddlManagedInvoke uddlManagedInvoke;
+static int uddlHostResult = SQLITE_CANTOPEN;
+
+/* Check ancestry from the top down. No symlinks, writable group/ACL masks,
+** untrusted owners, or noncanonical aliases. Each accepted parent protects
+** its next name. Production always supplies uid 0 as the installer. */
+static int uddlLinuxTrusted(const char *path, uid_t installer, int directory){
+  struct stat st;
+  char copy[UDDL_LINUX_PATH_BYTES];
+  size_t i, n;
+  if( !path || path[0]!='/' || (n=strlen(path))<2 || n>=sizeof(copy) )
+    return 0;
+  memcpy(copy,path,n+1);
+  for(i=1; i<=n; i++){
+    char ch;
+    if( copy[i]!='/' && copy[i]!=0 ) continue;
+    if( copy[i-1]=='/' || (i>=2 && copy[i-1]=='.' &&
+      (copy[i-2]=='/' || (i>=3 && copy[i-2]=='.' && copy[i-3]=='/'))) )
+      return 0;
+    ch=copy[i]; copy[i]=0;
+    if( lstat(copy,&st)!=0 || (st.st_uid!=0 && st.st_uid!=installer) ||
+        (st.st_mode&0022)!=0 ||
+        ((i<n || directory) ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode)) )
+      return 0;
+    copy[i]=ch;
+  }
+  return 1;
+}
+static int uddlLinuxAsset(char *out, const char *dir, const char *name, uid_t uid){
+  int n=snprintf(out,UDDL_LINUX_PATH_BYTES,"%s/%s",dir,name);
+  return n>0 && n<UDDL_LINUX_PATH_BYTES && uddlLinuxTrusted(out,uid,0);
+}
+
+/* nethost/hostfxr ABI from the .NET hosting headers. Keep successfully loaded
+** modules alive for the lifetime of the delegate. No PATH or env root lookup. */
+static int uddlLinuxLoad(const char *package, const char *runtime, uid_t uid,
+                         UddlManagedInvoke *invoke){
+  char lib[UDDL_LINUX_PATH_BYTES], assembly[UDDL_LINUX_PATH_BYTES];
+  char config[UDDL_LINUX_PATH_BYTES], fxr[UDDL_LINUX_PATH_BYTES];
+  size_t capacity=sizeof(fxr), n;
+  UddlLinuxParameters hp, ip;
+  void *net=0, *module=0, *context=0;
+  int (*findHost)(char*,size_t*,const UddlLinuxParameters*);
+  int (*initialize)(const char*,const UddlLinuxParameters*,void**);
+  int (*delegate)(void*,int,void**);
+  int (*closeHost)(void*);
+  int (*load)(const char*,const char*,const char*,const char*,void*,void**);
+  int rc;
+  *invoke=0;
+  if( !uddlLinuxTrusted(package,uid,1) || !uddlLinuxTrusted(runtime,uid,1)
+   || !uddlLinuxAsset(lib,package,"libnethost.so",uid)
+   || !uddlLinuxAsset(assembly,package,"UserDimensions.Ledger.dll",uid)
+   || !uddlLinuxAsset(config,package,"UserDimensions.Ledger.runtimeconfig.json",uid)
+   || !uddlLinuxAsset(fxr,package,"UserDimensions.Ledger.deps.json",uid)
+   || !uddlLinuxAsset(fxr,package,"BouncyCastle.Cryptography.dll",uid)
+   || !uddlLinuxAsset(fxr,package,"SharpCompress.dll",uid)
+  ) return SQLITE_CANTOPEN;
+  net=dlopen(lib,RTLD_NOW|RTLD_LOCAL);
+  if( !net ) return SQLITE_CANTOPEN;
+  findHost=(int(*)(char*,size_t*,const UddlLinuxParameters*))
+      dlsym(net,"get_hostfxr_path");
+  hp.size=sizeof(hp); hp.assemblyOrHost=assembly; hp.dotnetRoot=runtime;
+  fxr[0]=0; fxr[sizeof(fxr)-1]=0;
+  if( !findHost || findHost(fxr,&capacity,&hp)!=0 || capacity>=sizeof(fxr)
+   || !uddlLinuxTrusted(fxr,uid,0) ) goto fail;
+  n=strlen(runtime);
+  if( strncmp(fxr,runtime,n)!=0 || fxr[n]!='/' ) goto fail;
+  module=dlopen(fxr,RTLD_NOW|RTLD_LOCAL);
+  if( !module ) goto fail;
+  initialize=(int(*)(const char*,const UddlLinuxParameters*,void**))
+      dlsym(module,"hostfxr_initialize_for_runtime_config");
+  delegate=(int(*)(void*,int,void**))dlsym(module,"hostfxr_get_runtime_delegate");
+  closeHost=(int(*)(void*))dlsym(module,"hostfxr_close");
+  if( !initialize || !delegate || !closeHost ) goto fail;
+  ip.size=sizeof(ip); ip.assemblyOrHost=0; ip.dotnetRoot=runtime;
+  rc=initialize(config,&ip,&context);
+  if( rc!=0 || !context ){
+    if( context ) closeHost(context);
+    goto fail;
+  }
+  rc=delegate(context,5,(void**)&load);
+  closeHost(context);
+  if( rc!=0 || !load ) goto fail;
+  rc=load(assembly,"UserDimensions.Ledger.MutationNativeBridge, UserDimensions.Ledger",
+          "Invoke",(const char*)-1,0,(void**)invoke);
+  if( rc==0 && *invoke ) return SQLITE_OK;
+fail:
+  *invoke=0;
+  /* Runtime hosting can start before a later lookup fails. Keep hostfxr
+  ** mapped in that case; do not unload code that the CLR may still use. */
+  dlclose(net);
+  return SQLITE_CANTOPEN;
+}
+
+static void uddlInitializeLinuxHost(void){
+  Dl_info info;
+  char path[UDDL_LINUX_PATH_BYTES], *slash;
+  if( dladdr((void*)uddlInitializeLinuxHost,&info)==0 || !info.dli_fname
+   || !realpath(info.dli_fname,path) || !uddlLinuxTrusted(path,0,0) ) return;
+  slash=strrchr(path,'/');
+  if( !slash ) return;
+  *slash=0;
+  uddlHostResult=uddlLinuxLoad(path,SQLITE_UDDL_LINUX_DOTNET_ROOT,0,
+                               &uddlManagedInvoke);
+}
+#endif
+
+#if (defined(_WIN32) && defined(_WIN64)) || (defined(__linux__) && defined(__x86_64__))
 int sqlite3UddlBridgeInvoke(const unsigned char *input, int inputBytes,
                            unsigned char *output, int outputBytes){
   int rc, recorded, i;
   if( !input || !output || inputBytes<32 || inputBytes>1048576+8192 ||
       outputBytes<136 ) return SQLITE_MISUSE_BKPT;
   memset(output,0,136);
+#if defined(_WIN32) && defined(_WIN64)
   if( !InitOnceExecuteOnce(&uddlHostOnce,uddlInitializeHost,0,0) )
     return SQLITE_CANTOPEN;
+#else
+  if( pthread_once(&uddlHostOnce,uddlInitializeLinuxHost)!=0 )
+    return SQLITE_CANTOPEN;
+#endif
   if( uddlHostResult!=SQLITE_OK ) return uddlHostResult;
   rc=uddlManagedInvoke(input,inputBytes,output,outputBytes);
   if( rc==SQLITE_NOMEM && memcmp(output,"UDDLNR01",8)!=0 ){
@@ -5780,7 +5910,7 @@ int sqlite3UddlBridgeInvoke(const unsigned char *input, int inputBytes,
   UNUSED_PARAMETER(inputBytes);
   /* Callers must never interpret uninitialized stack bytes as a receipt. */
   if( output && outputBytes>=136 ) memset(output,0,136);
-  sqlite3_log(SQLITE_CANTOPEN,"UDDL: native adapter requires Windows x64");
+  sqlite3_log(SQLITE_CANTOPEN,"UDDL: unsupported native adapter platform");
   return SQLITE_CANTOPEN;
 }
 #endif
@@ -5996,6 +6126,21 @@ static int uddlNativeLoad(sqlite3 *db, const char *path){
     memcpy(db->uddlLast+56,"PROJECTION_UNAVAILABLE",22);
   }
   return rc;
+#elif defined(__linux__) && defined(__x86_64__)
+  /* Authenticate the original target, but never grant a writable official
+  ** handle or claim a materialized projection at the public Step 2 boundary. */
+  u8 *call, result[136];
+  int bytes=sqlite3Strlen30(path), rc;
+  if( bytes<4 || bytes>128000 ) return SQLITE_CANTOPEN;
+  call=sqlite3_malloc64((sqlite3_uint64)bytes+32);
+  if( !call ) return SQLITE_NOMEM;
+  uddlCallHeader(call,1,0,0,bytes);
+  memcpy(call+32,path,bytes);
+  sqlite3_mutex_leave(db->mutex);
+  rc=sqlite3UddlBridgeInvoke(call,bytes+32,result,sizeof(result));
+  sqlite3_mutex_enter(db->mutex);
+  sqlite3_free(call);
+  return rc==SQLITE_NOMEM ? rc : SQLITE_CANTOPEN;
 #else
   UNUSED_PARAMETER(db);
   UNUSED_PARAMETER(path);

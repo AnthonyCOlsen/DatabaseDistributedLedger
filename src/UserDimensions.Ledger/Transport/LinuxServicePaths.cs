@@ -11,7 +11,7 @@ internal static class LinuxServicePaths
         var owner = EffectiveUid();
         RequireParents(root, owner);
         var node = Inspect(root);
-        Require(node.Owner == owner && (node.Mode & 0xffff) == 0x41c0); // directory, 0700
+        Require(node.Owner == owner && node.Mode == 0x41c0); // directory, 0700
     }
 
     internal static void RequirePrivateFile(string path)
@@ -19,6 +19,21 @@ internal static class LinuxServicePaths
         RequirePrivateRoot(Path.GetDirectoryName(path)!);
         var node = Inspect(path);
         Require(node.Owner == EffectiveUid() && node.Mode == 0x8180 && node.Links == 1); // regular, 0600
+    }
+
+    internal static FileStream AcquireHostLock(string path)
+    {
+        RequirePrivateFile(path);
+        var file = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+        try
+        {
+            // An explicit nonblocking kernel lock also holds when runtime
+            // file-sharing emulation is disabled for the host process.
+            if (Flock(file.SafeFileHandle, 2 | 4) != 0)
+                throw new IOException("The provisioned host ownership lock is unavailable.");
+            return file;
+        }
+        catch { file.Dispose(); throw; }
     }
 
     private static void Require(bool valid) => Errors.Require(valid, "SERVICE_CONFIGURATION_UNAVAILABLE", 4,
@@ -61,6 +76,8 @@ internal static class LinuxServicePaths
 
     [DllImport("libc", EntryPoint = "statx", SetLastError = true)]
     private static extern int StatAt(int dir, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags, uint mask, out Node node);
+    [DllImport("libc", EntryPoint = "flock", SetLastError = true)]
+    private static extern int Flock(Microsoft.Win32.SafeHandles.SafeFileHandle handle, int operation);
     [DllImport("libc", EntryPoint = "geteuid")]
     internal static extern uint EffectiveUid();
 }
