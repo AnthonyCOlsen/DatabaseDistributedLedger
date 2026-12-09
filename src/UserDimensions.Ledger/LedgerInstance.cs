@@ -82,7 +82,9 @@ public sealed partial class LedgerInstance : IDisposable
 
     private static LedgerInstance OpenCore(string root, DurableFiles? files, MutationIdentityOwnership? ownership, bool serviceOwner = false)
     {
-        root=Paths.Absolute(root); var lease = new IdentityLease("root:" + Normalize(root)); SigningIdentity? key=null;
+        root=Paths.Absolute(root);
+        if (OperatingSystem.IsLinux()) LinuxDurableFiles.RequireInstanceStorage(root);
+        var lease = new IdentityLease("root:" + Normalize(root)); SigningIdentity? key=null;
         try
         {
             Errors.Require(File.Exists(Path.Combine(root,"instance.identity.json")) && File.Exists(Path.Combine(root,"signing-key.v1.json")),"RECOVERY_REQUIRED",4,"Original instance identity is missing.");
@@ -102,8 +104,12 @@ public sealed partial class LedgerInstance : IDisposable
         Paths.Safe(root+".DLDB-journal");
         Errors.Require(root.Length + 250 < 32000,"INVALID_ARGUMENT",2,"Root leaves insufficient room for ledger paths.");
         // Check fixed media and platform before creating identity remnants.
-        Errors.Require(OperatingSystem.IsWindows(),"DURABILITY_UNCERTAIN",6,"Windows 11 NTFS is the initial durability platform.");
-        var drive=new DriveInfo(Path.GetPathRoot(root)!); Errors.Require(drive.DriveType==DriveType.Fixed && drive.DriveFormat=="NTFS","DURABILITY_UNCERTAIN",6,"Local NTFS is required.");
+        if (OperatingSystem.IsLinux()) LinuxDurableFiles.RequireInstanceStorage(root);
+        else
+        {
+            Errors.Require(OperatingSystem.IsWindows(),"DURABILITY_UNCERTAIN",6,"Unsupported durability platform.");
+            var drive=new DriveInfo(Path.GetPathRoot(root)!); Errors.Require(drive.DriveType==DriveType.Fixed && drive.DriveFormat=="NTFS","DURABILITY_UNCERTAIN",6,"Local NTFS is required.");
+        }
         files.Directory(root); using var key=SigningIdentity.Create(); var manifest=new InstanceManifest(key.InstanceId,Binary.Hex(key.PublicKey),null);
         files.Publish(Path.Combine(root,"signing-key.v1.json"),key.Encode());
         files.Publish(Path.Combine(root,"instance.identity.json"),manifest.Encode()); return manifest;

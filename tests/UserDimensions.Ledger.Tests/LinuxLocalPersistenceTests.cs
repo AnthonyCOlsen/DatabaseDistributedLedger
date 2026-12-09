@@ -93,6 +93,50 @@ internal static partial class Tests
             Assert(File.ReadAllBytes(path).SequenceEqual(replacement));
         });
 
+        Check("Linux replacement preserves the locked destination and succeeds after release", () =>
+        {
+            var path = Path.Combine(root, "locked-record");
+            files.Publish(path, original);
+            using (var locked = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                Throws("IO_ERROR", () => files.Publish(path, replacement, replace: true));
+                var retained = new byte[original.Length];
+                locked.ReadExactly(retained);
+                Assert(retained.SequenceEqual(original) && locked.ReadByte() == -1);
+            }
+            files.Confirm(path, original);
+            files.Publish(path, replacement, replace: true);
+            files.Confirm(path, replacement);
+        });
+
+        Check("Linux Ledger publishes and authenticates the same block after reopen", () =>
+        {
+            var location = Path.Combine(root, "ledger");
+            var originalIdentity = LedgerInstance.Initialize(location);
+            var payload = EventCodec.Encode(new(0x11, Guid.NewGuid()));
+            SignedBlock published;
+            using (var ledger = LedgerInstance.Open(location))
+            {
+                ledger.InitializeLedger();
+                published = ledger.Publish(payload).Block;
+            }
+            using var reopened = LedgerInstance.Open(location);
+            var retained = reopened.Get(published.Id, published.LedgerId, published.Hash);
+            Assert(reopened.PublicKey == originalIdentity.PublicKey);
+            Assert(Binary.Hex(retained.Signer) == originalIdentity.PublicKey);
+            Assert(retained.Raw.SequenceEqual(published.Raw));
+            Assert(retained.EventBytes.SequenceEqual(payload));
+            Assert(File.ReadAllBytes(reopened.BlockPath(retained, false)).SequenceEqual(published.Raw));
+        });
+
+        Check("Linux Ledger refuses unsupported storage before creating or opening an identity", () =>
+        {
+            var location = Path.Combine("/proc", "uddl-qualification-" + Guid.NewGuid().ToString("N"));
+            Throws("DURABILITY_UNCERTAIN", () => LedgerInstance.Initialize(location));
+            Throws("DURABILITY_UNCERTAIN", () => LedgerInstance.Open(location));
+            Assert(!Directory.Exists(location));
+        });
+
         Check("Linux refuses unsupported mounts and symlink paths", () =>
         {
             Throws("DURABILITY_UNCERTAIN", () => files.Confirm("/proc/version", original));

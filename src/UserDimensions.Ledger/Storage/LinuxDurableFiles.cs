@@ -27,6 +27,20 @@ internal static class LinuxDurableFiles
         public readonly int Type => Mode & TypeMask;
     }
 
+    // Initialization may need to create missing parents. Walk back only for
+    // genuine absence; permission and path errors must refuse admission.
+    internal static void RequireInstanceStorage(string root)
+    {
+        var directory = root;
+        while (true)
+        {
+            try { _ = File.GetAttributes(directory); break; }
+            catch (FileNotFoundException) { directory = Parent(directory); }
+            catch (DirectoryNotFoundException) { directory = Parent(directory); }
+        }
+        using var handle = OpenDirectory(directory, root, out _);
+    }
+
     internal static void Publish(string path, string temporary, byte[] bytes, bool replace, Action<string> checkpoint)
     {
         using var parent = OpenParent(path, out _);
@@ -103,9 +117,12 @@ internal static class LinuxDurableFiles
         string path, bool replace, bool sameParent, Action<string> checkpoint)
     {
         checkpoint("before-rename:" + newName);
+        // Unix rename does not consult advisory locks. Honor the existing
+        // destination's share lock and hold its descriptor through the flush.
+        using var destination = replace ? LockReplacement(to, newName, path) : null;
         try
         {
-            if (RenameAt2(from, oldName, to, newName, replace ? 0 : RenameNoReplace) != 0)
+            if (RenameAt2(from, oldName, to, newName, destination is null ? RenameNoReplace : 0) != 0)
             {
                 int error = Marshal.GetLastPInvokeError();
                 throw error is InvalidArgument or CrossDevice or NotImplemented or NotSupported
@@ -123,6 +140,32 @@ internal static class LinuxDurableFiles
         Flush(to, path);
         if (!sameParent) Flush(from, path);
         checkpoint("after-rename:" + newName);
+    }
+
+    private static SafeFileHandle? LockReplacement(SafeFileHandle parent, string name, string path)
+    {
+        // Only ENOENT allows a missing destination. In that case the caller
+        // uses RENAME_NOREPLACE, including if another name appears meanwhile.
+        if (StatAt(parent, name, AtNoFollow, StatFields, out _) != 0)
+        {
+            int error = Marshal.GetLastPInvokeError();
+            if (error == 2) return null;
+            throw Io("inspect replacement destination", path, error);
+        }
+        var mount = ReadStat(parent, "", AtEmptyPath, path).MountId;
+        var handle = OpenExisting(parent, path, mount, regularOnly: true);
+        try
+        {
+            const int lockExclusive = 2, lockNonblocking = 4;
+            if (Flock(handle, lockExclusive | lockNonblocking) != 0)
+                throw Io("lock replacement destination", path, Marshal.GetLastPInvokeError());
+            return handle;
+        }
+        catch
+        {
+            handle.Dispose();
+            throw;
+        }
     }
 
     private static SafeFileHandle OpenParent(string path, out Stat identity) =>
@@ -252,6 +295,8 @@ internal static class LinuxDurableFiles
     private static extern int MkdirAt(SafeFileHandle directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, uint mode);
     [DllImport("libc", EntryPoint = "statx", SetLastError = true)]
     private static extern int StatAt(SafeFileHandle directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags, uint mask, out Stat stat);
+    [DllImport("libc", EntryPoint = "flock", SetLastError = true)]
+    private static extern int Flock(SafeFileHandle handle, int operation);
     [DllImport("libc", EntryPoint = "fsync", SetLastError = true)]
     private static extern int Sync(SafeFileHandle handle);
     [DllImport("libc", EntryPoint = "renameat2", SetLastError = true)]
