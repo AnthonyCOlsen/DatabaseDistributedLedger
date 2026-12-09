@@ -65,7 +65,7 @@ internal static partial class MutationServiceStorage
         var validated = MutationCallBinding.Create(target, MutationCallOperation.Identity, target.InstanceId).Target;
         var original = ledger.Manifest;
         Errors.Require(MutationCallBinding.SameTarget(target, validated) &&
-            ledger.Root.Equals(target.InstanceRoot, StringComparison.OrdinalIgnoreCase) &&
+            ledger.Root.Equals(target.InstanceRoot, PathComparison) &&
             original.InstanceId == target.InstanceId && original.PublicKey == target.Signer &&
             original.Binding?.LedgerId == target.LedgerId && original.Binding?.GenesisHash == target.GenesisHash,
             "SERVICE_BINDING_MISMATCH", 4, "Storage target differs from the validated original location and identity.");

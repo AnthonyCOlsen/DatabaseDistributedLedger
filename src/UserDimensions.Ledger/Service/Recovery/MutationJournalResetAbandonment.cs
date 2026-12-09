@@ -9,6 +9,7 @@ namespace UserDimensions.Ledger;
 internal sealed record MutationResetAbandonmentRead(bool Confirmed, int PreservedPublications,
     int AbandonedExecutions, string PacketDigest);
 
+[SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
 internal sealed partial class MutationJournal
 {
@@ -64,21 +65,21 @@ internal sealed partial class MutationJournal
         var slot = AbandonmentSlot(request);
         var witness = checkpoints.ReadResetAbandonment(request);
         Paths.Safe(slot);
-        if (!MutationServiceStorage.ExistsOrRefuse(Path.GetDirectoryName(slot)!) ||
-            !MutationServiceStorage.ExistsOrRefuse(slot))
+        if (!Paths.ExistsOrRefuse(Path.GetDirectoryName(slot)!) ||
+            !Paths.ExistsOrRefuse(slot))
         {
             Errors.Require(witness.Committed is null && witness.Pending is null,
                 "RESET_ABANDONMENT_UNRESOLVED", 4,
                 "Known or pending abandonment is missing; retain its original request and fence.");
             return null;
         }
-        MutationServiceStorage.ValidatePrivateRoot(slot);
+        MutationPrivateStorage.ValidatePrivateRoot(slot);
         string? source = null;
         foreach (var path in Directory.EnumerateFileSystemEntries(slot))
         {
             Errors.Require(source is null, "RESET_ABANDONMENT_UNRESOLVED", 4,
                 "Multiple abandonment artifacts require exact reconciliation.");
-            MutationServiceStorage.ValidatePrivateFile(path);
+            MutationPrivateStorage.ValidatePrivateFile(path);
             var name = Path.GetFileName(path);
             Errors.Require(name is "abandoned" or ".confirm-abandoned" || IsPublishTemporary(name),
                 "RESET_ABANDONMENT_UNRESOLVED", 4, "Unexplained abandonment artifact.");
@@ -109,6 +110,7 @@ internal sealed partial class MutationJournal
     // The explicit offline owner first verifies complete bounded accounting and
     // retains exclusive ownership through this call. This is not a public cancel
     // route or an autonomous service transition. Never remove F or signed bytes.
+    [SupportedOSPlatform("windows")]
     internal MutationResetAbandonmentRead AbandonForReset(Guid request, MutationResetMapping mapping)
     {
         var staged = mapping.RequireStagedBinding();
@@ -154,9 +156,9 @@ internal sealed partial class MutationJournal
         var ids = new HashSet<Guid>();
         var directory = Path.Combine(Path.GetDirectoryName(root)!, "reset-abandonments");
         Paths.Safe(directory);
-        if (MutationServiceStorage.ExistsOrRefuse(directory))
+        if (Paths.ExistsOrRefuse(directory))
         {
-            MutationServiceStorage.ValidatePrivateRoot(directory);
+            MutationPrivateStorage.ValidatePrivateRoot(directory);
             foreach (var path in Directory.EnumerateFileSystemEntries(directory))
             {
                 CheckBudget();
@@ -165,7 +167,7 @@ internal sealed partial class MutationJournal
                     (File.GetAttributes(path) & FileAttributes.Directory) != 0 &&
                     Guid.TryParseExact(name, "N", out var id) && id != Guid.Empty && name == id.ToString("N"),
                     "RESET_ABANDONMENT_UNRESOLVED", 4, "Unknown or excessive abandonment allocation.");
-                MutationServiceStorage.ValidatePrivateRoot(path);
+                MutationPrivateStorage.ValidatePrivateRoot(path);
                 ids.Add(Guid.ParseExact(name, "N"));
             }
         }

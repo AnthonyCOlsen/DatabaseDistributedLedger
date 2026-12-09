@@ -72,10 +72,16 @@ public sealed class DurableFiles(Action<string>? checkpoint = null)
     {
         Paths.Safe(path); Paths.Safe(staging);
         var parent = Path.GetDirectoryName(path)!;
-        Errors.Require(!path.Equals(staging, StringComparison.OrdinalIgnoreCase) &&
-            parent.Equals(Path.GetDirectoryName(staging), StringComparison.OrdinalIgnoreCase) &&
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        Errors.Require(!path.Equals(staging, comparison) &&
+            parent.Equals(Path.GetDirectoryName(staging), comparison) &&
             System.IO.Directory.Exists(parent), "INVALID_ARGUMENT", 2,
             "Reserved directory publication requires distinct siblings in an existing parent.");
+        if (OperatingSystem.IsLinux())
+        {
+            LinuxDurableFiles.PublishReservedDirectory(path, staging, Checkpoint);
+            return;
+        }
         Errors.Require(OperatingSystem.IsWindows(), "DURABILITY_UNCERTAIN", 6,
             "Reserved directory publication currently requires Windows NTFS.");
         var drive = new DriveInfo(Path.GetPathRoot(path)!);

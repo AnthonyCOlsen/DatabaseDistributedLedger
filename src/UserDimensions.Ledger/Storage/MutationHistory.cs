@@ -10,6 +10,7 @@ internal static class MutationLimits { internal const int MaxSignedCandidateByte
 // records knowledge, not a new claim that observed block files were durably
 // published by the current call. Exact publication receipts remain separate.
 [SupportedOSPlatform("windows")]
+[SupportedOSPlatform("linux")]
 internal sealed class MutationHistory : IDisposable
 {
     private const int MaxBlocks = 32768, MaxBytes = 76 + MaxBlocks * 64;

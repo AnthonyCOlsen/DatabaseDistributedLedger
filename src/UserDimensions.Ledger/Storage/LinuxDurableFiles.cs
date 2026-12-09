@@ -74,6 +74,34 @@ internal static class LinuxDurableFiles
         Rename(parent, staged, parent, Leaf(path), path, replace: false, sameParent: true, checkpoint);
     }
 
+    // Request ownership and its independent checkpoint bind this specific empty
+    // staging name. A retry can resume the retained directory, never its contents.
+    internal static void PublishReservedDirectory(string path, string staging, Action<string> checkpoint)
+    {
+        using var parent = OpenParent(path, out var parentStat);
+        LinuxServicePaths.RequirePrivateRoot(Parent(path));
+        var staged = Leaf(staging);
+        checkpoint("before-reserved-directory-create:" + Leaf(path));
+        if (MkdirAt(parent, staged, 0x1c0) != 0)
+        {
+            int error = Marshal.GetLastPInvokeError();
+            if (error != Exists) throw Io("create reserved directory", staging, error);
+        }
+        checkpoint("after-reserved-directory-create:" + Leaf(path));
+        LinuxServicePaths.RequirePrivateRoot(staging);
+        using var directory = OpenExisting(parent, staging, parentStat.MountId, regularOnly: false);
+        var identity = ReadStat(directory, "", AtEmptyPath, staging);
+        Errors.Require(identity.Type == DirectoryType && !Directory.EnumerateFileSystemEntries(staging).Any(),
+            "RECOVERY_REQUIRED", 4, "Reserved staging directory must be empty; preserve it.");
+        Flush(directory, staging);
+        Flush(parent, staging);
+        var named = ReadStat(parent, staged, AtNoFollow, staging);
+        if (named.MountId != identity.MountId || named.Inode != identity.Inode)
+            throw Uncertain("Reserved staging directory changed before publication.", staging);
+        Rename(parent, staged, parent, Leaf(path), path, replace: false, sameParent: true, checkpoint);
+        checkpoint("after-reserved-directory-publish:" + Leaf(path));
+    }
+
     internal static void Move(string source, string destination, bool replace, Action<string> ensureDirectory,
         Action<string> checkpoint)
     {

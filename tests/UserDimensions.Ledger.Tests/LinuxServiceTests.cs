@@ -79,8 +79,76 @@ internal static partial class Tests
             Throws("SERVICE_CONFIGURATION_UNAVAILABLE", () => LedgerInstance.Open(dir));
         });
 
+        Check("Linux service journal resumes exact reserved preparation and reopens confirmed acceptance",
+            () => RunRequestJournalRecovery(Path.Combine(root, "journal-recovery")));
+
         Check("Linux Unix socket authenticates the peer, per-call proof and reopened registration checkpoint",
             () => RunSocketCheck(root).GetAwaiter().GetResult());
+    }
+
+    [SupportedOSPlatform("linux")]
+    private static void RunRequestJournalRecovery(string root)
+    {
+        var files = new DurableFiles();
+        var support = Path.Combine(root, "db");
+        LedgerInstance.Initialize(support);
+        using (var ledger = LedgerInstance.Open(support)) ledger.InitializeLedger();
+        var target = MutationOriginalIdentity.Target(support + ".DLDB");
+        var original = InstanceManifest.Decode(Paths.ReadBounded(Path.Combine(support, "instance.identity.json"), 4096));
+        var service = Path.Combine(root, "service");
+        var requests = Path.Combine(service, "requests");
+        var registrations = Path.Combine(service, "registrations");
+        var checkpoint = Path.Combine(root, "checkpoints");
+        using (var ledger = LedgerInstance.Open(support))
+        {
+            MutationServiceStorage.Provision(ledger, service, checkpoint, files, target: target);
+            MutationServiceStorage.ValidateBinding(ledger, service, checkpoint, target);
+        }
+        MutationServiceStorage.ValidateRecoveryBinding(original, new(target, service, checkpoint));
+        Throws("SERVICE_BINDING_MISMATCH", () => MutationServiceStorage.ValidateRecoveryBinding(original,
+            new(target, service, Path.Combine(root, "CHECKPOINTS"))));
+        files.Directory(Path.Combine(service, "reset-requests"));
+        using var key = MutationCredential.Open(service, original);
+        MutationRegistration registration;
+        using (var witness = new MutationCheckpoints(checkpoint, original, key.Key, files))
+        {
+            var records = new MutationRegistrations(registrations, original, () => key.Key.ToArray(), files, witness);
+            records.RegisterDatabase(target, requests);
+            registration = records.AuthenticateDatabase(target);
+        }
+        var binding = new IntentBinding(Guid.NewGuid(), Guid.NewGuid(), original, registration.Epoch);
+        var body = EventCodec.Encode(new(0x11, Guid.NewGuid()));
+        var intent = FrozenIntent.Capture(binding, [new(Guid.NewGuid(), body)]);
+        var changed = FrozenIntent.Capture(binding, [new(Guid.NewGuid(), body)]);
+        var interrupted = new DurableFiles(stage => {
+            if (stage == "after-reserved-directory-create:" + intent.Request.ToString("N"))
+                throw new IOException("Interrupted reserved directory publication");
+        });
+        using (var witness = new MutationCheckpoints(checkpoint, original, key.Key, interrupted))
+        using (var journal = new MutationJournal(requests, original, key.Key, interrupted, witness))
+        {
+            try { journal.Prepare(intent, registration); throw new Exception("Expected reserved allocation interruption"); }
+            catch (IOException e) when (e.Message == "Interrupted reserved directory publication") { }
+        }
+        using (var witness = new MutationCheckpoints(checkpoint, original, key.Key, files))
+        using (var journal = new MutationJournal(requests, original, key.Key, files, witness))
+        {
+            Assert(!journal.HasRecoverablePreparation(changed, registration));
+            Assert(journal.HasRecoverablePreparation(intent, registration));
+            journal.RecoverPreparation(intent, registration);
+            var prepared = journal.Read(intent.Request);
+            Assert(prepared.PreparationConfirmed && !prepared.HeadPresent && !prepared.AcceptanceConfirmed);
+            _ = journal.ConfirmAcceptance(intent.Request);
+        }
+        using (var reopened = MutationCredential.Open(service, original))
+        using (var witness = new MutationCheckpoints(checkpoint, original, reopened.Key, files))
+        using (var journal = new MutationJournal(requests, original, reopened.Key, files, witness))
+        {
+            var read = journal.Read(intent.Request);
+            Assert(read.PreparationConfirmed && read.HeadPresent && read.AcceptanceConfirmed &&
+                read.ConfirmedPublicationCount == 0 && read.Registration == registration &&
+                MutationCallBinding.ContentDigest(read.Intent) == MutationCallBinding.ContentDigest(intent));
+        }
     }
 
     [SupportedOSPlatform("linux")]

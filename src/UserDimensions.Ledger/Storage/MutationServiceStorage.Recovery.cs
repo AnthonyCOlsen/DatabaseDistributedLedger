@@ -12,7 +12,7 @@ internal static partial class MutationServiceStorage
 
     private static string SetupReservationPath(string checkpointRoot)
     {
-        var slot = Binary.Hex(SHA256.HashData(Binary.Utf8.GetBytes(checkpointRoot.ToUpperInvariant())));
+        var slot = Binary.Hex(SHA256.HashData(Binary.Utf8.GetBytes(OperatingSystem.IsWindows() ? checkpointRoot.ToUpperInvariant() : checkpointRoot)));
         return Path.Combine(Path.GetDirectoryName(checkpointRoot)!, ".uddl-first-setup-" + slot + ".json");
     }
 

@@ -12,6 +12,7 @@ internal sealed record MutationRegistration(Guid Application, string Principal, 
 internal sealed record MutationRecordedPublication(int Position, Guid Block, string Hash);
 // Immutable ownership metadata. The full authenticated packet is validated before
 // constructing this view; it is not retained by the shared request index.
+[SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
 internal sealed class MutationIntentRead
 {
@@ -52,6 +53,7 @@ internal sealed record MutationJournalRead(FrozenIntent Intent, MutationRegistra
 // may compact against their existing independent final head and retain exact
 // original payloads in a lossless authenticated packed copy. Expiry, secure erasure,
 // silent credential regeneration and all-witness rollback guarantees are absent.
+[SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
 internal sealed partial class MutationJournal : IDisposable
 {
@@ -95,8 +97,8 @@ internal sealed partial class MutationJournal : IDisposable
     }
     private byte[] ReadAuthenticated(string path, int maximum)
     {
-        var source = MutationServiceStorage.ConfirmationSourceOrRefuse(path);
-        MutationServiceStorage.ValidatePrivateFile(source);
+        var source = MutationPrivateStorage.ConfirmationSourceOrRefuse(path);
+        MutationPrivateStorage.ValidatePrivateFile(source);
         var bytes = Paths.ReadBounded(source, maximum);
         Errors.Require(bytes.Length >= 40 && CryptographicOperations.FixedTimeEquals(bytes.AsSpan(^32),
             HMACSHA256.HashData(key, bytes.AsSpan(..^32))), "REQUEST_EVIDENCE_INVALID", 4, "Request evidence cannot be authenticated.");
@@ -185,7 +187,7 @@ internal sealed partial class MutationJournal : IDisposable
     private (FrozenIntent Intent, MutationRegistration Registration) ReadOriginalIntent(Guid request)
     {
         var slot = Slot(request);
-        MutationServiceStorage.ValidatePrivateRoot(slot);
+        MutationPrivateStorage.ValidatePrivateRoot(slot);
         var packet = ReadPacket(slot, request);
         RequireInitialCheckpoint(request, packet);
         var (intent, registration) = Decode(packet);
@@ -206,7 +208,7 @@ internal sealed partial class MutationJournal : IDisposable
     internal MutationJournalRead Read(Guid request)
     {
         var slot = Slot(request);
-        MutationServiceStorage.ValidatePrivateRoot(slot);
+        MutationPrivateStorage.ValidatePrivateRoot(slot);
         var packet = ReadPacket(slot, request);
         RequireInitialCheckpoint(request, packet);
         var (intent, registration) = Decode(packet);
@@ -232,7 +234,7 @@ internal sealed partial class MutationJournal : IDisposable
         {
             if (++artifactCount > intent.Count + 5 || (File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
                 throw new InvalidDataException("Unexpected or excessive request artifacts.");
-            MutationServiceStorage.ValidatePrivateFile(path);
+            MutationPrivateStorage.ValidatePrivateFile(path);
             var name = Path.GetFileName(path);
             if (IsPublishTemporary(name))
             {
@@ -367,7 +369,7 @@ internal sealed partial class MutationJournal : IDisposable
         }
         if (temporary is not null)
         {
-            Errors.Require(!MutationServiceStorage.ExistsOrRefuse(Path.Combine(Path.GetDirectoryName(path)!, ".confirm-" + Path.GetFileName(path))),
+            Errors.Require(!Paths.ExistsOrRefuse(Path.Combine(Path.GetDirectoryName(path)!, ".confirm-" + Path.GetFileName(path))),
                 "REQUEST_RECOVERY_REQUIRED", 4, "Complete prior namespace confirmation before its next transition.");
             files.Confirm(temporary, expected);
             files.Move(temporary, path, replace);
@@ -455,8 +457,8 @@ internal sealed partial class MutationJournal : IDisposable
 
     private string? CancellationSource(string slot)
     {
-        var source = MutationServiceStorage.ConfirmationSourceOrRefuse(Path.Combine(slot, "canceled"));
-        if (MutationServiceStorage.ExistsOrRefuse(source)) return source;
+        var source = MutationPrivateStorage.ConfirmationSourceOrRefuse(Path.Combine(slot, "canceled"));
+        if (Paths.ExistsOrRefuse(source)) return source;
         string? only = null;
         foreach (var path in Directory.EnumerateFileSystemEntries(slot))
         {
@@ -464,7 +466,7 @@ internal sealed partial class MutationJournal : IDisposable
             only = path;
         }
         if (only is null || !IsPublishTemporary(Path.GetFileName(only))) return null;
-        MutationServiceStorage.ValidatePrivateFile(only);
+        MutationPrivateStorage.ValidatePrivateFile(only);
         // This prefix only dispatches the bounded parser. It establishes no
         // authenticity or absence; a preparation temporary is checked by its
         // exact-F recovery route, including payloads larger than a C record.
@@ -485,7 +487,7 @@ internal sealed partial class MutationJournal : IDisposable
         {
             Errors.Require(++count == 1 && path == source, "REQUEST_RECOVERY_REQUIRED", 4,
                 "Cancellation cannot hide prepared, signed, partial or unexplained artifacts.");
-            MutationServiceStorage.ValidatePrivateFile(path);
+            MutationPrivateStorage.ValidatePrivateFile(path);
         }
         Errors.Require(count == 1, "REQUEST_RECOVERY_REQUIRED", 4, "Cancellation evidence is absent.");
     }
@@ -493,8 +495,8 @@ internal sealed partial class MutationJournal : IDisposable
     internal MutationCancellationRead? ReadCancellation(Guid request)
     {
         var slot = Slot(request);
-        if (!MutationServiceStorage.ExistsOrRefuse(slot)) return null;
-        MutationServiceStorage.ValidatePrivateRoot(slot);
+        if (!Paths.ExistsOrRefuse(slot)) return null;
+        MutationPrivateStorage.ValidatePrivateRoot(slot);
         var source = CancellationSource(slot);
         if (source is null) return null;
         CancellationInventory(slot, source);
@@ -598,7 +600,7 @@ internal sealed partial class MutationJournal : IDisposable
             (witness.Pending is null || witness.Pending == expected),
             "REQUEST_CUSTODY_UNRESOLVED", 4, "Preparation or another unresolved transition excludes cancellation.");
         var path = Path.Combine(slot, "canceled");
-        if (MutationServiceStorage.ExistsOrRefuse(slot))
+        if (Paths.ExistsOrRefuse(slot))
         {
             var retained = ReadCancellation(intent.Request);
             if (retained is null && CanCompleteEmptyCancellation(intent, registration))
@@ -647,11 +649,11 @@ internal sealed partial class MutationJournal : IDisposable
     private PreparationRepair? FindPreparationRepair(FrozenIntent intent, MutationRegistration registration)
     {
         var slot = Slot(intent.Request);
-        if (MutationServiceStorage.ExistsOrRefuse(slot))
+        if (Paths.ExistsOrRefuse(slot))
         {
-            MutationServiceStorage.ValidatePrivateRoot(slot);
-            var source = MutationServiceStorage.ConfirmationSourceOrRefuse(Path.Combine(slot, "intent"));
-            if (MutationServiceStorage.ExistsOrRefuse(source)) return null;
+            MutationPrivateStorage.ValidatePrivateRoot(slot);
+            var source = MutationPrivateStorage.ConfirmationSourceOrRefuse(Path.Combine(slot, "intent"));
+            if (Paths.ExistsOrRefuse(source)) return null;
         }
         var packet = Packet(intent, registration);
         var expected = new MutationCheckpointValue(0, Binary.Hex(SHA256.HashData(packet)));
@@ -673,7 +675,7 @@ internal sealed partial class MutationJournal : IDisposable
                     name.Substring(6, 32) == id.ToString("N");
                 Errors.Require(temporary is null && knownName, "REQUEST_RECOVERY_REQUIRED", 4,
                     "Unexplained or multiple preparation artifacts must be preserved for diagnosis.");
-                MutationServiceStorage.ValidatePrivateFile(path);
+                MutationPrivateStorage.ValidatePrivateFile(path);
                 Errors.Require(ReadAuthenticated(path, MaxPacket).AsSpan().SequenceEqual(packet),
                     "REQUEST_EVIDENCE_INVALID", 4, "Incomplete or conflicting preparation bytes cannot be replaced.");
                 temporary = path;
@@ -721,7 +723,7 @@ internal sealed partial class MutationJournal : IDisposable
             "A canceled request cannot be prepared or reinterpreted as new work.");
         var packet = Packet(intent, registration);
         var expected = new MutationCheckpointValue(0, Binary.Hex(SHA256.HashData(packet)));
-        if (MutationServiceStorage.ExistsOrRefuse(slot))
+        if (Paths.ExistsOrRefuse(slot))
         {
             var existing = ReadPacket(slot, intent.Request);
             Errors.Require(existing.AsSpan().SequenceEqual(packet), "REQUEST_CONFLICT", 4, "The request identity is already bound to different content.");
@@ -856,7 +858,7 @@ internal sealed partial class MutationJournal : IDisposable
         var expected = Receipt(read.Intent, digest, sequence, read.Ahead.Position, read.Ahead.Hash, head.AsSpan(60, 32).ToArray());
         // Read may have authenticated this exact receipt in the one private
         // temporary. Promote it unchanged only after independent original checks.
-        if (!MutationServiceStorage.ExistsOrRefuse(MutationServiceStorage.ConfirmationSourceOrRefuse(receiptPath)))
+        if (!Paths.ExistsOrRefuse(MutationPrivateStorage.ConfirmationSourceOrRefuse(receiptPath)))
             PublishRequestArtifact(receiptPath, expected, replace: false, existingOnly: true);
         var receiptBytes = ReadAuthenticated(receiptPath, ReceiptSize);
         Errors.Require(receiptBytes.AsSpan().SequenceEqual(expected), "REQUEST_EVIDENCE_INVALID", 4,
