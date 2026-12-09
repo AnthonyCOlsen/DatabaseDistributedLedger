@@ -104,6 +104,9 @@ internal static partial class Tests
         Check("Linux service publishes a signed event and retrieves its original bytes after host restart",
             () => RunLinuxHostCheck(Path.Combine(root, "host")).GetAwaiter().GetResult());
 
+        Check("Linux service refuses publication ordered before its signed genesis",
+            () => RunLinuxHostCheck(Path.Combine(root, "host-future"), futureGenesis: true).GetAwaiter().GetResult());
+
         Check("Linux Unix socket authenticates the peer, per-call proof and reopened registration checkpoint",
             () => RunSocketCheck(root).GetAwaiter().GetResult());
     }

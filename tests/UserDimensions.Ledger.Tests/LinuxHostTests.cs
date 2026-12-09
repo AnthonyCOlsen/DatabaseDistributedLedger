@@ -6,7 +6,7 @@ using UserDimensions.Ledger;
 internal static partial class Tests
 {
     [SupportedOSPlatform("linux")]
-    private static async Task RunLinuxHostCheck(string root)
+    private static async Task RunLinuxHostCheck(string root, bool futureGenesis = false)
     {
         var files = new DurableFiles();
         var database = Path.Combine(root, "db.DLDB");
@@ -20,7 +20,12 @@ internal static partial class Tests
         InstanceManifest original;
         using (var ledger = LedgerInstance.Open(support))
         {
-            ledger.InitializeLedger();
+            // Control only the disposable original. The service still samples real UTC
+            // at signing and must establish authority at that exact canonical position.
+            using var key = SigningIdentity.Decode(Paths.ReadBounded(Path.Combine(support, "signing-key.v1.json"), 4096));
+            long genesisTime = futureGenesis ? DateTimeOffset.UtcNow.AddDays(1).ToUnixTimeMilliseconds() : 1;
+            var genesis = BlockCodec.Parse(key.CreateBlock(ledger.PublicKey, Guid.NewGuid(), genesisTime, null));
+            ledger.Join(genesis.LedgerId, genesis.Hash, genesis.Raw);
             original = ledger.Manifest;
         }
         var target = MutationOriginalIdentity.Target(database);
@@ -77,6 +82,11 @@ internal static partial class Tests
                     using var captured = client.CaptureRequest(clientRequest, Guid.NewGuid(),
                         [new(Guid.NewGuid(), EventCodec.Encode(new(0x11, Guid.NewGuid())))], 101);
                     var published = await captured.Submit(stop);
+                    if (futureGenesis)
+                    {
+                        Assert(!published.PublicationComplete && published.Code == "AUTHORITY_UNRESOLVED");
+                        return;
+                    }
                     if (!published.PublicationComplete || !published.AcceptanceConfirmed)
                         throw new IOException("Linux client publication failed: " + published.Code);
                     clientEventHash = published.Observation!.Events.Single().Hash;
@@ -105,6 +115,12 @@ internal static partial class Tests
                 originalBytes = await ReadEvent(intent);
             });
             Assert(!Paths.ExistsOrRefuse(address));
+            if (futureGenesis)
+            {
+                var retained = Directory.GetFiles(Path.Combine(support, "BLK"), "*.BLK", SearchOption.AllDirectories);
+                Assert(retained.Length == 1 && BlockCodec.Parse(File.ReadAllBytes(retained[0])).Hash == target.GenesisHash);
+                return;
+            }
             terminateBySignal = false;
             await WithHost(async () =>
             {
