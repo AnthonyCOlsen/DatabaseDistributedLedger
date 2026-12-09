@@ -5,6 +5,7 @@ namespace UserDimensions.Ledger;
 
 // Explicit per-user setup and authenticated request-reference discovery.
 // Neither grants producer/master permission or replaces native completion.
+[SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
 internal static class MutationClientAdministration
 {

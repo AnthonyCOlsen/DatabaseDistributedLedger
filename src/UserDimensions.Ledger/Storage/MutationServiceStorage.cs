@@ -6,8 +6,29 @@ using System.Security.Principal;
 namespace UserDimensions.Ledger;
 
 [SupportedOSPlatform("windows")]
+[SupportedOSPlatform("linux")]
 internal static partial class MutationServiceStorage
 {
+    private static StringComparison PathComparison => OperatingSystem.IsWindows()
+        ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+    internal static string ServicePrincipal()
+    {
+        if (OperatingSystem.IsLinux())
+        {
+            var uid = LinuxServicePaths.EffectiveUid();
+            Errors.Require(uid != 0 && uid != uint.MaxValue, "SERVICE_IDENTITY_REQUIRED", 4,
+                "A dedicated unprivileged Linux service identity is required.");
+            return "uid:" + uid.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+        if (OperatingSystem.IsWindows())
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            return identity.User?.Value ?? throw new UnauthorizedAccessException("No service identity.");
+        }
+        throw new PlatformNotSupportedException();
+    }
+
     private const string BindingName = "mutation-service.binding.v1.json";
     internal static void Provision(LedgerInstance ledger, string serviceRoot, string checkpointRoot, DurableFiles files,
         Action<byte[]>? retainBinding = null, MutationDatabaseTarget? target = null)
@@ -23,15 +44,20 @@ internal static partial class MutationServiceStorage
             (target is null || !ExistsOrRefuse(Path.Combine(ledger.Root, BindingName))) &&
             !ExistsOrRefuse(serviceRoot) && !ExistsOrRefuse(checkpointRoot),
             "OUTPUT_EXISTS", 4, "Provisioning requires a new service root and an instance without an existing service binding.");
-        Errors.Require(!serviceRoot.Equals(ledger.Root, StringComparison.OrdinalIgnoreCase) &&
-            !serviceRoot.StartsWith(ledger.Root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase),
+        Errors.Require(!serviceRoot.Equals(ledger.Root, PathComparison) &&
+            !serviceRoot.StartsWith(ledger.Root + Path.DirectorySeparatorChar, PathComparison),
             "INVALID_ARGUMENT", 2, "Service credentials and request state must be outside ordinary instance backups.");
         foreach (var pair in new[] { (checkpointRoot, ledger.Root), (checkpointRoot, serviceRoot), (serviceRoot, checkpointRoot) })
-            Errors.Require(!pair.Item1.Equals(pair.Item2, StringComparison.OrdinalIgnoreCase) &&
-                !pair.Item1.StartsWith(pair.Item2 + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase),
+            Errors.Require(!pair.Item1.Equals(pair.Item2, PathComparison) &&
+                !pair.Item1.StartsWith(pair.Item2 + Path.DirectorySeparatorChar, PathComparison),
                 "INVALID_ARGUMENT", 2, "Independent checkpoint storage must be outside both instance and request-store backups.");
-        var sid = WindowsIdentity.GetCurrent().User ?? throw new UnauthorizedAccessException("No service identity.");
-        ValidateBindingCapacity(original, serviceRoot, checkpointRoot, sid.Value, target);
+        var principal = ServicePrincipal();
+        ValidateBindingCapacity(original, serviceRoot, checkpointRoot, principal, target);
+        if (OperatingSystem.IsLinux())
+        {
+            LinuxServicePaths.RequirePrivateRoot(Path.GetDirectoryName(serviceRoot)!);
+            LinuxServicePaths.RequirePrivateRoot(Path.GetDirectoryName(checkpointRoot)!);
+        }
         CreatePrivateRoot(serviceRoot, files);
         CreatePrivateRoot(checkpointRoot, files);
         MutationCredential.Provision(serviceRoot, original, files);
@@ -48,7 +74,7 @@ internal static partial class MutationServiceStorage
         var keyPacket = Paths.ReadBounded(Path.Combine(serviceRoot, "journal-credential.v1"), 4096);
         var serviceId = Guid.NewGuid().ToString("D");
         var bindingBytes = EncodeServiceBinding(original, serviceRoot, checkpointRoot,
-            sid.Value, target, serviceId, Binary.Hex(SHA256.HashData(keyPacket)));
+            principal, target, serviceId, Binary.Hex(SHA256.HashData(keyPacket)));
         // Automatic setup retains the exact final binding independently before
         // publishing it. A later retry can complete these same bytes, not mint a
         // replacement service identity or journal credential.
@@ -102,8 +128,8 @@ internal static partial class MutationServiceStorage
         ValidatePrivateRoot(Path.GetDirectoryName(serviceRoot)!, requireProtected: true);
         ValidatePrivateRoot(parent, requireProtected: true);
         foreach (var protectedRoot in new[] { ledger.Root, serviceRoot })
-            Errors.Require(!parent.Equals(protectedRoot, StringComparison.OrdinalIgnoreCase) &&
-                !parent.StartsWith(protectedRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase),
+            Errors.Require(!parent.Equals(protectedRoot, PathComparison) &&
+                !parent.StartsWith(protectedRoot + Path.DirectorySeparatorChar, PathComparison),
                 "INVALID_ARGUMENT", 2, "First-setup reservation must remain outside instance and service-store backups.");
         var reservation = SetupReservationPath(checkpointRoot);
         // This independent, retained reservation outlives either child root.
@@ -113,8 +139,8 @@ internal static partial class MutationServiceStorage
             "SERVICE_SETUP_RECOVERY_REQUIRED", 4,
             "First setup was already reserved; restore or reconcile the original state without generating another credential.");
         _ = ledger.EvaluateRetained();
-        var sid = WindowsIdentity.GetCurrent().User ?? throw new UnauthorizedAccessException("No service identity.");
-        ValidateBindingCapacity(ledger.Manifest, serviceRoot, checkpointRoot, sid.Value, target);
+        var principal = ServicePrincipal();
+        ValidateBindingCapacity(ledger.Manifest, serviceRoot, checkpointRoot, principal, target);
         var bytes = SetupReservationBytes(ledger, target, serviceRoot, checkpointRoot);
         Errors.Require(bytes.Length <= 128 * 1024, "RESOURCE_LIMIT", 5, "First-setup reservation exceeds its bound.");
         // Any subsequent failure retains the reservation and partial artifacts.
@@ -124,6 +150,14 @@ internal static partial class MutationServiceStorage
 
     internal static void CreatePrivateRoot(string root, DurableFiles files)
     {
+        if (OperatingSystem.IsLinux())
+        {
+            LinuxServicePaths.RequirePrivateRoot(Path.GetDirectoryName(root)!);
+            files.Directory(root);
+            LinuxServicePaths.RequirePrivateRoot(root);
+            return;
+        }
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
         files.Directory(root);
         var sid = WindowsIdentity.GetCurrent().User ?? throw new UnauthorizedAccessException("No service identity.");
         var security = new DirectorySecurity();
@@ -138,16 +172,21 @@ internal static partial class MutationServiceStorage
     }
     internal static void ValidatePrivateRoot(string root, bool requireProtected = false)
     {
+        if (OperatingSystem.IsLinux()) { LinuxServicePaths.RequirePrivateRoot(root); return; }
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
         Paths.Safe(root);
         ValidateSecurity(new DirectoryInfo(root).GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access), requireProtected);
     }
 
     internal static void ValidatePrivateFile(string path)
     {
+        if (OperatingSystem.IsLinux()) { LinuxServicePaths.RequirePrivateFile(path); return; }
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
         Paths.Safe(path);
         ValidateSecurity(new FileInfo(path).GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access), false);
     }
 
+    [SupportedOSPlatform("windows")]
     private static void ValidateSecurity(FileSystemSecurity security, bool requireProtected)
     {
         var current = WindowsIdentity.GetCurrent().User ?? throw new UnauthorizedAccessException("No service identity.");
@@ -224,14 +263,14 @@ internal static partial class MutationServiceStorage
         }
         _ = StrictJson.Uuid(StrictJson.Text(b, "service_id"));
 
-        var principal = WindowsIdentity.GetCurrent().User?.Value;
+        var principal = ServicePrincipal();
         Errors.Require(StrictJson.Text(b, "format") == "UDDL-MUTATION-SERVICE" &&
             StrictJson.Uuid(StrictJson.Text(b, "instance_guid")) == original.InstanceId &&
             StrictJson.Text(b, "public_key_hex") == original.PublicKey &&
             StrictJson.Text(b, "ledger_id_hex") == original.Binding?.LedgerId &&
             StrictJson.Text(b, "genesis_sha512") == original.Binding?.GenesisHash &&
-            Paths.Absolute(StrictJson.Text(b, "service_root")).Equals(serviceRoot, StringComparison.OrdinalIgnoreCase) &&
-            Paths.Absolute(StrictJson.Text(b, "checkpoint_root")).Equals(checkpointRoot, StringComparison.OrdinalIgnoreCase) &&
+            Paths.Absolute(StrictJson.Text(b, "service_root")).Equals(serviceRoot, PathComparison) &&
+            Paths.Absolute(StrictJson.Text(b, "checkpoint_root")).Equals(checkpointRoot, PathComparison) &&
             StrictJson.Text(b, "service_principal") == principal,
             "SERVICE_BINDING_MISMATCH", 4, "Service root, original identity or service principal differs from the explicit binding.");
         ValidatePrivateFile(Path.Combine(serviceRoot, "journal-credential.v1"));

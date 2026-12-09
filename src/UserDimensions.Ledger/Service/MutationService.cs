@@ -31,6 +31,7 @@ internal sealed record MutationRequestObservation(Guid Request, bool PreparedObs
 // as an application permission. Only confirmed active event bytes may leave the
 // guarded event egress method. Separately checkpointed management consent is not
 // an event publication, SQL acceptance or COMMIT result.
+[SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
 internal sealed partial class MutationService : IDisposable
 {
@@ -100,8 +101,8 @@ internal sealed partial class MutationService : IDisposable
             registration ??= new(expectedTarget, serviceRoot, checkpointRoot, firstSetupAuthorized);
             var resolved = MutationResetRoutes.Select(registration);
             Errors.Require(MutationCallBinding.SameTarget(resolved.Target, expectedTarget) &&
-                resolved.ServiceRoot.Equals(serviceRoot, StringComparison.OrdinalIgnoreCase) &&
-                resolved.CheckpointRoot.Equals(checkpointRoot, StringComparison.OrdinalIgnoreCase),
+                resolved.ServiceRoot.Equals(serviceRoot, Paths.Comparison) &&
+                resolved.CheckpointRoot.Equals(checkpointRoot, Paths.Comparison),
                 "CONTEXT_CHANGED", 4, "Context opening must retain the resolved exact generation.");
             // Acquisition, every operation, and release stay on this thread. The
             // instance is never lent to callers that could import/reclassify outside
@@ -110,7 +111,7 @@ internal sealed partial class MutationService : IDisposable
                 LedgerInstance.OpenManaged(instanceRoot, files, identityOwnership);
             ValidateOriginalTarget(ledger, expectedTarget);
             _ = MutationLocation.ProjectionMissing(expectedTarget.DatabasePath);
-            lease = new IdentityLease("mutation-service:" + serviceRoot.ToUpperInvariant());
+            lease = new IdentityLease("mutation-service:" + Paths.LeaseName(serviceRoot));
             if (firstSetupAuthorized)
                 MutationServiceStorage.ProvisionOnValidatedCall(ledger, expectedTarget, serviceRoot, checkpointRoot, files);
             MutationServiceStorage.ValidateBinding(ledger, serviceRoot, checkpointRoot, expectedTarget);
@@ -147,7 +148,7 @@ internal sealed partial class MutationService : IDisposable
             throw new LedgerException("LOCATION_IDENTITY_UNAVAILABLE", 4,
                 "Original location identity is missing, unusable or changed; a later valid call must revalidate it before ordinary activity.");
         }
-        Errors.Require(ledger.Root.Equals(target.InstanceRoot, StringComparison.OrdinalIgnoreCase) &&
+        Errors.Require(ledger.Root.Equals(target.InstanceRoot, Paths.Comparison) &&
             original.InstanceId == target.InstanceId && original.PublicKey == target.Signer &&
             original.Binding is not null && original.Binding.LedgerId == target.LedgerId && original.Binding.GenesisHash == target.GenesisHash,
             "SERVICE_BINDING_MISMATCH", 4, "Live context differs from the registered original identity and genesis.");

@@ -191,6 +191,7 @@ public sealed partial class LedgerInstance
     // The caller has confirmed A and its exact request/position binding. Existing
     // finals require a new exact namespace confirmation, never duplicate Import
     // or file presence as a substitute for the missing publication receipt.
+    [System.Runtime.Versioning.SupportedOSPlatform("linux")]
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     internal BlockDisposition CompleteMutationCandidate(MutationDatabaseTarget target, byte[] raw,
         int position, Guid blockId, byte[] exactBody,
@@ -272,6 +273,7 @@ public sealed partial class LedgerInstance
         inventory.Add((candidate, destination));
         return Reclassify(inventory).Blocks.Single(x => x.Block.Hash == candidate.Hash);
     }
+    [System.Runtime.Versioning.SupportedOSPlatform("linux")]
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     internal BlockDisposition PublishMutationEvent(MutationDatabaseTarget target, MutationJournal.Acceptance acceptance, int position,
         Guid blockId, byte[] exactBody, string? prerequisiteHash,

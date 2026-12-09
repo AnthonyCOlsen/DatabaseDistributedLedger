@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 
 namespace UserDimensions.Ledger;
 
+[SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
 internal sealed partial class MutationJournal
 {
@@ -51,15 +52,15 @@ internal sealed partial class MutationJournal
     private CompletionView? ReadCompletion(string slot, FrozenIntent intent, byte[] digest, bool verifyRetired = false)
     {
         string final = Path.Combine(slot, CompletionName);
-        string source = MutationServiceStorage.ConfirmationSourceOrRefuse(final);
-        bool present = MutationServiceStorage.ExistsOrRefuse(source);
+        string source = MutationPrivateStorage.ConfirmationSourceOrRefuse(final);
+        bool present = Paths.ExistsOrRefuse(source);
         string? temporary = null;
         var paths = new List<string>();
         foreach (var path in Directory.EnumerateFileSystemEntries(slot))
         {
             Errors.Require(paths.Count < intent.Count + 5, "REQUEST_EVIDENCE_INVALID", 4,
                 "Completed-request artifact inventory exceeds its bound.");
-            MutationServiceStorage.ValidatePrivateFile(path);
+            MutationPrivateStorage.ValidatePrivateFile(path);
             paths.Add(path);
             if (IsPublishTemporary(Path.GetFileName(path)))
             {
@@ -209,9 +210,9 @@ internal sealed partial class MutationJournal
         {
             var active = Path.Combine(slot, pair.Key);
             var retired = Path.Combine(slot, RetiredPrefix + pair.Key);
-            var activeSource = MutationServiceStorage.ConfirmationSourceOrRefuse(active);
-            var retiredSource = MutationServiceStorage.ConfirmationSourceOrRefuse(retired);
-            bool hasActive = MutationServiceStorage.ExistsOrRefuse(activeSource), hasRetired = MutationServiceStorage.ExistsOrRefuse(retiredSource);
+            var activeSource = MutationPrivateStorage.ConfirmationSourceOrRefuse(active);
+            var retiredSource = MutationPrivateStorage.ConfirmationSourceOrRefuse(retired);
+            bool hasActive = Paths.ExistsOrRefuse(activeSource), hasRetired = Paths.ExistsOrRefuse(retiredSource);
             Errors.Require(hasActive != hasRetired, "REQUEST_RECOVERY_REQUIRED", 4,
                 "Covered artifact has missing or conflicting retirement evidence.");
             if (hasActive)
@@ -220,7 +221,7 @@ internal sealed partial class MutationJournal
                 files.Move(active, retired);
             }
             else files.ConfirmNamespace(retired, pair.Value);
-            MutationServiceStorage.ValidatePrivateFile(retired);
+            MutationPrivateStorage.ValidatePrivateFile(retired);
             Errors.Require(Paths.ReadBounded(retired, pair.Value.Length).AsSpan().SequenceEqual(pair.Value),
                 "DURABILITY_UNCERTAIN", 6, "Retired request artifact failed exact readback.");
         }

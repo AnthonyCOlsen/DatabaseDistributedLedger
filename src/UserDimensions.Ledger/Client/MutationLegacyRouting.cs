@@ -4,6 +4,7 @@ namespace UserDimensions.Ledger;
 
 // Compatibility adapter for the existing public library/CLI publication calls.
 // Never holds LedgerInstance's root/signing lease while waiting for the service.
+[SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
 internal static class MutationLegacyRouting
 {

@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 
 namespace UserDimensions.Ledger;
 
+[SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
 internal sealed partial class MutationJournal
 {
@@ -66,7 +67,7 @@ internal sealed partial class MutationJournal
     // does not acquire another request's progress/acceptance observation.
     private static (string? Original, string? Packed) PacketSources(string slot)
     {
-        MutationServiceStorage.ValidatePrivateRoot(slot);
+        MutationPrivateStorage.ValidatePrivateRoot(slot);
         string? original = null, packed = null;
         int count = 0;
         foreach (var path in Directory.EnumerateFileSystemEntries(slot))
@@ -76,7 +77,7 @@ internal sealed partial class MutationJournal
             var name = Path.GetFileName(path);
             if (name.StartsWith(".confirm-", StringComparison.Ordinal)) name = name[9..];
             if (name is not ("intent" or PackedIntentName)) continue;
-            MutationServiceStorage.ValidatePrivateFile(path);
+            MutationPrivateStorage.ValidatePrivateFile(path);
             if (name == "intent")
             {
                 Errors.Require(original is null, "REQUEST_EVIDENCE_INVALID", 4,
@@ -199,7 +200,7 @@ internal sealed partial class MutationJournal
         var original = PacketSources(slot).Original;
         if (original is not null)
         {
-            MutationServiceStorage.ValidatePrivateFile(original);
+            MutationPrivateStorage.ValidatePrivateFile(original);
             Errors.Require(ReadAuthenticated(original, MaxPacket).AsSpan().SequenceEqual(packet),
                 "REQUEST_EVIDENCE_INVALID", 4, "Original payload changed before retirement.");
             files.Checkpoint("before-request-payload-retirement");

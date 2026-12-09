@@ -18,8 +18,8 @@ public static class LedgerServiceManagement
                 finiteOutput = new(stdout);
             if (args.Length > 1 && args[0] == "service" && args[1] is "request-discover" or "request-lookup")
             {
-                if (!OperatingSystem.IsWindows())
-                    throw new LedgerException("UNSUPPORTED_PLATFORM", 4, "Installed request observation currently requires Windows.");
+                if (!MutationClientPlatform.Supported)
+                    throw new LedgerException("UNSUPPORTED_PLATFORM", 4, "Installed request observation requires a supported local transport.");
                 return args[1] == "request-discover"
                     ? MutationClientAdministration.Discover(args, finiteOutput!, stderr, stop)
                     : MutationClientAdministration.Lookup(args, finiteOutput!, stderr, stop);
@@ -38,19 +38,24 @@ public static class LedgerServiceManagement
             }
             if (args.Length > 1 && args[0] == "service" && args[1] == "client-provision")
             {
-                if (!OperatingSystem.IsWindows())
-                    throw new LedgerException("UNSUPPORTED_PLATFORM", 4, "Client provisioning currently requires Windows.");
+                if (!MutationClientPlatform.Supported)
+                    throw new LedgerException("UNSUPPORTED_PLATFORM", 4, "Client provisioning requires a supported local transport.");
                 return MutationClientAdministration.Provision(args, finiteOutput!, stderr, stop);
             }
             if (args.Length > 1 && args[0] == "service" && args[1] is "provision" or "registry-publish")
             {
-                if (!OperatingSystem.IsWindows())
-                    throw new LedgerException("UNSUPPORTED_PLATFORM", 4, "Service administration currently requires Windows.");
+                if (!MutationClientPlatform.Supported)
+                    throw new LedgerException("UNSUPPORTED_PLATFORM", 4, "Service administration requires a supported local platform.");
                 return MutationServiceAdministration.Run(args, finiteOutput!, stderr, stop);
             }
             Errors.Require(args.Length == 4 && args[0] == "service" && (args[1] is "run" or "dispatch" or "dispatch-provision") &&
                 args[2] == "--registry", "INVALID_ARGUMENT", 2,
                 "Use ledgerctl service run|dispatch|dispatch-provision --registry ABS.");
+            if (OperatingSystem.IsLinux() && args[1] == "run")
+            {
+                RunLinux(args[3], LinuxMutationEndpoint.Installed(), stdout, stderr, stop);
+                return 0;
+            }
             if (!OperatingSystem.IsWindows())
                 throw new LedgerException("UNSUPPORTED_PLATFORM", 4, "The local service adapter currently requires Windows.");
             if (args[1] is "dispatch" or "dispatch-provision")
@@ -90,6 +95,38 @@ public static class LedgerServiceManagement
             Started = true;
             inner.WriteLine(value);
         }
+    }
+
+    [SupportedOSPlatform("linux")]
+    internal static void RunLinux(string registryPath, LinuxMutationEndpoint endpoint, TextWriter stdout, TextWriter stderr,
+        CancellationToken stop)
+    {
+        using var shutdown = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        using var termination = System.Runtime.InteropServices.PosixSignalRegistration.Create(
+            System.Runtime.InteropServices.PosixSignal.SIGTERM, signal => { signal.Cancel = true; shutdown.Cancel(); });
+        stop = shutdown.Token;
+        stop.ThrowIfCancellationRequested();
+        var registry = MutationRegistry.Load(registryPath);
+        // Bind verifies the provisioned UID and holds the independent host lock
+        // for activation, dispatch, client drain and release of all contexts.
+        using (var listener = endpoint.Bind())
+        using (var host = registry.CreateHost())
+        {
+            bool degraded = false;
+            try { host.Activate().GetAwaiter().GetResult(); }
+            catch (Exception e) when (e is LedgerException or IOException or UnauthorizedAccessException)
+            {
+                degraded = true;
+                stderr.WriteLine("LOCATION_UNAVAILABLE: One or more configured contexts could not activate.");
+            }
+            stdout.WriteLine(JsonSerializer.Serialize(new {
+                ok = true, operation = "service.host_created", registry_id = registry.Id,
+                contexts = host.RegisteredContextCount, configured_contexts = registry.Databases.Count, degraded,
+                publication = "not_implied", projection = "not_installed"
+            }));
+            LinuxMutationEndpoint.Run(listener, host, stop).GetAwaiter().GetResult();
+        }
+        stdout.WriteLine(JsonSerializer.Serialize(new { ok = true, operation = "service.stopped", registry_id = registry.Id }));
     }
 
     [SupportedOSPlatform("windows")]

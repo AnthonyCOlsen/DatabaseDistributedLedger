@@ -63,6 +63,8 @@ historical QA as NOT RUN. A build or regression failure returns a nonzero exit.
 pwsh -NoProfile -File ./scripts/test.ps1
 ```
 
+On Ubuntu 24.04, run `bash scripts/test-linux.sh` from a user-owned checkout on local ext4. The launcher builds Release and runs the default Developer suite, Linux persistence and authenticated service checks, intent journal, and frozen intent store. It saves each log in a fresh dated directory under `artifacts/` and exits nonzero on build or test failure. The Unix socket fixture requires a short checkout path under directories protected from other users’ writes. The SDK and locked packages are the same as for the PowerShell build. For offline restore, supply an existing package feed through `RestoreSources` and set `NuGetAudit=false` for that run.
+
 Use the [historical independent QA procedure](../qa/README.md#historical-independent-qa)
 for an explicit run against the original compatible checkout.
 

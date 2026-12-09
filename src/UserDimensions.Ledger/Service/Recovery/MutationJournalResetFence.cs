@@ -8,6 +8,7 @@ internal sealed record MutationResetFenceRead(Guid Reset, Guid Replacement, stri
 // Request-specific execution retirement; NOT a final abandonment/publication
 // disposition. This preserves F and all old journal/history evidence. It cannot
 // disable the original identity, grant a replacement authority or clear a GUID.
+[SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
 internal sealed partial class MutationJournal
 {
@@ -28,21 +29,21 @@ internal sealed partial class MutationJournal
         var directory = Path.GetDirectoryName(slot)!;
         // This domain is optional, but its service-store parent is mandatory.
         // A missing parent must not erase a known or possible retirement.
-        if (!MutationServiceStorage.ExistsOrRefuse(directory) ||
-            !MutationServiceStorage.ExistsOrRefuse(slot))
+        if (!Paths.ExistsOrRefuse(directory) ||
+            !Paths.ExistsOrRefuse(slot))
         {
             Errors.Require(witness.Committed is null && witness.Pending is null,
                 "REQUEST_RESET_FENCE_UNRESOLVED", 4,
                 "Known execution retirement is missing locally; the original request cannot resume.");
             return null;
         }
-        MutationServiceStorage.ValidatePrivateRoot(slot);
+        MutationPrivateStorage.ValidatePrivateRoot(slot);
         string? source = null;
         foreach (var path in Directory.EnumerateFileSystemEntries(slot))
         {
             Errors.Require(source is null, "REQUEST_RESET_FENCE_UNRESOLVED", 4,
                 "Multiple execution retirement artifacts require reconciliation.");
-            MutationServiceStorage.ValidatePrivateFile(path);
+            MutationPrivateStorage.ValidatePrivateFile(path);
             var name = Path.GetFileName(path);
             Errors.Require(name is "fence" or ".confirm-fence" || IsPublishTemporary(name),
                 "REQUEST_RESET_FENCE_UNRESOLVED", 4, "Unexplained execution retirement artifact.");
@@ -87,9 +88,9 @@ internal sealed partial class MutationJournal
         var ids = new HashSet<Guid>();
         var directory = Path.Combine(Path.GetDirectoryName(root)!, "reset-requests");
         Paths.Safe(directory);
-        if (MutationServiceStorage.ExistsOrRefuse(directory))
+        if (Paths.ExistsOrRefuse(directory))
         {
-            MutationServiceStorage.ValidatePrivateRoot(directory);
+            MutationPrivateStorage.ValidatePrivateRoot(directory);
             foreach (var path in Directory.EnumerateFileSystemEntries(directory))
             {
                 CheckBudget();
@@ -98,7 +99,7 @@ internal sealed partial class MutationJournal
                     (File.GetAttributes(path) & FileAttributes.Directory) != 0 &&
                     Guid.TryParseExact(name, "N", out var id) && id != Guid.Empty && name == id.ToString("N"),
                     "REQUEST_RESET_FENCE_UNRESOLVED", 4, "Unknown or excessive execution retirement allocation.");
-                MutationServiceStorage.ValidatePrivateRoot(path);
+                MutationPrivateStorage.ValidatePrivateRoot(path);
                 ids.Add(Guid.ParseExact(name, "N"));
             }
         }
@@ -146,6 +147,7 @@ internal sealed partial class MutationJournal
     // Called only by the quiesced explicit reset owner. This operation stops new
     // work; it does not claim the signed-artifact accounting required for terminal
     // abandonment, disposal or activation. No public command invokes it yet.
+    [SupportedOSPlatform("windows")]
     internal MutationResetFenceRead FenceForReset(Guid request, MutationResetMapping mapping)
     {
         _ = Slot(request);

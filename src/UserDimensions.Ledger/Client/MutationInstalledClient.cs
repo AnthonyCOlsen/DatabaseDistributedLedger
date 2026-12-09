@@ -5,11 +5,26 @@ using Microsoft.Win32.SafeHandles;
 
 namespace UserDimensions.Ledger;
 
+internal static class MutationClientPlatform
+{
+    [SupportedOSPlatformGuard("windows")]
+    [SupportedOSPlatformGuard("linux")]
+    internal static bool Supported => OperatingSystem.IsWindows() || OperatingSystem.IsLinux();
+}
+
+[SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
-internal sealed record MutationClientRoute(string Principal, MutationDisposableHost? Disposable = null)
+internal sealed record MutationClientRoute(string Principal, MutationDisposableHost? Disposable = null, LinuxMutationEndpoint? Unix = null)
 {
     internal MutationPipeClient Connect(MutationDatabaseTarget target, MutationDatabaseProofSigner signer)
     {
+        if (OperatingSystem.IsLinux())
+        {
+            Errors.Require(Unix is not null && Disposable is null, "SERVICE_CONFIGURATION_UNAVAILABLE", 4,
+                "The Linux client requires its provisioned Unix endpoint.");
+            return new(target, signer, Unix!);
+        }
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
         if (Disposable is { } disposable)
         {
             Errors.Require(MutationDisposableHost.Read() == disposable, "SERVICE_CONFIGURATION_UNAVAILABLE", 4,
@@ -24,25 +39,14 @@ internal sealed record MutationClientRoute(string Principal, MutationDisposableH
 // environment variables select the service principal. This changes no SCM state.
 // The installer/host administrator remains responsible for protecting service
 // configuration against SERVICE_CHANGE_CONFIG/WRITE_DAC/WRITE_OWNER grants.
+[SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
 internal static class MutationInstalledClient
 {
     private const uint ScManagerConnect = 1, ServiceQueryConfig = 1;
     private const int ErrorInsufficientBuffer = 122, MaxConfiguration = 64 * 1024;
 
-    internal static MutationDatabaseTarget Target(string databasePath)
-    {
-        databasePath = Paths.Absolute(databasePath);
-        var support = Path.Combine(Path.GetDirectoryName(databasePath)!,
-            Path.GetFileNameWithoutExtension(databasePath));
-        var manifest = InstanceManifest.Decode(Paths.ReadBounded(
-            Path.Combine(support, "instance.identity.json"), 4096, "IDENTITY_MISMATCH"));
-        Errors.Require(manifest.Binding is not null, "RECOVERY_REQUIRED", 4,
-            "Native open requires the original pinned database identity.");
-        var target = new MutationDatabaseTarget(databasePath, support, manifest.InstanceId, manifest.PublicKey,
-            manifest.Binding!.LedgerId, manifest.Binding.GenesisHash);
-        return MutationCallBinding.Create(target, MutationCallOperation.Identity, Guid.NewGuid()).Target;
-    }
+    internal static MutationDatabaseTarget Target(string databasePath) => MutationOriginalIdentity.Target(databasePath);
 
     internal static string SpoolRoot(MutationDatabaseTarget target)
     {
@@ -74,15 +78,24 @@ internal static class MutationInstalledClient
 
     internal static MutationClientRoute? ResolveIfInstalled(MutationDatabaseTarget target)
     {
+        if (OperatingSystem.IsLinux())
+        {
+            if (!LinuxMutationEndpoint.ProfileDirectoryPresent()) return null;
+            var endpoint = LinuxMutationEndpoint.Installed();
+            var route = new MutationClientRoute("uid:" + endpoint.ServiceUid.ToString(System.Globalization.CultureInfo.InvariantCulture), Unix: endpoint);
+            MutationClientSetup.RequireOriginalRoute(target, route);
+            return route;
+        }
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
         var selection = MutationPipeEndpoint.ReadSelection(target.DatabasePath);
         if (selection is not null && selection != MutationPipeEndpoint.Default)
         {
             var disposable = MutationDisposableHost.Require(selection);
             disposable.RequireClient(target);
-            MutationClientSetup.RequireOriginalRoute(target, disposable);
+            MutationClientSetup.RequireOriginalRoute(target, new(disposable.Principal, disposable));
             return new(disposable.Principal, disposable);
         }
-        MutationClientSetup.RequireOriginalRoute(target, disposable: null);
+        MutationClientSetup.RequireOriginalRoute(target, null);
         var reserved = MutationDisposableHost.Read();
         reserved?.RequireOutside(target.DatabasePath);
         reserved?.RequireOutside(target.InstanceRoot);
@@ -100,7 +113,7 @@ internal static class MutationInstalledClient
             "INVALID_ARGUMENT", 2, "Read-only inquiry supports only Lookup or Discover.");
         target = MutationCallBinding.Create(target, operation, originalOrCorrelation).Target;
         stop.ThrowIfCancellationRequested();
-        MutationClientSetup.RequireOriginalRoute(target, route.Disposable,
+        MutationClientSetup.RequireOriginalRoute(target, route,
             operation == MutationCallOperation.Lookup ? originalOrCorrelation : null,
             requireSpool: route.Disposable is not null);
         using var identity = MutationClientConnection.ReadOriginal(target);
@@ -113,11 +126,13 @@ internal static class MutationInstalledClient
             : pipe.Discover(originalOrCorrelation, stop)).ConfigureAwait(false);
     }
 
+    [SupportedOSPlatform("windows")]
     internal static string ServicePrincipal()
         => ServicePrincipalIfInstalled() ?? throw Error("The Ledger Service is not installed.");
 
     // Only SCM's explicit nonexistent-service result means not installed.
     // Access denial, invalid configuration and other I/O remain unavailable.
+    [SupportedOSPlatform("windows")]
     internal static string? ServicePrincipalIfInstalled()
     {
         using var manager = OpenSCManagerW(null, null, ScManagerConnect);

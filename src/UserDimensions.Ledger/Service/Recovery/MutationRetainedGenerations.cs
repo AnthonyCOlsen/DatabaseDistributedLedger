@@ -5,6 +5,7 @@ namespace UserDimensions.Ledger;
 // Read-only ownership/history dependencies from other retained generations of
 // this SAME location. No inactive key is opened and no request is retargeted,
 // accepted, reconciled, signed, completed or abandoned by this view.
+[SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
 internal sealed class MutationRetainedGenerations : IDisposable
 {
@@ -25,7 +26,7 @@ internal sealed class MutationRetainedGenerations : IDisposable
             Registration = registration;
             var original = new InstanceManifest(registration.Target.InstanceId, registration.Target.Signer,
                 new(registration.Target.LedgerId, registration.Target.GenesisHash));
-            Lease = new("mutation-service:" + registration.ServiceRoot.ToUpperInvariant());
+            Lease = new("mutation-service:" + Paths.LeaseName(registration.ServiceRoot));
             try
             {
                 MutationServiceStorage.ValidateRecoveryBinding(original, registration);

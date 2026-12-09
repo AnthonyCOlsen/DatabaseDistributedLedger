@@ -8,17 +8,21 @@ namespace UserDimensions.Ledger;
 // mutate. Per-call database proof and live identity/master checks remain required.
 // Configuration is read as one immutable startup snapshot; it cannot retarget an
 // existing session or erase any request, retirement or freshness evidence.
+[SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
 internal sealed record MutationRegistry(Guid Id, string ServicePrincipal,
     IReadOnlyList<MutationDatabaseRegistration> Databases, MutationAdmissionRoots? AutomaticLocations = null,
     MutationDisposableHost? Disposable = null, MutationDisposableHost? ExcludedDisposable = null)
 {
+    [SupportedOSPlatform("windows")]
     internal string PipeName => Disposable?.PipeName ?? MutationPipeEndpoint.Default;
 
+    [SupportedOSPlatform("windows")]
     internal IdentityLease AcquireHost() => new(Disposable is null
         ? "machine-ledger-service-v1"
         : "machine-ledger-disposable-v1");
 
+    [SupportedOSPlatform("windows")]
     internal void RequireServiceIdentity()
     {
         if (Disposable is not null) Disposable.RequireService();
@@ -50,7 +54,10 @@ internal sealed record MutationRegistry(Guid Id, string ServicePrincipal,
         if (AutomaticLocations is { } roots)
             value.Add("automatic_locations", new { service_parent = roots.ServiceParent, checkpoint_parent = roots.CheckpointParent });
         if (Disposable is { } disposable)
+        {
+            if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
             value.Add("endpoint", new { pipe_name = disposable.PipeName });
+        }
         return StrictJson.Write(value);
     }
 
@@ -64,7 +71,16 @@ internal sealed record MutationRegistry(Guid Id, string ServicePrincipal,
     }
 
     internal MutationAdmissionCatalog? OpenCatalog()
-        => AutomaticLocations is null ? null : new(Id, ServicePrincipal, AutomaticLocations, Databases, ExcludedDisposable);
+        {
+        if (AutomaticLocations is null) return null;
+        Action<string>? requireOutside = null;
+        if (ExcludedDisposable is { } excluded)
+        {
+            if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+            requireOutside = excluded.RequireOutside;
+        }
+        return new(Id, ServicePrincipal, AutomaticLocations, Databases, requireOutside);
+    }
 
     internal static MutationRegistry Load(string path)
     {
@@ -82,12 +98,13 @@ internal sealed record MutationRegistry(Guid Id, string ServicePrincipal,
             "Unsupported service registry.");
         var id = StrictJson.Uuid(StrictJson.Text(root, "registry_id"));
         var principal = StrictJson.Text(root, "service_principal");
-        using var current = WindowsIdentity.GetCurrent();
-        Errors.Require(id != Guid.Empty && principal == current.User?.Value,
+        Errors.Require(id != Guid.Empty && principal == MutationServiceStorage.ServicePrincipal(),
             "SERVICE_REGISTRY_INVALID", 4, "Registry belongs to another service identity.");
         MutationDisposableHost? disposable = null, excludedDisposable = null;
         if (version == 4)
         {
+            if (!OperatingSystem.IsWindows())
+                throw new LedgerException("SERVICE_REGISTRY_INVALID", 4, "This disposable service profile requires Windows.");
             var endpoint = root.GetProperty("endpoint");
             StrictJson.Fields(endpoint, "pipe_name");
             disposable = MutationDisposableHost.Require(MutationPipeEndpoint.Validate(StrictJson.Text(endpoint, "pipe_name")));
@@ -95,7 +112,7 @@ internal sealed record MutationRegistry(Guid Id, string ServicePrincipal,
                 "SERVICE_REGISTRY_INVALID", 4, "Registry differs from the independently provisioned disposable host.");
             disposable.RequireBelow(path, "registry");
         }
-        else
+        else if (OperatingSystem.IsWindows())
         {
             excludedDisposable = MutationDisposableHost.Read();
             Errors.Require(excludedDisposable is null || principal != excludedDisposable.Principal,
@@ -121,7 +138,7 @@ internal sealed record MutationRegistry(Guid Id, string ServicePrincipal,
             target = MutationCallBinding.Create(target, MutationCallOperation.Identity, id).Target;
             var serviceRoot = Paths.Absolute(StrictJson.Text(row, "service_root"));
             var checkpointRoot = Paths.Absolute(StrictJson.Text(row, "checkpoint_root"));
-            if (disposable is not null)
+            if (OperatingSystem.IsWindows() && disposable is not null)
             {
                 Errors.Require(!automatic, "SERVICE_REGISTRY_INVALID", 4,
                     "Disposable locations require explicit offline provisioning.");
@@ -130,7 +147,7 @@ internal sealed record MutationRegistry(Guid Id, string ServicePrincipal,
                 disposable.RequireBelow(serviceRoot, "service");
                 disposable.RequireBelow(checkpointRoot, "checkpoints");
             }
-            if (excludedDisposable is not null)
+            if (OperatingSystem.IsWindows() && excludedDisposable is not null)
                 foreach (var location in new[] { target.DatabasePath, target.InstanceRoot, serviceRoot, checkpointRoot })
                     excludedDisposable.RequireOutside(location);
             registrations.Add(new(target, serviceRoot, checkpointRoot, automatic));
@@ -145,8 +162,11 @@ internal sealed record MutationRegistry(Guid Id, string ServicePrincipal,
             StrictJson.Fields(roots, "service_parent", "checkpoint_parent");
             automaticRoots = new(Paths.Absolute(StrictJson.Text(roots, "service_parent")),
                 Paths.Absolute(StrictJson.Text(roots, "checkpoint_parent")));
-            excludedDisposable?.RequireOutside(automaticRoots.ServiceParent);
-            excludedDisposable?.RequireOutside(automaticRoots.CheckpointParent);
+            if (OperatingSystem.IsWindows())
+            {
+                excludedDisposable?.RequireOutside(automaticRoots.ServiceParent);
+                excludedDisposable?.RequireOutside(automaticRoots.CheckpointParent);
+            }
         }
         return new(id, principal, registrations.AsReadOnly(), automaticRoots, disposable, excludedDisposable);
     }

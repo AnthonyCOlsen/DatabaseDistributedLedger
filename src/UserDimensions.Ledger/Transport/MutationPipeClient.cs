@@ -23,15 +23,18 @@ internal sealed record MutationPipeReply(bool Retrieved, Guid Request, MutationC
 // The installed host supplies its trusted service SID and the original narrow
 // database proof signer. Neither is learned from the untrusted pipe's response.
 [SupportedOSPlatform("windows")]
+[SupportedOSPlatform("linux")]
 internal sealed class MutationPipeClient : IDisposable
 {
     private readonly MutationDatabaseTarget target;
     private readonly MutationDatabaseProofSigner signer;
-    private readonly SecurityIdentifier service;
-    private readonly NamedPipeClientStream pipe;
+    private readonly SecurityIdentifier? service;
+    private readonly LinuxMutationEndpoint? unix;
+    private Stream? transport;
     private readonly SemaphoreSlim calls = new(1);
     private int disposed, connected;
 
+    [SupportedOSPlatform("windows")]
     internal MutationPipeClient(MutationDatabaseTarget target, MutationDatabaseProofSigner signer, string trustedServiceSid,
         string pipeName = MutationPipeEndpoint.Default)
     {
@@ -41,11 +44,20 @@ internal sealed class MutationPipeClient : IDisposable
         // Generic write also requests CreateNewInstance on Windows pipes.
         // Request exactly the existing client grant so ordinary local callers
         // can connect without acquiring the service-only endpoint capability.
-        pipe = new NamedPipeClientStream(".", MutationPipeEndpoint.Validate(pipeName), MutationPipeServer.ClientAccess,
+        transport = new NamedPipeClientStream(".", MutationPipeEndpoint.Validate(pipeName), MutationPipeServer.ClientAccess,
             PipeOptions.Asynchronous, TokenImpersonationLevel.Identification, HandleInheritability.None);
     }
 
-    private void ValidatePeer()
+    [SupportedOSPlatform("linux")]
+    internal MutationPipeClient(MutationDatabaseTarget target, MutationDatabaseProofSigner signer, LinuxMutationEndpoint unix)
+    {
+        this.target = MutationCallBinding.Create(target, MutationCallOperation.Identity, Guid.NewGuid()).Target;
+        this.signer = signer;
+        this.unix = unix;
+    }
+
+    [SupportedOSPlatform("windows")]
+    private void ValidatePeer(NamedPipeClientStream pipe)
     {
         var security = pipe.GetAccessControl();
         var descriptor = new RawSecurityDescriptor(security.GetSecurityDescriptorBinaryForm(), 0);
@@ -179,16 +191,32 @@ internal sealed class MutationPipeClient : IDisposable
             deadline.CancelAfter(TimeSpan.FromSeconds(30));
             if (Volatile.Read(ref connected) == 0)
             {
-                await pipe.ConnectAsync(deadline.Token).ConfigureAwait(false);
-                ValidatePeer();
+                if (OperatingSystem.IsLinux())
+                {
+                    var stream = await unix!.Connect(deadline.Token).ConfigureAwait(false);
+                    Interlocked.Exchange(ref transport, stream);
+                    if (Volatile.Read(ref disposed) != 0)
+                    {
+                        Interlocked.Exchange(ref transport, null)?.Dispose();
+                        throw new ObjectDisposedException(nameof(MutationPipeClient));
+                    }
+                }
+                else if (OperatingSystem.IsWindows())
+                {
+                    var windows = (NamedPipeClientStream?)transport ?? throw new ObjectDisposedException(nameof(MutationPipeClient));
+                    await windows.ConnectAsync(deadline.Token).ConfigureAwait(false);
+                    ValidatePeer(windows);
+                }
+                else throw new PlatformNotSupportedException();
                 Volatile.Write(ref connected, 1);
             }
+            var pipe = transport ?? throw new ObjectDisposedException(nameof(MutationPipeClient));
             var challengeBytes = MutationPipeProtocol.EncodeCall(call, intent, null, consentRequest?.Input, historyInput, configuration);
             await MutationPipeProtocol.Write(pipe, challengeBytes, deadline.Token).ConfigureAwait(false);
-            var challengeReply = DecodeReply(await MutationPipeProtocol.Read(pipe, deadline.Token).ConfigureAwait(false),
+            var challengeReply = MutationPipeProtocol.DecodeReply(await MutationPipeProtocol.Read(pipe, deadline.Token).ConfigureAwait(false),
                 call, challenge: true);
             if (!challengeReply.Retrieved) return challengeReply with { PossibleSubmission = frozen?.MayHaveSubmitted == true };
-            var challenge = ReadChallenge(challengeReply.Data!.Value, call);
+            var challenge = MutationPipeProtocol.ReadChallenge(challengeReply.Data!.Value, call);
             var proof = signer.Sign(challenge, call);
             var invocation = MutationPipeProtocol.EncodeCall(call, intent, proof, consentRequest?.Input, historyInput, configuration);
             // All allocation/signing/encoding that can be done before irreversible
@@ -200,7 +228,7 @@ internal sealed class MutationPipeClient : IDisposable
             deadline.Token.ThrowIfCancellationRequested();
             invoked = true; // Set before the first possible write, not after its reply.
             await MutationPipeProtocol.Write(pipe, invocation, deadline.Token).ConfigureAwait(false);
-            var result = DecodeReply(await MutationPipeProtocol.Read(pipe, deadline.Token).ConfigureAwait(false),
+            var result = MutationPipeProtocol.DecodeReply(await MutationPipeProtocol.Read(pipe, deadline.Token).ConfigureAwait(false),
                 call, challenge: false);
             var expected = frozen?.Intent ?? retainedPublication;
             if (result.Retrieved && expected is not null)
@@ -269,80 +297,9 @@ internal sealed class MutationPipeClient : IDisposable
         }
     }
 
-    private static MutationDatabaseChallenge ReadChallenge(JsonElement data, MutationCallBinding intended)
-    {
-        StrictJson.Fields(data, "Connection", "Id", "Nonce", "Call");
-        var binding = data.GetProperty("Call");
-        StrictJson.Fields(binding, "Target", "Operation", "Request", "Position", "ContentHash");
-        var target = ReadTarget(binding.GetProperty("Target"));
-        Errors.Require(StrictJson.Integer(binding, "Operation") == (int)intended.Operation &&
-            StrictJson.Uuid(StrictJson.Text(binding, "Request")) == intended.Request &&
-            MutationPipeProtocol.ReadPosition(binding, "Position") == intended.Position &&
-            StrictJson.Text(binding, "ContentHash") == intended.ContentHash &&
-            MutationCallBinding.SameTarget(target, intended.Target),
-            "SERVICE_RESPONSE_INVALID", 4, "Challenge does not bind the intended call.");
-        var nonce = StrictJson.Text(data, "Nonce");
-        _ = StrictJson.Hex(nonce, 32);
-        return new(StrictJson.Uuid(StrictJson.Text(data, "Connection")),
-            StrictJson.Uuid(StrictJson.Text(data, "Id")), nonce, intended);
-    }
-
-    private static MutationDatabaseTarget ReadTarget(JsonElement target)
-    {
-        StrictJson.Fields(target, "DatabasePath", "InstanceRoot", "InstanceId", "Signer", "LedgerId", "GenesisHash");
-        return new(StrictJson.Text(target, "DatabasePath"), StrictJson.Text(target, "InstanceRoot"),
-            StrictJson.Uuid(StrictJson.Text(target, "InstanceId")), StrictJson.Text(target, "Signer"),
-            StrictJson.Text(target, "LedgerId"), StrictJson.Text(target, "GenesisHash"));
-    }
-
-    private static MutationPipeReply DecodeReply(byte[] bytes, MutationCallBinding expected, bool challenge)
-    {
-        using var doc = StrictJson.Parse(bytes, MutationPipeProtocol.MaxFrameBytes);
-        var r = doc.RootElement;
-        StrictJson.Fields(r, "version", "request_id", "operation", "binding", "ok", "data", "error");
-        var binding = r.GetProperty("binding");
-        StrictJson.Fields(binding, "target_digest", "content_hash", "position", "kind");
-        Errors.Require(StrictJson.Integer(r, "version") == 1 &&
-            StrictJson.Uuid(StrictJson.Text(r, "request_id")) == expected.Request &&
-            StrictJson.Integer(r, "operation") == (int)expected.Operation &&
-            StrictJson.Text(binding, "target_digest") == MutationCallBinding.TargetDigest(expected.Target) &&
-            StrictJson.Text(binding, "content_hash") == expected.ContentHash &&
-            MutationPipeProtocol.ReadPosition(binding, "position") == expected.Position &&
-            StrictJson.Text(binding, "kind") == (challenge ? "challenge" : "invoke"),
-            "SERVICE_RESPONSE_INVALID", 4, "Response does not bind the exact target and original call.");
-        if (!r.GetProperty("ok").GetBoolean())
-        {
-            Errors.Require(r.GetProperty("data").ValueKind == JsonValueKind.Null,
-                "SERVICE_RESPONSE_INVALID", 4, "Failure response contains unexpected result data.");
-            var error = r.GetProperty("error");
-            StrictJson.Fields(error, "code", "possible_submission", "next");
-            var code = StrictJson.Text(error, "code");
-            Errors.Require(code.Length is > 0 and <= 80 && code.All(c => c is >= 'A' and <= 'Z' or >= '0' and <= '9' or '_') &&
-                StrictJson.Text(error, "next") == MutationPipeProtocol.DiagnosticNext(expected.Operation),
-                "SERVICE_RESPONSE_INVALID", 4, "Invalid bounded service diagnostic.");
-            bool possible = error.GetProperty("possible_submission").GetBoolean();
-            Errors.Require(expected.Operation is not (MutationCallOperation.ReadBarrier or MutationCallOperation.Route or MutationCallOperation.Status or MutationCallOperation.ClassifyHistory or MutationCallOperation.ReadConfiguration or MutationCallOperation.ReadHistory) || !possible,
-                "SERVICE_RESPONSE_INVALID", 4, "A read barrier cannot submit a mutation request.");
-            return new(false, expected.Request, expected.Operation, possible, code, null);
-        }
-        Errors.Require(r.GetProperty("error").ValueKind == JsonValueKind.Null &&
-            r.GetProperty("data").ValueKind == JsonValueKind.Object,
-            "SERVICE_RESPONSE_INVALID", 4, "Invalid result envelope.");
-        var data = r.GetProperty("data");
-        if (!challenge)
-        {
-            var actual = ReadTarget(data.GetProperty("Target"));
-            Errors.Require(MutationCallBinding.SameTarget(actual, expected.Target),
-                "SERVICE_RESPONSE_INVALID", 4, "Result is for another acquired database context.");
-        }
-        // Clone outlives the document, remains bounded, and cannot be confused
-        // with a native completion return or a current publication receipt.
-        return new(true, expected.Request, expected.Operation, false, "RETRIEVED", data.Clone());
-    }
-
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref disposed, 1) == 0) pipe.Dispose();
+        if (Interlocked.Exchange(ref disposed, 1) == 0) Interlocked.Exchange(ref transport, null)?.Dispose();
         // Do not dispose the semaphore while a canceled exchange owns it. Closing
         // the pipe never rolls back a service request or removes client evidence.
     }

@@ -2,6 +2,7 @@ using System.Runtime.Versioning;
 
 namespace UserDimensions.Ledger;
 
+[SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
 internal sealed partial class MutationJournal
 {
@@ -15,7 +16,7 @@ internal sealed partial class MutationJournal
     {
         var slotName = Path.GetFileName(Slot(request));
         var stagingName = AllocationPrefix + slotName;
-        MutationServiceStorage.ValidatePrivateRoot(root);
+        MutationPrivateStorage.ValidatePrivateRoot(root);
         bool slot = false, staging = false;
         int count = 0;
         foreach (var path in Directory.EnumerateFileSystemEntries(root))
@@ -27,7 +28,7 @@ internal sealed partial class MutationJournal
                 !name.Equals(stagingName, StringComparison.OrdinalIgnoreCase)) continue;
             Errors.Require(name == slotName || name == stagingName, "REQUEST_RECOVERY_REQUIRED", 4,
                 "Request allocation uses a noncanonical identity name.");
-            MutationServiceStorage.ValidatePrivateRoot(path);
+            MutationPrivateStorage.ValidatePrivateRoot(path);
             if (name == slotName) slot = true; else staging = true;
         }
         Errors.Require(!(slot && staging), "REQUEST_RECOVERY_REQUIRED", 4,
@@ -43,7 +44,7 @@ internal sealed partial class MutationJournal
         if (Environment.CurrentManagedThreadId != ownerThread)
             throw new InvalidOperationException("Request journal owner thread required.");
         ObjectDisposedException.ThrowIf(disposed, this);
-        MutationServiceStorage.ValidatePrivateRoot(root);
+        MutationPrivateStorage.ValidatePrivateRoot(root);
         var result = new Dictionary<Guid, bool>();
         var watch = System.Diagnostics.Stopwatch.StartNew();
         foreach (var path in Directory.EnumerateFileSystemEntries(root))
@@ -56,7 +57,7 @@ internal sealed partial class MutationJournal
             var idText = staging ? name[AllocationPrefix.Length..] : name;
             Errors.Require(Guid.TryParseExact(idText, "N", out var id) && id != Guid.Empty && idText == id.ToString("N"),
                 "REQUEST_RECOVERY_REQUIRED", 4, "Unknown request allocation artifact; preserve it.");
-            MutationServiceStorage.ValidatePrivateRoot(path);
+            MutationPrivateStorage.ValidatePrivateRoot(path);
             Errors.Require(result.TryAdd(id, staging), "REQUEST_RECOVERY_REQUIRED", 4,
                 "Multiple allocations claim the same original request.");
             if (staging)
@@ -77,7 +78,7 @@ internal sealed partial class MutationJournal
 
     private static void RequireEmptyAllocation(string path)
     {
-        MutationServiceStorage.ValidatePrivateRoot(path);
+        MutationPrivateStorage.ValidatePrivateRoot(path);
         Errors.Require(!Directory.EnumerateFileSystemEntries(path).Any(), "REQUEST_RECOVERY_REQUIRED", 4,
             "An allocation contains unexplained evidence and cannot be repurposed.");
     }

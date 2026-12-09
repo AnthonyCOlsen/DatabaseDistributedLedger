@@ -7,12 +7,13 @@ namespace UserDimensions.Ledger;
 internal sealed record MutationRequestClaim(Guid Request, Guid Business, MutationRegistration Registration,
     string ContentHash, IReadOnlyList<Guid> Blocks, bool IsCancellation = false, bool CancellationConfirmed = false);
 
+[SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
 internal sealed class MutationSharedOwnership
 {
     private const long MaxIndexBytes = 128L * 1024 * 1024;
     private readonly int ownerThread = Environment.CurrentManagedThreadId;
-    private readonly Dictionary<string, Member> members = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Member> members = new(Paths.Comparer);
 
     internal MutationSharedOwnership(IEnumerable<MutationDatabaseTarget> targets)
     {

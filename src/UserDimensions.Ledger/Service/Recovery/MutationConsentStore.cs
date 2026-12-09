@@ -6,6 +6,7 @@ namespace UserDimensions.Ledger;
 // Per-request private service artifacts. Neither record is a ledger publication
 // or SQL P/A. Signed consent is released only after exact namespace confirmation
 // and its independent checkpoint. All uncertain/partial artifacts are preserved.
+[SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
 internal sealed partial class MutationConsentStore : IDisposable
 {

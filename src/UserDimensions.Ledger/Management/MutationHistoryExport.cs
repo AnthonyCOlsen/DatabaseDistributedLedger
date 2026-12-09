@@ -150,7 +150,7 @@ public sealed partial class LedgerInstance
     private List<SignedBlock> ReadRegisteredHistory(string? requestedLedger, MutationHistorySelection selection)
     {
         EnsureConfig();
-        if (!OperatingSystem.IsWindows())
+        if (!MutationClientPlatform.Supported)
             throw new LedgerException("SERVICE_OPERATION_REQUIRED", 4, "Registered history requires its installed service.");
         Errors.Require(serviceTarget is not null && (requestedLedger is null || requestedLedger == serviceTarget.LedgerId),
             "LEDGER_IDENTITY_MISMATCH", 4, "Historical selection differs from the registered ledger.");

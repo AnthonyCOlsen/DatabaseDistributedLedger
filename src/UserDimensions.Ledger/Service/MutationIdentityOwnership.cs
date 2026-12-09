@@ -9,7 +9,7 @@ internal sealed class MutationIdentityOwnership : IDisposable
     private const int MaxLocations = 64;
     private readonly int ownerThread = Environment.CurrentManagedThreadId;
     private readonly Dictionary<Guid, MutationDatabaseTarget> registered = new();
-    private readonly Dictionary<string, MutationDatabaseTarget> locations = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, MutationDatabaseTarget> locations = new(Paths.Comparer);
     private readonly Dictionary<Guid, Entry> active = new();
     private bool disposed;
 
@@ -119,7 +119,7 @@ internal sealed class MutationIdentityOwnership : IDisposable
         private readonly IdentityLease identity;
         private readonly IdentityLease signer;
         internal int Borrowers;
-        internal readonly HashSet<string> Locations = new(StringComparer.OrdinalIgnoreCase);
+        internal readonly HashSet<string> Locations = new(Paths.Comparer);
 
         internal Entry(InstanceManifest manifest)
         {

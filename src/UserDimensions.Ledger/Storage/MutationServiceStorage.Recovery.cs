@@ -8,23 +8,11 @@ internal static partial class MutationServiceStorage
     // Missing ancestors, denied access and I/O uncertainty must reach the caller.
     internal static bool ExistsOrRefuse(string path) => Paths.ExistsOrRefuse(path);
 
-    // Strict selection for private recovery evidence; unlike File.Exists this
-    // cannot turn an unreadable final/confirmation name into permission to write.
-    internal static string ConfirmationSourceOrRefuse(string path)
-    {
-        Paths.Safe(path);
-        var pending = Path.Combine(Path.GetDirectoryName(path)!, ".confirm-" + Path.GetFileName(path));
-        Paths.Safe(pending);
-        bool original = ExistsOrRefuse(path);
-        bool interrupted = ExistsOrRefuse(pending);
-        Errors.Require(!(original && interrupted), "RECOVERY_REQUIRED", 4,
-            "Conflicting private namespace-confirmation artifacts.");
-        return interrupted ? pending : path;
-    }
+    internal static string ConfirmationSourceOrRefuse(string path) => MutationPrivateStorage.ConfirmationSourceOrRefuse(path);
 
     private static string SetupReservationPath(string checkpointRoot)
     {
-        var slot = Binary.Hex(SHA256.HashData(Binary.Utf8.GetBytes(checkpointRoot.ToUpperInvariant())));
+        var slot = Binary.Hex(SHA256.HashData(Binary.Utf8.GetBytes(OperatingSystem.IsWindows() ? checkpointRoot.ToUpperInvariant() : checkpointRoot)));
         return Path.Combine(Path.GetDirectoryName(checkpointRoot)!, ".uddl-first-setup-" + slot + ".json");
     }
 

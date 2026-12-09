@@ -60,7 +60,9 @@ public sealed partial class LedgerInstance : IDisposable
     public static LedgerInstance Open(string root, DurableFiles? files = null)
     {
         root = Paths.Absolute(root);
-        if (OperatingSystem.IsWindows() && MutationLegacyRouting.Resolve(root) is { } target)
+        if (OperatingSystem.IsLinux()) LinuxDurableFiles.RequireInstanceStorage(root);
+        if (MutationClientPlatform.Supported && (!OperatingSystem.IsLinux() || LinuxMutationEndpoint.ProfileDirectoryPresent()) &&
+            MutationLegacyRouting.Resolve(root) is { } target)
         {
             var key = MutationClientConnection.ReadOriginal(target);
             try { return new(target, key, files ?? new()); }
@@ -82,12 +84,16 @@ public sealed partial class LedgerInstance : IDisposable
 
     private static LedgerInstance OpenCore(string root, DurableFiles? files, MutationIdentityOwnership? ownership, bool serviceOwner = false)
     {
-        root=Paths.Absolute(root); var lease = new IdentityLease("root:" + Normalize(root)); SigningIdentity? key=null;
+        root=Paths.Absolute(root);
+        if (OperatingSystem.IsLinux()) LinuxDurableFiles.RequireInstanceStorage(root);
+        var lease = new IdentityLease("root:" + Normalize(root)); SigningIdentity? key=null;
         try
         {
             Errors.Require(File.Exists(Path.Combine(root,"instance.identity.json")) && File.Exists(Path.Combine(root,"signing-key.v1.json")),"RECOVERY_REQUIRED",4,"Original instance identity is missing.");
             var manifest=InstanceManifest.Decode(Paths.ReadBounded(Path.Combine(root,"instance.identity.json"),4096,"IDENTITY_MISMATCH"));
             key=SigningIdentity.Decode(Paths.ReadBounded(Path.Combine(root,"signing-key.v1.json"),4096,"IDENTITY_MISMATCH")); Match(manifest,key);
+            if (OperatingSystem.IsLinux() && !serviceOwner && ownership is null)
+                LinuxMutationEndpoint.RequireStandalone(root, manifest, key);
             return new(root,manifest,key,lease,files ?? new(),ownership,serviceOwner);
         }
         catch { key?.Dispose(); lease.Dispose(); throw; }
@@ -102,8 +108,12 @@ public sealed partial class LedgerInstance : IDisposable
         Paths.Safe(root+".DLDB-journal");
         Errors.Require(root.Length + 250 < 32000,"INVALID_ARGUMENT",2,"Root leaves insufficient room for ledger paths.");
         // Check fixed media and platform before creating identity remnants.
-        Errors.Require(OperatingSystem.IsWindows(),"DURABILITY_UNCERTAIN",6,"Windows 11 NTFS is the initial durability platform.");
-        var drive=new DriveInfo(Path.GetPathRoot(root)!); Errors.Require(drive.DriveType==DriveType.Fixed && drive.DriveFormat=="NTFS","DURABILITY_UNCERTAIN",6,"Local NTFS is required.");
+        if (OperatingSystem.IsLinux()) LinuxDurableFiles.RequireInstanceStorage(root);
+        else
+        {
+            Errors.Require(OperatingSystem.IsWindows(),"DURABILITY_UNCERTAIN",6,"Unsupported durability platform.");
+            var drive=new DriveInfo(Path.GetPathRoot(root)!); Errors.Require(drive.DriveType==DriveType.Fixed && drive.DriveFormat=="NTFS","DURABILITY_UNCERTAIN",6,"Local NTFS is required.");
+        }
         files.Directory(root); using var key=SigningIdentity.Create(); var manifest=new InstanceManifest(key.InstanceId,Binary.Hex(key.PublicKey),null);
         files.Publish(Path.Combine(root,"signing-key.v1.json"),key.Encode());
         files.Publish(Path.Combine(root,"instance.identity.json"),manifest.Encode()); return manifest;
@@ -129,6 +139,8 @@ public sealed partial class LedgerInstance : IDisposable
     private void RequireStandalonePublication()
     {
         RequireLocalOwnership();
+        if (!managedServiceOwner && OperatingSystem.IsLinux())
+            LinuxMutationEndpoint.RequireStandalone(Root, Manifest, identity);
         if (!managedServiceOwner && OperatingSystem.IsWindows())
             Errors.Require(MutationLegacyRouting.Resolve(Root) is null, "SERVICE_ROUTING_REQUIRED", 4,
                 "The location became registered; dispose this standalone handle and reopen through the Ledger Service.");
@@ -192,7 +204,7 @@ public sealed partial class LedgerInstance : IDisposable
         EnsureConfig();
         if (serviceTarget is not null)
         {
-            if (!OperatingSystem.IsWindows())
+            if (!MutationClientPlatform.Supported)
                 throw new LedgerException("SERVICE_OPERATION_REQUIRED", 4, "Registered configuration requires its installed service.");
             Limits = MutationLegacyRouting.Configuration(serviceTarget, null);
         }
@@ -203,7 +215,7 @@ public sealed partial class LedgerInstance : IDisposable
         EnsureConfig();
         if (serviceTarget is not null)
         {
-            if (!OperatingSystem.IsWindows())
+            if (!MutationClientPlatform.Supported)
                 throw new LedgerException("SERVICE_OPERATION_REQUIRED", 4, "Registered configuration requires its installed service.");
             var change = new MutationConfigurationInput(name, value);
             _ = change.Apply(Limits); // Known invalid values fail before any service invocation.
@@ -349,7 +361,7 @@ public sealed partial class LedgerInstance : IDisposable
         EnsureConfig();
         if (serviceTarget is not null)
         {
-            if (!OperatingSystem.IsWindows())
+            if (!MutationClientPlatform.Supported)
                 throw new LedgerException("SERVICE_OPERATION_REQUIRED", 4, "Registered import requires its installed service.");
             Limits.CheckRaw(raw.LongLength);
             return MutationLegacyRouting.Import(serviceTarget, raw, out duplicate);
@@ -415,7 +427,7 @@ public sealed partial class LedgerInstance : IDisposable
         {
             Errors.Require(ledger == serviceTarget.LedgerId && hash == serviceTarget.GenesisHash,
                 "GENESIS_CONFLICT", 4, "Registered recovery cannot replace its full original trust pin.");
-            if (!OperatingSystem.IsWindows()) throw new LedgerException("SERVICE_OPERATION_REQUIRED", 4,
+            if (!MutationClientPlatform.Supported) throw new LedgerException("SERVICE_OPERATION_REQUIRED", 4,
                 "Registered genesis recovery requires its installed service.");
             return MutationLegacyRouting.RecoverGenesis(serviceTarget);
         }
@@ -474,7 +486,7 @@ public sealed partial class LedgerInstance : IDisposable
     {
         EnsureConfig(); CheckPublicationSize(eventBytes);
         Errors.Require(EventCodec.Decode(eventBytes).Kind != 0x21, "BAD_EVENT", 2, "Revocation requires a signed consent package.");
-        if (serviceTarget is not null && OperatingSystem.IsWindows())
+        if (serviceTarget is not null && MutationClientPlatform.Supported)
             return MutationLegacyRouting.Publish(serviceTarget, eventBytes, blockId, compress);
         RequireStandalonePublication();
         Bound();
@@ -556,7 +568,7 @@ public sealed partial class LedgerInstance : IDisposable
     internal (Guid? Request, RevocationConsent Consent) ConsentResult(byte[] outer, byte[] target, Guid? recoveryRequest)
     {
         EnsureConfig();
-        if (serviceTarget is not null && OperatingSystem.IsWindows())
+        if (serviceTarget is not null && MutationClientPlatform.Supported)
         {
             var result = MutationLegacyRouting.Countersign(serviceTarget, outer, target, recoveryRequest);
             return (result.Request, result.Consent);
@@ -582,7 +594,7 @@ public sealed partial class LedgerInstance : IDisposable
     internal RevocationConsent CreateConsentForTesting(Guid id,long time,byte[] outer,byte[] target) => CreateConsent(id,time,outer,target);
     public BlockDisposition PublishRevocationConsent(byte[] package)
     {
-        if (serviceTarget is not null && OperatingSystem.IsWindows())
+        if (serviceTarget is not null && MutationClientPlatform.Supported)
         {
             EnsureConfig();
             var consent = RevocationConsent.Parse(package);

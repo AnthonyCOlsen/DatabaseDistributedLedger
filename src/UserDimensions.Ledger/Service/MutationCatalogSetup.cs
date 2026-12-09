@@ -6,6 +6,7 @@ namespace UserDimensions.Ledger;
 
 // Offline service-account setup only, never a missing-root fallback in the host.
 // The witness stays outside both catalog trees and survives either tree's loss.
+[SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
 internal static class MutationCatalogSetup
 {
@@ -21,7 +22,7 @@ internal static class MutationCatalogSetup
         var service = Paths.Absolute(roots.ServiceParent);
         var checkpoint = Paths.Absolute(roots.CheckpointParent);
         var witness = Path.GetDirectoryName(checkpoint)!;
-        Errors.Require(registry != Guid.Empty && principal == WindowsIdentity.GetCurrent().User?.Value &&
+        Errors.Require(registry != Guid.Empty && principal == MutationServiceStorage.ServicePrincipal() &&
             !Overlaps(service, checkpoint) && !Within(witness, service),
             "SERVICE_BINDING_MISMATCH", 4, "Catalog setup identity or independent root layout is invalid.");
         var reservation = Path.Combine(witness, ".uddl-catalog-setup-" + registry.ToString("N") + ".json");
@@ -67,8 +68,8 @@ internal static class MutationCatalogSetup
         MutationServiceStorage.ValidatePrivateRoot(Path.GetDirectoryName(setup.Reservation)!, requireProtected: true);
         registryPath = Paths.Absolute(registryPath);
         Errors.Require(!Within(registryPath, setup.Service) && !Within(registryPath, setup.Checkpoint) &&
-            !registryPath.Equals(setup.Reservation, StringComparison.OrdinalIgnoreCase) &&
-            !registryPath.Equals(setup.Ready, StringComparison.OrdinalIgnoreCase),
+            !registryPath.Equals(setup.Reservation, Paths.Comparison) &&
+            !registryPath.Equals(setup.Ready, Paths.Comparison),
             "INVALID_ARGUMENT", 2, "Registry must remain outside the two catalog roots and setup evidence.");
         bool reserved = Exists(DurableFiles.ConfirmationSource(setup.Reservation));
         bool ready = Exists(DurableFiles.ConfirmationSource(setup.Ready));
@@ -101,7 +102,7 @@ internal static class MutationCatalogSetup
         }
         int additions = reserved ? (ready ? 0 : 1) :
             3 + (Path.GetDirectoryName(setup.Service)!.Equals(Path.GetDirectoryName(setup.Reservation),
-                StringComparison.OrdinalIgnoreCase) ? 1 : 0);
+                Paths.Comparison) ? 1 : 0);
         Errors.Require(count <= MaxWitnessEntries - additions, "RESOURCE_LIMIT", 5,
             "Catalog setup lacks capacity for its completion evidence and roots.");
         beforeWrite();
@@ -133,8 +134,8 @@ internal static class MutationCatalogSetup
             "SERVICE_CATALOG_SETUP_REQUIRED", 4, "Catalog setup evidence differs from its original configuration.");
     }
     private static bool Within(string path, string root)
-        => path.Equals(root, StringComparison.OrdinalIgnoreCase) ||
-           path.StartsWith(Path.TrimEndingDirectorySeparator(root) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+        => path.Equals(root, Paths.Comparison) ||
+           path.StartsWith(Path.TrimEndingDirectorySeparator(root) + Path.DirectorySeparatorChar, Paths.Comparison);
     private static bool Overlaps(string a, string b) => Within(a, b) || Within(b, a);
     private static bool Exists(string path)
     {

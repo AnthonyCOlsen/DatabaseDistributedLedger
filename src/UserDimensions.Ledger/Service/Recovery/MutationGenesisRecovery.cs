@@ -45,6 +45,7 @@ public sealed partial class LedgerInstance
     // Only the service owner can call this after exact committed-history
     // verification. Never reclassifies other history or replaces a trust pin.
     [SupportedOSPlatform("windows")]
+    [SupportedOSPlatform("linux")]
     internal void CompleteManagedGenesisRecovery(string source, byte[] raw)
     {
         RequireLocalOwnership();
@@ -58,14 +59,14 @@ public sealed partial class LedgerInstance
         var destination = BlockPath(original, false);
         var directory = Path.GetDirectoryName(destination)!;
         var name = Path.GetFileName(source);
-        bool canonical = source.Equals(destination, StringComparison.OrdinalIgnoreCase);
+        bool canonical = source.Equals(destination, Paths.Comparison);
         bool confirmation = source.Equals(Path.Combine(directory, ".confirm-" + Path.GetFileName(destination)),
-            StringComparison.OrdinalIgnoreCase);
+            Paths.Comparison);
         bool temporary = name.Length == 42 && name.StartsWith(".uddl-", StringComparison.Ordinal) &&
             name.EndsWith(".tmp", StringComparison.Ordinal) &&
             Guid.TryParseExact(name.AsSpan(6, 32), "N", out var allocation) && allocation != Guid.Empty &&
             name.Substring(6, 32) == allocation.ToString("N") &&
-            Path.GetDirectoryName(source)!.Equals(directory, StringComparison.OrdinalIgnoreCase);
+            Path.GetDirectoryName(source)!.Equals(directory, Paths.Comparison);
         Errors.Require(canonical || confirmation || temporary, "RECOVERY_REQUIRED", 4,
             "Original genesis is not at its exact retained or unfinished destination.");
         Paths.Safe(source); Paths.Safe(destination);

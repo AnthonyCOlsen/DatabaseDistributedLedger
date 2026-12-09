@@ -5,6 +5,7 @@ namespace UserDimensions.Ledger;
 
 // Durable database binding/epoch is separate from per-call key proof and canonical
 // authority. Old application records remain diagnostic evidence, not new grants.
+[SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
 internal sealed class MutationRegistrations
 {
@@ -59,8 +60,8 @@ internal sealed class MutationRegistrations
     private (MutationRegistration Registration, bool Enabled) Read(Guid application, bool requireCheckpoint = true)
     {
         ValidateInventory();
-        var source = MutationServiceStorage.ConfirmationSourceOrRefuse(PathFor(application));
-        MutationServiceStorage.ValidatePrivateFile(source);
+        var source = MutationPrivateStorage.ConfirmationSourceOrRefuse(PathFor(application));
+        MutationPrivateStorage.ValidatePrivateFile(source);
         var bytes = Paths.ReadBounded(source, 4096);
         var record = Decode(bytes);
         Errors.Require(record.Registration.Application == application, "REGISTRATION_UNTRUSTED", 4,
@@ -79,7 +80,7 @@ internal sealed class MutationRegistrations
     private int ValidateInventory() => ValidateInventory(false, out _);
     private int ValidateInventory(bool permitTemporary, out string? temporary)
     {
-        MutationServiceStorage.ValidatePrivateRoot(root);
+        MutationPrivateStorage.ValidatePrivateRoot(root);
         int count = 0;
         temporary = null;
         var names = new HashSet<string>(StringComparer.Ordinal);
@@ -96,7 +97,7 @@ internal sealed class MutationRegistrations
             {
                 Errors.Require(permitTemporary && temporary is null, "REGISTRATION_RECOVERY_REQUIRED", 4,
                     "An interrupted registration requires unique exact-artifact reconciliation.");
-                MutationServiceStorage.ValidatePrivateFile(path);
+                MutationPrivateStorage.ValidatePrivateFile(path);
                 temporary = path;
                 continue;
             }
@@ -105,7 +106,7 @@ internal sealed class MutationRegistrations
                 !Guid.TryParseExact(Path.GetFileNameWithoutExtension(name), "N", out var id) || id == Guid.Empty ||
                 name != id.ToString("N") + ".registration")
                 throw new LedgerException("REGISTRATION_RECOVERY_REQUIRED", 4, "Registration capacity or interrupted-update evidence requires diagnosis.");
-            MutationServiceStorage.ValidatePrivateFile(path);
+            MutationPrivateStorage.ValidatePrivateFile(path);
         }
         return count;
     }
@@ -124,8 +125,8 @@ internal sealed class MutationRegistrations
             "REGISTRATION_RECOVERY_REQUIRED", 4,
             "Temporary bytes are not the exact independently reserved first registration.");
         var path = PathFor(registration.Application);
-        var source = MutationServiceStorage.ConfirmationSourceOrRefuse(path);
-        Errors.Require(!MutationServiceStorage.ExistsOrRefuse(source),
+        var source = MutationPrivateStorage.ConfirmationSourceOrRefuse(path);
+        Errors.Require(!Paths.ExistsOrRefuse(source),
             "REGISTRATION_RECOVERY_REQUIRED", 4,
             "Existing registration or confirmation evidence excludes first-artifact completion.");
 
@@ -134,7 +135,7 @@ internal sealed class MutationRegistrations
         // authorize an application from the temporary's mere existence.
         files.Confirm(temporary, packet);
         files.Move(temporary, path);
-        MutationServiceStorage.ValidatePrivateFile(path);
+        MutationPrivateStorage.ValidatePrivateFile(path);
         Errors.Require(Paths.ReadBounded(path, 4096).AsSpan().SequenceEqual(packet),
             "REGISTRATION_RECOVERY_REQUIRED", 4, "Completed registration readback differs from the reserved bytes.");
         checkpoints.Commit(MutationCheckpointKind.Registration, registration.Application, expected);
@@ -159,7 +160,7 @@ internal sealed class MutationRegistrations
         {
             var (registration, _) = Read(application, requireCheckpoint: false);
             var path = PathFor(application);
-            var packet = Paths.ReadBounded(MutationServiceStorage.ConfirmationSourceOrRefuse(path), 4096);
+            var packet = Paths.ReadBounded(MutationPrivateStorage.ConfirmationSourceOrRefuse(path), 4096);
             var expected = new MutationCheckpointValue(registration.Epoch, Binary.Hex(SHA256.HashData(packet)));
             var witness = checkpoints.Read(MutationCheckpointKind.Registration, application);
             if (witness.Pending is not null)
@@ -191,8 +192,8 @@ internal sealed class MutationRegistrations
     internal void RegisterDatabase(MutationDatabaseTarget target, string requestRoot)
     {
         Reconcile();
-        var path = MutationServiceStorage.ConfirmationSourceOrRefuse(PathFor(target.InstanceId));
-        if (MutationServiceStorage.ExistsOrRefuse(path))
+        var path = MutationPrivateStorage.ConfirmationSourceOrRefuse(PathFor(target.InstanceId));
+        if (Paths.ExistsOrRefuse(path))
         {
             _ = AuthenticateDatabase(target);
             return;
@@ -215,8 +216,8 @@ internal sealed class MutationRegistrations
         _ = StrictJson.Hex(imageHash, 32);
         int count = ValidateInventory();
         var pathFor = PathFor(application);
-        var source = MutationServiceStorage.ConfirmationSourceOrRefuse(pathFor);
-        bool replace = MutationServiceStorage.ExistsOrRefuse(source);
+        var source = MutationPrivateStorage.ConfirmationSourceOrRefuse(pathFor);
+        bool replace = Paths.ExistsOrRefuse(source);
         if (!replace && count >= 1024) throw new LedgerException("RESOURCE_LIMIT", 5, "Registration capacity exhausted.");
         var witness = checkpoints.Read(MutationCheckpointKind.Registration, application);
         if (expectedEpoch >= long.MaxValue) throw new LedgerException("RESOURCE_LIMIT", 5, "Registration epoch exhausted.");

@@ -1,6 +1,35 @@
 using System.Security.Cryptography;
 using UserDimensions.Ledger;
 
+if (OperatingSystem.IsLinux() && args is ["--linux-service-worker", var serviceRegistry, var address, var ownerFile])
+{
+    using var stopped = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+    _ = Task.Run(async () => { await Console.In.ReadLineAsync(); stopped.Cancel(); });
+    LedgerServiceManagement.RunLinux(serviceRegistry,
+        new LinuxMutationEndpoint(address, LinuxServicePaths.EffectiveUid(), ownerFile), Console.Out, Console.Error, stopped.Token);
+    return 0;
+}
+
+if (OperatingSystem.IsLinux() && args is ["--linux-proof-worker", var proofRoot, var socketPath, var request])
+{
+    Tests.RunProofWorker(proofRoot, socketPath, Guid.Parse(request)).GetAwaiter().GetResult();
+    return 0;
+}
+
+if (args is ["--linux-local-persistence", var persistenceRoot])
+{
+    if (!OperatingSystem.IsLinux() || !Path.IsPathFullyQualified(persistenceRoot) ||
+        File.Exists(persistenceRoot) || Directory.Exists(persistenceRoot) ||
+        !Directory.Exists(Path.GetDirectoryName(persistenceRoot)))
+    {
+        Console.Error.WriteLine("Supply an unused absolute test root under an existing Linux ext4 directory.");
+        return 2;
+    }
+    Tests.RunLinuxLocalPersistence(persistenceRoot);
+    Tests.RunLinuxServiceChecks(persistenceRoot);
+    return Tests.Finish();
+}
+
 if (args.Length > 0 && args[0] is "--start-restart-fixture" or "--recover-stored-fixture"
         or "--cut-before-progress" or "--observe-before-progress")
 {
@@ -64,6 +93,7 @@ if (args is ["--ledger-endpoint" or "--ledger-endpoint-live", ..])
 }
 Tests.RunProtocol();
 Tests.RunIdentity();
+Tests.RunJournalCredential();
 Tests.RunIntegration();
 Tests.RunProcesses();
 Tests.RunAdversarial();
