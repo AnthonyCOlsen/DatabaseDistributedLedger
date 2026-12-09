@@ -155,4 +155,75 @@ internal static class MutationPipeProtocol
         await stream.FlushAsync(cancellation).ConfigureAwait(false);
         // Pipe delivery is never file durability or a publication receipt.
     }
+    internal static MutationDatabaseChallenge ReadChallenge(JsonElement data, MutationCallBinding intended)
+    {
+        StrictJson.Fields(data, "Connection", "Id", "Nonce", "Call");
+        var binding = data.GetProperty("Call");
+        StrictJson.Fields(binding, "Target", "Operation", "Request", "Position", "ContentHash");
+        var target = ReadTarget(binding.GetProperty("Target"));
+        Errors.Require(StrictJson.Integer(binding, "Operation") == (int)intended.Operation &&
+            StrictJson.Uuid(StrictJson.Text(binding, "Request")) == intended.Request &&
+            MutationPipeProtocol.ReadPosition(binding, "Position") == intended.Position &&
+            StrictJson.Text(binding, "ContentHash") == intended.ContentHash &&
+            MutationCallBinding.SameTarget(target, intended.Target),
+            "SERVICE_RESPONSE_INVALID", 4, "Challenge does not bind the intended call.");
+        var nonce = StrictJson.Text(data, "Nonce");
+        _ = StrictJson.Hex(nonce, 32);
+        return new(StrictJson.Uuid(StrictJson.Text(data, "Connection")),
+            StrictJson.Uuid(StrictJson.Text(data, "Id")), nonce, intended);
+    }
+
+    private static MutationDatabaseTarget ReadTarget(JsonElement target)
+    {
+        StrictJson.Fields(target, "DatabasePath", "InstanceRoot", "InstanceId", "Signer", "LedgerId", "GenesisHash");
+        return new(StrictJson.Text(target, "DatabasePath"), StrictJson.Text(target, "InstanceRoot"),
+            StrictJson.Uuid(StrictJson.Text(target, "InstanceId")), StrictJson.Text(target, "Signer"),
+            StrictJson.Text(target, "LedgerId"), StrictJson.Text(target, "GenesisHash"));
+    }
+
+    internal static MutationPipeReply DecodeReply(byte[] bytes, MutationCallBinding expected, bool challenge)
+    {
+        using var doc = StrictJson.Parse(bytes, MutationPipeProtocol.MaxFrameBytes);
+        var r = doc.RootElement;
+        StrictJson.Fields(r, "version", "request_id", "operation", "binding", "ok", "data", "error");
+        var binding = r.GetProperty("binding");
+        StrictJson.Fields(binding, "target_digest", "content_hash", "position", "kind");
+        Errors.Require(StrictJson.Integer(r, "version") == 1 &&
+            StrictJson.Uuid(StrictJson.Text(r, "request_id")) == expected.Request &&
+            StrictJson.Integer(r, "operation") == (int)expected.Operation &&
+            StrictJson.Text(binding, "target_digest") == MutationCallBinding.TargetDigest(expected.Target) &&
+            StrictJson.Text(binding, "content_hash") == expected.ContentHash &&
+            MutationPipeProtocol.ReadPosition(binding, "position") == expected.Position &&
+            StrictJson.Text(binding, "kind") == (challenge ? "challenge" : "invoke"),
+            "SERVICE_RESPONSE_INVALID", 4, "Response does not bind the exact target and original call.");
+        if (!r.GetProperty("ok").GetBoolean())
+        {
+            Errors.Require(r.GetProperty("data").ValueKind == JsonValueKind.Null,
+                "SERVICE_RESPONSE_INVALID", 4, "Failure response contains unexpected result data.");
+            var error = r.GetProperty("error");
+            StrictJson.Fields(error, "code", "possible_submission", "next");
+            var code = StrictJson.Text(error, "code");
+            Errors.Require(code.Length is > 0 and <= 80 && code.All(c => c is >= 'A' and <= 'Z' or >= '0' and <= '9' or '_') &&
+                StrictJson.Text(error, "next") == MutationPipeProtocol.DiagnosticNext(expected.Operation),
+                "SERVICE_RESPONSE_INVALID", 4, "Invalid bounded service diagnostic.");
+            bool possible = error.GetProperty("possible_submission").GetBoolean();
+            Errors.Require(expected.Operation is not (MutationCallOperation.ReadBarrier or MutationCallOperation.Route or MutationCallOperation.Status or MutationCallOperation.ClassifyHistory or MutationCallOperation.ReadConfiguration or MutationCallOperation.ReadHistory) || !possible,
+                "SERVICE_RESPONSE_INVALID", 4, "A read barrier cannot submit a mutation request.");
+            return new(false, expected.Request, expected.Operation, possible, code, null);
+        }
+        Errors.Require(r.GetProperty("error").ValueKind == JsonValueKind.Null &&
+            r.GetProperty("data").ValueKind == JsonValueKind.Object,
+            "SERVICE_RESPONSE_INVALID", 4, "Invalid result envelope.");
+        var data = r.GetProperty("data");
+        if (!challenge)
+        {
+            var actual = ReadTarget(data.GetProperty("Target"));
+            Errors.Require(MutationCallBinding.SameTarget(actual, expected.Target),
+                "SERVICE_RESPONSE_INVALID", 4, "Result is for another acquired database context.");
+        }
+        // Clone outlives the document, remains bounded, and cannot be confused
+        // with a native completion return or a current publication receipt.
+        return new(true, expected.Request, expected.Operation, false, "RETRIEVED", data.Clone());
+    }
+
 }

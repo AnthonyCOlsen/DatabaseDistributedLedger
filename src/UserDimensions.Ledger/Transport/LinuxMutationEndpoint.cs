@@ -1,0 +1,130 @@
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+namespace UserDimensions.Ledger;
+
+// The endpoint selects an address only. The provisioned UID authenticates the
+// kernel peer; every ordinary call still needs its own database challenge.
+[SupportedOSPlatform("linux")]
+internal sealed class LinuxMutationEndpoint
+{
+    private readonly string path;
+    private readonly uint serviceUid;
+
+    internal LinuxMutationEndpoint(string socketPath, uint expectedServiceUid)
+    {
+        Errors.Require(Path.IsPathFullyQualified(socketPath) && socketPath == Path.GetFullPath(socketPath) &&
+            Path.GetFileName(socketPath).Length > 0 && !socketPath.Contains('\0') &&
+            Encoding.UTF8.GetByteCount(socketPath) <= 107 && expectedServiceUid != 0 && expectedServiceUid != uint.MaxValue,
+            "SERVICE_CONFIGURATION_UNAVAILABLE", 4, "A canonical local socket path and dedicated service UID are required.");
+        path = socketPath;
+        serviceUid = expectedServiceUid;
+    }
+
+    internal static LinuxMutationEndpoint Installed()
+    {
+        const string profile = "/etc/uddl/service.json";
+        LinuxServicePaths.RequireParents(profile, 0);
+        var config = LinuxServicePaths.Inspect(profile);
+        Require(config.Owner == 0 && (config.Mode & 0xf000) == 0x8000 && (config.Mode & 0x12) == 0);
+        using var document = StrictJson.Parse(Paths.ReadBounded(profile, 4096, "SERVICE_CONFIGURATION_UNAVAILABLE"), 4096);
+        var json = document.RootElement;
+        StrictJson.Fields(json, "version", "service_uid", "socket_path");
+        var uid = StrictJson.Integer(json, "service_uid");
+        Require(StrictJson.Integer(json, "version") == 1 && uid is > 0 and < uint.MaxValue);
+        return new(StrictJson.Text(json, "socket_path"), (uint)uid);
+    }
+
+    internal Socket Bind()
+    {
+        Require(LinuxServicePaths.EffectiveUid() == serviceUid);
+        LinuxServicePaths.RequireParents(path, serviceUid);
+        var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        try
+        {
+            listener.Bind(new UnixDomainSocketEndPoint(path));
+            RequireSocket();
+            // Ordinary local users may connect. Only the service controls the
+            // containing directory, and database proof still gates dispatch.
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite |
+                UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.OtherRead | UnixFileMode.OtherWrite);
+            listener.Listen(32);
+            return listener;
+        }
+        catch { listener.Dispose(); throw; }
+    }
+
+    internal async Task<NetworkStream> Connect(CancellationToken stop)
+    {
+        LinuxServicePaths.RequireParents(path, serviceUid);
+        RequireSocket();
+        var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        try
+        {
+            await socket.ConnectAsync(new UnixDomainSocketEndPoint(path), stop).ConfigureAwait(false);
+            Require(PeerUid(socket) == serviceUid);
+            return new NetworkStream(socket, ownsSocket: true);
+        }
+        catch { socket.Dispose(); throw; }
+    }
+
+    // Read-only installed-client entry. Every exchange validates its kernel
+    // peer before sending a target, then consumes a request-bound challenge.
+    internal async Task<MutationPipeReply> Identity(MutationDatabaseTarget target, MutationDatabaseProofSigner signer,
+        Guid request, CancellationToken stop)
+    {
+        var call = MutationCallBinding.Create(target, MutationCallOperation.Identity, request);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        deadline.CancelAfter(TimeSpan.FromSeconds(30));
+        using var stream = await Connect(deadline.Token).ConfigureAwait(false);
+        await MutationPipeProtocol.Write(stream, MutationPipeProtocol.EncodeCall(call, null, null), deadline.Token).ConfigureAwait(false);
+        var challengeReply = MutationPipeProtocol.DecodeReply(await MutationPipeProtocol.Read(stream, deadline.Token).ConfigureAwait(false),
+            call, challenge: true);
+        if (!challengeReply.Retrieved) return challengeReply;
+        var challenge = MutationPipeProtocol.ReadChallenge(challengeReply.Data!.Value, call);
+        var proof = signer.Sign(challenge, call);
+        await MutationPipeProtocol.Write(stream, MutationPipeProtocol.EncodeCall(call, null, proof), deadline.Token).ConfigureAwait(false);
+        var reply = MutationPipeProtocol.DecodeReply(await MutationPipeProtocol.Read(stream, deadline.Token).ConfigureAwait(false),
+            call, challenge: false);
+        return reply.Retrieved ? reply with { Registration = MutationPipeResults.Registration(reply.Data!.Value, call.Target) } : reply;
+    }
+
+    internal static async Task<NetworkStream> Accept(Socket listener, CancellationToken stop)
+    {
+        var socket = await listener.AcceptAsync(stop).ConfigureAwait(false);
+        try
+        {
+            _ = PeerUid(socket);
+            return new NetworkStream(socket, ownsSocket: true);
+        }
+        catch { socket.Dispose(); throw; }
+    }
+
+    private void RequireSocket()
+    {
+        var socket = LinuxServicePaths.Inspect(path);
+        Require((socket.Mode & 0xf000) == 0xc000 && socket.Owner == serviceUid);
+    }
+
+    private static uint PeerUid(Socket socket)
+    {
+        uint length = 12;
+        Require(socket.AddressFamily == AddressFamily.Unix);
+        Require(GetPeer(socket.SafeHandle, 1, 17, out var peer, ref length) == 0 &&
+            length == 12 && peer.Process > 0 && peer.User != uint.MaxValue);
+        // Inspect the connected socket before reading or releasing any call data.
+        return peer.User;
+    }
+
+    private static void Require(bool valid) => Errors.Require(valid, "SERVICE_PEER_UNTRUSTED", 4,
+        "The local service namespace or operating-system peer could not be verified.");
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Credentials { internal int Process; internal uint User; internal uint Group; }
+
+    [DllImport("libc", EntryPoint = "getsockopt", SetLastError = true)]
+    private static extern int GetPeer(SafeSocketHandle socket, int level, int option, out Credentials peer, ref uint length);
+}

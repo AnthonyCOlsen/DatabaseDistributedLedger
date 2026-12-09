@@ -28,7 +28,7 @@ internal sealed record MutationCallBinding(MutationDatabaseTarget Target, Mutati
         var support = Path.Combine(Path.GetDirectoryName(target.DatabasePath)!,
             Path.GetFileNameWithoutExtension(target.DatabasePath));
         Errors.Require(Path.GetExtension(target.DatabasePath).Equals(".DLDB", StringComparison.OrdinalIgnoreCase) &&
-            target.InstanceRoot.Equals(support, StringComparison.OrdinalIgnoreCase),
+            target.InstanceRoot.Equals(support, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal),
             "SERVICE_BINDING_MISMATCH", 4, "Database path and adjacent support basename differ.");
         Errors.Require(target.InstanceId != Guid.Empty && request != Guid.Empty && Enum.IsDefined(operation),
             "INVALID_ARGUMENT", 2, "Missing call identity or unsupported operation.");

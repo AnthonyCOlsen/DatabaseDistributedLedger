@@ -11,6 +11,7 @@ if (args is ["--linux-local-persistence", var persistenceRoot])
         return 2;
     }
     Tests.RunLinuxLocalPersistence(persistenceRoot);
+    Tests.RunLinuxServiceChecks(persistenceRoot);
     return Tests.Finish();
 }
 
@@ -77,6 +78,7 @@ if (args is ["--ledger-endpoint" or "--ledger-endpoint-live", ..])
 }
 Tests.RunProtocol();
 Tests.RunIdentity();
+Tests.RunJournalCredential();
 Tests.RunIntegration();
 Tests.RunProcesses();
 Tests.RunAdversarial();
