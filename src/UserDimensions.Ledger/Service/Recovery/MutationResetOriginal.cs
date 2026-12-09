@@ -7,6 +7,7 @@ namespace UserDimensions.Ledger;
 // Exact original configuration retained inside the original protected recovery
 // store. This is a reset prerequisite, not replacement activation or a restore
 // guarantee. No signing key or replacement credential is copied into this packet.
+[SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
 internal sealed class MutationResetOriginal : IDisposable
 {

@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.Versioning;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using UserDimensions.Ledger;
 
@@ -82,6 +83,27 @@ internal static partial class Tests
         Check("Linux service journal resumes exact reserved preparation and reopens confirmed acceptance",
             () => RunRequestJournalRecovery(Path.Combine(root, "journal-recovery")));
 
+        Check("Linux listener preserves an independently occupied or replaced socket name", () =>
+        {
+            var path = FreshSocketPath();
+            var owner = Path.Combine(root, "socket-retirement", "owner.lock");
+            new DurableFiles().Publish(owner, []);
+            var endpoint = new LinuxMutationEndpoint(path, LinuxServicePaths.EffectiveUid(), owner);
+            var listener = endpoint.Bind();
+            var displaced = path + ".original";
+            File.Move(path, displaced);
+            byte[] marker = [0x72, 0x63];
+            File.WriteAllBytes(path, marker);
+            Throws("SERVICE_PEER_UNTRUSTED", listener.Dispose);
+            Assert(File.ReadAllBytes(path).SequenceEqual(marker) && File.Exists(displaced));
+            try { using var rejected = endpoint.Bind(); throw new Exception("Occupied socket name was accepted"); }
+            catch (System.Net.Sockets.SocketException) { }
+            Assert(File.ReadAllBytes(path).SequenceEqual(marker));
+        });
+
+        Check("Linux service publishes a signed event and retrieves its original bytes after host restart",
+            () => RunLinuxHostCheck(Path.Combine(root, "host")).GetAwaiter().GetResult());
+
         Check("Linux Unix socket authenticates the peer, per-call proof and reopened registration checkpoint",
             () => RunSocketCheck(root).GetAwaiter().GetResult());
     }
@@ -152,10 +174,22 @@ internal static partial class Tests
     }
 
     [SupportedOSPlatform("linux")]
+    private static string FreshSocketPath()
+    {
+        var parent = Path.Combine(Repository(), "local", "qa");
+        var path = Path.Combine(parent, "s-" + Guid.NewGuid().ToString("N")[..16]);
+        if (Encoding.UTF8.GetByteCount(path) > 107)
+            throw new IOException("The fixture requires a shorter checkout path for its Unix socket.");
+        new DurableFiles().Directory(parent);
+        LinuxServicePaths.RequireParents(path, LinuxServicePaths.EffectiveUid());
+        return path;
+    }
+
+    [SupportedOSPlatform("linux")]
     private static async Task RunSocketCheck(string root)
     {
         var uid = LinuxServicePaths.EffectiveUid();
-        var socketPath = Path.Combine(Repository(), "local", "qa", "s-" + Guid.NewGuid().ToString("N")[..16]);
+        var socketPath = FreshSocketPath();
         var hostLock = Path.Combine(root, "service-private", "host.lock");
         new DurableFiles().Publish(hostLock, []);
         var endpoint = new LinuxMutationEndpoint(socketPath, uid, hostLock);

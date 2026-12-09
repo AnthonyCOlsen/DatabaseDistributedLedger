@@ -7,6 +7,7 @@ namespace UserDimensions.Ledger;
 // client-provided paths. Routing evidence is not request custody or authority.
 internal sealed record MutationAdmissionRoots(string ServiceParent, string CheckpointParent);
 
+[SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
 internal sealed class MutationAdmissionCatalog
 {
@@ -14,16 +15,16 @@ internal sealed class MutationAdmissionCatalog
     private readonly Guid registry;
     private readonly string principal;
     private readonly MutationAdmissionRoots roots;
-    private readonly MutationDisposableHost? excludedDisposable;
+    private readonly Action<string>? requireOutsideDisposable;
     private readonly DurableFiles files = new();
     private readonly Dictionary<string, MutationDatabaseRegistration> retained;
     internal IReadOnlyList<MutationDatabaseRegistration> Registrations => retained.Values.ToArray();
 
     internal MutationAdmissionCatalog(Guid registry, string principal, MutationAdmissionRoots roots,
-        IEnumerable<MutationDatabaseRegistration> configured, MutationDisposableHost? excludedDisposable = null)
+        IEnumerable<MutationDatabaseRegistration> configured, Action<string>? requireOutsideDisposable = null)
     {
         this.registry = registry; this.principal = principal;
-        this.excludedDisposable = excludedDisposable;
+        this.requireOutsideDisposable = requireOutsideDisposable;
         this.roots = new(Paths.Absolute(roots.ServiceParent), Paths.Absolute(roots.CheckpointParent));
         Errors.Require(!Overlaps(this.roots.ServiceParent, this.roots.CheckpointParent),
             "SERVICE_BINDING_MISMATCH", 4, "Automatic service and checkpoint parents must be independent.");
@@ -36,9 +37,9 @@ internal sealed class MutationAdmissionCatalog
     }
 
     private static bool Overlaps(string a, string b)
-        => a.Equals(b, StringComparison.OrdinalIgnoreCase) ||
-           a.StartsWith(Path.TrimEndingDirectorySeparator(b) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
-           b.StartsWith(Path.TrimEndingDirectorySeparator(a) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+        => a.Equals(b, Paths.Comparison) ||
+           a.StartsWith(Path.TrimEndingDirectorySeparator(b) + Path.DirectorySeparatorChar, Paths.Comparison) ||
+           b.StartsWith(Path.TrimEndingDirectorySeparator(a) + Path.DirectorySeparatorChar, Paths.Comparison);
 
     private void RequireOutsideParents(string path)
     {
@@ -50,8 +51,8 @@ internal sealed class MutationAdmissionCatalog
     {
         RequireOutsideParents(target.DatabasePath);
         RequireOutsideParents(target.InstanceRoot);
-        excludedDisposable?.RequireOutside(target.DatabasePath);
-        excludedDisposable?.RequireOutside(target.InstanceRoot);
+        requireOutsideDisposable?.Invoke(target.DatabasePath);
+        requireOutsideDisposable?.Invoke(target.InstanceRoot);
         string slot = MutationCallBinding.TargetDigest(target);
         var registration = new MutationDatabaseRegistration(target,
             Path.Combine(roots.ServiceParent, slot), Path.Combine(roots.CheckpointParent, slot), true);
@@ -139,9 +140,9 @@ internal sealed class MutationAdmissionCatalog
         MutationServiceStorage.ValidatePrivateRoot(roots.CheckpointParent, requireProtected: true);
         var serviceEntries = Entries(roots.ServiceParent);
         var checkpointEntries = Entries(roots.CheckpointParent);
-        var result = new Dictionary<string, MutationDatabaseRegistration>(StringComparer.OrdinalIgnoreCase);
-        var allowedService = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var allowedCheckpoint = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var result = new Dictionary<string, MutationDatabaseRegistration>(Paths.Comparer);
+        var allowedService = new HashSet<string>(Paths.Comparer);
+        var allowedCheckpoint = new HashSet<string>(Paths.Comparer);
         foreach (var entry in checkpointEntries)
         {
             var name = Path.GetFileName(entry);
@@ -173,7 +174,7 @@ internal sealed class MutationAdmissionCatalog
             allowedCheckpoint.Add(registration.CheckpointRoot);
             allowedCheckpoint.Add(path);
             allowedCheckpoint.Add(Path.Combine(roots.CheckpointParent, ".confirm-" + name));
-            var slot = Binary.Hex(SHA256.HashData(Binary.Utf8.GetBytes(registration.CheckpointRoot.ToUpperInvariant())));
+            var slot = Binary.Hex(SHA256.HashData(Binary.Utf8.GetBytes(Paths.LeaseName(registration.CheckpointRoot))));
             var reservationName = ".uddl-first-setup-" + slot + ".json";
             allowedCheckpoint.Add(Path.Combine(roots.CheckpointParent, reservationName));
             allowedCheckpoint.Add(Path.Combine(roots.CheckpointParent, reservationName + ".binding"));

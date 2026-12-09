@@ -7,6 +7,7 @@ internal static class MutationGenerationLimits { internal const int MaxGeneratio
 // Resolves retained private reset generations; never replaces catalog rows.
 // Selection follows the currently validated identity files, not "newest wins".
 // A returned old generation keeps its own request/credential/history bindings.
+[SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
 internal static class MutationResetRoutes
 {

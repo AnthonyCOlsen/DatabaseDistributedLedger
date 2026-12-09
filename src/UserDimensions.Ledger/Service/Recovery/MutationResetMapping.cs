@@ -8,6 +8,7 @@ namespace UserDimensions.Ledger;
 // identity, abandons requests, disposes history, grants authority or enables SQL.
 // The future reset owner must separately establish every retirement/accounting
 // prerequisite. No ordinary IPC/CLI operation invokes Stage.
+[SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
 internal sealed class MutationResetMapping : IDisposable
 {

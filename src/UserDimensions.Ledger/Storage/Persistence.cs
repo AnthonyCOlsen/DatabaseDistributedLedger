@@ -8,6 +8,10 @@ namespace UserDimensions.Ledger;
 
 public static class Paths
 {
+    internal static StringComparison Comparison => OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+    internal static StringComparer Comparer => OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+    internal static string LeaseName(string path) => OperatingSystem.IsWindows() ? path.ToUpperInvariant() : path;
+
     public static string Absolute(string path)
     {
         Errors.Require(Path.IsPathFullyQualified(path), "INVALID_ARGUMENT", 2, "Absolute path required.");

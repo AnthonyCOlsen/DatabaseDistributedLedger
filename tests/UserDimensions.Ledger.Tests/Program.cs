@@ -1,6 +1,15 @@
 using System.Security.Cryptography;
 using UserDimensions.Ledger;
 
+if (OperatingSystem.IsLinux() && args is ["--linux-service-worker", var serviceRegistry, var address, var ownerFile])
+{
+    using var stopped = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+    _ = Task.Run(async () => { await Console.In.ReadLineAsync(); stopped.Cancel(); });
+    LedgerServiceManagement.RunLinux(serviceRegistry,
+        new LinuxMutationEndpoint(address, LinuxServicePaths.EffectiveUid(), ownerFile), Console.Out, Console.Error, stopped.Token);
+    return 0;
+}
+
 if (OperatingSystem.IsLinux() && args is ["--linux-proof-worker", var proofRoot, var socketPath, var request])
 {
     Tests.RunProofWorker(proofRoot, socketPath, Guid.Parse(request)).GetAwaiter().GetResult();

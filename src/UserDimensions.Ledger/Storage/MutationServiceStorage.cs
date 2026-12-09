@@ -12,7 +12,7 @@ internal static partial class MutationServiceStorage
     private static StringComparison PathComparison => OperatingSystem.IsWindows()
         ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
-    private static string ServicePrincipal()
+    internal static string ServicePrincipal()
     {
         if (OperatingSystem.IsLinux())
         {

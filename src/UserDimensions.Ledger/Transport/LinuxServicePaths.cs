@@ -60,7 +60,7 @@ internal static class LinuxServicePaths
 
     internal static Node Inspect(string path)
     {
-        const uint fields = 0xf; // STATX_TYPE | STATX_MODE | STATX_NLINK | STATX_UID
+        const uint fields = 0x110f; // TYPE | MODE | NLINK | UID | INO | MNT_ID
         Require(StatAt(-100, path, 0x100, fields, out var stat) == 0 && (stat.Mask & fields) == fields);
         return stat;
     }
@@ -72,6 +72,8 @@ internal static class LinuxServicePaths
         [FieldOffset(16)] internal uint Links;
         [FieldOffset(20)] internal uint Owner;
         [FieldOffset(28)] internal ushort Mode;
+        [FieldOffset(32)] internal ulong Inode;
+        [FieldOffset(144)] internal ulong MountId;
     }
 
     [DllImport("libc", EntryPoint = "statx", SetLastError = true)]

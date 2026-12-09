@@ -6,6 +6,7 @@ namespace UserDimensions.Ledger;
 // Private replacement files derived ONLY from the confirmed original reset
 // mapping and configuration snapshot. This is not active-instance installation.
 // Missing copies can be rematerialized exactly; no key or credential is minted.
+[SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
 internal static class MutationResetFiles
 {

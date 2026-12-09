@@ -5,12 +5,13 @@ namespace UserDimensions.Ledger;
 // Authenticated known history shared by the one local ledger owner. A retained
 // byte snapshot is not a durability receipt at any other destination. No signer,
 // key, service credential or publication operation is exposed here.
+[SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
 internal sealed class MutationSharedHistory
 {
     private const long MaxHistoryBytes = 128L * 1024 * 1024;
     private readonly int ownerThread = Environment.CurrentManagedThreadId;
-    private readonly Dictionary<string, Member> members = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Member> members = new(Paths.Comparer);
     private readonly LedgerBinding binding;
     internal bool HasOtherLocations => members.Count > 1;
 

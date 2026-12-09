@@ -30,12 +30,13 @@ internal sealed record MutationRoutedLocation(MutationDatabaseTarget Target, Gui
 // It never opens the official database, exposes a ledger object or grants projector
 // permission. Ledger-group threads preserve thread-affine leases and coordinate
 // bounded operations across verified locations; unrelated ledgers remain parallel.
+[SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
 internal sealed class MutationHost : IDisposable
 {
     private const int MaxContexts = 64, MaxQueuedCalls = 32;
     private readonly object gate = new();
-    private readonly Dictionary<string, Context> contexts = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Context> contexts = new(Paths.Comparer);
     private readonly List<ContextGroup> groups = new();
     private bool stopped, catalogReady;
     private readonly object admissionGate = new();
@@ -130,9 +131,9 @@ internal sealed class MutationHost : IDisposable
     }
 
     private static bool Overlaps(string a, string b)
-        => a.Equals(b, StringComparison.OrdinalIgnoreCase) ||
-           a.StartsWith(Path.EndsInDirectorySeparator(b) ? b : b + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
-           b.StartsWith(Path.EndsInDirectorySeparator(a) ? a : a + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+        => a.Equals(b, Paths.Comparison) ||
+           a.StartsWith(Path.EndsInDirectorySeparator(b) ? b : b + Path.DirectorySeparatorChar, Paths.Comparison) ||
+           b.StartsWith(Path.EndsInDirectorySeparator(a) ? a : a + Path.DirectorySeparatorChar, Paths.Comparison);
 
     internal Session Connect(MutationDatabaseTarget supplied)
     {
@@ -175,8 +176,8 @@ internal sealed class MutationHost : IDisposable
     }
 
     private static bool SameTarget(MutationDatabaseTarget a, MutationDatabaseTarget b)
-        => a.DatabasePath.Equals(b.DatabasePath, StringComparison.OrdinalIgnoreCase) &&
-           a.InstanceRoot.Equals(b.InstanceRoot, StringComparison.OrdinalIgnoreCase) &&
+        => a.DatabasePath.Equals(b.DatabasePath, Paths.Comparison) &&
+           a.InstanceRoot.Equals(b.InstanceRoot, Paths.Comparison) &&
            a.InstanceId == b.InstanceId && a.Signer == b.Signer && a.LedgerId == b.LedgerId && a.GenesisHash == b.GenesisHash;
 
     // Explicit service-start activation, independent of client connections. All
@@ -243,7 +244,7 @@ internal sealed class MutationHost : IDisposable
             // Whole-set structural/overlap checks, without starting an owner or
             // opening a ledger. Catalog roots come only from protected configuration.
             using (var validation = new MutationHost(snapshot.Append(registration))) { }
-            MutationClientConnection.VerifyTargetIdentity(target);
+            MutationOriginalIdentity.VerifyTargetIdentity(target);
             admission.Retain(registration); // No key creation or request submission.
             lock (gate)
             {
@@ -277,7 +278,7 @@ internal sealed class MutationHost : IDisposable
             }
             // No registry lock during filesystem/credential observation. Proof
             // was consumed for THIS target; identity files must agree as well.
-            MutationClientConnection.VerifyTargetIdentity(call.Binding.Target);
+            MutationOriginalIdentity.VerifyTargetIdentity(call.Binding.Target);
             var resolved = MutationResetRoutes.Select(prior.Registration);
             Errors.Require(SameTarget(resolved.Target, call.Binding.Target) &&
                 resolved.Target.LedgerId == prior.Target.LedgerId && resolved.Target.GenesisHash == prior.Target.GenesisHash,
@@ -679,7 +680,7 @@ internal sealed class MutationHost : IDisposable
             {
                 Errors.Require(!closing && !finished && members.Count < MaxContexts &&
                     context.Target.LedgerId == LedgerId && context.Target.GenesisHash == GenesisHash &&
-                    !members.Any(c => c.Target.DatabasePath.Equals(context.Target.DatabasePath, StringComparison.OrdinalIgnoreCase)),
+                    !members.Any(c => c.Target.DatabasePath.Equals(context.Target.DatabasePath, Paths.Comparison)),
                     "CONTEXT_CHANGED", 4, "Cannot add this location to the existing ledger owner.");
                 members.EnsureCapacity(members.Count + 1);
                 context.Bind(this);
@@ -727,8 +728,8 @@ internal sealed class MutationHost : IDisposable
                     "CONTEXT_CHANGED", 4, "Original context has not released its location.");
                 int index = members.IndexOf(original);
                 Errors.Require(index >= 0 &&
-                    original.Target.DatabasePath.Equals(replacement.Target.DatabasePath, StringComparison.OrdinalIgnoreCase) &&
-                    original.Target.InstanceRoot.Equals(replacement.Target.InstanceRoot, StringComparison.OrdinalIgnoreCase) &&
+                    original.Target.DatabasePath.Equals(replacement.Target.DatabasePath, Paths.Comparison) &&
+                    original.Target.InstanceRoot.Equals(replacement.Target.InstanceRoot, Paths.Comparison) &&
                     original.Target.LedgerId == replacement.Target.LedgerId && original.Target.GenesisHash == replacement.Target.GenesisHash &&
                     (SameTarget(original.Target, replacement.Target) || replacement.Registration.RecoveryAnchor is not null),
                     "CONTEXT_CHANGED", 4, "Replacement must preserve the validated location and ledger generation chain.");

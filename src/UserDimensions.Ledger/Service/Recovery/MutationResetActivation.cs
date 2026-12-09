@@ -9,6 +9,7 @@ namespace UserDimensions.Ledger;
 // inputs, not an active route. Version 1 may be committed only by the offline
 // activation owner after installation and readback of the complete generation.
 // Neither version grants master authority or establishes SQL publication.
+[SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
 internal sealed class MutationResetActivation : IDisposable
 {
@@ -144,7 +145,7 @@ internal sealed class MutationResetActivation : IDisposable
             var serviceId = StrictJson.Uuid(StrictJson.Text(binding.RootElement, "service_id"));
             var expectedBinding = MutationServiceStorage.EncodeServiceBinding(replacement,
                 registration.ServiceRoot, registration.CheckpointRoot,
-                WindowsIdentity.GetCurrent().User?.Value ?? throw new UnauthorizedAccessException("No service identity."),
+                MutationServiceStorage.ServicePrincipal(),
                 registration.Target, serviceId.ToString("D"),
                 Binary.Hex(SHA256.HashData(components["journal-credential"])));
             Errors.Require(expectedBinding.AsSpan().SequenceEqual(components["service-binding"]),
@@ -208,7 +209,7 @@ internal sealed class MutationResetActivation : IDisposable
                 ["checkpoint-identity"] = MutationCheckpoints.Identity(SHA256.HashData(replacement.Encode()), credential.Key),
                 ["service-binding"] = MutationServiceStorage.EncodeServiceBinding(replacement,
                     ReplacementServiceRoot(originalRegistration), ReplacementCheckpointRoot(originalRegistration),
-                    WindowsIdentity.GetCurrent().User?.Value ?? throw new UnauthorizedAccessException("No service identity."),
+                    MutationServiceStorage.ServicePrincipal(),
                     target, Guid.NewGuid().ToString("D"), Binary.Hex(SHA256.HashData(packet))),
                 ["history-state"] = MutationHistory.EncodeInitial(replacement, credential.Key, accountedHistory)
             };
@@ -269,7 +270,7 @@ internal sealed class MutationResetActivation : IDisposable
             current.Witness.Committed == Value(current.Packet) && current.Witness.Pending == Value(current.Packet, 1),
             "RESET_ACTIVATION_UNRESOLVED", 4, "Activation confirmation requires the exact pending installation.");
         var registration = current.Registration;
-        MutationClientConnection.VerifyTargetIdentity(registration.Target);
+        MutationOriginalIdentity.VerifyTargetIdentity(registration.Target);
         Errors.Require(Paths.ReadBounded(Path.Combine(registration.Target.InstanceRoot, "instance.config.json"), 4096)
             .AsSpan().SequenceEqual(current.Components["configuration"]),
             "RESET_ACTIVATION_UNRESOLVED", 4, "Replacement configuration readback differs.");

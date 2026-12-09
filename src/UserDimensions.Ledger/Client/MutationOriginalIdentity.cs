@@ -16,6 +16,11 @@ internal static class MutationOriginalIdentity
         return MutationCallBinding.Create(target, MutationCallOperation.Identity, Guid.NewGuid()).Target;
     }
 
+    internal static void VerifyTargetIdentity(MutationDatabaseTarget target)
+    {
+        using var original = ReadOriginal(target);
+    }
+
     internal static SigningIdentity ReadOriginal(MutationDatabaseTarget target)
     {
         var manifestPath = Path.Combine(target.InstanceRoot, "instance.identity.json");

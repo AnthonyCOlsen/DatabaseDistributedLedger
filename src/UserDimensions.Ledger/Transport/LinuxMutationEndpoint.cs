@@ -40,13 +40,73 @@ internal sealed class LinuxMutationEndpoint
         return new(StrictJson.Text(json, "socket_path"), (uint)uid, "/run/uddl/private/normal-host.lock");
     }
 
-    internal sealed class Listener(Socket socket, FileStream hostLock) : IDisposable
+    // The listener owns publication and retirement of the name. Give Socket an
+    // address without UnixDomainSocketEndPoint's independent pathname cleanup.
+    private sealed class BoundAddress(string path) : System.Net.EndPoint
     {
+        private readonly UnixDomainSocketEndPoint address = new(path);
+        public override AddressFamily AddressFamily => AddressFamily.Unix;
+        public override System.Net.SocketAddress Serialize() => address.Serialize();
+        public override System.Net.EndPoint Create(System.Net.SocketAddress value) => address.Create(value);
+    }
+
+    internal sealed class Listener(Socket socket, FileStream hostLock, string path, LinuxServicePaths.Node bound) : IDisposable
+    {
+        private int disposed;
         internal Task<NetworkStream> Accept(CancellationToken stop) => AcceptPeer(socket, stop);
         public void Dispose()
         {
-            try { socket.Dispose(); }
+            if (Interlocked.Exchange(ref disposed, 1) != 0) return;
+            try
+            {
+                socket.Dispose();
+                LinuxServicePaths.RequireParents(path, bound.Owner);
+                var current = LinuxServicePaths.Inspect(path);
+                Require((current.Mode & 0xf000) == 0xc000 && current.Owner == bound.Owner &&
+                    current.MountId == bound.MountId && current.Inode == bound.Inode);
+                File.Delete(path);
+            }
             finally { hostLock.Dispose(); }
+        }
+    }
+
+    internal static async Task Run(Listener listener, MutationHost host, CancellationToken stop)
+    {
+        using var shutdown = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        var clients = new List<Task>();
+        try
+        {
+            while (!shutdown.IsCancellationRequested)
+            {
+                for (int i = clients.Count - 1; i >= 0; i--)
+                {
+                    if (!clients[i].IsCompleted) continue;
+                    await clients[i].ConfigureAwait(false);
+                    clients.RemoveAt(i);
+                }
+                if (clients.Count >= 32)
+                {
+                    await Task.WhenAny(clients).ConfigureAwait(false);
+                    continue;
+                }
+                var stream = await listener.Accept(shutdown.Token).ConfigureAwait(false);
+                clients.Add(Serve(stream));
+            }
+        }
+        catch (OperationCanceledException) when (shutdown.IsCancellationRequested) { }
+        finally
+        {
+            shutdown.Cancel();
+            await Task.WhenAll(clients).ConfigureAwait(false);
+        }
+
+        async Task Serve(NetworkStream stream)
+        {
+            using (stream)
+            {
+                try { await MutationStreamServer.Serve(host, stream, shutdown.Token).ConfigureAwait(false); }
+                catch (Exception e) when (e is IOException or OperationCanceledException or LedgerException) { }
+            }
         }
     }
 
@@ -61,14 +121,14 @@ internal sealed class LinuxMutationEndpoint
         try
         {
             listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-            listener.Bind(new UnixDomainSocketEndPoint(path));
-            RequireSocket();
+            listener.Bind(new BoundAddress(path));
+            var bound = RequireSocket();
             // Ordinary local users may connect. Only the service controls the
             // containing directory, and database proof still gates dispatch.
             File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite |
                 UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.OtherRead | UnixFileMode.OtherWrite);
             listener.Listen(32);
-            return new Listener(listener, hostLock);
+            return new Listener(listener, hostLock, path, bound);
         }
         catch { listener?.Dispose(); hostLock.Dispose(); throw; }
     }
@@ -155,10 +215,11 @@ internal sealed class LinuxMutationEndpoint
         catch { socket.Dispose(); throw; }
     }
 
-    private void RequireSocket()
+    private LinuxServicePaths.Node RequireSocket()
     {
         var socket = LinuxServicePaths.Inspect(path);
         Require((socket.Mode & 0xf000) == 0xc000 && socket.Owner == serviceUid);
+        return socket;
     }
 
     private static uint PeerUid(Socket socket)
