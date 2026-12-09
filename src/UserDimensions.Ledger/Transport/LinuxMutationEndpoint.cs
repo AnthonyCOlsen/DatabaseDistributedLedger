@@ -113,13 +113,18 @@ internal sealed class LinuxMutationEndpoint
         }
     }
 
-    internal Listener Bind()
+    internal FileStream AcquireOwnership()
     {
         Require(LinuxServicePaths.EffectiveUid() == serviceUid);
+        return LinuxServicePaths.AcquireHostLock(hostLockPath);
+    }
+
+    internal Listener Bind()
+    {
         LinuxServicePaths.RequireParents(path, serviceUid);
         // Protected, pre-existing stable inode: changing the socket path does
         // not select another normal host. Never unlink or regenerate this file.
-        var hostLock = LinuxServicePaths.AcquireHostLock(hostLockPath);
+        var hostLock = AcquireOwnership();
         Socket? listener = null;
         try
         {

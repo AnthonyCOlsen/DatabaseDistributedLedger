@@ -6,11 +6,12 @@ namespace UserDimensions.Ledger;
 
 // Explicit offline administration. These operations are never reachable through
 // the ordinary client pipe. Existing state is not repaired, replaced or activated.
+[SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
 internal static class MutationServiceAdministration
 {
     internal static int Run(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken stop, Action? progress = null,
-        bool installed = false)
+        bool installed = false, LinuxMutationEndpoint? linuxEndpoint = null)
     {
         bool possibleEffect = false;
         string operation = args.Length > 1 ? args[1] : "invalid";
@@ -30,8 +31,7 @@ internal static class MutationServiceAdministration
             var registry = MutationRegistry.Load(args[3]);
             Errors.Require(!installed || registry.Disposable is null, "SERVICE_REGISTRY_INVALID", 4,
                 "The installed service requires its normal host scope.");
-            using var owner = registry.AcquireHost();
-            if (provision || registry.Disposable is not null) registry.RequireServiceIdentity();
+            using var owner = AcquireOwner(registry, provision, linuxEndpoint);
             progress?.Invoke();
             bool catalogSetup = provision && registry.AutomaticLocations is not null && registry.Databases.Count == 0;
             // Fresh catalog roots do not exist yet. Their separate bounded setup
@@ -81,8 +81,11 @@ internal static class MutationServiceAdministration
             {
                 var output = Paths.Absolute(args[5]);
                 RequireSeparateConfiguration(output, registry);
-                registry.Disposable?.RequireBelow(output, "registry");
-                registry.ExcludedDisposable?.RequireOutside(output);
+                if (OperatingSystem.IsWindows())
+                {
+                    registry.Disposable?.RequireBelow(output, "registry");
+                    registry.ExcludedDisposable?.RequireOutside(output);
+                }
                 MutationServiceStorage.ValidatePrivateRoot(Path.GetDirectoryName(output)!, requireProtected: true);
                 Errors.Require(!File.Exists(output) && !Directory.Exists(output), "OUTPUT_EXISTS", 4,
                     "Registry publication requires a new destination; existing snapshots are never overwritten.");
@@ -140,6 +143,24 @@ internal static class MutationServiceAdministration
         return exit;
     }
 
+    private static IDisposable AcquireOwner(MutationRegistry registry, bool provision, LinuxMutationEndpoint? linuxEndpoint)
+    {
+        if (OperatingSystem.IsLinux())
+        {
+            Errors.Require(registry.Disposable is null && registry.ServicePrincipal == MutationServiceStorage.ServicePrincipal(),
+                "SERVICE_IDENTITY_REQUIRED", 4, "Offline administration requires the provisioned service identity.");
+            return (linuxEndpoint ?? LinuxMutationEndpoint.Installed()).AcquireOwnership();
+        }
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+        var owner = registry.AcquireHost();
+        try
+        {
+            if (provision || registry.Disposable is not null) registry.RequireServiceIdentity();
+            return owner;
+        }
+        catch { owner.Dispose(); throw; }
+    }
+
     private static LedgerInstance OpenOriginal(MutationDatabaseRegistration registration)
     {
         var ledger = LedgerInstance.OpenOwned(registration.Target.InstanceRoot);
@@ -161,15 +182,15 @@ internal static class MutationServiceAdministration
     {
         if (registry.AutomaticLocations is { } automatic)
             foreach (var parent in new[] { automatic.ServiceParent, automatic.CheckpointParent })
-                Errors.Require(!path.Equals(parent, StringComparison.OrdinalIgnoreCase) &&
-                    !path.StartsWith(Path.TrimEndingDirectorySeparator(parent) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase),
+                Errors.Require(!path.Equals(parent, Paths.Comparison) &&
+                    !path.StartsWith(Path.TrimEndingDirectorySeparator(parent) + Path.DirectorySeparatorChar, Paths.Comparison),
                     "INVALID_ARGUMENT", 2, "Registry cannot be stored in a dedicated automatic-location parent.");
         foreach (var registration in registry.Databases)
         foreach (var root in new[] { registration.Target.DatabasePath, registration.Target.InstanceRoot,
                      registration.ServiceRoot, registration.CheckpointRoot })
-            Errors.Require(!path.Equals(root, StringComparison.OrdinalIgnoreCase) &&
+            Errors.Require(!path.Equals(root, Paths.Comparison) &&
                 !path.StartsWith(Path.EndsInDirectorySeparator(root) ? root : root + Path.DirectorySeparatorChar,
-                    StringComparison.OrdinalIgnoreCase),
+                    Paths.Comparison),
                 "INVALID_ARGUMENT", 2, "Machine registry must be outside database and per-location recovery storage.");
     }
 }

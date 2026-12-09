@@ -44,8 +44,8 @@ public static class LedgerServiceManagement
             }
             if (args.Length > 1 && args[0] == "service" && args[1] is "provision" or "registry-publish")
             {
-                if (!OperatingSystem.IsWindows())
-                    throw new LedgerException("UNSUPPORTED_PLATFORM", 4, "Service administration currently requires Windows.");
+                if (!MutationClientPlatform.Supported)
+                    throw new LedgerException("UNSUPPORTED_PLATFORM", 4, "Service administration requires a supported local platform.");
                 return MutationServiceAdministration.Run(args, finiteOutput!, stderr, stop);
             }
             Errors.Require(args.Length == 4 && args[0] == "service" && (args[1] is "run" or "dispatch" or "dispatch-provision") &&

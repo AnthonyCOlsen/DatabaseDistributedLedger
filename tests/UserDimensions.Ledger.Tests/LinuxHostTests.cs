@@ -22,7 +22,6 @@ internal static partial class Tests
         {
             ledger.InitializeLedger();
             original = ledger.Manifest;
-            MutationServiceStorage.Provision(ledger, service, witness, files, target: MutationOriginalIdentity.Target(database));
         }
         var target = MutationOriginalIdentity.Target(database);
         var registry = new MutationRegistry(Guid.NewGuid(), MutationServiceStorage.ServicePrincipal(),
@@ -30,6 +29,17 @@ internal static partial class Tests
         files.Publish(registryPath, registry.Encode());
         files.Publish(ownerFile, []);
         var endpoint = new LinuxMutationEndpoint(address, LinuxServicePaths.EffectiveUid(), ownerFile);
+        using var adminOut = new StringWriter();
+        using var adminError = new StringWriter();
+        var provision = new[] { "service", "provision", "--registry", registryPath };
+        var provisioned = MutationServiceAdministration.Run(provision, adminOut, adminError, CancellationToken.None,
+            linuxEndpoint: endpoint);
+        if (provisioned != 0) throw new IOException("Offline Linux service provisioning failed: " + adminError);
+        var publishedRegistry = Path.Combine(root, "published.json");
+        var publish = new[] { "service", "registry-publish", "--input", registryPath, "--output", publishedRegistry };
+        Assert(MutationServiceAdministration.Run(publish, adminOut, adminError, CancellationToken.None,
+            linuxEndpoint: endpoint) == 0);
+        Assert(File.ReadAllBytes(publishedRegistry).SequenceEqual(File.ReadAllBytes(registryPath)));
         using var identity = MutationOriginalIdentity.ReadOriginal(target);
         var signer = new MutationDatabaseProofSigner(identity, target);
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
@@ -55,6 +65,11 @@ internal static partial class Tests
             string? clientEventHash = null;
             await WithHost(async () =>
             {
+                var blockedOutput = Path.Combine(root, "while-running.json");
+                using var blocked = new StringWriter();
+                Assert(MutationServiceAdministration.Run(["service", "registry-publish", "--input", registryPath,
+                    "--output", blockedOutput], blocked, adminError, stop, linuxEndpoint: endpoint) != 0);
+                Assert(blocked.ToString().Contains("not_started", StringComparison.Ordinal) && !File.Exists(blockedOutput));
                 MutationClientSetup.Ensure(target, route, requireNew: true);
                 using (var client = MutationInstalledClient.Open(target, route))
                 {
