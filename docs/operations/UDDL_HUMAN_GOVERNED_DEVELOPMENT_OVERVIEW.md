@@ -6,7 +6,7 @@
 
 Tony Olsen, the Project Owner, decides architecture and grants bounded work scopes. The Architect develops proposals and maintains specifications; contributors may question a design without acquiring authority to change it. Tony also collaborates directly with the Architect and Developer. Technical discussion is distinct from verifiable authorization for a consequential action.
 
-Dot coordinates assignments, verifies authorization and candidate identity, routes findings and records outcomes. A Project Manager supports dependency and decision synthesis when needed. Roles do not imply that every worker is continuously active.
+Dot coordinates assignments, verifies authorization and candidate identity, routes findings and records outcomes. A Project Manager supports dependency and decision synthesis when needed. Roles do not imply that every worker is continuously active. The narrowly scoped [Owner-authorized standalone Step 3 task](../../AGENTS.md#owner-authorized-standalone-step-3-task-2026-12-10) is an explicit exception to private Dot-assignment verification for an Owner-issued isolated implementation task; independent review and Owner-controlled publication gates remain.
 
 ```mermaid
 flowchart TD
