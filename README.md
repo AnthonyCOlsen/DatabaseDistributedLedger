@@ -20,6 +20,12 @@ An MIT-licensed open-source distributed signed ledger that derives relational st
 
 **Project status (2026-12-07):** **Step 1 — Standalone Signed Ledger: ACCEPTED AND CLOSED** on Windows 11 at the exact production commit recorded below. **Step 2 — Native SQLite SQL Interception: initial development complete; testing underway.** Earlier increments passed targeted checks, but the latest disposable Ledger host changes ([PR #37](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/pull/37)) received source-only review and have not been built or tested on Windows. Step 2 has not been accepted. The Step 3 projector and Step 4 peer synchronization remain planned. Baseline: internally maintained **SQLite 3.54.1** fork with official upstream source provenance in the SQLite architecture plan; C#/.NET 10 application components. PostgreSQL/AI-task adapter obligations are historical. **Owner-approved signed-block protocol: 1.03 (`0x0103`)** with the 32-byte genesis-key ledger ID, exact 165-byte `DDL-REVOKE-v3` consent, and Version 2 identity manifest. Historical 1.01 (`0x0101`) and 1.00 (`0x0001`) are incompatible; no released historical ledger migration is required.
 
+## Step 3 implementation entry point
+
+**Owner decision, 2026-12-10:** An Owner-issued standalone Step 3 task may proceed in its isolated public checkout under the scoped authorization in [AGENTS.md](AGENTS.md#owner-authorized-standalone-step-3-task-2026-12-10), without private Coordinator access. This changes implementation authorization, not the dated acceptance/test record above. Step 4 peer networking remains outside scope.
+
+Read the [Technical Design](docs/architecture/Database_Distributed_Ledger_Technical_Design.md) for signed history, canonical ordering and relational semantics; [Management API §12.1](docs/architecture/Distributed_Ledger_Management_API_Specification.md#121-step-3-replay-and-public-interface-implementation-contract) for the selected CLI/configuration/JSON/native-error contract; and [SQLite Plan §§19.1–19.2](docs/architecture/SQLite_Architecture_and_Implementation_Plan.md#191-step-3-implementation-contract-and-engineering-qualification) for projector integration, lifecycle and qualification. The contract is an implementation target, not a claim that the baseline already implements or passes Step 3. Existing dependencies and public native SQLite APIs remain the boundary.
+
 ## System Architecture
 
 ![UDDL Complete System Architecture](docs/diagrams/UDDL_Complete_System_Architecture.png)

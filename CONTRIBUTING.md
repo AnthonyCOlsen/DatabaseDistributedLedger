@@ -12,6 +12,11 @@ Follow the current [authoritative architecture documents](docs/architecture/)
 and approved assignment scope. Protocol bytes, serialization, authorization,
 CLI/JSON errors and durability guarantees are contracts; escalate conflicts
 before changing behavior. Do not implement later phases without authorization.
+The [Owner-authorized standalone Step 3 task](AGENTS.md#owner-authorized-standalone-step-3-task-2026-12-10)
+provides a public assignment route for an Owner-issued task in an isolated checkout;
+it does not require private Coordinator access. Follow Management API §12.1 for
+the selected public contract. Other scope, ownership, review and publication rules
+remain in force; the implementation grant is not acceptance or permission to publish.
 
 Use the [repository layout guide](docs/development/REPOSITORY_LAYOUT.md):
 
