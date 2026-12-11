@@ -71,6 +71,18 @@ Late-arriving authenticated history that changes already projected state trigger
 
 For full replay, preserve original request/destination/custody evidence, gate affected admission, fence old image users, and follow the existing STAT-to-DELn rotation and cleanup rules. Account for active statements, caches, WAL/rollback journals, interrupted transactions and deferred close. Do not replace/reclaim an image while old native users can still access it. Validate image, checkpoint, GUID map and history cut together before declaring readiness; intervening relevant history may require reconciliation. A finite cut need not claim complete remote history or an empty backlog.
 
+### Existing public SQLite entry points
+
+Use the existing native SQLite APIs:
+
+- Open a connection: `sqlite3_open_v2`.
+- Prepare a statement: `sqlite3_prepare_v2` or `sqlite3_prepare_v3`.
+- Execute a statement and consume results: `sqlite3_step`.
+- Inspect native errors: `sqlite3_errcode` and `sqlite3_errmsg`.
+- Perform normal cleanup: `sqlite3_finalize`, then `sqlite3_close` or `sqlite3_close_v2` as applicable.
+
+These entry points retain their existing semantics, subject to the [Management API section 12.1.4 native replay and connection-lifecycle contract](../architecture/Distributed_Ledger_Management_API_Specification.md#1214-native-replay-and-connection-lifecycle), including error precedence, handle validity and deferred destruction. This list introduces no new API or behavior.
+
 Use API section 12.1.4's complete error precedence and lifecycle table, including:
 
 | Situation | Required behavior |
