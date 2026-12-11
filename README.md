@@ -22,6 +22,8 @@ An MIT-licensed open-source distributed signed ledger that derives relational st
 
 ## Step 3 implementation entry point
 
+Start with the [Step 3 implementation guide](docs/development/UDDL_STEP3_IMPLEMENTATION_GUIDE.md) for the implementation sequence, end-to-end integration checklist and links to controlling contracts.
+
 **Owner decision, 2026-12-10:** An Owner-issued standalone Step 3 task may proceed in its isolated public checkout under the scoped authorization in [AGENTS.md](AGENTS.md#owner-authorized-standalone-step-3-task-2026-12-10), without private Coordinator access. This changes implementation authorization, not the dated acceptance/test record above. Step 4 peer networking remains outside scope.
 
 Read the [Technical Design](docs/architecture/Database_Distributed_Ledger_Technical_Design.md) for signed history, canonical ordering and relational semantics; [Management API §12.1](docs/architecture/Distributed_Ledger_Management_API_Specification.md#121-step-3-replay-and-public-interface-implementation-contract) for the selected CLI/configuration/JSON/native-error contract; and [SQLite Plan §§19.1–19.2](docs/architecture/SQLite_Architecture_and_Implementation_Plan.md#191-step-3-implementation-contract-and-engineering-qualification) for projector integration, lifecycle and qualification. The contract is an implementation target, not a claim that the baseline already implements or passes Step 3. Existing dependencies and public native SQLite APIs remain the boundary.
