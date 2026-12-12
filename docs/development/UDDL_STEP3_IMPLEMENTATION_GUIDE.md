@@ -159,6 +159,46 @@ Use status/checkpoints and finite observer deadlines rather than arbitrary sleep
 
 Return the scoped candidate, changed files, build/runtime prerequisites, verification results and remaining conflicts/dependencies. Independent QA and Security examine the same candidate before reviewed delivery/publication. Owner merge, milestone acceptance and release gates remain separate.
 
+### 8.1 Isolated Linux test installation
+
+**Owner decision (2026-12-12).** This profile applies only to Step 3 implementation and acceptance on a fresh, isolated offline Linux installation. Production deployment, Step 2 qualification and Step 4 remain unchanged.
+
+**Package.** Before building, the trusted runner reads the optional repository-root `uddl-installation.json` as data. Use the following defaults only if the file is absent.
+
+```json
+{
+  "version": 1,
+  "ledgerctl": "ledgerctl.dll",
+  "sqlite": "libsqlite3.so",
+  "service_state_binding": "REGISTRY_PARENT"
+}
+```
+
+If present, require a regular file without link traversal, at most 4,096 bytes, containing one strict UTF-8 JSON object without BOM. Require exactly the four keys shown, integer version `1`, two path strings and the literal binding above. Reject duplicate or unknown keys, nulls, comments and unsupported values. The file cannot supply commands, scripts, arguments, environment settings, secrets, permissions or installation roots.
+
+Use the `ledgerctl` Release output (`src/ledgerctl/bin/Release/net10.0/` by default) as the package root. Stage the matching native fork, runtime assets, dependencies and metadata before sealing the package. `ledgerctl` selects the managed entry assembly for `dotnet`. `sqlite` selects the native library to load by absolute path.
+
+Resolve both paths relative to the package root. Use case-sensitive, slash-separated paths with nonempty components matching `[A-Za-z0-9._-]+`. Reject `.`, `..`, absolute paths, links including symlinked ancestors, nonregular files and any escape from the protected package. Verify installed artifact hashes against the sealed build. Never search for substitutes.
+
+**Provisioning.** The runner selects and protects the service account, endpoint, deployment directory, host state and separate database, recovery and client roots. The optional `uddl-projector-setup.json` remains separate and cannot change these bindings or replace the receipt. Run the existing commands under the provisioned service identity. Substitute absolute paths for the assembly (`CLI`), protected input registry (`INPUT`), host-state directory (`STATE`) and deployment directory (`DEPLOYMENT`).
+
+```text
+dotnet CLI service provision --registry INPUT
+dotnet CLI service registry-publish --input INPUT --output STATE/registry.json
+```
+
+Verify both results and the new registry. For this profile only, `REGISTRY_PARENT` explicitly binds the service to `STATE`, the parent of the published registry. Use only `STATE/eventlog/` for service logs and the validated database support directory's `eventlog/` for fork logs. Before launch, the trusted provisioner must durably publish the protected [installation receipt](../architecture/UDDL_EVENT_LOG_CONTRACT.md#11-mandatory-installer-to-collector-receipt) at `DEPLOYMENT/uddl-eventlog-installation.v1.json`. The runner independently verifies it against the chosen configuration. Registry placement or a manifest alone cannot prove the binding.
+
+**Startup.** Use the existing foreground command for the [combined startup gate](../architecture/UDDL_EVENT_LOG_CONTRACT.md#81-combined-startup-acceptance-gate).
+
+```text
+dotnet CLI service run --registry STATE/registry.json
+```
+
+Protect and retain the effective account, executable and library hashes, exact arguments and environment, registry, receipt and collection paths. Independently verify launch and collection against those inputs and recheck the binding at the end. Preserve authentication, filesystem and access checks. The build must work without a private installer, marker or association file. Require HOST PASS before starting the fork and opening the known authenticated target. Keep the gate's deadlines, observations and stop rules.
+
+Fail installation for an invalid supplied manifest, missing required output from a correctly executed build or demonstrated product incompatibility. Report a verified runner error or unestablished fixture or collection binding as BLOCKED/INCONCLUSIVE for the affected observation. Preserve the cause and stop dependent checks. Apply the gate's own verdict rules once installation is qualified.
+
 ## Maintaining this guide
 
 Keep this checklist aligned with the owning specifications as reviewed decisions and implementation progress change. Record as-built behavior and exact qualification evidence separately from requirements. After Step 3 is accepted, update this document into an as-built integration/maintenance guide or archive the implementation checklist under `docs/archive/development/`, updating README links and retaining its history. Do not leave a temporary implementation assignment active or relabel unrun requirements as completed.
