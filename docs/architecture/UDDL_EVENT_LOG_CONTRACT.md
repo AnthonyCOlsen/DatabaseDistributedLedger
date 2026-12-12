@@ -14,15 +14,84 @@ The [Management API section 12.1](Distributed_Ledger_Management_API_Specificatio
 
 Service logs inherit service-state owner/read permissions. Database logs allow only the established owner and explicitly authorized local readers; directory traversal, symlink/reparse redirection, foreign ownership and writable-by-untrusted-user substitutions refuse logging. No arbitrary file read/write endpoint is introduced. A privileged local operator or an explicitly authorized fixture collector may read these regular files using ordinary filesystem access. A caller's database proof does not grant access to other targets or the service-wide log. Read-only collection must not change ownership or broaden ACLs.
 
-### 1.1 Trusted service route disclosure
+### 1.1 Mandatory installer-to-collector receipt
 
-For Step 3, trusted provisioning must disclose the actual protected host state root and its resolved absolute `eventlog/` directory to authorized local operators and collectors through the existing deployment configuration or a protected installation receipt derived from it. The disclosure identifies the installed service and its configured OS service identity and the effective deployment configuration revision or digest. This one directory is the service's public JSONL and health-receipt destination, including for service-owned writers and logging recovery; there are no fallback directories. Private pending-evidence staging remains subject to section 3 and is not a readable event-log sink.
+**Owner clarification, 2026-12-12:** Every Step 3 service deployment supplies exactly one discovery handoff at `<deployment-directory>/uddl-eventlog-installation.v1.json`. The trusted installer or provisioner selects this absolute deployment directory and makes it known to authorized local operators/collectors before service launch. For a disposable installation, the trusted setup selects and retains that directory before provisioning. It is an installation input, not a path obtained from the running service, log records, an unknown state root, executable location or registry-parent convention. The filename and schema below are mandatory; an implementation-specific file cannot substitute for them. No discovery command, IPC operation or new service-launch flag is introduced.
 
-The controlled installer or authorized provisioner establishes and protects this mapping and binds it to the configuration actually used by the selected service instance. An authorized collector must be able to establish that binding from trusted provisioning and launch/configuration evidence, independently of event records or an unverified claim by the running service. A fresh installer-controlled deployment may choose and provision the locations, retain its effective configuration, and establish that the service was launched with that configuration. A path convention, a per-target registry root, a current working directory, a directory listing, or a process-supplied path alone does not establish the complete set. Disclosure grants no read permission, does not broaden filesystem access, and contains no credentials; section 1 ownership and authorized-reader rules still apply.
+The deployment directory, its parent traversal and the receipt must be protected against replacement or writes by ordinary clients and the service workload. The trusted provisioner controls writes; the existing authorized installer/collector identities have the necessary read access without broadening access to service data. Require a regular file, no symlink/reparse redirection or untrusted writable ancestor, and verified ownership/ACLs using the platform's existing installation protections. The receipt is restricted deployment metadata, not a public-to-all-users file. It contains no credential, key, proof, database identity, SQL or row data. Its account and paths must not be copied into privacy-restricted JSONL records.
 
-The service must use only the disclosed directory for public JSONL and health receipts. An authorized deployment relocation must establish a new protected mapping before use and preserve the prior mapping and access to its retained evidence under existing retention rules; it is not an automatic failure fallback or permission to retarget pending records. For an observation spanning relocation or recovery, collectors account for the applicable retained history at both locations; the latest mapping alone cannot establish historical completeness. If the effective binding or an applicable retained location is unknown, inaccessible or incompletely disclosed, missing-record conclusions remain INCONCLUSIVE. This does not waive a separately established product failure to provide the required disclosure or use the specified location.
+#### 1.1.1 Encoding and exact schema
 
-This is a portable deployment obligation, not a new management endpoint, CLI option, public configuration schema or mandatory installation path. Existing controlled installation/configuration mechanisms may satisfy it; their exact format and platform enforcement require implementation qualification. The no-backup-location rule supersedes the prior optional service and user-local fork fallback permissions. Logging completion barriers, retention and product authority remain unchanged.
+Use one UTF-8 JSON object without BOM, followed by LF, at most 65,536 bytes including LF. JSON whitespace and member order are not significant; comments, duplicate/unknown keys, invalid Unicode, unsupported versions, omitted fields and null are rejected. All fields below are required and no other fields are allowed.
+
+| Field | Type and meaning |
+| --- | --- |
+| `schema_version` | JSON integer `1`; independent of event and health-receipt schema versions. |
+| `installation_id` | Nonzero lowercase canonical UUID allocated once by trusted provisioning for this installed service. Stable across restarts and logging-configuration revisions; a distinct installation gets a distinct ID. It is not a process/writer UUID, ledger ID, registry ID or authentication credential. |
+| `revision` | Positive decimal-string int64, no leading zero or plus; monotonically increased by the provisioner for a change to this effective logging deployment configuration. Restart with unchanged configuration retains it. |
+| `deployment_directory` | Absolute directory containing this exact receipt; must equal the independently known installation input. |
+| `service_account` | Object with exactly `kind` and `value`, both strings. `kind` is `POSIX_UID` or `WINDOWS_SID`. For POSIX_UID, value is the canonical decimal effective service UID (1 through 4294967294, no leading zeros) in the service's execution namespace. For WINDOWS_SID, value is the canonical SID string for the configured service account, validated using the OS SID parser/formatter. Usernames alone are insufficient. Existing service-identity requirements still apply. |
+| `service_state_root` | Actual protected host state root for this service installation, not a per-target root or inferred binary/registry directory. |
+| `eventlog_directory` | Exactly the resolved `eventlog` child of service_state_root, using the platform's directory separator. This is the sole service JSONL and health-receipt directory, including service-owned writers and logging recovery. |
+| `configuration_id` | Exactly 64 lowercase hexadecimal SHA-256 digits, derived below from this effective logging deployment configuration. |
+
+All directory fields are nonempty strings of at most 4,096 UTF-8 bytes, canonical fully qualified local paths in the namespace where the service and collector operate. No NUL/control characters, relative components, `.`/`..`, environment expansion, tilde expansion or unresolved links; no trailing separator except a filesystem root. Apply existing supported-filesystem and ownership rules, not just lexical checks. A collector outside the service namespace needs a trusted provisioner-established view of the same filesystem/account namespace; matching path text alone is not that proof.
+
+Derive configuration_id from the parsed, validated values, not JSON serialization or a self-declared arbitrary ID. Start with the ASCII bytes `UDDL-EVENTLOG-INSTALLATION-V1` followed by one LF. Append, in this exact order, installation_id, revision, deployment_directory, service_account.kind, service_account.value, service_state_root and eventlog_directory. Encode each value as its UTF-8 byte length in unsigned ASCII decimal with no leading zeros, one ASCII colon, then those exact UTF-8 bytes. Concatenate these length-prefixed fields with no separator, NUL or final newline. Hash the resulting bytes with SHA-256 and encode lowercase hex. Do not case-fold or Unicode-normalize the validated string values when hashing. The version-specific prefix binds schema version 1; configuration_id itself is excluded.
+
+This digest identifies only the effective logging-location/account configuration above, not all service settings, binaries, registry contents or secrets. It is not a signature or proof of actual execution. Collectors recompute it and compare the installation, revision, account and paths with their independently retained trusted provisioning/launch configuration.
+
+#### 1.1.2 Publication, launch binding and collection
+
+Provision and validate the specified state/log directories and actual service-account access, then durably publish the complete receipt before service launch or reporting completed logging provisioning. Write a new protected temporary regular file, flush its complete contents, and atomically publish it with qualified namespace durability; never expose an in-place partial rewrite. A first installation must not overwrite an unrelated receipt. Updates require verified prior installation identity and revision, exclusive provisioning ownership and retained previous evidence. Readback alone does not establish durability. Temporary/incomplete files are not discovery handoffs.
+
+The trusted installer/launcher must bind the selected installation and receipt revision to the actual protected configuration and OS account used to start that service. It must independently verify that effective launch settings, including any routing-affecting arguments, environment or configuration overrides, select the recorded state root and its sole eventlog directory. There must be no unaccounted override to another log location. Retain the exact receipt and this trusted launch association for the observation interval; a service-written receipt or successful digest check alone cannot establish the association. Service binaries, internal configuration formats and the way an installer generates this receipt remain implementation choices. The receipt does not replace OS peer authentication or grant database/service authority.
+
+Before collecting, use the independently known deployment directory to read this exact file, validate its protection/schema/digest, and match the retained installation/revision and launch association. Recheck that the mapping has not changed across the relevant interval. An authorized relocation/configuration change requires a new durable revision before use and preservation of the prior mapping and access to its retained logs under existing retention rules. It is not an automatic failure fallback or permission to retarget pending records. Account for applicable old and new evidence when an observation spans a qualified change.
+
+Missing, invalid, stale, mismatched or inaccessible receipt/binding evidence cannot qualify a missing-record conclusion: report INCONCLUSIVE for that absence claim. Do not treat a later valid receipt as proof of an earlier launch. Separately established failure of a supported installer/product to provide its mandatory receipt, preserve its binding or use the specified directory is a deployment/logging contract failure, not automatically a broken fixture. Distinguish that from a collector given the wrong deployment directory, missing authorized read access or an unqualified namespace. Once provisioning/launch, trigger, writer, retention and section 3.3 readability evidence are qualified, section 8's mandatory missing-record failure rule still applies.
+
+#### 1.1.3 Discovery examples
+
+These synthetic examples illustrate the same mandatory handoff, not additional installation commands or claimed runtime qualification.
+
+For a fresh offline disposable installation, trusted setup chooses `/fixture/deployment` before launch and provisions protected state at `/data/service-state`. Its collector reads `/fixture/deployment/uddl-eventlog-installation.v1.json` directly; it does not search a registry or ask the service where to look:
+
+```json
+{
+  "schema_version": 1,
+  "installation_id": "10000000-0000-4000-8000-000000000001",
+  "revision": "1",
+  "deployment_directory": "/fixture/deployment",
+  "service_account": {
+    "kind": "POSIX_UID",
+    "value": "10001"
+  },
+  "service_state_root": "/data/service-state",
+  "eventlog_directory": "/data/service-state/eventlog",
+  "configuration_id": "092460851209b710af6972c8c2f3c9006f0306ac2d8590c6a9b9a833865557bc"
+}
+```
+
+An alternate conforming Windows layout uses a separately known deployment directory on C: and protected service state on D:. The collector reads `C:\ProgramData\UDDL\Deployment\uddl-eventlog-installation.v1.json` using the same schema and verification rules:
+
+```json
+{
+  "schema_version": 1,
+  "installation_id": "20000000-0000-4000-8000-000000000002",
+  "revision": "1",
+  "deployment_directory": "C:\\ProgramData\\UDDL\\Deployment",
+  "service_account": {
+    "kind": "WINDOWS_SID",
+    "value": "S-1-5-21-100-200-300-1001"
+  },
+  "service_state_root": "D:\\UDDL-State",
+  "eventlog_directory": "D:\\UDDL-State\\eventlog",
+  "configuration_id": "56174a216e07c981f07c2e120ca64e40a4a3ae45c7fb34a04d9ab55bd12db7dd"
+}
+```
+
+The account identifiers are illustrative; the provisioner must record the actual qualified service account. Neither example permits an alternate readable log sink. Fork logs remain in each validated database's specified support directory, private staging remains non-readable pending custody, and the existing failure, replay, retention and publication rules remain unchanged.
 
 ## 2. Files, rotation and retention
 
@@ -48,7 +117,7 @@ Couple an effect and its event obligation atomically where they share a durable 
 
 Required records have stable record_id values retained through replay of the logging outbox. Recovery uses the original obligation's reserved record_id, writer_id, sequence and event/target/request identity. Reconstructed observations are RECOVERED, with original observation times only when independently known; timestamp_utc_ms and elapsed_ms are null when those original times cannot be established. They never borrow a new process's clock under the old writer identity. New recovery-operation observations use the new writer_id and its clock. A recovered record proves only the independently established historical fact, not a fresh transition. Recovery does not resubmit SQL, re-sign blocks or count retained publication as new. Exact re-emission of a previously captured OBSERVED record preserves its original fields. If an uncertain append produced duplicate complete copies, they must have identical content and record_id and readers deduplicate them. Conflicting copies are a logging integrity failure. Preserve incomplete tails and append the recovered complete record to a new safe segment. Never delete a pending obligation until readable durable evidence and retirement of that obligation are safely established.
 
-Required records become publicly readable only in the component's specified section 1 directory. Protected durable staging may retain pending obligations during a sink outage, but is not an alternate readable log, does not satisfy the completion boundary, and cannot justify normal success. Apply the bounded failure contract if the specified directory cannot become durably readable. On recovery, drain exact retained records to their bound specified location idempotently; do not reroute them to another service or database. Stderr and an optional callback can report the failure under section 3.4, but cannot replace either durable custody or the public log. The service directory binding is disclosed under [section 1.1](#11-trusted-service-route-disclosure).
+Required records become publicly readable only in the component's specified section 1 directory. Protected durable staging may retain pending obligations during a sink outage, but is not an alternate readable log, does not satisfy the completion boundary, and cannot justify normal success. Apply the bounded failure contract if the specified directory cannot become durably readable. On recovery, drain exact retained records to their bound specified location idempotently; do not reroute them to another service or database. Stderr and an optional callback can report the failure under section 3.4, but cannot replace either durable custody or the public log. The service directory binding is disclosed under [section 1.1](#11-mandatory-installer-to-collector-receipt).
 
 ### 3.2 Bounded failure and outcome preservation
 
@@ -210,7 +279,7 @@ DEFER_RECONSTRUCTION is observational only where a separately established bootst
 
 ## 8. Public observation and qualification
 
-An authorized collector uses a fresh disposable installation, records the public build and target identity through established interfaces, and enumerates the specified service and validated database log directories plus health receipts applicable to the observation. Establish the actual service-state root and its binding using [section 1.1](#11-trusted-service-route-disclosure); do not infer it from a binary/registry location, one observed log directory or a CLOSED receipt. There is no fallback log search. Account for any applicable retained evidence from a qualified deployment relocation. Use authorized read access only; no private memory, internal staging decoder, elevated access or hard-coded installation path is required.
+An authorized collector uses a fresh disposable installation, records the public build and target identity through established interfaces, and enumerates the specified service and validated database log directories plus health receipts applicable to the observation. Establish the actual service-state root and its binding using [section 1.1](#11-mandatory-installer-to-collector-receipt); do not infer it from a binary/registry location, one observed log directory or a CLOSED receipt. There is no fallback log search. Account for any applicable retained evidence from a qualified deployment relocation. Use authorized read access only; no private memory, internal staging decoder, elevated access or hard-coded installation path is required.
 
 A required case FAILS for logging when its mandatory trigger is independently established, all applicable capture paths and writer correlations are qualified, the section 3.3 observable completion/readability boundary has passed, collection is within completed-log retention, and the expected record is absent from the complete retained streams at the specified locations. A record present only in private staging does not satisfy that boundary. All event-log-dependent acceptance tools must apply this rule; they must not skip the case or reinterpret absence as success. Missing evidence is itself the product logging failure under these qualified conditions, although it does not prove that the underlying effect never happened.
 
