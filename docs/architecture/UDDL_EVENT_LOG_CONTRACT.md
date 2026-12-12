@@ -336,6 +336,26 @@ Independently established tester mistakes, wrong inputs/build/fixture, failure t
 
 This bounded startup acceptance obligation applies only to the documented fresh, small, offline fixture and declared resources. It is not a production-wide startup/replay latency guarantee, a new transaction deadline or a promise for arbitrary history sizes or hardware. It does not change production replay admission, publication, custody, recovery, logging retention or no-fallback behavior. Section 8's general trigger/capture/readability qualifications remain mandatory for isolated event-absence assertions after operational triggers; this combined startup verdict must not be reused to waive those qualifications.
 
+### 8.2 Shared-access test fixture evidence
+
+**Scope (Owner decision, 2026-12-12).** For isolated, disposable Linux acceptance tests only, a trusted supervisor may establish component attribution through controlled execution and independently corroborated observations when the Ledger Service and SQLite fork necessarily share filesystem access. This rule applies prospectively. Earlier verdicts and the [combined startup gate](#81-combined-startup-acceptance-gate) remain unchanged.
+
+This qualification assumes ordinary, non-adversarial implementations. It cannot prove which process physically wrote each byte or rule out deliberate record fabrication or impersonation between components sharing an OS identity.
+
+**Required evidence.** All of the following conditions must be established.
+
+1. The trusted supervisor independently verifies the installed build, matching native library, protected [installation receipt](#11-mandatory-installer-to-collector-receipt), effective launch configuration and resolved service and database log directories. Verify that the launch and collection bindings remain unchanged throughout the observation.
+2. The fixture contains one fresh authenticated database target. The supervisor controls the participating processes and their lifetimes, accounts for legitimate descendants and excludes unrelated writers with access to the measured log destinations.
+3. An independent collector retains the initial inventory, original JSONL records, segment identities, health receipts, sequence continuity, rotation and retention evidence throughout the observation. Capture intervals and controlled closure must establish the completeness required for each absence assertion.
+4. Each evaluated record must match its prescribed component, destination, event type and applicable target, attempt, request, acknowledgment, replay and generation identities. Independent native results, authenticated management responses, replay controls or retained signed history must corroborate the observed operation. For held replay, correlate the [test-only hold](SQLite_Architecture_and_Implementation_Plan.md#193-test-only-replay-hold), matching public replay status and actual native result before release. For COMMIT, cross-check validated ACK coverage, signed history, native outcome and applicable limits under [section 6](#6-publication-correlation-and-commit-termination). A reported cause alone cannot establish why a COMMIT terminated.
+5. Shared user identity, process launch, successful parsing, timestamps, writer UUIDs and implementation-declared causes are individually insufficient to establish attribution. Records cannot be reassigned between components to satisfy an expectation.
+
+**Verdicts.** When a mandatory trigger is independently established, attribution and capture are qualified, and the applicable [section 3.3 readability boundary](#33-public-completion-health-and-readability) has passed, absence of the required record from the complete retained evidence fails the logging requirement.
+
+Unresolved attribution for an individual record, unverified collection continuity or an unestablished trigger leaves the affected assertion INCONCLUSIVE. Independently demonstrated product failures remain failures. An inconclusive mandatory assertion cannot receive a passing verdict.
+
+This allowance requires no new production interface, filesystem permission change, elevated privilege or relaxation of existing authentication, storage, custody, logging or recovery requirements.
+
 ## 9. Boundaries and implementation review
 
 The Owner's 2026-12-12 location clarification removes alternate public logging destinations for both components. New records use only SERVICE or DATABASE, and new health receipts cannot claim DURABLE_FALLBACK. Preserve earlier fallback records/receipts as historical evidence under their original contract and retention, not as authority to continue using an alternate sink. This documentation change does not authorize rewriting existing records, silently relocating pending obligations, or changing product files. Any affected implementation must qualify the revised location and failure behavior before claiming conformance.
