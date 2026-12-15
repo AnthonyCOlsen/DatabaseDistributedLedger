@@ -12,10 +12,25 @@ public sealed class LedgerException(string code, int exitCode, string message, o
     public string Code { get; } = code;
     public int ExitCode { get; } = exitCode;
     public object Details { get; } = details ?? new { };
+
+    // Process-local evidence from the branch that selected this error; it is
+    // never serialized as a new public error detail or sent as authority.
+    internal EventLogSchema.Limit? DiagnosticLimit { get; set; }
 }
 
 public static class Errors
 {
+    internal static void Within(long observed,long budget,string? name,string unit,string message)
+    {
+        if(observed>budget)
+            throw new LedgerException("RESOURCE_LIMIT",5,message) {
+                DiagnosticLimit=Measured("RESOURCE",name,budget,observed,unit)
+            };
+    }
+    internal static EventLogSchema.Limit Measured(string scope,string? name,long budget,long observed,string unit)
+        => new(scope,name,null,budget>=0?EventLogSchema.Number(budget):null,
+            observed>=0?EventLogSchema.Number(observed):null,unit);
+
     public static void Require(bool condition, string code, int exit, string message)
     { if (!condition) throw new LedgerException(code, exit, message); }
 }
@@ -23,8 +38,34 @@ public static class Errors
 public sealed record ResourceLimits(long MaxRawBlockBytes = 16777216, long MaxDecompressedEventBytes = 67108864,
     long MaxInflightImportBytes = 134217728, long PerBlockTimeoutSeconds = 60)
 {
-    public void CheckRaw(long bytes) => Errors.Require(bytes <= MaxRawBlockBytes && bytes <= MaxInflightImportBytes / 4 && bytes <= int.MaxValue,
-        "RESOURCE_LIMIT", 5, "Raw block exceeds configured size or bounded buffered implementation memory.");
+    public void CheckRaw(long bytes)
+    {
+        const string message="Raw block exceeds configured size or bounded buffered implementation memory.";
+        Errors.Within(bytes,MaxRawBlockBytes,"max_raw_block_bytes","BYTES",message);
+        if(bytes>MaxInflightImportBytes/4)
+        {
+            // The existing raw-input guard budgets four buffers. Keep its
+            // comparison and report consumption in the configured budget's units.
+            long? workingBytes=bytes is >=0 and <= long.MaxValue/4 ? 4*bytes : null;
+            throw new LedgerException("RESOURCE_LIMIT",5,message) {
+                DiagnosticLimit=new("RESOURCE","max_inflight_import_bytes",null,
+                    MaxInflightImportBytes>=0?EventLogSchema.Number(MaxInflightImportBytes):null,
+                    workingBytes is {} n?EventLogSchema.Number(n):null,"BYTES")
+            };
+        }
+        Errors.Within(bytes,int.MaxValue,null,"BYTES",message);
+    }
+    internal void CheckProcessingTime(Stopwatch watch,string message)
+    {
+        var elapsed=watch.Elapsed;
+        if(elapsed.TotalSeconds>PerBlockTimeoutSeconds)
+            throw new LedgerException("PROCESSING_TIMEOUT",5,message) {
+                DiagnosticLimit=new("OPERATION","per_block_timeout_seconds",null,
+                    PerBlockTimeoutSeconds is >=0 and <= long.MaxValue/1000
+                        ?EventLogSchema.Number(PerBlockTimeoutSeconds*1000):null,
+                    EventLogSchema.Number((long)elapsed.TotalMilliseconds),"MILLISECONDS")
+            };
+    }
 }
 
 public static class Binary
@@ -219,30 +260,42 @@ public static class BlockCodec
     public static SignedBlock Parse(byte[] raw, ResourceLimits? limits = null)
     {
         limits ??= new(); limits.CheckRaw(raw.Length); var watch = Stopwatch.StartNew();
-        Errors.Require(raw.Length >= 2, "BAD_FRAME", 2, "Truncated version.");
-        Errors.Require(raw[0] == 1 && raw[1] == 3, "UNSUPPORTED_VERSION", 2, "Only signed protocol 1.03 is supported.");
-        Errors.Require(raw.Length >= 227, "BAD_FRAME", 2, "Truncated envelope.");
-        var length = BinaryPrimitives.ReadUInt64BigEndian(raw.AsSpan(154, 8));
-        Errors.Require(length == (ulong)(raw.Length - 227), "BAD_FRAME", 2, "Payload length mismatch.");
-        var ledger = Binary.Hex(raw.AsSpan(2, 32)); var id = new Guid(raw.AsSpan(34, 16), true);
-        Errors.Require(id != Guid.Empty, "BAD_FRAME", 2, "Zero block GUID.");
-        var timestamp = BinaryPrimitives.ReadInt64BigEndian(raw.AsSpan(50, 8)); var key = raw.AsSpan(58, 32).ToArray(); var payload = raw.AsSpan(163, (int)length).ToArray();
-        Errors.Require(CryptographicOperations.FixedTimeEquals(SHA512.HashData(payload), raw.AsSpan(90, 64)), "HASH_MISMATCH", 2, "Transmitted payload hash mismatch.");
-        Errors.Require(Signing.Verify(key, raw.AsSpan(0, raw.Length - 64).ToArray(), raw[^64..]), "BAD_SIGNATURE", 2, "Invalid Ed25519 block signature.");
-        var compression = raw[162]; Errors.Require(compression <= 1 && (length != 0 || compression == 0), "BAD_FRAME", 2, "Unsupported compression/genesis.");
-        var bytes = compression == 1 ? Lzma2.Decode(payload, limits, watch) : payload;
-        Errors.Require(bytes.LongLength <= limits.MaxDecompressedEventBytes, "RESOURCE_LIMIT", 5, "Decoded event exceeds limit.");
-        Errors.Require(watch.Elapsed.TotalSeconds <= limits.PerBlockTimeoutSeconds, "PROCESSING_TIMEOUT", 5, "Block processing deadline exceeded.");
-        var e = length == 0 ? null : EventCodec.Decode(bytes);
-        if (e == null) Errors.Require(ledger == Binary.Hex(key), "LEDGER_IDENTITY_MISMATCH", 4, "Genesis signer must equal the full ledger ID.");
-        Errors.Require(watch.Elapsed.TotalSeconds <= limits.PerBlockTimeoutSeconds, "PROCESSING_TIMEOUT", 5, "Event processing deadline exceeded.");
-        if (e?.Kind == 0x21)
+        using var diagnostic=EventOperation.BlockValidation(limits.PerBlockTimeoutSeconds,watch);
+        try
         {
-            Errors.Require(!key.AsSpan().SequenceEqual(e.Countersigner) && (key.AsSpan().SequenceEqual(e.PublicKey) || e.Countersigner!.AsSpan().SequenceEqual(e.PublicKey)), "BAD_EVENT", 2, "Invalid revocation signer roles.");
-            RevocationConsent.CheckInterval(timestamp, e.ConsentTimestamp);
-            Errors.Require(Signing.Verify(e.Countersigner!, Signing.RevocationIntent(ledger, id, e.ConsentTimestamp, key, e.PublicKey!, e.Countersigner!), e.Countersignature!), "BAD_SIGNATURE", 2, "Invalid revocation consent.");
+            Errors.Require(raw.Length >= 2, "BAD_FRAME", 2, "Truncated version.");
+            Errors.Require(raw[0] == 1 && raw[1] == 3, "UNSUPPORTED_VERSION", 2, "Only signed protocol 1.03 is supported.");
+            Errors.Require(raw.Length >= 227, "BAD_FRAME", 2, "Truncated envelope.");
+            var length = BinaryPrimitives.ReadUInt64BigEndian(raw.AsSpan(154, 8));
+            Errors.Require(length == (ulong)(raw.Length - 227), "BAD_FRAME", 2, "Payload length mismatch.");
+            var ledger = Binary.Hex(raw.AsSpan(2, 32)); var id = new Guid(raw.AsSpan(34, 16), true);
+            Errors.Require(id != Guid.Empty, "BAD_FRAME", 2, "Zero block GUID.");
+            var timestamp = BinaryPrimitives.ReadInt64BigEndian(raw.AsSpan(50, 8)); var key = raw.AsSpan(58, 32).ToArray(); var payload = raw.AsSpan(163, (int)length).ToArray();
+            Errors.Require(CryptographicOperations.FixedTimeEquals(SHA512.HashData(payload), raw.AsSpan(90, 64)), "HASH_MISMATCH", 2, "Transmitted payload hash mismatch.");
+            Errors.Require(Signing.Verify(key, raw.AsSpan(0, raw.Length - 64).ToArray(), raw[^64..]), "BAD_SIGNATURE", 2, "Invalid Ed25519 block signature.");
+            var compression = raw[162]; Errors.Require(compression <= 1 && (length != 0 || compression == 0), "BAD_FRAME", 2, "Unsupported compression/genesis.");
+            var bytes = compression == 1 ? Lzma2.Decode(payload, limits, watch) : payload;
+            Errors.Within(bytes.LongLength,limits.MaxDecompressedEventBytes,"max_decompressed_event_bytes","BYTES","Decoded event exceeds limit.");
+            limits.CheckProcessingTime(watch,"Block processing deadline exceeded.");
+            var e = length == 0 ? null : EventCodec.Decode(bytes);
+            if (e == null) Errors.Require(ledger == Binary.Hex(key), "LEDGER_IDENTITY_MISMATCH", 4, "Genesis signer must equal the full ledger ID.");
+            limits.CheckProcessingTime(watch,"Event processing deadline exceeded.");
+            if (e?.Kind == 0x21)
+            {
+                Errors.Require(!key.AsSpan().SequenceEqual(e.Countersigner) && (key.AsSpan().SequenceEqual(e.PublicKey) || e.Countersigner!.AsSpan().SequenceEqual(e.PublicKey)), "BAD_EVENT", 2, "Invalid revocation signer roles.");
+                RevocationConsent.CheckInterval(timestamp, e.ConsentTimestamp);
+                Errors.Require(Signing.Verify(e.Countersigner!, Signing.RevocationIntent(ledger, id, e.ConsentTimestamp, key, e.PublicKey!, e.Countersigner!), e.Countersignature!), "BAD_SIGNATURE", 2, "Invalid revocation consent.");
+            }
+            var result=new SignedBlock(ledger, id, timestamp, key, compression, e, bytes, raw.ToArray());
+            diagnostic?.Finish(true);
+            return result;
         }
-        return new(ledger, id, timestamp, key, compression, e, bytes, raw.ToArray());
+        catch(Exception error)
+        {
+            string? code=error is LedgerException failure?failure.Code:"UNEXPECTED_EXCEPTION";
+            diagnostic?.Fail(error,code);
+            throw;
+        }
     }
 }
 
@@ -287,7 +340,11 @@ public static class Lzma2
                 if (control >= 192) { Errors.Require(pos < payload.Length, "BAD_EVENT", 2, "Missing LZMA properties."); pos++; }
             }
             decoded += unpacked;
-            Errors.Require(decoded <= limits.MaxDecompressedEventBytes && decoded <= int.MaxValue && decoded * 4 + payload.LongLength * 4 + 4194304 <= limits.MaxInflightImportBytes, "RESOURCE_LIMIT", 5, "LZMA2 decoded/memory limit.");
+            const string message="LZMA2 decoded/memory limit.";
+            Errors.Within(decoded,limits.MaxDecompressedEventBytes,"max_decompressed_event_bytes","BYTES",message);
+            Errors.Within(decoded,int.MaxValue,null,"BYTES",message);
+            Errors.Within(decoded*4+payload.LongLength*4+4194304,limits.MaxInflightImportBytes,
+                "max_inflight_import_bytes","BYTES",message);
             Errors.Require(packed <= payload.Length - pos, "BAD_EVENT", 2, "Truncated LZMA2 data."); pos += packed;
         }
         Errors.Require(ended && pos == payload.Length, "BAD_EVENT", 2, "LZMA2 needs exact EOS with no trailing garbage.");
@@ -299,7 +356,7 @@ public static class Lzma2
             while ((count = decoder.Read(buffer)) != 0)
             {
                 Errors.Require(output.Length + count <= decoded, "BAD_EVENT", 2, "Decoded length mismatch."); output.Write(buffer, 0, count);
-                Errors.Require(watch.Elapsed.TotalSeconds <= limits.PerBlockTimeoutSeconds, "PROCESSING_TIMEOUT", 5, "LZMA2 deadline.");
+                limits.CheckProcessingTime(watch,"LZMA2 deadline.");
             }
             Errors.Require(output.Length == decoded, "BAD_EVENT", 2, "Decoded length mismatch."); return output.ToArray();
         }

@@ -113,6 +113,7 @@ internal static class MutationServiceAdministration
                 var reopened = MutationRegistry.Load(output);
                 Errors.Require(reopened.Encode().AsSpan().SequenceEqual(bytes), "SERVICE_REGISTRY_INVALID", 4,
                     "Published registry did not reopen with the same complete bindings.");
+                ServiceEventLog.Provision(registry,output,token=>stderr.WriteLine(token));
                 receipt = new {
                     ok = true, operation = "service.registry-publish", registry_id = registry.Id,
                     contexts = registry.Databases.Count, sha256 = Binary.Hex(SHA256.HashData(bytes)),

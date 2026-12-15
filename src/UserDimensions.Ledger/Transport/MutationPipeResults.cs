@@ -7,6 +7,80 @@ namespace UserDimensions.Ledger;
 // or canonical authority. Those remain the authenticated service's obligations.
 internal static class MutationPipeResults
 {
+    internal static MutationRoutedProjectionExecution ProjectionExecution(JsonElement data, MutationDatabaseTarget target,
+        Guid correlation, Guid replayId)
+    {
+        StrictJson.Fields(data, "Target", "Correlation", "ReplayId", "Generation", "Checkpoint");
+        Errors.Require(StrictJson.Uuid(StrictJson.Text(data, "Correlation")) == correlation &&
+            StrictJson.Uuid(StrictJson.Text(data, "ReplayId")) == replayId,
+            "SERVICE_RESPONSE_INVALID", 4, "Projection completion differs from the authenticated replay.");
+        return new(target, correlation, replayId, StrictJson.Uuid(StrictJson.Text(data, "Generation")),
+            StrictJson.Uuid(StrictJson.Text(data, "Checkpoint")));
+    }
+    internal static MutationRoutedProjectionRead ProjectionRead(JsonElement data, MutationDatabaseTarget target,
+        Guid leaseId, Guid? requestedGeneration, bool release, bool subscribed = false)
+    {
+        if (subscribed)
+            StrictJson.Fields(data, "Target", "Correlation", "Generation", "Released", "ImageHash", "ValidBeforeUtcMs");
+        else StrictJson.Fields(data, "Target", "Correlation", "Generation", "Released", "ImageHash");
+        var observed = StrictJson.Uuid(StrictJson.Text(data, "Generation"));
+        var hash = data.GetProperty("ImageHash").ValueKind == JsonValueKind.Null ? null : StrictJson.Text(data, "ImageHash");
+        Errors.Require(StrictJson.Uuid(StrictJson.Text(data, "Correlation")) == leaseId &&
+            (requestedGeneration is null || requestedGeneration == observed) &&
+            data.GetProperty("Released").GetBoolean() == release && (hash is null) == release,
+            "SERVICE_RESPONSE_INVALID", 4, "Projection lease evidence differs from the original generation operation.");
+        if (hash is not null) _ = StrictJson.Hex(hash, 64);
+        return new(target, leaseId, observed, release, hash)
+            { ValidBeforeUtcMs = subscribed ? StrictJson.Integer(data, "ValidBeforeUtcMs") : null };
+    }
+    internal static MutationRoutedProjectionWork ProjectionWork(JsonElement data, MutationDatabaseTarget target, Guid correlation)
+    {
+        StrictJson.Fields(data, "Target", "Correlation", "ReplayId");
+        Errors.Require(StrictJson.Uuid(StrictJson.Text(data, "Correlation")) == correlation,
+            "SERVICE_RESPONSE_INVALID", 4, "Projection work differs from the authenticated observation.");
+        var replayId = data.GetProperty("ReplayId").ValueKind == JsonValueKind.Null
+            ? (Guid?)null : StrictJson.Uuid(StrictJson.Text(data, "ReplayId"));
+        return new(target, correlation, replayId);
+    }
+    internal static MutationRoutedProjectionHint ProjectionHint(JsonElement data, MutationDatabaseTarget target, Guid correlation)
+    {
+        StrictJson.Fields(data, "Target", "Correlation", "Changed");
+        var changed = data.GetProperty("Changed");
+        Errors.Require(StrictJson.Uuid(StrictJson.Text(data, "Correlation")) == correlation &&
+            changed.ValueKind is JsonValueKind.True or JsonValueKind.False,
+            "SERVICE_RESPONSE_INVALID", 4, "Projection hint differs from the authenticated wait.");
+        return new(target, correlation, changed.GetBoolean());
+    }
+    internal static MutationRoutedProjectionClaim ProjectionClaim(JsonElement data, MutationDatabaseTarget target,
+        Guid correlation, Guid replayId)
+    {
+        StrictJson.Fields(data, "Target", "Correlation", "ReplayId", "Generation", "Drained");
+        Errors.Require(StrictJson.Uuid(StrictJson.Text(data, "Correlation")) == correlation &&
+            StrictJson.Uuid(StrictJson.Text(data, "ReplayId")) == replayId,
+            "SERVICE_RESPONSE_INVALID", 4, "Projection claim differs from the original replay or request.");
+        return new(target, correlation, replayId, StrictJson.Uuid(StrictJson.Text(data, "Generation")),
+            data.GetProperty("Drained").GetBoolean());
+    }
+    internal static MutationRoutedReplay Replay(JsonElement data, MutationDatabaseTarget target,
+        Guid correlation, Guid replayId, bool request)
+    {
+        StrictJson.Fields(data, "Target", "Correlation", "Replay", "Disposition", "RequestDurable");
+        var replay = ReadStatusReplay(data.GetProperty("Replay")) ??
+            throw new LedgerException("SERVICE_RESPONSE_INVALID", 4, "The replay receipt is missing.");
+        var durable = data.GetProperty("RequestDurable");
+        var disposition = data.GetProperty("Disposition");
+        Errors.Require(StrictJson.Uuid(StrictJson.Text(data, "Correlation")) == correlation &&
+            replay.ReplayId == replayId &&
+            (request
+                ? !replay.Automatic && durable.ValueKind == JsonValueKind.True &&
+                    disposition.ValueKind == JsonValueKind.String &&
+                    (disposition.GetString() == "existing" || disposition.GetString() == "admitted" && replay.State == "pending")
+                : durable.ValueKind == JsonValueKind.Null && disposition.ValueKind == JsonValueKind.Null),
+            "SERVICE_RESPONSE_INVALID", 4, "Invalid or mismatched replay result evidence.");
+        return new(target, correlation, replay,
+            request ? disposition.GetString() : null, request ? true : null);
+    }
+
     internal static SignedBlock Genesis(JsonElement data, MutationDatabaseTarget target, Guid correlation)
     {
         StrictJson.Fields(data, "Target", "Correlation", "Bytes");
@@ -41,7 +115,8 @@ internal static class MutationPipeResults
     internal static MutationRoutedConfiguration Configuration(JsonElement data, MutationDatabaseTarget target,
         Guid correlation, MutationConfigurationInput? change)
     {
-        StrictJson.Fields(data, "Target", "Correlation", "Limits");
+        StrictJson.Fields(data, "Target", "Correlation", "Limits", "ConfigFileVersion",
+            "ProjectionDelaySeconds", "ChangedName", "Durable");
         Errors.Require(StrictJson.Uuid(StrictJson.Text(data, "Correlation")) == correlation,
             "SERVICE_RESPONSE_INVALID", 4, "Configuration correlation changed.");
         var values = data.GetProperty("Limits");
@@ -51,9 +126,22 @@ internal static class MutationPipeResults
             StrictJson.Integer(values, "MaxDecompressedEventBytes"), StrictJson.Integer(values, "MaxInflightImportBytes"),
             StrictJson.Integer(values, "PerBlockTimeoutSeconds"));
         LedgerInstance.ValidateLimits(limits);
-        Errors.Require(change is null || change.Apply(limits) == limits, "SERVICE_RESPONSE_INVALID", 4,
+        var version = data.GetProperty("ConfigFileVersion").ValueKind == JsonValueKind.Null
+            ? (long?)null : StrictJson.Integer(data, "ConfigFileVersion");
+        var delay = StrictJson.Integer(data, "ProjectionDelaySeconds");
+        var name = data.GetProperty("ChangedName");
+        var durable = data.GetProperty("Durable");
+        Errors.Require(version is null or 1 or 2 && delay <= LedgerInstance.MaximumProjectionDelaySeconds &&
+            (version == 2 || delay == LedgerInstance.DefaultProjectionDelaySeconds),
+            "SERVICE_RESPONSE_INVALID", 4, "Invalid configuration version or effective projection delay.");
+        Errors.Require(change is null
+                ? name.ValueKind == JsonValueKind.Null && durable.ValueKind == JsonValueKind.Null
+                : version == 2 && name.ValueKind == JsonValueKind.String && name.GetString() == change.Name &&
+                    durable.ValueKind == JsonValueKind.True &&
+                    (change.ChangesProjectionDelay ? delay == change.Value : change.Apply(limits) == limits),
+            "SERVICE_RESPONSE_INVALID", 4,
             "Configuration result differs from the requested field value.");
-        return new(target, correlation, limits);
+        return new(target, correlation, limits, version, delay, change?.Name, change is null ? null : true);
     }
 
     private static MutationBlockStatus BlockStatus(JsonElement row)
@@ -106,17 +194,142 @@ internal static class MutationPipeResults
         return new(target, correlation, values.AsReadOnly());
     }
 
-    internal static MutationRoutedStatus Status(JsonElement routed, MutationDatabaseTarget target, Guid correlation)
+    internal static MutationRoutedStatus Status(JsonElement routed, MutationDatabaseTarget target, Guid correlation, Guid? replayId = null)
     {
-        StrictJson.Fields(routed, "Target", "Correlation", "Authorized", "RetainedCount", "PendingCount", "QuarantinedCount");
+        StrictJson.Fields(routed, "Target", "Correlation", "Authorized", "RetainedCount", "PendingCount", "QuarantinedCount",
+            "ProjectionDelaySeconds", "ObservedUtcMs", "LatestReplay", "SelectedReplay", "LastCompletedGeneration", "ReplayRecoveryCode", "Projection");
         long retained = StrictJson.Integer(routed, "RetainedCount");
         long pending = StrictJson.Integer(routed, "PendingCount");
         long quarantined = StrictJson.Integer(routed, "QuarantinedCount");
+        var delay = StrictJson.Integer(routed, "ProjectionDelaySeconds");
+        var observed = SignedInteger(routed, "ObservedUtcMs");
+        var latest = ReadStatusReplay(routed.GetProperty("LatestReplay"));
+        var selected = ReadStatusReplay(routed.GetProperty("SelectedReplay"));
+        var generation = routed.GetProperty("LastCompletedGeneration").ValueKind == JsonValueKind.Null
+            ? (Guid?)null : StrictJson.Uuid(StrictJson.Text(routed, "LastCompletedGeneration"));
+        var recovery = routed.GetProperty("ReplayRecoveryCode").ValueKind == JsonValueKind.Null
+            ? null : Code(routed, "ReplayRecoveryCode");
+        var projection = ProjectionStatus(routed.GetProperty("Projection"), observed, delay);
         Errors.Require(StrictJson.Uuid(StrictJson.Text(routed, "Correlation")) == correlation &&
-            retained <= int.MaxValue && pending <= retained && quarantined <= retained - pending,
+            retained <= int.MaxValue && pending <= retained && quarantined <= retained - pending &&
+            (projection.PendingAuthorization is null || projection.PendingAuthorization <= pending) &&
+            delay <= LedgerInstance.MaximumProjectionDelaySeconds && (selected is null || selected.ReplayId == replayId) &&
+            (recovery is null || latest is null && selected is null && generation is null) &&
+            (projection.Checkpoint is null || projection.Checkpoint.Generation == generation) &&
+            (projection.ActiveReplayId is null || latest?.ReplayId == projection.ActiveReplayId && latest.State == "pending"),
             "SERVICE_RESPONSE_INVALID", 4, "Invalid correlated advisory status counts.");
         return new(target, correlation, routed.GetProperty("Authorized").GetBoolean(),
-            (int)retained, (int)pending, (int)quarantined);
+            (int)retained, (int)pending, (int)quarantined, delay, observed, latest, selected, generation, recovery, projection);
+    }
+
+    private static ProjectionServiceStatus ProjectionStatus(JsonElement value, long observed, long delay)
+    {
+        StrictJson.Fields(value, "State", "ReadGateReason", "Availability", "ReconstructionRequired", "Checkpoint",
+            "Age", "PendingByAge", "ActiveReplayId", "ActivePhase", "RecoveryCode", "PendingDependencies", "PendingAuthorization");
+        string state = StrictJson.Text(value, "State");
+        string availability = StrictJson.Text(value, "Availability");
+        string? reason = OptionalCode("ReadGateReason"), recovery = OptionalCode("RecoveryCode");
+        var required = value.GetProperty("ReconstructionRequired");
+        bool? rebuild = required.ValueKind == JsonValueKind.Null ? null : required.GetBoolean();
+        var active = value.GetProperty("ActiveReplayId").ValueKind == JsonValueKind.Null ? (Guid?)null :
+            StrictJson.Uuid(StrictJson.Text(value, "ActiveReplayId"));
+        string? phase = value.GetProperty("ActivePhase").ValueKind == JsonValueKind.Null ? null :
+            StrictJson.Text(value, "ActivePhase");
+        var ageCount = value.GetProperty("PendingByAge").ValueKind == JsonValueKind.Null ? (int?)null :
+            checked((int)StrictJson.Integer(value, "PendingByAge"));
+        var pendingDependencies = value.GetProperty("PendingDependencies").ValueKind == JsonValueKind.Null ? (int?)null :
+            checked((int)StrictJson.Integer(value, "PendingDependencies"));
+        var pendingAuthorization = value.GetProperty("PendingAuthorization").ValueKind == JsonValueKind.Null ? (int?)null :
+            checked((int)StrictJson.Integer(value, "PendingAuthorization"));
+        var checkpoint = value.GetProperty("Checkpoint");
+        var age = value.GetProperty("Age");
+        ProjectionStatusCheckpoint? applied = null;
+        ProjectionStatusAge? evaluated = null;
+        if (checkpoint.ValueKind != JsonValueKind.Null)
+        {
+            StrictJson.Fields(checkpoint, "Id", "Generation", "HistoryRevision", "AppliedEventCount");
+            var revision = StrictJson.Text(checkpoint, "HistoryRevision");
+            _ = StrictJson.Hex(revision, 32);
+            applied = new(StrictJson.Uuid(StrictJson.Text(checkpoint, "Id")), StrictJson.Uuid(StrictJson.Text(checkpoint, "Generation")),
+                revision, checked((int)StrictJson.Integer(checkpoint, "AppliedEventCount")));
+        }
+        if (age.ValueKind != JsonValueKind.Null)
+        {
+            StrictJson.Fields(age, "EvaluatedUtcMs", "CutoffUtcMs", "DelaySeconds", "HistoryRevision");
+            var revision = StrictJson.Text(age, "HistoryRevision");
+            _ = StrictJson.Hex(revision, 32);
+            var ageDelay = StrictJson.Integer(age, "DelaySeconds");
+            var evaluatedUtc = SignedInteger(age, "EvaluatedUtcMs");
+            var cutoff = SignedInteger(age, "CutoffUtcMs");
+            Errors.Require(evaluatedUtc == observed && ageDelay == delay &&
+                (Int128)cutoff == (Int128)evaluatedUtc - (Int128)ageDelay * 1000,
+                "SERVICE_RESPONSE_INVALID", 4, "Projection age evidence does not match the observed cutoff.");
+            evaluated = new(evaluatedUtc, cutoff, ageDelay, revision);
+        }
+        bool coherent = state switch
+        {
+            "ready" => reason is null && availability == "available" && rebuild == false && active is null && recovery is null,
+            "rebuilding" => reason == "REPLAY_IN_PROGRESS" && availability == "available" && rebuild == true &&
+                active is not null && phase is "draining" or "rebuilding" or "validating",
+            "reconciling" => reason is "RECOVERY_REQUIRED" or "RECONSTRUCTION_REQUIRED" && availability == "ownership_unresolved" &&
+                rebuild == true && recovery is not null,
+            "failed" => reason == "REPLAY_FAILED" && rebuild == true,
+            "not_installed" => reason == "NOT_INSTALLED" && availability == "unknown" && rebuild is null,
+            "unavailable" => reason == "PROJECTOR_UNAVAILABLE" && availability == "application_offline" && rebuild == true,
+            _ => false
+        };
+        Errors.Require(coherent && (active is null) == (phase is null) && (state == "rebuilding") == active.HasValue &&
+            (state == "ready" ? applied is not null && evaluated is not null && ageCount is not null :
+                applied is null && evaluated is null && ageCount is null && pendingDependencies is null),
+            "SERVICE_RESPONSE_INVALID", 4, "The projection observation has inconsistent readiness evidence.");
+        return new(state, reason, availability, rebuild, applied, evaluated, ageCount, active, phase, recovery, pendingDependencies, pendingAuthorization);
+
+        string? OptionalCode(string name) => value.GetProperty(name).ValueKind == JsonValueKind.Null ? null : Code(value, name);
+    }
+
+    private static long SignedInteger(JsonElement value, string name)
+    {
+        var element = value.GetProperty(name);
+        if (element.ValueKind == JsonValueKind.Number && element.TryGetInt64(out var result) &&
+            element.GetRawText() == result.ToString(System.Globalization.CultureInfo.InvariantCulture)) return result;
+        throw new LedgerException("SERVICE_RESPONSE_INVALID", 4, "Projection status requires an exact signed integer.");
+    }
+
+    private static ProjectionReplayEntry? ReadStatusReplay(JsonElement entry)
+    {
+        if (entry.ValueKind == JsonValueKind.Null) return null;
+        bool hasTerminal = entry.TryGetProperty("CompletedUtcMs", out var completedValue);
+        bool hasFailure = entry.TryGetProperty("FailureCode", out var failureValue);
+        bool hasNative = entry.TryGetProperty("NativeExtendedCode", out var nativeValue);
+        bool hasStart = entry.TryGetProperty("StartedUtcMs", out var startedValue);
+        StrictJson.Fields(entry, hasStart
+            ? ["ReplayId", "Automatic", "State", "Generation", "Reason", "CompletedUtcMs", "EvaluatedEvents", "FailureCode", "NativeExtendedCode", "StartedUtcMs"]
+            : hasNative
+            ? ["ReplayId", "Automatic", "State", "Generation", "Reason", "CompletedUtcMs", "EvaluatedEvents", "FailureCode", "NativeExtendedCode"]
+            : hasFailure
+            ? ["ReplayId", "Automatic", "State", "Generation", "Reason", "CompletedUtcMs", "EvaluatedEvents", "FailureCode"]
+            : hasTerminal
+            ? ["ReplayId", "Automatic", "State", "Generation", "Reason", "CompletedUtcMs", "EvaluatedEvents"]
+            : ["ReplayId", "Automatic", "State", "Generation", "Reason"]);
+        var state = StrictJson.Text(entry, "State");
+        var generation = entry.GetProperty("Generation").ValueKind == JsonValueKind.Null
+            ? (Guid?)null : StrictJson.Uuid(StrictJson.Text(entry, "Generation"));
+        var automatic = entry.GetProperty("Automatic").GetBoolean();
+        var reason = entry.GetProperty("Reason").ValueKind == JsonValueKind.Null ? null : StrictJson.Text(entry, "Reason");
+        long? completed = hasTerminal && completedValue.ValueKind != JsonValueKind.Null ? SignedInteger(entry, "CompletedUtcMs") : null;
+        long? evaluated = hasTerminal && entry.GetProperty("EvaluatedEvents").ValueKind != JsonValueKind.Null
+            ? StrictJson.Integer(entry, "EvaluatedEvents") : null;
+        string? failure = hasFailure && failureValue.ValueKind != JsonValueKind.Null ? Code(entry, "FailureCode") : null;
+        long? nativeExtended = hasNative && nativeValue.ValueKind != JsonValueKind.Null
+            ? StrictJson.Integer(entry, "NativeExtendedCode") : null;
+        long? started = hasStart && startedValue.ValueKind != JsonValueKind.Null ? SignedInteger(entry, "StartedUtcMs") : null;
+        Errors.Require(state is "pending" or "complete" or "failed" && (state == "complete") == generation.HasValue &&
+            ProjectionReplayEntry.ValidReason(automatic, reason) && (completed is null || state != "pending") &&
+            (evaluated is null || (state == "complete" && completed is not null && evaluated <= int.MaxValue)) &&
+            ProjectionReplayEntry.ValidFailure(failure, nativeExtended) &&
+            (failure is null || (state == "failed" && completed is not null)),
+            "SERVICE_RESPONSE_INVALID", 4, "Invalid replay state in advisory status.");
+        return new(StrictJson.Uuid(StrictJson.Text(entry, "ReplayId")), automatic, state, generation, reason, completed, (int?)evaluated, failure, (int?)nativeExtended, started);
     }
 
     internal static MutationRoutedLocation Location(JsonElement routed, MutationDatabaseTarget target, Guid correlation)
@@ -170,9 +383,14 @@ internal static class MutationPipeResults
         var ids = new HashSet<Guid>();
         int position = 0;
         bool allDurable = true;
+        int remainingOmissions = MutationEventProjection.DetailLimit;
+        (Guid? Generation, Guid? Checkpoint)? currentProjection = null;
         foreach (var e in events.EnumerateArray())
         {
-            StrictJson.Fields(e, "Position", "Block", "Hash", "RecordedDurable", "RetainedStatus");
+            bool hasProjection = e.TryGetProperty("Projection", out var projectionValue);
+            StrictJson.Fields(e, hasProjection
+                ? ["Position", "Block", "Hash", "RecordedDurable", "RetainedStatus", "Projection"]
+                : ["Position", "Block", "Hash", "RecordedDurable", "RetainedStatus"]);
             var id = StrictJson.Uuid(StrictJson.Text(e, "Block"));
             Errors.Require(StrictJson.Integer(e, "Position") == position && id != Guid.Empty && ids.Add(id) &&
                 (frozen is null || id == frozen.EventAt(position).BlockId),
@@ -183,9 +401,37 @@ internal static class MutationPipeResults
             bool durable = e.GetProperty("RecordedDurable").GetBoolean();
             var status = StrictJson.Text(e, "RetainedStatus");
             Errors.Require(status.Length is > 0 and <= 80 && status.All(c => c is >= 'a' and <= 'z' or '_') &&
-                (!durable || hash is not null), "SERVICE_RESPONSE_INVALID", 4, "Invalid event evidence.");
+                (!durable || hash is not null) &&
+                (status != "obsolete_not_published" || (acceptedConfirmed && !durable && hash is null)),
+                "SERVICE_RESPONSE_INVALID", 4, "Invalid event evidence.");
             allDurable &= durable;
-            observed.Add(new(position++, id, hash, durable, status));
+            var projection = hasProjection && projectionValue.ValueKind != JsonValueKind.Null
+                ? ParseEventProjection(projectionValue, hash, status, ref remainingOmissions) : null;
+            Errors.Require(status != "obsolete_not_published" || projection is not null,
+                "SERVICE_RESPONSE_INVALID", 4, "Unsigned terminal evidence lacks its projection disposition.");
+            if (projection is not null)
+            {
+                if (projection.Generation is not null && projection.State != "obsolete_not_published")
+                {
+                    var checkpoint = (projection.Generation, projection.Checkpoint);
+                    Errors.Require(currentProjection is null || currentProjection == checkpoint,
+                        "SERVICE_RESPONSE_INVALID", 4, "Current projection effects disagree on the evaluated checkpoint.");
+                    currentProjection = checkpoint;
+                }
+                if (frozen is not null)
+                {
+                    var body = frozen.EventAt(position).Body;
+                    Errors.Require(body[0] < 0x20, "SERVICE_RESPONSE_INVALID", 4,
+                        "Projection effects require an original frozen relational event.");
+                    if (projection.Omissions.Count != 0)
+                    {
+                        var table = EventCodec.Decode(body).TableId;
+                        Errors.Require(projection.Omissions.All(omission => omission.Table == table),
+                            "SERVICE_RESPONSE_INVALID", 4, "Projection omissions differ from the original frozen relational target.");
+                    }
+                }
+            }
+            observed.Add(new(position++, id, hash, durable, status, projection));
         }
         Errors.Require((!head || prepared) && (!preparedConfirmed || prepared) &&
             (!acceptedConfirmed || (preparedConfirmed && head)) &&
@@ -207,12 +453,61 @@ internal static class MutationPipeResults
                 !canceled && !cancellationConfirmed &&
                 observed.All(e => !e.RecordedDurable && e.Hash is null && e.RetainedStatus == "unproven"),
                 "SERVICE_RESPONSE_INVALID", 4, "An initial reservation cannot claim custody or a terminal result.");
+        if (code == "OBSOLETE_NOT_PUBLISHED")
+            Errors.Require(acceptedConfirmed && !complete && !fenced && !canceled &&
+                observed.Any(e => e.RetainedStatus == "obsolete_not_published") &&
+                observed.All(e => e.RecordedDurable || e.RetainedStatus == "obsolete_not_published"),
+                "SERVICE_RESPONSE_INVALID", 4, "An obsolete terminal request requires exact outcomes at all positions.");
         return new(request, prepared, head, complete, code, observed.AsReadOnly(), digest) {
             PreparationConfirmed = preparedConfirmed, AcceptanceConfirmed = acceptedConfirmed,
             CancellationObserved = canceled, CancellationConfirmed = cancellationConfirmed,
             ExecutionFenced = fenced, ExecutionFenceConfirmed = fenceConfirmed,
             ExecutionAbandoned = abandoned, AbandonmentConfirmed = abandonmentConfirmed
         };
+    }
+
+    private static MutationEventProjection ParseEventProjection(JsonElement value, string? signedHash, string retained,
+        ref int remaining)
+    {
+        StrictJson.Fields(value, "State", "Generation", "Checkpoint", "OmissionCount", "Omissions");
+        var state = StrictJson.Text(value, "State");
+        Guid? generation = ReadSourceId("Generation"), checkpoint = ReadSourceId("Checkpoint");
+        var countValue = value.GetProperty("OmissionCount");
+        long? count = countValue.ValueKind == JsonValueKind.Null ? null : StrictJson.Integer(value, "OmissionCount");
+        var omissions = value.GetProperty("Omissions");
+        bool signedRetained = signedHash is not null && retained == "retained";
+        bool coherent = state switch
+        {
+            "unavailable" => generation is null && checkpoint is null && count is null,
+            "pending" or "deferred_dependency" or "schema_conflict" or "value_conflict" =>
+                signedRetained && generation is not null && checkpoint is not null && count is null,
+            "applied" => signedRetained && generation is not null && checkpoint is not null && count == 0,
+            "evaluated_with_omissions" => signedRetained && generation is not null && checkpoint is not null && count is > 0,
+            "obsolete_not_published" => signedHash is null && retained == state &&
+                generation is not null && checkpoint is not null && count is > 0,
+            _ => false
+        };
+        Errors.Require(coherent && (count is null || count is >= 0 and <= int.MaxValue) &&
+            (retained != "obsolete_not_published" || state == retained) &&
+            omissions.ValueKind == JsonValueKind.Array &&
+            omissions.GetArrayLength() == Math.Min(remaining, count ?? 0),
+            "SERVICE_RESPONSE_INVALID", 4, "Projection evidence conflicts with its event or observation bounds.");
+        var records = new List<MutationProjectionOmission>();
+        foreach (var item in omissions.EnumerateArray())
+        {
+            StrictJson.Fields(item, "Table", "Entity", "Column", "Reason");
+            Errors.Require(StrictJson.Text(item, "Reason") == "authenticated_deletion",
+                "SERVICE_RESPONSE_INVALID", 4, "Unknown projection omission reason.");
+            records.Add(new(StrictJson.Uuid(StrictJson.Text(item, "Table")), Optional("Entity"), Optional("Column"),
+                "authenticated_deletion"));
+            Guid? Optional(string name) => item.GetProperty(name).ValueKind == JsonValueKind.Null ? null :
+                StrictJson.Uuid(StrictJson.Text(item, name));
+        }
+        remaining -= records.Count;
+        return new(state, generation, checkpoint, (int?)count, records.AsReadOnly());
+
+        Guid? ReadSourceId(string name) => value.GetProperty(name).ValueKind == JsonValueKind.Null ? null :
+            StrictJson.Uuid(StrictJson.Text(value, name));
     }
 
     internal static SignedBlock? HistoricalPublication(JsonElement routed, MutationCallBinding call, FrozenIntent frozen)
@@ -296,8 +591,8 @@ internal static class MutationPipeResults
         var observed = StrictJson.Uuid(StrictJson.Text(r, "Correlation"));
         var code = Code(r, "Code");
         bool missing = r.GetProperty("ProjectionFileMissing").GetBoolean();
-        Errors.Require(observed == correlation &&
-            code == (missing ? "PROJECTION_REPLAY_REQUIRED" : "PROJECTION_NOT_INSTALLED"),
+        Errors.Require(observed == correlation && (code == "REPLAY_REOPEN_REQUIRED" ||
+            code == (missing ? "PROJECTION_REPLAY_REQUIRED" : "PROJECTION_NOT_INSTALLED")),
             "SERVICE_RESPONSE_INVALID", 4, "Read barrier lacks a supported correlated refusal.");
         // Deliberately no ready bit or accepted generation. A newer service cannot
         // activate an older native consumer with an unchecked success assertion.

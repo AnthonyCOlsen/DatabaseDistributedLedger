@@ -45,9 +45,14 @@ public static class Paths
     }
     public static byte[] ReadBounded(string path, long limit, string code = "RESOURCE_LIMIT")
     {
-        Safe(path); using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        Errors.Require(stream.Length <= limit && stream.Length <= int.MaxValue, code, code == "RESOURCE_LIMIT" ? 5 : 4, "Input exceeds bounded reader limit.");
-        var bytes = new byte[(int)stream.Length]; stream.ReadExactly(bytes); return bytes;
+        try {
+            Safe(path); using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            Errors.Require(stream.Length <= limit && stream.Length <= int.MaxValue, code, code == "RESOURCE_LIMIT" ? 5 : 4, "Input exceeds bounded reader limit.");
+            var bytes = new byte[(int)stream.Length]; stream.ReadExactly(bytes); return bytes;
+        } catch(Exception error) when(error is IOException or UnauthorizedAccessException) {
+            if(error is FileNotFoundException)ProductStorageEventLog.Missing(path);
+            ProductStorageEventLog.Failed(path,"READ",error,false);throw;
+        }
     }
 }
 
@@ -66,7 +71,8 @@ public sealed class DurableFiles(Action<string>? checkpoint = null)
             LinuxDurableFiles.PublishDirectory(path, temporary, Checkpoint);
             return;
         }
-        System.IO.Directory.CreateDirectory(temporary); Move(temporary, path);
+        ProductStorageEventLog.ObserveIo(path, "CREATE", () => System.IO.Directory.CreateDirectory(temporary), null);
+        Move(temporary, path);
     }
     // Step 2's exclusive owner has already bound this deterministic empty staging
     // name to an independently reserved request. Creation alone is not durable
@@ -92,7 +98,7 @@ public sealed class DurableFiles(Action<string>? checkpoint = null)
         Errors.Require(drive.DriveType == DriveType.Fixed && drive.DriveFormat == "NTFS",
             "DURABILITY_UNCERTAIN", 6, "Local NTFS is required for reserved directory publication.");
         Checkpoint("before-reserved-directory-create:" + Path.GetFileName(path));
-        System.IO.Directory.CreateDirectory(staging);
+        ProductStorageEventLog.ObserveIo(path, "CREATE", () => System.IO.Directory.CreateDirectory(staging), null);
         Checkpoint("after-reserved-directory-create:" + Path.GetFileName(path));
         Paths.Safe(staging);
         Errors.Require(!System.IO.Directory.EnumerateFileSystemEntries(staging).Any(),
@@ -101,6 +107,12 @@ public sealed class DurableFiles(Action<string>? checkpoint = null)
         Checkpoint("after-reserved-directory-publish:" + Path.GetFileName(path));
     }
     public void Publish(string path, byte[] bytes, bool replace = false)
+        => PublishCore(path, bytes, replace, projectionReaderAccess: false);
+
+    internal void PublishProjectionFence(string path, byte[] bytes)
+        => PublishCore(path, bytes, replace: false, projectionReaderAccess: true);
+
+    private void PublishCore(string path, byte[] bytes, bool replace, bool projectionReaderAccess)
     {
         Paths.Safe(path); Errors.Require(!System.IO.Directory.Exists(path), "OUTPUT_EXISTS", 4, "Destination is a directory.");
         if (!replace) Errors.Require(!File.Exists(path), "OUTPUT_EXISTS", 4, "Destination already exists.");
@@ -108,15 +120,17 @@ public sealed class DurableFiles(Action<string>? checkpoint = null)
         var temporary = Path.Combine(Path.GetDirectoryName(path)!, ".uddl-" + Guid.NewGuid().ToString("N") + ".tmp");
         if (OperatingSystem.IsLinux())
         {
-            LinuxDurableFiles.Publish(path, temporary, bytes, replace, Checkpoint);
+            LinuxDurableFiles.Publish(path, temporary, bytes, replace, Checkpoint, projectionReaderAccess);
             return;
         }
         Checkpoint("before-write:" + Path.GetFileName(path));
         // Temp remnants are preserved on failure for explicit diagnosis/recovery.
-        using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+        using (var stream = ProductStorageEventLog.ObserveIo(path, "CREATE", () =>
+            new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough), null))
         {
             if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(temporary, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-            stream.Write(bytes); stream.Flush(flushToDisk: true);
+            ProductStorageEventLog.Run(path,"WRITE",()=>stream.Write(bytes),true);
+            ProductStorageEventLog.Run(path,"FLUSH",()=>stream.Flush(flushToDisk:true),true);
         }
         Checkpoint("after-flush:" + Path.GetFileName(path));
         Move(temporary, path, replace);
@@ -138,15 +152,28 @@ public sealed class DurableFiles(Action<string>? checkpoint = null)
         var drive = new DriveInfo(Path.GetPathRoot(path)!);
         Errors.Require(drive.DriveType == DriveType.Fixed && drive.DriveFormat == "NTFS",
             "DURABILITY_UNCERTAIN", 6, "Local NTFS is required for file confirmation.");
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read, 4096, FileOptions.WriteThrough);
-        VerifyExistingBytes(stream, expected);
+        using var stream = ProductStorageEventLog.ObserveIo(path, "READ", () =>
+            new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read, 4096, FileOptions.WriteThrough), false);
+        VerifyExistingBytes(stream, expected, path);
         Checkpoint("before-confirm-flush:" + Path.GetFileName(path));
-        stream.Flush(flushToDisk: true);
+        ProductStorageEventLog.Run(path,"FLUSH",()=>stream.Flush(flushToDisk:true),true);
         Checkpoint("after-confirm-flush:" + Path.GetFileName(path));
     }
 
-    internal static void VerifyExistingBytes(FileStream stream, byte[] expected)
+    internal static void VerifyExistingBytes(FileStream stream, byte[] expected, string? path = null)
     {
+        path ??= stream.Name;
+        try { VerifyContent(stream, expected, path); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            ProductStorageEventLog.Failed(path, "READ", error, false);
+            throw;
+        }
+    }
+
+    private static void VerifyContent(FileStream stream, byte[] expected, string path)
+    {
+        if(stream.Length!=expected.Length)ProductStorageEventLog.Corrupt(path,"RECOVERY_REQUIRED");
         Errors.Require(stream.Length == expected.Length, "RECOVERY_REQUIRED", 4, "Existing file length differs from its authenticated identity.");
         var buffer = new byte[Math.Min(65536, Math.Max(1, expected.Length))];
         int offset = 0;
@@ -154,6 +181,8 @@ public sealed class DurableFiles(Action<string>? checkpoint = null)
         {
             int count = Math.Min(buffer.Length, expected.Length - offset);
             stream.ReadExactly(buffer.AsSpan(0, count));
+            if(!buffer.AsSpan(0,count).SequenceEqual(expected.AsSpan(offset,count)))
+                ProductStorageEventLog.Corrupt(path,"RECOVERY_REQUIRED");
             Errors.Require(buffer.AsSpan(0, count).SequenceEqual(expected.AsSpan(offset, count)),
                 "RECOVERY_REQUIRED", 4, "Existing bytes differ from authenticated evidence.");
             offset += count;
@@ -201,8 +230,10 @@ public sealed class DurableFiles(Action<string>? checkpoint = null)
             if (!MoveFileExW(Extended(source), Extended(destination), 8u | (replace ? 1u : 0u)))
             {
                 var error = Marshal.GetLastWin32Error();
-                throw new LedgerException(error is 80 or 183 ? "OUTPUT_EXISTS" : "IO_ERROR", error is 80 or 183 ? 4 : 6,
+                var failure=new LedgerException(error is 80 or 183 ? "OUTPUT_EXISTS" : "IO_ERROR", error is 80 or 183 ? 4 : 6,
                     "Windows rename failed (" + error + "): " + new Win32Exception(error).Message, new { path = destination, native_error = error });
+                ProductStorageEventLog.Failed(destination,"RENAME",failure);
+                throw failure;
             }
         }
         else

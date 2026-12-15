@@ -35,8 +35,7 @@ public sealed partial class LedgerInstance : IDisposable
         identityLease = ownership is null ? new IdentityLease("identity:" + manifest.InstanceId.ToString("D")) : ownership.Acquire(manifest, root);
         try
         {
-            Limits = new();
-            try { Limits=LoadConfig(); } catch (LedgerException e) { ConfigError=e.Code; }
+            Limits = LoadInitialLimits();
         }
         catch
         {
@@ -53,8 +52,7 @@ public sealed partial class LedgerInstance : IDisposable
         Root = target.InstanceRoot;
         Manifest = new(target.InstanceId, target.Signer, new(target.LedgerId, target.GenesisHash));
         identity = key; this.files = files; serviceTarget = target;
-        Limits = new();
-        try { Limits = LoadConfig(); } catch (LedgerException e) { ConfigError = e.Code; }
+        Limits = LoadInitialLimits();
     }
 
     public static LedgerInstance Open(string root, DurableFiles? files = null)
@@ -150,7 +148,21 @@ public sealed partial class LedgerInstance : IDisposable
         ObjectDisposedException.ThrowIf(disposed, this);
         Errors.Require(ConfigError==null,ConfigError ?? "CONFIG_CORRUPT",ConfigError=="RESOURCE_LIMIT"?5:4,"Configuration requires explicit repair.");
     }
-    private ResourceLimits LoadConfig() => ReadRecoveryLimits(Root, Manifest.InstanceId);
+    private ResourceLimits LoadInitialLimits()
+    {
+        try { return ReadRecoveryLimits(Root, Manifest.InstanceId); }
+        catch (LedgerException error)
+        {
+            ConfigError = error.Code;
+            EventDiagnostics.Emit("CONFIG_LOAD_FAILED", new { error = EventDiagnostics.Error(error) });
+            return new ResourceLimits();
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            EventDiagnostics.Emit("CONFIG_LOAD_FAILED", new { error = EventDiagnostics.Error(error) });
+            throw;
+        }
+    }
     internal static ResourceLimits ReadRecoveryLimits(string root, Guid instanceId)
         => DecodeRecoveryLimits(ReadRecoveryConfiguration(root, instanceId), instanceId);
 
@@ -167,29 +179,63 @@ public sealed partial class LedgerInstance : IDisposable
     }
 
     internal static ResourceLimits DecodeRecoveryLimits(byte[] bytes, Guid instanceId)
+        => DecodeInstanceConfiguration(bytes, instanceId).Limits;
+
+    internal const long DefaultProjectionDelaySeconds = 60;
+    internal const long MaximumProjectionDelaySeconds = 2592000;
+    internal sealed record InstanceConfiguration(ResourceLimits Limits, long ProjectionDelaySeconds, long? Version);
+
+    internal static InstanceConfiguration DecodeInstanceConfiguration(byte[] bytes, Guid instanceId)
     {
-        if (bytes.Length == 0) return new();
+        if (bytes.Length == 0) return new(new ResourceLimits(), DefaultProjectionDelaySeconds, null);
         try
         {
             using var doc=StrictJson.Parse(bytes,4096); var r=doc.RootElement;
-            StrictJson.Fields(r,"format","version","instance_guid","limits");
-            Errors.Require(StrictJson.Text(r,"format")=="UDDL-INSTANCE-CONFIG" && StrictJson.Integer(r,"version")==1,"CONFIG_CORRUPT",4,"Unsupported config format.");
+            Errors.Require(r.ValueKind == System.Text.Json.JsonValueKind.Object && r.TryGetProperty("version", out _),
+                "CONFIG_CORRUPT", 4, "Configuration version is missing.");
+            var version = StrictJson.Integer(r, "version");
+            Errors.Require(version is 1 or 2,
+                "CONFIG_CORRUPT", 4, "Unsupported config format.");
+            long delay = DefaultProjectionDelaySeconds;
+            if (version == 1)
+                StrictJson.Fields(r, "format", "version", "instance_guid", "limits");
+            else
+            {
+                StrictJson.Fields(r, "format", "version", "instance_guid", "limits", "projection");
+                var projection = r.GetProperty("projection");
+                StrictJson.Fields(projection, "projection_delay_seconds");
+                delay = StrictJson.Integer(projection, "projection_delay_seconds");
+                ValidateProjectionDelay(delay);
+            }
+            Errors.Require(StrictJson.Text(r, "format") == "UDDL-INSTANCE-CONFIG",
+                "CONFIG_CORRUPT", 4, "Unsupported config format.");
             Errors.Require(StrictJson.Uuid(StrictJson.Text(r,"instance_guid"))==instanceId,"CONFIG_IDENTITY_MISMATCH",4,"Configuration belongs to another instance.");
             var l=r.GetProperty("limits"); StrictJson.Fields(l,"max_raw_block_bytes","max_decompressed_event_bytes","max_inflight_import_bytes","per_block_timeout_seconds");
-            var limits=new ResourceLimits(StrictJson.Integer(l,"max_raw_block_bytes"),StrictJson.Integer(l,"max_decompressed_event_bytes"),StrictJson.Integer(l,"max_inflight_import_bytes"),StrictJson.Integer(l,"per_block_timeout_seconds")); ValidateLimits(limits); return limits;
+            var limits=new ResourceLimits(StrictJson.Integer(l,"max_raw_block_bytes"),StrictJson.Integer(l,"max_decompressed_event_bytes"),StrictJson.Integer(l,"max_inflight_import_bytes"),StrictJson.Integer(l,"per_block_timeout_seconds")); ValidateLimits(limits); return new(limits, delay, version);
         }
         catch (LedgerException e) when (e.Code is not "CONFIG_IDENTITY_MISMATCH" and not "RESOURCE_LIMIT") { throw new LedgerException("CONFIG_CORRUPT",4,"Malformed or unsupported configuration."); }
     }
-    internal static byte[] EncodeRecoveryConfiguration(Guid instanceId, ResourceLimits limits)
+    internal static void ValidateProjectionDelay(long seconds) =>
+        Errors.Require(seconds is >= 0 and <= MaximumProjectionDelaySeconds, "INVALID_ARGUMENT", 2,
+            "Projection delay must be from 0 to 2592000 whole seconds.");
+
+    internal static byte[] EncodeRecoveryConfiguration(Guid instanceId, ResourceLimits limits, long? projectionDelaySeconds = null)
     {
         Errors.Require(instanceId != Guid.Empty, "CONFIG_IDENTITY_MISMATCH", 4, "Configuration requires an instance identity.");
         ValidateLimits(limits);
-        var bytes = StrictJson.Write(new { format = "UDDL-INSTANCE-CONFIG", version = 1,
-            instance_guid = instanceId.ToString("D"), limits = new {
+        var limitFields = new {
                 max_raw_block_bytes = limits.MaxRawBlockBytes,
                 max_decompressed_event_bytes = limits.MaxDecompressedEventBytes,
                 max_inflight_import_bytes = limits.MaxInflightImportBytes,
-                per_block_timeout_seconds = limits.PerBlockTimeoutSeconds } });
+                per_block_timeout_seconds = limits.PerBlockTimeoutSeconds };
+        if (projectionDelaySeconds is long seconds)
+            ValidateProjectionDelay(seconds);
+        var bytes = projectionDelaySeconds is null
+            ? StrictJson.Write(new { format = "UDDL-INSTANCE-CONFIG", version = 1,
+                instance_guid = instanceId.ToString("D"), limits = limitFields })
+            : StrictJson.Write(new { format = "UDDL-INSTANCE-CONFIG", version = 2,
+                instance_guid = instanceId.ToString("D"), limits = limitFields,
+                projection = new { projection_delay_seconds = projectionDelaySeconds.Value } });
         Errors.Require(bytes.Length <= 4096, "RESOURCE_LIMIT", 5, "Configuration exceeds its bounded reader.");
         return bytes;
     }
@@ -206,7 +252,7 @@ public sealed partial class LedgerInstance : IDisposable
         {
             if (!MutationClientPlatform.Supported)
                 throw new LedgerException("SERVICE_OPERATION_REQUIRED", 4, "Registered configuration requires its installed service.");
-            Limits = MutationLegacyRouting.Configuration(serviceTarget, null);
+            Limits = MutationLegacyRouting.Configuration(serviceTarget, null).Limits;
         }
         return CapturedLimitFields();
     }
@@ -219,7 +265,7 @@ public sealed partial class LedgerInstance : IDisposable
                 throw new LedgerException("SERVICE_OPERATION_REQUIRED", 4, "Registered configuration requires its installed service.");
             var change = new MutationConfigurationInput(name, value);
             _ = change.Apply(Limits); // Known invalid values fail before any service invocation.
-            Limits = MutationLegacyRouting.Configuration(serviceTarget, change);
+            Limits = MutationLegacyRouting.Configuration(serviceTarget, change).Limits;
             return;
         }
         RequireStandalonePublication(); var next=name switch {
@@ -227,7 +273,57 @@ public sealed partial class LedgerInstance : IDisposable
             "max_inflight_import_bytes" => Limits with { MaxInflightImportBytes=value }, "per_block_timeout_seconds" => Limits with { PerBlockTimeoutSeconds=value },
             _ => throw new LedgerException("INVALID_ARGUMENT",2,"Unknown Phase 1 limit.") };
         ValidateLimits(next);
-        var bytes=EncodeRecoveryConfiguration(Manifest.InstanceId,next);
+        var prior = DecodeInstanceConfiguration(ReadRecoveryConfiguration(Root, Manifest.InstanceId), Manifest.InstanceId);
+        PublishConfiguration(next, prior.Version == 2 ? prior.ProjectionDelaySeconds : null);
+    }
+
+    // Invoked by the owning Step 3 service after request validation and while it
+    // holds the same serialized configuration admission used for limit writes.
+    internal InstanceConfiguration ConfigureOwnedProjectionDelay(long seconds)
+    {
+        ValidateProjectionDelay(seconds);
+        RequireLocalOwnership();
+        EnsureConfig();
+        RequireStandalonePublication();
+        var prior = DecodeInstanceConfiguration(ReadRecoveryConfiguration(Root, Manifest.InstanceId), Manifest.InstanceId);
+        PublishConfiguration(prior.Limits, seconds);
+        return new(prior.Limits, seconds, 2);
+    }
+
+    internal void ConfigureOwnedLimits(ResourceLimits limits, long projectionDelaySeconds)
+    {
+        RequireStandalonePublication();
+        EnsureConfig();
+        PublishConfiguration(limits, projectionDelaySeconds);
+    }
+
+    internal MutationRoutedConfiguration? RouteManagementConfiguration(MutationConfigurationInput? change)
+    {
+        EnsureConfig();
+        if (serviceTarget is null)
+        {
+            Errors.Require(change?.ChangesProjectionDelay != true, "SERVICE_OPERATION_REQUIRED", 4,
+                "Projection delay requires the registered owner's authenticated route.");
+            return null;
+        }
+        if (!MutationClientPlatform.Supported)
+            throw new LedgerException("SERVICE_OPERATION_REQUIRED", 4, "Registered configuration requires its installed service.");
+        var result = MutationLegacyRouting.Configuration(serviceTarget, change);
+        Limits = result.Limits;
+        return result;
+    }
+
+    internal MutationRoutedReplay RequestLocalProjectionReplay(Guid replayId)
+    {
+        EnsureConfig();
+        if (serviceTarget is null || !MutationClientPlatform.Supported)
+            throw new LedgerException("SERVICE_OPERATION_REQUIRED", 4, "Local replay requires the registered authenticated target.");
+        return MutationLegacyRouting.Replay(serviceTarget, replayId);
+    }
+
+    private void PublishConfiguration(ResourceLimits next, long? projectionDelaySeconds)
+    {
+        var bytes = EncodeRecoveryConfiguration(Manifest.InstanceId, next, projectionDelaySeconds);
         try
         {
             files.Publish(ConfigPath,bytes,File.Exists(ConfigPath));
@@ -273,6 +369,7 @@ public sealed partial class LedgerInstance : IDisposable
             catch (LedgerException e) when (e.Code is "BAD_FRAME" or "HASH_MISMATCH" or "BAD_SIGNATURE" or "BAD_EVENT" or
                 "UNSUPPORTED_VERSION" or "LEDGER_IDENTITY_MISMATCH" or "CONSENT_EXPIRED")
             {
+                ProductStorageEventLog.Corrupt(path,e.Code);
                 // This boundary reads retained history, not untrusted new input. Resource,
                 // timeout and I/O failures keep their existing, distinct diagnostics.
                 throw new LedgerException("RECOVERY_REQUIRED",4,"Retained signed history failed verification ("+e.Code+").",

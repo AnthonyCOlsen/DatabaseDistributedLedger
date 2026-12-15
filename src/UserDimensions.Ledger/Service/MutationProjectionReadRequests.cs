@@ -1,0 +1,147 @@
+using System.Runtime.Versioning;
+
+namespace UserDimensions.Ledger;
+
+internal sealed record MutationRoutedProjectionRead(MutationDatabaseTarget Target, Guid Correlation,
+    Guid Generation, bool Released, string? ImageHash)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public long? ValidBeforeUtcMs { get; init; }
+}
+
+[SupportedOSPlatform("windows")]
+internal sealed partial class MutationService
+{
+    // RequireAdmittedProjection has proved that applied originals are the
+    // eligible prefix. A skipped younger block *inside* that prefix can later
+    // become eligible without any new ledger write. Bound this observation by
+    // exactly that existing cutoff, never by a fixed polling interval.
+    internal static (long Latest, long Until) ReadHorizon(IReadOnlyList<SignedBlock> active,
+        ProjectionStagingWriter.VerifiedProgress progress, long delaySeconds)
+    {
+        long latest = long.MinValue, until = long.MaxValue;
+        int remaining = progress.Applied.Count;
+        foreach (var block in active)
+        {
+            if (remaining == 0) break;
+            if (block.Event is not { Kind: < 0x20 }) continue;
+            if (progress.Applied.ContainsKey(block.Id))
+            {
+                remaining--;
+                latest = block.Timestamp;
+            }
+            else until = Math.Min(until, checked(block.Timestamp + delaySeconds * 1000));
+        }
+        Errors.Require(remaining == 0, "REPLAY_IN_PROGRESS", 4, "Incomplete installed cut.");
+        return (latest, until);
+    }
+
+    internal MutationRoutedProjectionRead ProjectionRead(MutationAuthenticatedCall call,
+        MutationCallOperation operation, Guid leaseId, Guid? generation, int position, ProjectionApplicationContext owner,
+        ProjectionReadiness.Subscription? subscription = null)
+    {
+        Enter();
+        try
+        {
+            RequireCall(call, operation, leaseId, position: position, projectionGeneration: generation);
+            _ = DatabaseBinding();
+            if (operation == MutationCallOperation.ReleaseProjectionRead)
+            {
+                projectionReads.Release(owner, new(leaseId, generation!.Value));
+                return new(databaseTarget, leaseId, generation.Value, true, null);
+            }
+
+            ledger.EnsureConfig();
+            if (position == MutationCallBinding.SubscribePinned && generation is { } original)
+                reconstruction.RequireSameGeneration(original);
+            var (progress, ready) = reconstruction.Observe();
+            (long Latest, long Until) horizon = default;
+            if (ready && progress is not null)
+            {
+                try
+                {
+                    var config = ledger.RefreshOwnedInstanceConfiguration();
+                    var active = RequireAdmittedProjection(progress, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                        config.ProjectionDelaySeconds);
+                    if (position == MutationCallBinding.SubscribePinned)
+                        horizon = ReadHorizon(active, progress, config.ProjectionDelaySeconds);
+                }
+                catch (LedgerException e) when ((generation is null || position == MutationCallBinding.SubscribePinned) && e.Code == "REPLAY_REOPEN_REQUIRED")
+                {
+                    throw new LedgerException("REPLAY_IN_PROGRESS", 4, "A fresh open is waiting for a consistent projection.");
+                }
+            }
+            else
+            {
+                RequireHistoryFacts();
+                if (generation is null)
+                {
+                    var latest = new ProjectionReplayJournal(serviceRoot, databaseTarget, checkpoints, serviceFiles)
+                        .ReadLatestForOwner(reconcile: false);
+                    var refusal = FreshProjectionRefusal(latest, ProjectionNativeImage.HasInstalledDescriptor(serviceRoot));
+                    if (refusal is not null)
+                        throw new LedgerException(refusal, 4, "A consistent projection is unavailable.",
+                            latest?.NativeExtendedCode is { } native ? new ProjectionSqliteFailure(native) : null);
+                }
+            }
+            if (position == MutationCallBinding.UnpinnedOpenDiagnostic)
+                throw new LedgerException(ready ? "PROJECTION_FENCE_UNAVAILABLE" : "REPLAY_IN_PROGRESS", 4,
+                    "An open without a physical fence cannot acquire a reader lease.");
+            if (position == MutationCallBinding.SubscribePinned)
+            {
+                Errors.Require(subscription is not null && owner.Connected && ready && progress is not null,
+                    "REPLAY_IN_PROGRESS", 4, "Projection subscription unavailable.");
+                var current = reconstruction.Subscribe(subscription!, horizon.Latest);
+                return new(databaseTarget, leaseId, current.Generation, false, current.ImageHash)
+                    { ValidBeforeUtcMs = horizon.Until };
+            }
+            var physicalFenceIdentity = generation is null && position != MutationCallBinding.FenceFirstOpen
+                ? null : ProjectionPhysicalStorage.PhysicalFileIdentity(
+                Path.Combine(databaseTarget.InstanceRoot, ProjectionReadFence.Leaf));
+            var lease = projectionReads.Acquire(owner, generation, leaseId, physicalFenceIdentity);
+            return new(databaseTarget, leaseId, lease.Generation, false, lease.ImageHash);
+        }
+        finally { entered = false; }
+    }
+
+    internal void MaintainProjectionReaderLeases()
+    {
+        try
+        {
+            if (projectionReads.ReapDetachedReaders(databaseTarget, serviceFiles))
+                projectionAdvisory.Signal();
+        }
+        catch (Exception e) when (e is LedgerException or IOException or UnauthorizedAccessException)
+        {
+            // The regular recovery tick will try again. Reader cleanup never
+            // blocks independent ledger history or original request recovery.
+        }
+    }
+
+    internal static string? FreshProjectionRefusal(ProjectionReplayEntry? latest, bool engineInstalled)
+        => latest?.State switch
+        {
+            "pending" => null,
+            "failed" => "REPLAY_FAILED",
+            _ => engineInstalled ? "PROJECTOR_CONTEXT_UNAVAILABLE" : "PROJECTOR_NOT_INSTALLED"
+        };
+
+    private IReadOnlyList<SignedBlock> RequireAdmittedProjection(ProjectionStagingWriter.VerifiedProgress progress)
+    {
+        var config = ledger.RefreshOwnedInstanceConfiguration();
+        return RequireAdmittedProjection(progress, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), config.ProjectionDelaySeconds);
+    }
+
+    private IReadOnlyList<SignedBlock> RequireAdmittedProjection(ProjectionStagingWriter.VerifiedProgress progress,
+        long observedUtcMs, long delaySeconds)
+    {
+        var active = CaptureOwnedProjectionHistory();
+        var required = ProjectionSchedule.Observe(active, progress, observedUtcMs, delaySeconds).Required;
+        if (required != ProjectionSchedule.Work.Reconstruct &&
+            ProjectionImageInstaller.MatchesClosedImage(databaseTarget.DatabasePath, progress.ImageHash))
+            return active;
+        reconstruction.RequireReconciliation(revalidateReaders: true);
+        projectionAdvisory.Signal();
+        throw new LedgerException("REPLAY_REOPEN_REQUIRED", 4, "The admitted projection has been invalidated.");
+    }
+}

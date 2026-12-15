@@ -164,6 +164,11 @@ int sqlite3_blob_open(
   sqlite3_mutex_enter(db->mutex);
 
 #ifdef SQLITE_ENABLE_UDDL_NATIVE
+  if( db->publicationManaged==3 ){
+    sqlite3ErrorWithMsg(db,SQLITE_AUTH,"UDDL: managed BLOB handles are unsupported");
+    sqlite3_mutex_leave(db->mutex);
+    return SQLITE_AUTH;
+  }
   rc=sqlite3UddlOperationEnter(db,1);
   if( rc!=SQLITE_OK ){
     sqlite3_mutex_leave(db->mutex);

@@ -1434,7 +1434,7 @@ int sqlite3UddlIdentityMapRead(
   UddlIdentityMap *map=0;
   UddlMapReader reader;
   const u8 *p, **guids=0;
-  int rc=SQLITE_CORRUPT_BKPT, i, j, count=0, nGuid=0, nBytes;
+  int rc, i, j, count=0, nGuid=0, nBytes;
   u32 previous=1;
   *out=0;
   assert( sqlite3_mutex_held(db->mutex) );
@@ -1453,10 +1453,9 @@ int sqlite3UddlIdentityMapRead(
    || meta->hasTrigger || meta->hasForeignKey ) return SQLITE_CORRUPT_BKPT;
   rc=sqlite3UddlImageValue(image,meta,meta->pRows,0,&value);
   if( rc!=SQLITE_OK ) goto done;
-  rc=SQLITE_CORRUPT_BKPT;
-  if( sqlite3_value_type(value)!=SQLITE_BLOB ) goto done;
+  if( sqlite3_value_type(value)!=SQLITE_BLOB ) goto malformed;
   nBytes=sqlite3_value_bytes(value);
-  if( nBytes<176 || nBytes>UDDL_MAP_BYTES ) goto done;
+  if( nBytes<176 || nBytes>UDDL_MAP_BYTES ) goto malformed;
   p=sqlite3_value_blob(value);
   if( !p ){ rc=SQLITE_NOMEM; goto done; }
   if( memcmp(p,"UDDLMAP1",8)!=0
@@ -1466,7 +1465,7 @@ int sqlite3UddlIdentityMapRead(
   }
   if( !uddlGuidPresent(p+152)
    || (u32)uddlMapLittle(p+168,4)!=(u32)image->schemaCookie
-   || uddlMapLittle(p+172,4)!=(u64)count ) goto done;
+   || uddlMapLittle(p+172,4)!=(u64)count ) goto malformed;
   map=sqlite3_malloc64(sizeof(*map));
   if( !map ){ rc=SQLITE_NOMEM; goto done; }
   memset(map,0,sizeof(*map));
@@ -1654,19 +1653,19 @@ static int uddlNextMapLayout(
   const u8 *const *columnIds, int nTable, UddlIdentityMap **out
 ){
   UddlIdentityMap *map=0;
-  int i, j, bytes=176, at=176, rc=SQLITE_CORRUPT_BKPT, nGuid=0;
+  int i, j, bytes=176, at=176, rc, nGuid=0;
   *out=0;
   if( !old || old->nData<176 || !old->aData
    || old->nTables<0 || old->nTables>UDDL_CAPTURE_TABLES
    || nTable<0 || nTable>UDDL_CAPTURE_TABLES
    || (sources==0)!=(columnIds==0) || (sources==0)!=(targets==0)
-   || (!sources && nTable!=old->nTables) ) return rc;
+   || (!sources && nTable!=old->nTables) ) return SQLITE_CORRUPT_BKPT;
   for(i=0; i<nTable; i++){
     const UddlTableBinding *source=sources ? sources[i] : &old->aTables[i];
     const UddlTableImage *t=targets ? targets[i] : uddlTableAtRoot(after,source->pTable->root);
     if( !t || t->nCol<0 || t->nCol>UDDL_CAPTURE_COLUMNS
      || (!columnIds && t->nCol!=source->pTable->nCol)
-     || t->nRows<0 || t->nRows>UDDL_CAPTURE_ROWS ) return rc;
+     || t->nRows<0 || t->nRows>UDDL_CAPTURE_ROWS ) return SQLITE_CORRUPT_BKPT;
     if( 28+16*t->nCol>UDDL_MAP_BYTES-bytes ) return SQLITE_TOOBIG;
     bytes+=28+16*t->nCol;
     if( t->nRows>(UDDL_MAP_BYTES-bytes)/24 ) return SQLITE_TOOBIG;
@@ -1707,18 +1706,20 @@ static int uddlNextMapLayout(
     dest->aRows=sqlite3_malloc64((sqlite3_uint64)(t->nRows+1)*sizeof(*dest->aRows));
     if( !dest->aRows ){ rc=SQLITE_NOMEM; goto fail; }
     for(j=0; j<t->nRows; j++){
-      if( !row || (j && dest->aRows[j-1].pRow->rowid>=row->rowid) ) goto fail;
+      if( !row || (j && dest->aRows[j-1].pRow->rowid>=row->rowid) ) goto malformed;
       uddlMapPut(map->aData+at,(u64)row->rowid,8);
       dest->aRows[j].pRow=row;
       dest->aRows[j].id=map->aData+at+8;
       at+=24;
       row=row->pNext;
     }
-    if( row ) goto fail;
+    if( row ) goto malformed;
   }
-  if( at!=bytes ) goto fail;
+  if( at!=bytes ) goto malformed;
   *out=map;
   return SQLITE_OK;
+malformed:
+  rc=SQLITE_CORRUPT_BKPT;
 fail:
   sqlite3UddlIdentityMapFree(map);
   return rc;

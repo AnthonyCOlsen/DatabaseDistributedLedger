@@ -106,27 +106,57 @@ public static class LedgerServiceManagement
             System.Runtime.InteropServices.PosixSignal.SIGTERM, signal => { signal.Cancel = true; shutdown.Cancel(); });
         stop = shutdown.Token;
         stop.ThrowIfCancellationRequested();
-        var registry = MutationRegistry.Load(registryPath);
+        MutationRegistry registry;
+        try{registry=MutationRegistry.Load(registryPath);}
+        catch{try{stderr.WriteLine("EVENT_LOG_UNAVAILABLE");}catch{}throw;}
+        using var eventLog = ServiceEventLog.TryOpen(registry,registryPath,stderr);
+        try
+        {
         // Bind verifies the provisioned UID and holds the independent host lock
         // for activation, dispatch, client drain and release of all contexts.
         using (var listener = endpoint.Bind())
         using (var host = registry.CreateHost())
         {
-            bool degraded = false;
-            try { host.Activate().GetAwaiter().GetResult(); }
+#if UDDL_REPLAY_TEST
+            using var testHold = ReplayTestLaunch.Open();
+            host.ReplayTest = testHold;
+#endif
+            host.EventLog=eventLog;
+            bool degraded = !eventLog.StartupAvailable;
+            try { if(eventLog.StartupAvailable)host.Activate().GetAwaiter().GetResult(); }
             catch (Exception e) when (e is LedgerException or IOException or UnauthorizedAccessException)
             {
                 degraded = true;
-                stderr.WriteLine("LOCATION_UNAVAILABLE: One or more configured contexts could not activate.");
+                stderr.WriteLine(EventDiagnostics.HasLoggingFailure(e)
+                    ? "LOCATION_UNAVAILABLE: One or more configured contexts could not activate. EVENT_LOG_PERSISTENCE_FAILED"
+                    : "LOCATION_UNAVAILABLE: One or more configured contexts could not activate.");
             }
-            stdout.WriteLine(JsonSerializer.Serialize(new {
-                ok = true, operation = "service.host_created", registry_id = registry.Id,
-                contexts = host.RegisteredContextCount, configured_contexts = registry.Databases.Count, degraded,
-                publication = "not_implied", projection = "not_installed"
-            }));
+            if(!eventLog.StartupAvailable)
+                stdout.WriteLine(JsonSerializer.Serialize(new {ok=false,operation="service.host_created",
+                    code="EVENT_LOG_PERSISTENCE_FAILED"}));
+            else
+            {
+                eventLog.Emit("COMPONENT_READY",new{ready_scope="HOST"});
+                stdout.WriteLine(JsonSerializer.Serialize(new {
+                    ok = true, operation = "service.host_created", registry_id = registry.Id,
+                    contexts = host.RegisteredContextCount, configured_contexts = registry.Databases.Count, degraded,
+                    publication = "not_implied", projection = "not_implied"
+                }));
+            }
             LinuxMutationEndpoint.Run(listener, host, stop).GetAwaiter().GetResult();
         }
+        eventLog?.Emit("COMPONENT_STOPPED",new{reason="CLEAN_SHUTDOWN"});
         stdout.WriteLine(JsonSerializer.Serialize(new { ok = true, operation = "service.stopped", registry_id = registry.Id }));
+        }
+        catch(Exception error)
+        {
+            if(error is not OperationCanceledException || !stop.IsCancellationRequested)
+            {
+                try {eventLog.Emit("COMPONENT_FAILED",new{error=EventDiagnostics.Error(error)});}
+                catch {try{stderr.WriteLine("EVENT_LOG_PERSISTENCE_FAILED");}catch{}}
+            }
+            throw;
+        }
     }
 
     [SupportedOSPlatform("windows")]
@@ -134,7 +164,12 @@ public static class LedgerServiceManagement
         Action? listening = null, Action? progress = null, bool installed = false)
     {
         stop.ThrowIfCancellationRequested();
-        var registry = MutationRegistry.Load(registryPath);
+        MutationRegistry registry;
+        try{registry=MutationRegistry.Load(registryPath);}
+        catch{try{stderr.WriteLine("EVENT_LOG_UNAVAILABLE");}catch{}throw;}
+        using var eventLog = ServiceEventLog.TryOpen(registry,registryPath,stderr);
+        try
+        {
         Errors.Require(!installed || registry.Disposable is null, "SERVICE_REGISTRY_INVALID", 4,
             "The installed service requires its normal host scope.");
         progress?.Invoke();
@@ -145,33 +180,58 @@ public static class LedgerServiceManagement
         {
             if (registry.Disposable is not null) registry.RequireServiceIdentity();
             using var host = registry.CreateHost();
+#if UDDL_REPLAY_TEST
+            using var testHold = ReplayTestLaunch.Open();
+            host.ReplayTest = testHold;
+#endif
+            host.EventLog=eventLog;
             var server = new MutationPipeServer(host, registry.PipeName);
             // Reserve the exclusive endpoint before activating any context.
             // A conflicting pipe name must not trigger recovery or first use.
             using var listener = server.Bind();
             progress?.Invoke();
-            bool degraded = false;
-            try { host.Activate().GetAwaiter().GetResult(); }
+            bool degraded = !eventLog.StartupAvailable;
+            try { if(eventLog.StartupAvailable)host.Activate().GetAwaiter().GetResult(); }
             catch (Exception e) when (e is LedgerException or IOException or UnauthorizedAccessException)
             {
                 // One unavailable independent location must not suppress healthy
                 // contexts. A later proof-bound call can reacquire a stopped
                 // location after confirmed cleanup; inactivity is not a permanent ban.
                 degraded = true;
-                stderr.WriteLine("LOCATION_UNAVAILABLE: One or more configured contexts could not activate.");
+                stderr.WriteLine(EventDiagnostics.HasLoggingFailure(e)
+                    ? "LOCATION_UNAVAILABLE: One or more configured contexts could not activate. EVENT_LOG_PERSISTENCE_FAILED"
+                    : "LOCATION_UNAVAILABLE: One or more configured contexts could not activate.");
             }
             progress?.Invoke();
-            stdout.WriteLine(JsonSerializer.Serialize(new {
-                ok = true, operation = "service.host_created", registry_id = registry.Id,
-                contexts = host.RegisteredContextCount, configured_contexts = registry.Databases.Count, degraded,
-                publication = "not_implied", projection = "not_installed"
-            }));
+            if(!eventLog.StartupAvailable)
+                stdout.WriteLine(JsonSerializer.Serialize(new {ok=false,operation="service.host_created",
+                    code="EVENT_LOG_PERSISTENCE_FAILED"}));
+            else
+            {
+                eventLog.Emit("COMPONENT_READY",new{ready_scope="HOST"});
+                stdout.WriteLine(JsonSerializer.Serialize(new {
+                    ok = true, operation = "service.host_created", registry_id = registry.Id,
+                    contexts = host.RegisteredContextCount, configured_contexts = registry.Databases.Count, degraded,
+                    publication = "not_implied", projection = "not_installed"
+                }));
+            }
             // Run drains in-flight calls before returning. Host disposal then retires
             // owners and releases all thread-affine keys/leases on their owner threads.
             server.Run(listener, stop, listening).GetAwaiter().GetResult();
         }
         // This terminal receipt follows pipe drain, context disposal and release
         // of the machine owner. A cleanup failure cannot announce a clean stop.
+        eventLog?.Emit("COMPONENT_STOPPED",new{reason="CLEAN_SHUTDOWN"});
         stdout.WriteLine(JsonSerializer.Serialize(new { ok = true, operation = "service.stopped", registry_id = registry.Id }));
+        }
+        catch(Exception error)
+        {
+            if(error is not OperationCanceledException || !stop.IsCancellationRequested)
+            {
+                try {eventLog.Emit("COMPONENT_FAILED",new{error=EventDiagnostics.Error(error)});}
+                catch {try{stderr.WriteLine("EVENT_LOG_PERSISTENCE_FAILED");}catch{}}
+            }
+            throw;
+        }
     }
 }

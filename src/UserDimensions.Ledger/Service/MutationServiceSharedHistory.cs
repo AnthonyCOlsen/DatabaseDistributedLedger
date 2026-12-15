@@ -16,16 +16,23 @@ internal sealed partial class MutationService
         if (Environment.CurrentManagedThreadId != ownerThread || entered || sharedHistory is not null)
             throw new InvalidOperationException("Bind shared history once on the idle acquiring thread.");
         sharedHistory = shared;
-        ledger.BindMutationSharedHistory(local => shared.Known(this, local));
+        ledger.BindMutationSharedHistory(shared, this);
         shared.Attach(this);
     }
 
-    private void ChangingSharedHistory()
+    internal void RevalidateReaders() => reconstruction.RevalidateReaders();
+    private void WithdrawReaders() => reconstruction.Withdraw();
+
+    private void ChangingSharedHistory(SignedBlock? fresh = null)
     {
+        // Shared authority can invalidate another registered cut before a swap.
+        if (sharedHistory?.HasOtherLocations == true) sharedHistory.RevalidateReaders();
+        else if (fresh is null || !reconstruction.IsLaterEvent(fresh)) RevalidateReaders();
         long observation = checked(sharedHistoryObservationVersion + 1);
         long safety = copyingAlreadyKnownHistory ? sharedHistoryVersion : checked(sharedHistoryVersion + 1);
         sharedHistoryObservationVersion = observation;
         sharedHistoryVersion = safety;
+        projectionAdvisory.Signal();
     }
 
     internal SignedBlock[] CaptureSharedHistory()
@@ -61,11 +68,14 @@ internal sealed partial class MutationService
                     // This changes only knowledge/checkpoint metadata; any novel
                     // signed-byte effect already invalidated shared safety before
                     // its original write. A known maintenance copy remains local.
-                    sharedHistoryObservationVersion = checked(sharedHistoryObservationVersion + 1);
-                    history.Reconcile(ledger.EvaluateRetained());
-                    historyUncertain = false;
-                    return new(null, "HISTORY_KNOWLEDGE_RECONCILED", true);
+                    return RecoveryWork.Run("HISTORY_RECONCILIATION",null,()=>{
+                        sharedHistoryObservationVersion = checked(sharedHistoryObservationVersion + 1);
+                        history.Reconcile(ledger.EvaluateRetained());
+                        historyUncertain = false;
+                        return new(null, "HISTORY_KNOWLEDGE_RECONCILED", true);
+                    });
                 }
+                catch (EventLogFailure) { throw; }
                 catch (Exception e) when (e is LedgerException or IOException or UnauthorizedAccessException) { }
             }
             var candidate = history.FindPendingImport(ledger.Limits);
@@ -73,14 +83,16 @@ internal sealed partial class MutationService
             // The local owner may retry this exact retained incoming artifact.
             // It still passes historical authority, shared facts, freshness and
             // namespace confirmation inside TryRecoverImportedHistory.
-            bool knownCopy = sharedHistory?.IsKnownElsewhere(this, candidate.Block) == true;
-            copyingAlreadyKnownHistory = knownCopy;
-            try
-            {
-                bool recovered = TryRecoverImportedHistory(candidate.Block);
-                return new(null, recovered ? "RETAINED_IMPORT_COMPLETED" : "RETAINED_IMPORT_UNRESOLVED", recovered);
-            }
-            finally { copyingAlreadyKnownHistory = false; }
+            return RecoveryWork.Run("RETAINED_IMPORT",null,()=>{
+                bool knownCopy = sharedHistory?.IsKnownElsewhere(this, candidate.Block) == true;
+                copyingAlreadyKnownHistory = knownCopy;
+                try
+                {
+                    bool recovered = TryRecoverImportedHistory(candidate.Block);
+                    return new(null, recovered ? "RETAINED_IMPORT_COMPLETED" : "RETAINED_IMPORT_UNRESOLVED", recovered);
+                }
+                finally { copyingAlreadyKnownHistory = false; }
+            });
         }
         catch (LedgerException e) { return new(null, e.Code, false); }
         catch (IOException) { return new(null, "IMPORT_RECOVERY_IO_ERROR", false); }

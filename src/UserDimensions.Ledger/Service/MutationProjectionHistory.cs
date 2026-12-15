@@ -1,0 +1,111 @@
+using System.Runtime.Versioning;
+
+namespace UserDimensions.Ledger;
+
+[SupportedOSPlatform("windows")]
+internal sealed partial class MutationService
+{
+    internal MutationRoutedHistory ProjectionHistory(MutationAuthenticatedCall call, Guid correlation)
+    {
+        Enter();
+        try
+        {
+            RequireCall(call, MutationCallOperation.ProjectionHistory, correlation);
+            _ = DatabaseBinding();
+            var active = CaptureOwnedProjectionHistory();
+            return new(databaseTarget, correlation, LedgerInstance.EncodeProjectionHistoryFrame(active));
+        }
+        finally { entered = false; }
+    }
+
+    private IReadOnlyList<SignedBlock> CaptureOwnedProjectionHistory()
+    {
+        return CaptureOwnedProjectionCohort().Blocks;
+    }
+
+    private OwnedProjectionHistory CaptureOwnedProjectionCohort()
+    {
+        RequireHistoryFacts();
+        ledger.RequireSettledMutationArtifacts();
+        var captured = ledger.CaptureProjectionHistory();
+        history.Verify(captured.Local);
+        retainedGenerations.VerifyKnownHistory(captured.Local);
+        history.VerifySharedCandidates(captured.Local, ledger.Limits);
+        return new(databaseTarget, captured.Active);
+    }
+}
+
+internal sealed record OwnedProjectionHistory(MutationDatabaseTarget Target, IReadOnlyList<SignedBlock> Blocks);
+
+public sealed partial class LedgerInstance
+{
+    private bool ownerHistorySource;
+
+    [SupportedOSPlatform("linux")]
+    [SupportedOSPlatform("windows")]
+    internal void BindMutationSharedHistory(MutationSharedHistory shared, MutationService owner)
+    {
+        BindMutationSharedHistory(local => shared.Known(owner, local));
+        ownerHistorySource = true;
+    }
+
+    // Inventory parses private originals on the owner thread. Known validates all
+    // peers and only copies/deduplicates references. A general callback could
+    // mutate a block's arrays in place, so it must never take this shortcut.
+    internal static bool SameProjectionInputs(List<(SignedBlock Block, string Path)> inventory,
+        IReadOnlyList<SignedBlock> known)
+    {
+        if (inventory.Count != known.Count) return false;
+        for (int i = 0; i < inventory.Count; i++)
+            if (!ReferenceEquals(inventory[i].Block, known[i])) return false;
+        return true;
+    }
+
+    // Keep archived originals private. Prove the active originals reproduce
+    // their dispositions before offering a cut to the authenticated client.
+    internal (AuthorizationSnapshot Local, IReadOnlyList<SignedBlock> Active) CaptureProjectionHistory()
+    {
+        var binding = Bound();
+        var inventory = Inventory();
+        var local = AuthorizationReplay.Evaluate(inventory.Select(entry => entry.Block), binding);
+        Errors.Require(local.Blocks.All(entry => entry.Reason != "GENESIS_CONFLICT"),
+            "RECOVERY_REQUIRED", 4, "The projection cut has competing genesis evidence.");
+        var knownBlocks = KnownMutationHistory(inventory);
+        var shared = (mutationKnownHistory is null || ownerHistorySource) && SameProjectionInputs(inventory, knownBlocks)
+            ? local : AuthorizationReplay.Evaluate(knownBlocks, binding);
+        var sharedByHash = shared.Blocks.ToDictionary(entry => entry.Block.Hash, StringComparer.Ordinal);
+        Errors.Require(local.Blocks.All(entry => sharedByHash.TryGetValue(entry.Block.Hash, out var known) &&
+            entry.Status == known.Status && entry.Authorization == known.Authorization && entry.Reason == known.Reason),
+            "HISTORY_RECONCILIATION_REQUIRED", 4, "Local retained history has not reconciled with current shared authority.");
+        Errors.Require(local.Blocks.All(entry => entry.Status != "pending"),
+            "HISTORY_RECONCILIATION_REQUIRED", 4, "The projection cut has unresolved authority.");
+        var paths = inventory.ToDictionary(entry => entry.Block.Hash, entry => entry.Path, StringComparer.Ordinal);
+        var blocks = SignedBlock.Ordered(local.Blocks.Where(entry => entry.Status == "retained")
+            .Select(entry => entry.Block)).ToList();
+        Errors.Require(blocks.All(block => paths[block.Hash].Equals(BlockPath(block, false), Paths.Comparison)),
+            "HISTORY_RECONCILIATION_REQUIRED", 4, "A retained block has not been restored to its active destination.");
+        ProjectionReplayPlan.RequirePinnedGenesis(blocks, binding);
+        var independentlyReplayable = AuthorizationReplay.Evaluate(blocks, binding);
+        Errors.Require(independentlyReplayable.Blocks.Count == blocks.Count &&
+            independentlyReplayable.Blocks.All(entry => entry.Status == "retained"),
+            "RECOVERY_REQUIRED", 4, "Active originals do not independently establish a canonical projection cut.");
+        return (local, blocks.AsReadOnly());
+    }
+
+    internal static byte[] EncodeProjectionHistoryFrame(IReadOnlyList<SignedBlock> blocks)
+    {
+        long bytes = 14, working = 0;
+        Errors.Require(blocks.Count <= MutationHistorySelection.MaxBlocks, "RESOURCE_LIMIT", 5,
+            "The complete projection cut exceeds the current one-frame cohort bound.");
+        foreach (var block in blocks)
+        {
+            bytes = checked(bytes + 8 + block.Raw.LongLength);
+            working = checked(working + block.Raw.LongLength * 8 + block.EventBytes.LongLength * 4 + 1024);
+            Errors.Require(bytes <= MutationHistorySelection.MaxResultBytes &&
+                working <= MutationHistorySelection.MaxResultWorkingBytes &&
+                block.EventBytes.Length <= MutationHistoryInput.MaxDecodedBytes,
+                "RESOURCE_LIMIT", 5, "The complete projection cut exceeds the current bounded local frame.");
+        }
+        return Ddlb.Encode(blocks);
+    }
+}

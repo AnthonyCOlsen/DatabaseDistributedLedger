@@ -1,0 +1,82 @@
+using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
+using System.Security.Cryptography;
+
+namespace UserDimensions.Ledger;
+
+// Keep the exact configured module pinned while the projector uses its API.
+[SupportedOSPlatform("linux")]
+[SupportedOSPlatform("windows")]
+internal sealed class ProjectionNativeImage : IDisposable
+{
+    private const string ManifestLeaf = "projection-engine.v1.json";
+    private const string ModuleLeaf = "sqlite3.projector.dll";
+    private IntPtr library;
+    private readonly FileStream pinnedModule;
+
+    // Both files are provisioned in the protected service location by the
+    // package owner. IPC has no path or DLL selection field.
+    internal static bool HasInstalledDescriptor(string serviceRoot)
+    {
+        serviceRoot = Paths.Absolute(serviceRoot);
+        MutationPrivateStorage.ValidatePrivateRoot(serviceRoot, requireProtected: true);
+        return Paths.ExistsOrRefuse(Path.Combine(serviceRoot, ManifestLeaf));
+    }
+
+    internal static ProjectionNativeImage OpenInstalled(string serviceRoot)
+    {
+        serviceRoot = Paths.Absolute(serviceRoot);
+        var manifest = Path.Combine(serviceRoot, ManifestLeaf);
+        Errors.Require(HasInstalledDescriptor(serviceRoot), "PROJECTOR_NOT_INSTALLED", 4,
+            "This registered location has no protected customized projector package.");
+        MutationPrivateStorage.ValidatePrivateFile(manifest);
+        var module = Path.Combine(serviceRoot, OperatingSystem.IsLinux() ? "libsqlite3.projector.so" : ModuleLeaf);
+        MutationPrivateStorage.ValidatePrivateFile(module);
+        var hash = ReadInstalledPin(Paths.ReadBounded(manifest, 4096, "PROJECTION_ENGINE_MISMATCH"));
+        return new(module, hash);
+    }
+
+    internal static string ReadInstalledPin(byte[] bytes)
+    {
+        using var doc = StrictJson.Parse(bytes);
+        var root = doc.RootElement;
+        StrictJson.Fields(root, "format", "version", "sqlite_sha256");
+        Errors.Require(StrictJson.Text(root, "format") == "UDDL-PROJECTION-ENGINE" &&
+            StrictJson.Integer(root, "version") == 1, "PROJECTION_ENGINE_MISMATCH", 4,
+            "Unsupported protected projector package descriptor.");
+        var hash = StrictJson.Text(root, "sqlite_sha256");
+        _ = StrictJson.Hex(hash, 32);
+        return hash;
+    }
+
+    internal ProjectionNativeImage(string dllPath, string expectedSha256)
+    {
+        dllPath = Paths.Absolute(dllPath);
+        _ = StrictJson.Hex(expectedSha256, 32);
+        pinnedModule = new FileStream(dllPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        try
+        {
+            Errors.Require(Binary.Hex(SHA256.HashData(pinnedModule)) == expectedSha256,
+                "PROJECTION_ENGINE_MISMATCH", 4, "The customized SQLite module differs from its pinned build.");
+            // On Linux a pathname can be rebound while open. Load from the descriptor
+            // whose bytes we hashed, retaining the descriptor through unload.
+            library = NativeLibrary.Load(OperatingSystem.IsLinux()
+                ? "/proc/self/fd/" + pinnedModule.SafeFileHandle.DangerousGetHandle().ToInt32()
+                : dllPath);
+            Api = new(library);
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
+    }
+
+    internal ProjectionSqliteApi Api { get; }
+
+    public void Dispose()
+    {
+        if (library != IntPtr.Zero) { NativeLibrary.Free(library); library = IntPtr.Zero; }
+        pinnedModule.Dispose();
+    }
+}

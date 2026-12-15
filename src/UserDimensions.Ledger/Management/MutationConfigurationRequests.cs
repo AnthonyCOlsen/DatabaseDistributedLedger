@@ -7,12 +7,15 @@ namespace UserDimensions.Ledger;
 // Private bounded configuration input, separate from event/transaction custody.
 internal sealed record MutationConfigurationInput(string Name, long Value)
 {
+    internal const string ProjectionDelayName = "projection_delay_seconds";
     private static readonly string[] Names = ["max_raw_block_bytes", "max_decompressed_event_bytes",
-        "max_inflight_import_bytes", "per_block_timeout_seconds"];
+        "max_inflight_import_bytes", "per_block_timeout_seconds", ProjectionDelayName];
+    internal bool ChangesProjectionDelay => Name == ProjectionDelayName;
     internal byte[] Encode()
     {
         int index = Array.IndexOf(Names, Name);
         Errors.Require(index >= 0 && Value >= 0, "INVALID_ARGUMENT", 2, "Invalid configuration name/value.");
+        if (ChangesProjectionDelay) LedgerInstance.ValidateProjectionDelay(Value);
         var bytes = new byte[17];
         "UDDLCF01"u8.CopyTo(bytes);
         bytes[8] = (byte)index;
@@ -44,7 +47,8 @@ internal sealed record MutationConfigurationInput(string Name, long Value)
     }
 }
 
-internal sealed record MutationRoutedConfiguration(MutationDatabaseTarget Target, Guid Correlation, ResourceLimits Limits);
+internal sealed record MutationRoutedConfiguration(MutationDatabaseTarget Target, Guid Correlation,
+    ResourceLimits Limits, long? ConfigFileVersion, long ProjectionDelaySeconds, string? ChangedName, bool? Durable);
 
 [SupportedOSPlatform("windows")]
 internal sealed partial class MutationService
@@ -53,13 +57,34 @@ internal sealed partial class MutationService
         MutationConfigurationInput? change)
     {
         Enter();
+        bool changeAttempted=false;
         try
         {
             RequireCall(call, change is null ? MutationCallOperation.ReadConfiguration : MutationCallOperation.Configure,
                 correlation, configuration: change);
             _ = DatabaseBinding();
-            var prior = ledger.RefreshOwnedConfiguration();
-            if (change is null) return new(databaseTarget, correlation, prior);
+            if(change is not null)
+            {
+                EventDiagnostics.Emit("CONFIG_CHANGE_REQUESTED",new{setting=change.Name});
+                EventDiagnostics.RequireHealthy();
+            }
+            var observedConfig = ledger.RefreshOwnedInstanceConfiguration();
+            var prior = observedConfig.Limits;
+            if (change is null)
+                return new(databaseTarget, correlation, prior, observedConfig.Version, observedConfig.ProjectionDelaySeconds, null, null);
+            if (change.ChangesProjectionDelay)
+            {
+                var changed=EventDiagnostics.Prepare("CONFIG_CHANGED");
+                changeAttempted=true;
+                reconstruction.RevalidateReaders();
+                var updated = ledger.ConfigureOwnedProjectionDelay(change.Value);
+                projectionAdvisory.Signal();
+                changed?.Complete(new{setting=change.Name,
+                    old_value=EventLogSchema.Number(observedConfig.ProjectionDelaySeconds),
+                    new_value=EventLogSchema.Number(updated.ProjectionDelaySeconds)});
+                EventDiagnostics.RequireHealthy();
+                return new(databaseTarget, correlation, updated.Limits, updated.Version, updated.ProjectionDelaySeconds, change.Name, true);
+            }
             var next = change.Apply(prior);
             bool lower = next.MaxRawBlockBytes < prior.MaxRawBlockBytes ||
                 next.MaxDecompressedEventBytes < prior.MaxDecompressedEventBytes ||
@@ -77,8 +102,7 @@ internal sealed partial class MutationService
                 foreach (var id in requests.Keys)
                 {
                     var observed = ObserveCore(journal.Read(id));
-                    Errors.Require(observed.PublicationComplete ||
-                        (observed.AbandonmentConfirmed && observed.ExecutionFenceConfirmed),
+                    Errors.Require(HasTerminalConfigurationCustody(observed),
                         "CONFIGURATION_BUSY", 4, "Unfinished custody requires its existing recovery budget.");
                     // Confirmed abandonment is a terminal execution disposition,
                     // never an all-events-published result. ObserveCore verifies
@@ -101,23 +125,65 @@ internal sealed partial class MutationService
             }
             // Existing qualified config replacement, never a ledger block, journal
             // acceptance, key rotation or .DLDB write. No automatic resend.
-            ledger.Configure(change.Name, change.Value);
-            return new(databaseTarget, correlation, ledger.Limits);
+            var changedLimits=EventDiagnostics.Prepare("CONFIG_CHANGED");
+            changeAttempted=true;
+            ledger.ConfigureOwnedLimits(next, observedConfig.ProjectionDelaySeconds);
+            projectionAdvisory.Signal();
+            long PreviousValue()=>change.Name switch {
+                "max_raw_block_bytes"=>prior.MaxRawBlockBytes,
+                "max_decompressed_event_bytes"=>prior.MaxDecompressedEventBytes,
+                "max_inflight_import_bytes"=>prior.MaxInflightImportBytes,
+                "per_block_timeout_seconds"=>prior.PerBlockTimeoutSeconds,_=>0
+            };
+            changedLimits?.Complete(new{setting=change.Name,
+                old_value=EventLogSchema.Number(PreviousValue()),new_value=EventLogSchema.Number(change.Value)});
+            EventDiagnostics.RequireHealthy();
+            return new(databaseTarget, correlation, ledger.Limits, 2, observedConfig.ProjectionDelaySeconds, change.Name, true);
+        }
+        catch(Exception error)
+        {
+            // A failed post-write observation must not invent a rejection of a
+            // possibly durable change. Its original prepared outcome stays pending.
+            if(change is not null && !changeAttempted)
+                EventDiagnostics.Emit("CONFIG_CHANGE_REJECTED",new{setting=change.Name,error=EventDiagnostics.Error(error)});
+            throw;
         }
         finally { entered = false; }
     }
+
+    internal static bool HasTerminalConfigurationCustody(MutationRequestObservation observed)
+        => observed.PublicationComplete ||
+            (observed.AbandonmentConfirmed && observed.ExecutionFenceConfirmed) ||
+            (observed.AcceptanceConfirmed && observed.Code == "OBSOLETE_NOT_PUBLISHED" &&
+                observed.Events.Any(item => item.RetainedStatus == "obsolete_not_published") &&
+                observed.Events.All(item => item.RecordedDurable || item.RetainedStatus == "obsolete_not_published"));
 }
 
 public sealed partial class LedgerInstance
 {
     internal ResourceLimits RefreshOwnedConfiguration()
+        => RefreshOwnedInstanceConfiguration().Limits;
+
+    internal InstanceConfiguration RefreshOwnedInstanceConfiguration()
     {
         RequireLocalOwnership();
-        EnsureConfig();
-        try { Limits = LoadConfig(); return Limits; }
-        catch (LedgerException e) { ConfigError = e.Code; throw; }
+        try{EnsureConfig();}
+        catch(Exception error){EventDiagnostics.Emit("CONFIG_LOAD_FAILED",new{error=EventDiagnostics.Error(error)});throw;}
+        try
+        {
+            var configuration = DecodeInstanceConfiguration(ReadRecoveryConfiguration(Root, Manifest.InstanceId), Manifest.InstanceId);
+            Limits = configuration.Limits;
+            return configuration;
+        }
+        catch (LedgerException e) {
+            ConfigError = e.Code;
+            EventDiagnostics.Emit("CONFIG_LOAD_FAILED",new{error=EventDiagnostics.Error(e)});throw;
+        }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        { ConfigError = "CONFIG_UNAVAILABLE"; throw; }
+        {
+            ConfigError = "CONFIG_UNAVAILABLE";
+            EventDiagnostics.Emit("CONFIG_LOAD_FAILED",new{error=new EventLogSchema.Error("CONFIG_UNAVAILABLE")});throw;
+        }
     }
 
     internal void WithConfigurationLimits(ResourceLimits proposed, Action observe)

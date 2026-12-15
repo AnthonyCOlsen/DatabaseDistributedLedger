@@ -125,7 +125,7 @@ internal sealed class MutationResetActivation : IDisposable
         Errors.Require(cursor == bytes.Length - 32, "RESET_ACTIVATION_INVALID", 4, "Trailing activation bytes.");
         var replacement = InstanceManifest.Decode(components["manifest"]);
         _ = mapping.RequireObservedReplacement(replacement);
-        var expected = mapping.CopyReplacementComponents(snapshot.RequireRetainedLimits());
+        var expected = mapping.CopyReplacementComponents(snapshot.RequireRetainedConfiguration());
         Errors.Require(components["manifest"].AsSpan().SequenceEqual(expected["instance.identity.json"]) &&
             components["signing-key"].AsSpan().SequenceEqual(expected["signing-key.v1.json"]) &&
             components["configuration"].AsSpan().SequenceEqual(expected["instance.config.json"]),
@@ -196,7 +196,7 @@ internal sealed class MutationResetActivation : IDisposable
         else
         {
             var staged = mapping.RequireStagedBinding();
-            var exact = mapping.CopyReplacementComponents(snapshot.RequireRetainedLimits());
+            var exact = mapping.CopyReplacementComponents(snapshot.RequireRetainedConfiguration());
             var replacement = InstanceManifest.Decode(exact["instance.identity.json"]);
             var target = originalRegistration.Target with { InstanceId = replacement.InstanceId, Signer = replacement.PublicKey };
             var packet = MutationCredential.CreatePacket(replacement);

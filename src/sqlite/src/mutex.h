@@ -50,6 +50,12 @@
 #  endif
 #endif
 
+/* Only this native provider has qualified Linux depth bookkeeping. */
+#if defined(SQLITE_ENABLE_UDDL_NATIVE) && defined(__linux__) \
+ && defined(SQLITE_MUTEX_PTHREADS) && !defined(SQLITE_HOMEGROWN_RECURSIVE_MUTEX)
+# define SQLITE_UDDL_PTHREAD_DEPTH 1
+#endif
+
 #ifdef SQLITE_MUTEX_OMIT
 /*
 ** If this is a no-op implementation, implement everything as macros.

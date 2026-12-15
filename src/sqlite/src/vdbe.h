@@ -219,6 +219,7 @@ int sqlite3VdbeAddOp4Int(Vdbe*,int,int,int,int,int);
 int sqlite3VdbeAddFunctionCall(Parse*,int,int,int,int,const FuncDef*,int);
 #ifdef SQLITE_ENABLE_UDDL_STEP2A
 void sqlite3VdbeUddlFunctionScope(Parse*,int,u8,u8);
+int sqlite3VdbeUddlMemdbReopen(sqlite3_stmt*);
 #endif
 void sqlite3VdbeEndCoroutine(Vdbe*,int);
 #if defined(SQLITE_DEBUG) && !defined(SQLITE_TEST_REALLOC_STRESS)

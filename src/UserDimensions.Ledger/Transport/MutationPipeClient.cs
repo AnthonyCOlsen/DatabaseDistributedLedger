@@ -18,7 +18,15 @@ internal sealed record MutationPipeReply(bool Retrieved, Guid Request, MutationC
     MutationRoutedRegistration? Registration = null,
     MutationReadBarrierObservation? ReadBarrier = null, MutationRoutedLocation? Location = null, RevocationConsent? Consent = null, SignedBlock? HistoricalOriginal = null,
     MutationRoutedStatus? Status = null, MutationRoutedImport? Imported = null,
-    MutationRoutedClassifications? Classifications = null, MutationRoutedConfiguration? Configuration = null, IReadOnlyList<SignedBlock>? History = null, SignedBlock? RecoveredGenesis = null);
+    MutationRoutedClassifications? Classifications = null, MutationRoutedConfiguration? Configuration = null, IReadOnlyList<SignedBlock>? History = null, SignedBlock? RecoveredGenesis = null, MutationRoutedReplay? Replay = null, MutationRoutedProjectionClaim? ProjectionClaim = null, MutationRoutedProjectionHint? ProjectionHint = null, MutationRoutedProjectionWork? ProjectionWork = null, MutationRoutedProjectionRead? ProjectionRead = null, MutationRoutedProjectionExecution? ProjectionExecution = null)
+{
+    internal JsonElement? Diagnostic {get;init;}
+    internal bool ProjectionRefreshAnswered { get; init; }
+    internal bool LoggingFailure {get;init;}
+    internal NativeCommitEventLog.ReplyReceipt? Receipt {get;init;}
+    internal int? ReplayNativeExtendedCode { get; init; }
+    internal Guid? ActiveReplayId { get; init; }
+}
 
 // The installed host supplies its trusted service SID and the original narrow
 // database proof signer. Neither is learned from the untrusted pipe's response.
@@ -31,6 +39,8 @@ internal sealed class MutationPipeClient : IDisposable
     private readonly SecurityIdentifier? service;
     private readonly LinuxMutationEndpoint? unix;
     private Stream? transport;
+    internal ProjectionReadiness.State ProjectionState => Volatile.Read(ref disposed) == 0
+        ? ProjectionReadiness.Observe(Volatile.Read(ref transport)) : ProjectionReadiness.State.Unknown;
     private readonly SemaphoreSlim calls = new(1);
     private int disposed, connected;
 
@@ -83,6 +93,9 @@ internal sealed class MutationPipeClient : IDisposable
         => Exchange(MutationCallBinding.Create(target, MutationCallOperation.Route, correlation), null, null, stop);
     internal Task<MutationPipeReply> RecoverGenesis(CancellationToken stop)
         => Exchange(MutationCallBinding.Create(target, MutationCallOperation.RecoverGenesis, Guid.NewGuid()), null, null, stop);
+    internal Task<MutationPipeReply> Replay(Guid replayId, CancellationToken stop)
+        => Exchange(MutationCallBinding.Create(target, MutationCallOperation.RequestReplay,
+            Guid.NewGuid(), replayId: replayId), null, null, stop, replayId: replayId);
     internal Task<MutationPipeReply> Configuration(MutationConfigurationInput? change, CancellationToken stop)
     {
         var operation = change is null ? MutationCallOperation.ReadConfiguration : MutationCallOperation.Configure;
@@ -92,14 +105,31 @@ internal sealed class MutationPipeClient : IDisposable
     internal Task<MutationPipeReply> ReadHistory(MutationHistoryInput input, CancellationToken stop)
         => Exchange(MutationCallBinding.Create(target, MutationCallOperation.ReadHistory, Guid.NewGuid(),
             historyInput: input), null, null, stop, historyInput: input);
+    internal Task<MutationPipeReply> ProjectionHistory(Guid correlation, CancellationToken stop)
+        => Exchange(MutationCallBinding.Create(target, MutationCallOperation.ProjectionHistory, correlation), null, null, stop);
+    internal Task<MutationPipeReply> ClaimProjection(Guid replayId, CancellationToken stop)
+        => Exchange(MutationCallBinding.Create(target, MutationCallOperation.ClaimProjection, Guid.NewGuid(), replayId: replayId),
+            null, null, stop, replayId: replayId);
+    internal Task<MutationPipeReply> ExecuteProjection(Guid replayId, CancellationToken stop)
+        => Exchange(MutationCallBinding.Create(target, MutationCallOperation.ExecuteProjection, Guid.NewGuid(), replayId: replayId),
+            null, null, stop, replayId: replayId);
+    internal Task<MutationPipeReply> WaitProjectionHint(Guid correlation, CancellationToken stop)
+        => Exchange(MutationCallBinding.Create(target, MutationCallOperation.WaitProjectionHint, correlation), null, null, stop);
+    internal Task<MutationPipeReply> DiscoverProjectionWork(Guid correlation, CancellationToken stop)
+        => Exchange(MutationCallBinding.Create(target, MutationCallOperation.DiscoverProjectionWork, correlation), null, null, stop);
+    internal Task<MutationPipeReply> ProjectionRead(Guid leaseId, Guid? generation, bool release, int position, CancellationToken stop)
+        => Exchange(MutationCallBinding.Create(target, release ? MutationCallOperation.ReleaseProjectionRead :
+            MutationCallOperation.AcquireProjectionRead, leaseId, position: position, projectionGeneration: generation),
+            null, null, stop, projectionGeneration: generation);
     internal Task<MutationPipeReply> ImportHistory(MutationHistoryInput input, CancellationToken stop)
         => Exchange(MutationCallBinding.Create(target, MutationCallOperation.ImportHistory, input.BlockId,
             historyInput: input), null, null, stop, historyInput: input);
     internal Task<MutationPipeReply> ClassifyHistory(MutationHistoryInput input, CancellationToken stop)
         => Exchange(MutationCallBinding.Create(target, MutationCallOperation.ClassifyHistory, Guid.NewGuid(),
             historyInput: input), null, null, stop, historyInput: input);
-    internal Task<MutationPipeReply> Status(Guid correlation, CancellationToken stop)
-        => Exchange(MutationCallBinding.Create(target, MutationCallOperation.Status, correlation), null, null, stop);
+    internal Task<MutationPipeReply> Status(Guid correlation, CancellationToken stop, Guid? replayId = null)
+        => Exchange(MutationCallBinding.Create(target, replayId is null ? MutationCallOperation.Status : MutationCallOperation.ReadReplay,
+            correlation, replayId: replayId), null, null, stop, replayId: replayId);
     internal Task<MutationPipeReply> Identity(Guid correlation, CancellationToken stop)
         => Exchange(MutationCallBinding.Create(target, MutationCallOperation.Identity, correlation), null, null, stop);
     internal Task<MutationPipeReply> ReadBarrier(Guid correlation, CancellationToken stop)
@@ -172,14 +202,19 @@ internal sealed class MutationPipeClient : IDisposable
     }
 
     private async Task<MutationPipeReply> Exchange(MutationCallBinding call, FrozenIntent? intent,
-        MutationClientSpool.Lease? frozen, CancellationToken stop, bool requireNativeCompletion = true, MutationClientSpool.ConsentLease? consentRequest = null, FrozenIntent? retainedPublication = null, MutationHistoryInput? historyInput = null, MutationConfigurationInput? configuration = null)
+        MutationClientSpool.Lease? frozen, CancellationToken stop, bool requireNativeCompletion = true, MutationClientSpool.ConsentLease? consentRequest = null, FrozenIntent? retainedPublication = null, MutationHistoryInput? historyInput = null, MutationConfigurationInput? configuration = null, Guid? replayId = null, Guid? projectionGeneration = null)
     {
+        call=call with { Diagnostic=EventCallCorrelation.Current };
         // One exchange owns both challenge and invocation. A response can never
         // be consumed by a concurrent caller on this byte stream.
         bool held = false, invoked = false;
+        EventOperation? diagnosticOperation=null;
+        OperationDeadline? deadline=null;
         IDisposable? requestOwner = null;
         bool acceptanceCapable = call.Operation is MutationCallOperation.Prepare or MutationCallOperation.PreparePublication or MutationCallOperation.Resume;
-        bool effectCapable = acceptanceCapable || consentRequest is not null || call.Operation is MutationCallOperation.HistoricalPublication or MutationCallOperation.ImportHistory or MutationCallOperation.Configure or MutationCallOperation.RecoverGenesis;
+        bool leaseEffect = call.Operation is MutationCallOperation.AcquireProjectionRead or MutationCallOperation.ReleaseProjectionRead &&
+            call.Position != MutationCallBinding.UnpinnedOpenDiagnostic;
+        bool effectCapable = acceptanceCapable || consentRequest is not null || call.Operation is MutationCallOperation.HistoricalPublication or MutationCallOperation.ImportHistory or MutationCallOperation.Configure or MutationCallOperation.RecoverGenesis or MutationCallOperation.RequestReplay or MutationCallOperation.DiscoverProjectionWork or MutationCallOperation.ExecuteProjection;
         try
         {
             await calls.WaitAsync(stop).ConfigureAwait(false);
@@ -187,8 +222,9 @@ internal sealed class MutationPipeClient : IDisposable
             ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
             requestOwner = frozen?.BeginCall();
             frozen?.RequireSameRequest(call);
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
-            deadline.CancelAfter(TimeSpan.FromSeconds(30));
+            deadline = new OperationDeadline(stop, call.Operation == MutationCallOperation.ExecuteProjection ? 180000 : 30000);
+            if(acceptanceCapable || call.Operation is MutationCallOperation.Lookup or MutationCallOperation.ReadEvent)
+                diagnosticOperation=EventOperation.Client(target,call,30000,deadline);
             if (Volatile.Read(ref connected) == 0)
             {
                 if (OperatingSystem.IsLinux())
@@ -211,25 +247,37 @@ internal sealed class MutationPipeClient : IDisposable
                 Volatile.Write(ref connected, 1);
             }
             var pipe = transport ?? throw new ObjectDisposedException(nameof(MutationPipeClient));
-            var challengeBytes = MutationPipeProtocol.EncodeCall(call, intent, null, consentRequest?.Input, historyInput, configuration);
+            var challengeBytes = MutationPipeProtocol.EncodeCall(call, intent, null, consentRequest?.Input, historyInput, configuration, replayId, projectionGeneration);
             await MutationPipeProtocol.Write(pipe, challengeBytes, deadline.Token).ConfigureAwait(false);
             var challengeReply = MutationPipeProtocol.DecodeReply(await MutationPipeProtocol.Read(pipe, deadline.Token).ConfigureAwait(false),
                 call, challenge: true);
-            if (!challengeReply.Retrieved) return challengeReply with { PossibleSubmission = frozen?.MayHaveSubmitted == true };
+            EventLogBoundary.Observe(call,challengeReply);
+            if (!challengeReply.Retrieved)
+            {
+                NativeCommitEventLog.Returned(call.Diagnostic,target,call.Request,challengeReply.Code);
+                diagnosticOperation?.Finish(false,challengeReply.Code);
+                return challengeReply with { PossibleSubmission = frozen?.MayHaveSubmitted == true };
+            }
             var challenge = MutationPipeProtocol.ReadChallenge(challengeReply.Data!.Value, call);
-            var proof = signer.Sign(challenge, call);
-            var invocation = MutationPipeProtocol.EncodeCall(call, intent, proof, consentRequest?.Input, historyInput, configuration);
+            var proof = signer.Sign(challenge, call, configuration, replayId, projectionGeneration, historyInput);
+            var invocation = MutationPipeProtocol.EncodeCall(call, intent, proof, consentRequest?.Input, historyInput, configuration, replayId, projectionGeneration);
             // All allocation/signing/encoding that can be done before irreversible
             // local send intent is done first. No acceptance-capable bytes precede it.
             if (call.Operation is MutationCallOperation.Prepare or MutationCallOperation.PreparePublication) frozen!.BeforeFirstSubmission(call);
             else if (call.Operation == MutationCallOperation.Resume) frozen?.BeforeResume(call, requireNativeCompletion);
             else frozen?.RequireSameRequest(call);
+            if(acceptanceCapable && frozen?.MayHaveSubmitted==true)
+                NativeCommitEventLog.Submission(target,call.Request,frozen.Intent.Count);
             consentRequest?.BeforeTransmission(call);
             deadline.Token.ThrowIfCancellationRequested();
             invoked = true; // Set before the first possible write, not after its reply.
             await MutationPipeProtocol.Write(pipe, invocation, deadline.Token).ConfigureAwait(false);
-            var result = MutationPipeProtocol.DecodeReply(await MutationPipeProtocol.Read(pipe, deadline.Token).ConfigureAwait(false),
-                call, challenge: false);
+            var result = DecodeReply(await MutationPipeProtocol.Read(pipe, deadline.Token).ConfigureAwait(false),
+                call, challenge: false, projectionGeneration: projectionGeneration);
+            if (call.Operation == MutationCallOperation.AcquireProjectionRead &&
+                call.Position == MutationCallBinding.SubscribePinned && projectionGeneration.HasValue)
+                result = result with { ProjectionRefreshAnswered = true };
+            EventLogBoundary.Observe(call,result);
             var expected = frozen?.Intent ?? retainedPublication;
             if (result.Retrieved && expected is not null)
             {
@@ -259,16 +307,36 @@ internal sealed class MutationPipeClient : IDisposable
                     call.Target, call.Request, configuration) };
             if (result.Retrieved && call.Operation == MutationCallOperation.RecoverGenesis)
                 result = result with { RecoveredGenesis = MutationPipeResults.Genesis(result.Data!.Value, call.Target, call.Request) };
+            if (result.Retrieved && call.Operation == MutationCallOperation.RequestReplay && replayId is { } id)
+                result = result with { Replay = MutationPipeResults.Replay(result.Data!.Value, call.Target, call.Request,
+                    id, call.Operation == MutationCallOperation.RequestReplay) };
             if (result.Retrieved && call.Operation == MutationCallOperation.ReadHistory)
                 result = result with { History = MutationPipeResults.History(result.Data!.Value,
                     call.Target, call.Request, historyInput!.Selection!) };
+            if (result.Retrieved && call.Operation == MutationCallOperation.ProjectionHistory)
+                result = result with { History = MutationPipeResults.History(result.Data!.Value,
+                    call.Target, call.Request, new MutationHistorySelection()) };
+            if (result.Retrieved && call.Operation == MutationCallOperation.ClaimProjection)
+                result = result with { ProjectionClaim = MutationPipeResults.ProjectionClaim(result.Data!.Value,
+                    call.Target, call.Request, replayId!.Value) };
+            if (result.Retrieved && call.Operation == MutationCallOperation.ExecuteProjection)
+                result = result with { ProjectionExecution = MutationPipeResults.ProjectionExecution(result.Data!.Value,
+                    call.Target, call.Request, replayId!.Value) };
+            if (result.Retrieved && call.Operation == MutationCallOperation.WaitProjectionHint)
+                result = result with { ProjectionHint = MutationPipeResults.ProjectionHint(result.Data!.Value, call.Target, call.Request) };
+            if (result.Retrieved && call.Operation == MutationCallOperation.DiscoverProjectionWork)
+                result = result with { ProjectionWork = MutationPipeResults.ProjectionWork(result.Data!.Value, call.Target, call.Request) };
+            if (result.Retrieved && call.Operation is MutationCallOperation.AcquireProjectionRead or MutationCallOperation.ReleaseProjectionRead)
+                result = result with { ProjectionRead = MutationPipeResults.ProjectionRead(result.Data!.Value, call.Target,
+                    call.Request, projectionGeneration, call.Operation == MutationCallOperation.ReleaseProjectionRead,
+                    call.Position == MutationCallBinding.SubscribePinned) };
             if (result.Retrieved && call.Operation == MutationCallOperation.ImportHistory)
                 result = result with { Imported = MutationPipeResults.Import(result.Data!.Value, call.Target, historyInput!) };
             if (result.Retrieved && call.Operation == MutationCallOperation.ClassifyHistory)
                 result = result with { Classifications = MutationPipeResults.Classify(result.Data!.Value, call.Target,
                     call.Request, historyInput!) };
-            if (result.Retrieved && call.Operation == MutationCallOperation.Status)
-                result = result with { Status = MutationPipeResults.Status(result.Data!.Value, call.Target, call.Request) };
+            if (result.Retrieved && call.Operation is MutationCallOperation.Status or MutationCallOperation.ReadReplay)
+                result = result with { Status = MutationPipeResults.Status(result.Data!.Value, call.Target, call.Request, replayId) };
             if (result.Retrieved && call.Operation == MutationCallOperation.Identity)
                 result = result with { Registration = MutationPipeResults.Registration(result.Data!.Value, call.Target) };
             if (result.Retrieved && call.Operation == MutationCallOperation.ReadBarrier)
@@ -277,25 +345,44 @@ internal sealed class MutationPipeClient : IDisposable
                 result = result with { Discovered = MutationPipeResults.Discover(result.Data!.Value, call.Request) };
             if (result.Retrieved && expected is null && call.Operation is MutationCallOperation.Lookup or MutationCallOperation.Resume)
                 result = result with { RetainedObservation = MutationPipeResults.ObserveRetained(result.Data!.Value, call.Request) };
+            if(result.Retrieved)result=result with {Receipt=NativeEventLog.ObserveReply(target,call,result,expected?.Count)};
+            if(!result.Retrieved)NativeCommitEventLog.Returned(call.Diagnostic,target,call.Request,result.Code);
+            diagnosticOperation?.Finish(result.Retrieved,result.Retrieved?null:result.Code);
             return result with { PossibleSubmission = result.PossibleSubmission || effectCapable || frozen?.MayHaveSubmitted == true };
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or LedgerException or
             OperationCanceledException or ArgumentException or JsonException or FormatException or InvalidOperationException or KeyNotFoundException)
         {
+            var cause = e is OperationCanceledException interrupted
+                ? OperationDeadline.Interrupted(interrupted, stop, deadline) : (e as LedgerException)?.DiagnosticLimit;
+            if(cause is {Scope:"RESOURCE",OperationId:null} && deadline is not null)
+                cause=cause with {OperationId=deadline.Id};
+            string code = e is EventLogFailure ? "EVENT_LOG_PERSISTENCE_FAILED" : e is LedgerException le ? le.Code :
+                e is OperationCanceledException ? "CALL_INTERRUPTED" : "SERVICE_RESPONSE_UNAVAILABLE";
+            if(cause is not null)
+                NativeCommitEventLog.Terminated(call.Diagnostic,target,call.Request,code,cause);
+            else
+                NativeCommitEventLog.Returned(call.Diagnostic,target,call.Request,code);
             // An interrupted frame makes the connection unusable. No automatic
             // reconnect/resend; the original frozen record remains the recovery route.
             if (held) Dispose();
-            string code = e is LedgerException le ? le.Code :
-                e is OperationCanceledException ? "CALL_INTERRUPTED" : "SERVICE_RESPONSE_UNAVAILABLE";
+            if(e is EventLogFailure)EventDiagnostics.Current?.Failed(e);
+            diagnosticOperation?.Finish(false,code,e is OperationCanceledException,cause:cause);
             return new(false, call.Request, call.Operation,
-                (invoked && effectCapable) || frozen?.MayHaveSubmitted == true, code, null);
+                (invoked && (effectCapable || leaseEffect)) || frozen?.MayHaveSubmitted == true, code, null);
         }
         finally
         {
+            diagnosticOperation?.Dispose();
+            deadline?.Dispose();
             requestOwner?.Dispose();
             if (held) calls.Release();
         }
     }
+
+    internal static MutationPipeReply DecodeReply(byte[] bytes, MutationCallBinding expected, bool challenge,
+        Guid? projectionGeneration = null) =>
+        MutationPipeProtocol.DecodeReply(bytes, expected, challenge, projectionGeneration);
 
     public void Dispose()
     {

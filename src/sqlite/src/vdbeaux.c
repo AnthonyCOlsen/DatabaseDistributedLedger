@@ -15,6 +15,10 @@
 #include "sqliteInt.h"
 #include "vdbeInt.h"
 
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+const u8 *sqlite3UddlStatementId(Vdbe *p){ return p ? p->uddlLogStatement : 0; }
+#endif
+
 /* Forward references */
 static void freeEphemeralFunction(sqlite3 *db, FuncDef *pDef);
 static void vdbeFreeOpArray(sqlite3 *, Op *, int);
@@ -29,6 +33,9 @@ Vdbe *sqlite3VdbeCreate(Parse *pParse){
   if( p==0 ) return 0;
   memset(&p->aOp, 0, sizeof(Vdbe)-offsetof(Vdbe,aOp));
   p->db = db;
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  sqlite3UddlLogId(p->uddlLogStatement);
+#endif
   if( db->pVdbe ){
     db->pVdbe->ppVPrev = &p->pVNext;
   }
@@ -132,6 +139,18 @@ void sqlite3VdbeSwap(Vdbe *pA, Vdbe *pB){
   tmp = *pA;
   *pA = *pB;
   *pB = tmp;
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+  /* Diagnostic lifecycle/active boundary belong to the caller's statement,
+  ** not to the replacement bytecode allocation used by reprepare. */
+  memcpy(pB->uddlLogStatement,pA->uddlLogStatement,16);
+  memcpy(pA->uddlLogStatement,tmp.uddlLogStatement,16);
+  pB->uddlLogCommitBoundary=pA->uddlLogCommitBoundary;
+  pA->uddlLogCommitBoundary=tmp.uddlLogCommitBoundary;
+  pB->uddlLogHasEffects=pA->uddlLogHasEffects;
+  pA->uddlLogHasEffects=tmp.uddlLogHasEffects;
+  pB->uddlLogRollbackState=pA->uddlLogRollbackState;
+  pA->uddlLogRollbackState=tmp.uddlLogRollbackState;
+#endif
   pTmp = pA->pVNext;
   pA->pVNext = pB->pVNext;
   pB->pVNext = pTmp;
@@ -478,11 +497,6 @@ int sqlite3VdbeAddFunctionCall(
 #ifdef SQLITE_ENABLE_UDDL_STEP2A
   pCtx->uddlFunctionScope = UDDL_FUNC_NONE;
   pCtx->uddlSchemaOp = 0;
-  /* Existing private deserialize/reopen primitive, never a SQL-name grant. */
-  if( sqlite3UddlFunctionAllowed(pParse->db, pFunc, nArg,
-                                 UDDL_FUNC_MEMDB_REOPEN,0) ){
-    pCtx->uddlFunctionScope = UDDL_FUNC_MEMDB_REOPEN;
-  }
 #endif
   pCtx->iOp = sqlite3VdbeCurrentAddr(v);
   addr = sqlite3VdbeAddOp4(v, eCallCtx ? OP_PureFunc : OP_Function,
@@ -493,6 +507,27 @@ int sqlite3VdbeAddFunctionCall(
 }
 
 #ifdef SQLITE_ENABLE_UDDL_STEP2A
+/* Mark only the internal program owned by sqlite3_deserialize(). Leaving
+** the scope off the prepare path also excludes reentrant SQL compilation. */
+int sqlite3VdbeUddlMemdbReopen(sqlite3_stmt *pStmt){
+  Vdbe *v = (Vdbe*)pStmt;
+  sqlite3_context *attach = 0;
+  int i;
+  for(i=0; i<v->nOp; i++){
+    VdbeOp *op = &v->aOp[i];
+    if( op->opcode!=OP_Function && op->opcode!=OP_PureFunc ) continue;
+    if( attach || op->p4type!=P4_FUNCCTX ) return SQLITE_AUTH;
+    attach = op->p4.pCtx;
+    if( !sqlite3UddlFunctionAllowed(v->db, attach->pFunc, attach->argc,
+                                   UDDL_FUNC_MEMDB_REOPEN,0) ){
+      return SQLITE_AUTH;
+    }
+  }
+  if( !attach ) return SQLITE_AUTH;
+  attach->uddlFunctionScope = UDDL_FUNC_MEMDB_REOPEN;
+  return SQLITE_OK;
+}
+
 /* Bind an already checked expression origin to its final function identity.
 ** Allocation failure cannot leave an executable, partially marked program. */
 void sqlite3VdbeUddlFunctionScope(
@@ -2979,6 +3014,114 @@ int sqlite3VdbeSetColName(
 /* Mark only compiler-owned end/rollback/savepoint-control opcodes. The
 ** local-control and frozen-retry consumers independently qualify their exact
 ** operation. A rollback marker is never a frozen-COMMIT retry grant. */
+void sqlite3UddlLogCommitStart(Vdbe *p, int implicitBoundary){
+  sqlite3 *db=p->db;
+  const Op *op;
+  Savepoint *savepoint;
+  int boundary=implicitBoundary ? 2 : 0;
+  if( db->publicationManaged!=3 || p->explain ) return;
+  if( implicitBoundary ) p->uddlLogHasEffects=1;
+  if( p->uddlLogCommitBoundary ) return;
+  if( !implicitBoundary && p->uddlBoundaryOp>0 && p->uddlBoundaryOp<=p->nOp ){
+    op=&p->aOp[p->uddlBoundaryOp-1];
+    if( (op->opcode==OP_AutoCommit && op->p1==1 && op->p2==1) ||
+        (op->opcode==OP_Savepoint && op->p1==SAVEPOINT_ROLLBACK) ){
+      u32 flags=sqlite3UddlRequestFlags(db);
+      sqlite3UddlLogId(db->uddlLogAttempt);
+      p->uddlLogRollbackState=(u8)(
+          (!db->pUddlFrozen && !sqlite3UddlHasRequest(db)) ? 1 :
+          (flags&SQLITE_UDDL_ACCEPTANCE_CONFIRMED) ? 4 :
+          (flags&SQLITE_UDDL_PREPARATION_CONFIRMED) ? 3 :
+          (flags&SQLITE_UDDL_POSSIBLE_SUBMISSION) ? 2 : 5);
+      return;
+    }
+    if( op->opcode==OP_AutoCommit && op->p1==1 && op->p2==0 ) boundary=1;
+    else if( op->opcode==OP_Savepoint && op->p1==SAVEPOINT_RELEASE &&
+             db->isTransactionSavepoint && op->p4.z ){
+      for(savepoint=db->pSavepoint; savepoint; savepoint=savepoint->pNext){
+        if( sqlite3StrICmp(savepoint->zName,op->p4.z)==0 ) break;
+      }
+      if( savepoint && !savepoint->pNext ) boundary=3;
+    }
+  }
+  if( !boundary ) return;
+  p->uddlLogCommitBoundary=(u8)boundary;
+  if( !implicitBoundary ) p->uddlLogHasEffects=db->pUddlFrozen!=0;
+  sqlite3UddlLogId(db->uddlLogAttempt);
+  sqlite3UddlLogEvent(db,p->uddlLogStatement,"COMMIT_STARTED",boundary==1
+      ? "{\"boundary\":\"EXPLICIT_COMMIT\"}" : boundary==2
+      ? "{\"boundary\":\"IMPLICIT_COMPLETION\"}" : "{\"boundary\":\"OUTERMOST_RELEASE\"}");
+}
+void sqlite3UddlLogCommitFinish(Vdbe *p, int rc){
+  char details[1600];
+  sqlite3 *db=p->db;
+  const char *boundary,*success,*reason,*count,*state,*possible;
+  char cleanupPrimary[24],cleanupExtended[24];
+  int noEffects,nativeFailure;
+  if( p->uddlLogRollbackState ){
+    const char *states[]={"UNKNOWN","NOT_SUBMITTED","POSSIBLE_SUBMISSION","PREPARED","ACCEPTED","UNKNOWN"};
+    sqlite3_snprintf(sizeof(details),details,
+      "{\"native_primary\":%d,\"native_extended\":%d,\"submission_state\":\"%s\"}",
+      rc&255,rc,states[p->uddlLogRollbackState]);
+    sqlite3UddlLogEvent(db,p->uddlLogStatement,"ROLLBACK_FINISHED",details);
+    p->uddlLogRollbackState=0;
+  }
+  if( !p->uddlLogCommitBoundary ) return;
+  noEffects=(rc==SQLITE_DONE || rc==SQLITE_OK) && !p->uddlLogHasEffects &&
+      !db->pUddlFrozen && !sqlite3UddlHasRequest(db);
+  nativeFailure=p->uddlLogHasEffects &&
+      (((db->uddlDiagnosticKnown&1)!=0 && db->uddlOriginalRc!=SQLITE_OK) ||
+       ((db->uddlDiagnosticKnown&2)!=0 && db->uddlFinalRc!=SQLITE_OK));
+  count=noEffects ? "\"0\"" : "null";
+  state=noEffects ? "NOT_SUBMITTED" : "UNKNOWN";
+  possible=noEffects ? "false" : "null";
+  sqlite3_snprintf(sizeof(cleanupPrimary),cleanupPrimary,"null");
+  sqlite3_snprintf(sizeof(cleanupExtended),cleanupExtended,"null");
+  if( p->uddlLogHasEffects && (db->uddlDiagnosticKnown&4)!=0 && db->uddlCleanupRc!=SQLITE_OK ){
+    sqlite3_snprintf(sizeof(cleanupPrimary),cleanupPrimary,"%d",db->uddlCleanupRc&255);
+    sqlite3_snprintf(sizeof(cleanupExtended),cleanupExtended,"%d",db->uddlCleanupRc);
+  }
+  reason=(rc==SQLITE_DONE || rc==SQLITE_OK) ? "COMPLETED" : nativeFailure ? "NATIVE_FAILURE" : "UNKNOWN";
+  boundary=p->uddlLogCommitBoundary==1 ? "EXPLICIT_COMMIT" :
+      p->uddlLogCommitBoundary==2 ? "IMPLICIT_COMPLETION" : "OUTERMOST_RELEASE";
+  success=(rc==SQLITE_DONE || rc==SQLITE_OK) ? "SUCCESS" : "FAILURE";
+  sqlite3_snprintf(sizeof(details),details,
+      "{\"boundary\":\"%s\",\"native_primary\":%d,\"native_extended\":%d,"
+      "\"service_code\":null,\"cleanup_primary\":%s,\"cleanup_extended\":%s,"
+      "\"result\":\"%s\",\"terminal_reason\":\"%s\","
+      "\"limit\":{\"scope\":\"%s\",\"name\":null,\"operation_id\":null,"
+      "\"budget\":null,\"observed\":null,\"unit\":null},"
+      "\"required_count\":%s,\"durable_count\":%s,\"acknowledged_count\":%s,"
+      "\"last_ack_id\":null,\"last_ack_coverage_first\":null,\"last_ack_coverage_last\":null,"
+      "\"last_ack_elapsed_ms\":null,\"publication_state\":\"%s\","
+      "\"preparation_confirmed\":%s,\"acceptance_confirmed\":%s,\"possible_submission\":%s}",
+      boundary,rc&255,rc,cleanupPrimary,cleanupExtended,success,reason,
+      rc==SQLITE_DONE || rc==SQLITE_OK || nativeFailure ? "NONE" : "UNKNOWN",
+      count,count,count,state,possible,possible,possible);
+  sqlite3UddlLogEvent(db,p->uddlLogStatement,"COMMIT_FINISHED",details);
+  {
+    int selected=sqlite3UddlLogResult(db,rc);
+    u32 flags=sqlite3UddlRequestFlags(db);
+    const char *publication=noEffects ? "NOT_SUBMITTED" :
+        (flags&SQLITE_UDDL_PUBLICATION_COMPLETE) ? "COMPLETE" :
+        (flags&SQLITE_UDDL_ACCEPTANCE_CONFIRMED) ? "ACCEPTED_PENDING" :
+        (flags&SQLITE_UDDL_PREPARATION_CONFIRMED) ? "PREPARED" :
+        (flags&SQLITE_UDDL_POSSIBLE_SUBMISSION) ? "POSSIBLE_SUBMISSION" : "UNKNOWN";
+    const char *next=(flags&(SQLITE_UDDL_POSSIBLE_SUBMISSION|
+        SQLITE_UDDL_PREPARATION_CONFIRMED|SQLITE_UDDL_ACCEPTANCE_CONFIRMED)) ?
+        "LOOKUP" : "WAIT_REPAIR";
+    sqlite3_snprintf(sizeof(details),details,
+        "{\"native_primary\":%d,\"native_extended\":%d,\"overridden\":%s,"
+        "\"publication_state\":\"%s\",\"possible_submission\":%s,\"next_action\":\"%s\"}",
+        selected&255,selected,selected!=rc ? "true":"false",publication,
+        noEffects?"false":(flags&SQLITE_UDDL_POSSIBLE_SUBMISSION)?"true":"null",next);
+    /* Private return-selection handoff. The adapter captures the reserved
+    ** override or retires its unused contingency; never a public event itself. */
+    sqlite3UddlLogEvent(db,p->uddlLogStatement,"@COMMIT_RETURN",details);
+  }
+  p->uddlLogCommitBoundary=0;
+}
+
 void sqlite3VdbeUddlBoundary(Vdbe *p, int addr){
   /* AddOp can return a sentinel address after allocation failure. Do not
   ** manufacture a retry marker for a statement that failed to compile. */
@@ -3108,6 +3251,15 @@ static int uddlCommitBeforePager(sqlite3 *db, Vdbe *p){
     p->pUddlEmptyBatch=batch;
     p->pUddlEmptyImage=image;
     return SQLITE_OK;
+  }
+  sqlite3UddlLogCommitStart(p,1);
+  if( db->uddlLogFailure ){
+    /* The completion obligation must exist before freezing/submitting this
+    ** implicit boundary. No request has crossed the bridge on this path. */
+    rc=sqlite3UddlLogResult(db,SQLITE_OK);
+    sqlite3UddlEventBatchFree(batch);
+    sqlite3UddlImageFree(image);
+    goto refused;
   }
   db->pUddlFrozenImage=image;
   db->pUddlFrozen=batch;

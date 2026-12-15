@@ -34,6 +34,10 @@ internal sealed record MutationRoutedLocation(MutationDatabaseTarget Target, Gui
 [SupportedOSPlatform("windows")]
 internal sealed class MutationHost : IDisposable
 {
+    internal ServiceEventLog? EventLog { get; set; }
+#if UDDL_REPLAY_TEST
+    internal ReplayTestHold? ReplayTest { get; set; }
+#endif
     private const int MaxContexts = 64, MaxQueuedCalls = 32;
     private readonly object gate = new();
     private readonly Dictionary<string, Context> contexts = new(Paths.Comparer);
@@ -45,6 +49,7 @@ internal sealed class MutationHost : IDisposable
     private const int MaxSessions = 64;
     private long inFlightBytes;
     private const long MaxHostBytes = 128L * 1024 * 1024, MaxContextBytes = 32L * 1024 * 1024;
+    private readonly SemaphoreSlim projectionWorkers = new(2, 2);
 
     // Registry membership only, including retained automatic locations. This
     // snapshot asserts neither successful activation nor projection readiness.
@@ -96,7 +101,7 @@ internal sealed class MutationHost : IDisposable
                     "Registered database and recovery locations must be disjoint.");
                 locations.Add(path);
             }
-            if (!contexts.TryAdd(target.DatabasePath, new Context(registration)))
+            if (!contexts.TryAdd(target.DatabasePath, new Context(registration, this)))
                 throw new LedgerException("SERVICE_BINDING_MISMATCH", 4, "Duplicate registered database target.");
         }
         if (resolveGenerations)
@@ -107,7 +112,7 @@ internal sealed class MutationHost : IDisposable
                 {
                     var resolved = MutationResetRoutes.Select(pair.Value.Registration);
                     _ = pair.Value.Stop(); // Never started; no queued call or owner.
-                    contexts[pair.Key] = new Context(resolved);
+                    contexts[pair.Key] = new Context(resolved, this);
                 }
                 catch (Exception e) when (e is LedgerException or IOException or UnauthorizedAccessException)
                 {
@@ -135,7 +140,7 @@ internal sealed class MutationHost : IDisposable
            a.StartsWith(Path.EndsInDirectorySeparator(b) ? b : b + Path.DirectorySeparatorChar, Paths.Comparison) ||
            b.StartsWith(Path.EndsInDirectorySeparator(a) ? a : a + Path.DirectorySeparatorChar, Paths.Comparison);
 
-    internal Session Connect(MutationDatabaseTarget supplied)
+    internal Session Connect(MutationDatabaseTarget supplied, ProjectionPeerLifetime? peer = null, Func<bool>? transportAlive = null)
     {
         var target = MutationCallBinding.Create(supplied, MutationCallOperation.Identity, Guid.NewGuid()).Target;
         lock (gate)
@@ -147,7 +152,7 @@ internal sealed class MutationHost : IDisposable
             // Connecting/challenging has no activation effect. A returning call
             // must prove its exact database binding before reacquiring an owner.
             Errors.Require(sessions.Count < MaxSessions, "RESOURCE_LIMIT", 5, "Service connection capacity exceeded.");
-            var session = new Session(this, target);
+            var session = new Session(this, target, peer, transportAlive);
             sessions.Add(session);
             return session;
         }
@@ -251,7 +256,7 @@ internal sealed class MutationHost : IDisposable
                 ObjectDisposedException.ThrowIf(stopped, this);
                 contexts.EnsureCapacity(contexts.Count + 1);
                 groups.EnsureCapacity(groups.Count + 1);
-                var context = new Context(registration);
+                var context = new Context(registration, this);
                 try
                 {
                     var group = groups.FirstOrDefault(g => g.LedgerId == target.LedgerId && g.GenesisHash == target.GenesisHash);
@@ -293,7 +298,7 @@ internal sealed class MutationHost : IDisposable
                     "Original owner is draining; retry the same correlated call after release.");
                 Errors.Require(drain.IsCompletedSuccessfully, "CONTEXT_RELEASE_UNCERTAIN", 4,
                     "Original owner has not established release.");
-                var replacement = new Context(resolved);
+                var replacement = new Context(resolved, this);
                 try { prior.Group.Replace(prior, replacement); }
                 catch { _ = replacement.Stop(); throw; }
                 contexts[resolved.Target.DatabasePath] = replacement;
@@ -310,21 +315,32 @@ internal sealed class MutationHost : IDisposable
     }
 
     private Task<T> Submit<T>(Context original, MutationAuthenticatedCall call,
-        Func<MutationService, T> operation, int payloadBytes, bool authorityTraffic = false)
+        Func<MutationService, T> operation, int payloadBytes, bool authorityTraffic = false, FrozenIntent? resume = null)
     {
+        Context context;
+        IDisposable budget;
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(stopped, this);
             if (original.IsOwnerThread) throw new InvalidOperationException("Reentrant host dispatch is unsupported.");
-            var context = AcquireContext(original, call);
-            var budget = Reserve(context, payloadBytes, history: authorityTraffic);
-            try
-            {
-                context.AuthorizeFirstSetup(call);
-                return context.Enqueue(operation, budget.Dispose, history: authorityTraffic);
-            }
+            context = AcquireContext(original, call);
+            budget = Reserve(context, payloadBytes, history: authorityTraffic);
+            try { context.AuthorizeFirstSetup(call); }
             catch { budget.Dispose(); throw; }
         }
+        // The exact original Context and capacity lease remain bound. Enqueue
+        // rechecks retirement under its lifecycle lock; logging never waits
+        // under the host's registry lock and cannot select a replacement owner.
+        try
+        {
+            var diagnostic=call.Diagnostic??EventLog?.For(call.Binding);
+            diagnostic?.Check();
+            return context.Enqueue(operation,budget.Dispose,history:authorityTraffic,diagnostic:diagnostic,
+                resume: !authorityTraffic && call.Binding.Operation == MutationCallOperation.Resume &&
+                    MutationCallBinding.SameTarget(context.Target, call.Binding.Target) &&
+                    call.Binding.Request == resume?.Request ? resume : null);
+        }
+        catch { budget.Dispose(); throw; }
     }
 
     // Called under gate, only after consuming this call's database-key proof.
@@ -346,7 +362,7 @@ internal sealed class MutationHost : IDisposable
         Errors.Require(drain.IsCompletedSuccessfully, "CONTEXT_RELEASE_UNCERTAIN", 4,
             "The prior location owner has not confirmed release; preserve original recovery evidence.");
 
-        var replacement = new Context(context.Registration);
+        var replacement = new Context(context.Registration, this);
         try { context.Group.Replace(context, replacement); }
         catch { _ = replacement.Stop(); throw; }
         contexts[context.Target.DatabasePath] = replacement;
@@ -362,10 +378,11 @@ internal sealed class MutationHost : IDisposable
     {
         long hostLimit = history ? MaxHostBytes : MaxHostBytes / 4;
         long contextLimit = history ? MaxContextBytes : MaxContextBytes / 4;
-        Errors.Require(bytes > 0 && bytes <= contextLimit &&
-            Volatile.Read(ref inFlightBytes) <= hostLimit - bytes &&
-            Volatile.Read(ref context.InFlightBytes) <= contextLimit - bytes,
-            "RESOURCE_LIMIT", 5, "Host/context retained-input budget exhausted; call was not queued.");
+        const string exhausted="Host/context retained-input budget exhausted; call was not queued.";
+        Errors.Require(bytes>0,"RESOURCE_LIMIT",5,exhausted);
+        Errors.Within(bytes,contextLimit,null,"BYTES",exhausted);
+        Errors.Within(Volatile.Read(ref inFlightBytes)+bytes,hostLimit,null,"BYTES",exhausted);
+        Errors.Within(Volatile.Read(ref context.InFlightBytes)+bytes,contextLimit,null,"BYTES",exhausted);
         var budget = new CallBudget(this, context, bytes);
         Interlocked.Add(ref inFlightBytes, bytes);
         Interlocked.Add(ref context.InFlightBytes, bytes);
@@ -421,7 +438,8 @@ internal sealed class MutationHost : IDisposable
 
     // Compatibility operation. Ordinary authenticated calls use the same automatic
     // acquisition, so returning callers need no separate manual Reopen step.
-    private async Task<Session> Reopen(Context original, MutationAuthenticatedCall call)
+    private async Task<Session> Reopen(Context original, MutationAuthenticatedCall call, ProjectionPeerLifetime? peer,
+        Func<bool>? transportAlive)
     {
         Task ready;
         lock (gate)
@@ -431,7 +449,7 @@ internal sealed class MutationHost : IDisposable
             ready = AcquireContext(original, call).Start();
         }
         await ready.ConfigureAwait(false);
-        return Connect(original.Target);
+        return Connect(original.Target, peer, transportAlive);
     }
 
     // Trusted internal history ingress. The separate bounded client route requires
@@ -480,36 +498,167 @@ internal sealed class MutationHost : IDisposable
         private readonly MutationHost host;
         private readonly MutationDatabaseTarget target;
         private readonly MutationAuthenticatedCall.Challenges challenges = new();
+        private readonly ProjectionApplicationContext projectionContext;
+        private readonly ProjectionPeerLifetime? peer;
+        private readonly Func<bool>? transportAlive;
+        private Task? projectionDiscoveryPulse;
+        private EventDiagnosticContext? projectionDiagnostic;
         private int closed;
-        internal Session(MutationHost host, MutationDatabaseTarget target) { this.host = host; this.target = target; }
+        internal EventDiagnosticContext? LastDiagnostic {get;private set;}
+        internal void ClearDiagnostic()=>LastDiagnostic=null;
+        internal Session(MutationHost host, MutationDatabaseTarget target, ProjectionPeerLifetime? peer, Func<bool>? transportAlive)
+        {
+            this.host = host;
+            this.target = target;
+            this.peer = peer;
+            this.transportAlive = transportAlive;
+            projectionContext = new(peer is null ? null : peer.Exited, transportAlive);
+        }
+
+        internal async Task<MutationRoutedProjectionExecution> ExecuteProjection(MutationDatabaseTarget supplied,
+            MutationDatabaseProof proof, Guid correlation, Guid replayId, CancellationToken stop)
+        {
+            var call = Authenticate(supplied, proof, MutationCallOperation.ExecuteProjection, correlation, replayId: replayId);
+            projectionDiagnostic=call.Diagnostic;
+            using var diagnosticScope=EventDiagnostics.Enter(call.Diagnostic);
+            await host.projectionWorkers.WaitAsync(stop).ConfigureAwait(false);
+            try
+            {
+                var context = host.Resolve(call);
+                var recovered = await host.Submit(context, call,
+                    service => service.RecoverProjection(call, correlation, replayId, projectionContext), 1024).ConfigureAwait(false);
+                if (recovered is not null) return recovered;
+                using var work = await host.Submit(context, call,
+                    service => service.PrepareProjection(call, correlation, replayId, projectionContext), 1024).ConfigureAwait(false);
+#if UDDL_REPLAY_TEST
+                // PrepareProjection has confirmed the journal start, drained generation
+                // and STAT rotation. Its owner turn and physical fence have both ended.
+                if (host.ReplayTest is { } hook)
+                    await work.WaitForTestRelease(hook, stop).ConfigureAwait(false);
+#endif
+                ProjectionExecutionWork.Built built;
+                try { built = await Task.Run(() => work.Build(stop), stop).ConfigureAwait(false); }
+                catch (LedgerException e) when (work.Attempt is not null && ProjectionReplayEntry.CanRecordBuildFailure(e))
+                {
+                    _ = await host.Submit(context, call,
+                        service => service.FailUninstalledProjection(call, correlation, work, e), 1024).ConfigureAwait(false);
+#if UDDL_REPLAY_TEST
+                    host.ReplayTest?.Failed(replayId, target);
+#endif
+                    throw;
+                }
+                try
+                {
+                    return await host.Submit(context, call,
+                        service => service.FinishProjection(call, correlation, work, built, stop), 1024).ConfigureAwait(false);
+                }
+                finally { built.DiscardUnreserved(); }
+            }
+            catch(Exception error)
+            {
+                call.Diagnostic?.ProjectionFailed(error, replayId);
+                if(error is not (LedgerException or IOException or UnauthorizedAccessException or OperationCanceledException))
+                    EventDiagnostics.Emit("UNEXPECTED_EXCEPTION",new{error=new EventLogSchema.Error("UNEXPECTED_EXCEPTION"),possible_effect=(bool?)null});
+                throw;
+            }
+            finally { host.projectionWorkers.Release(); }
+        }
         internal MutationDatabaseTarget Target => target;
 
         private MutationCallBinding Bind(MutationDatabaseTarget supplied, MutationCallOperation operation,
             Guid request, FrozenIntent? intent = null, int position = -1, MutationConsentInput? consent = null,
-            MutationHistoryInput? historyInput = null, MutationConfigurationInput? configuration = null)
+            MutationHistoryInput? historyInput = null, MutationConfigurationInput? configuration = null, Guid? replayId = null, Guid? projectionGeneration = null)
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref closed) != 0, this);
-            var call = MutationCallBinding.Create(supplied, operation, request, intent, position, consent, historyInput, configuration);
+            var call = MutationCallBinding.Create(supplied, operation, request, intent, position, consent, historyInput, configuration, replayId, projectionGeneration);
             // Every ordinary call supplies its target. A session cannot substitute
             // missing fields or silently retarget another registered database.
             if (!MutationCallBinding.SameTarget(target, call.Target))
                 throw new LedgerException("SERVICE_BINDING_MISMATCH", 4, "Call target differs from this session's original database binding.");
-            return call;
+            return call with {Diagnostic=EventCallCorrelation.Current};
         }
 
         internal MutationDatabaseChallenge Challenge(MutationDatabaseTarget supplied, MutationCallOperation operation,
             Guid request, FrozenIntent? intent = null, int position = -1, MutationConsentInput? consent = null,
-            MutationHistoryInput? historyInput = null, MutationConfigurationInput? configuration = null)
-            => challenges.Issue(Bind(supplied, operation, request, intent, position, consent, historyInput, configuration));
+            MutationHistoryInput? historyInput = null, MutationConfigurationInput? configuration = null, Guid? replayId = null, Guid? projectionGeneration = null)
+            => challenges.Issue(Bind(supplied, operation, request, intent, position, consent, historyInput, configuration, replayId, projectionGeneration));
 
         private MutationAuthenticatedCall Authenticate(MutationDatabaseTarget supplied, MutationDatabaseProof proof,
             MutationCallOperation operation, Guid request, FrozenIntent? intent = null, int position = -1, MutationConsentInput? consent = null,
-            MutationHistoryInput? historyInput = null, MutationConfigurationInput? configuration = null)
-            => challenges.Consume(Bind(supplied, operation, request, intent, position, consent, historyInput, configuration), proof);
+            MutationHistoryInput? historyInput = null, MutationConfigurationInput? configuration = null, Guid? replayId = null, Guid? projectionGeneration = null)
+        {
+            var result = challenges.Consume(Bind(supplied, operation, request, intent, position, consent, historyInput, configuration, replayId, projectionGeneration), proof);
+            LastDiagnostic=result.Diagnostic=host.EventLog?.For(result.Binding);
+            LastDiagnostic?.RequireHealthy();
+            if(LastDiagnostic is { Correlation.RequestId: not null } diagnostic)
+            diagnostic.Emit("SERVICE_REQUEST_STATE", new {
+                phase="AUTHENTICATED_RECEIVED",outcome="PENDING",required_count=(string?)null,
+                durable_count=(string?)null,error=new EventLogSchema.Error(null),next_action="NONE"
+            });
+            LastDiagnostic?.RequireHealthy();
+            return result;
+        }
+
+        internal Task<MutationRoutedProjectionRead> ProjectionRead(MutationDatabaseTarget supplied,
+            MutationDatabaseProof proof, MutationCallOperation operation, Guid leaseId, Guid? generation, int position,
+            ProjectionReadiness.Subscription? subscription = null)
+        {
+            var call = Authenticate(supplied, proof, operation, leaseId, position: position, projectionGeneration: generation);
+            return host.Submit(host.Resolve(call), call,
+                service => service.ProjectionRead(call, operation, leaseId, generation, position, projectionContext, subscription), 1024);
+        }
+
+        internal Task<MutationRoutedReplay> Replay(MutationDatabaseTarget supplied, MutationDatabaseProof proof,
+            MutationCallOperation operation, Guid correlation, Guid replayId)
+        {
+            var call = Authenticate(supplied, proof, operation, correlation, replayId: replayId);
+#if UDDL_REPLAY_TEST
+            if (host.ReplayTest is { } hook && host.RegisteredContextCount == 1 && hook.IsArmedFor(replayId))
+                return host.Submit(host.Resolve(call), call, service =>
+                {
+                    var result = service.Replay(call, operation, correlation, replayId);
+                    if (result.Disposition == "admitted" && result.RequestDurable == true && !result.Replay.Automatic)
+                        hook.Admitted(replayId, result.Target);
+                    return result;
+                }, 1024);
+#endif
+            return host.Submit(host.Resolve(call), call, service => service.Replay(call, operation, correlation, replayId), 1024);
+        }
+
+        internal Task<MutationRoutedProjectionClaim> ClaimProjection(MutationDatabaseTarget supplied,
+            MutationDatabaseProof proof, Guid correlation, Guid replayId)
+        {
+            var call = Authenticate(supplied, proof, MutationCallOperation.ClaimProjection, correlation, replayId: replayId);
+            return host.Submit(host.Resolve(call), call,
+                service => service.ClaimProjection(call, correlation, replayId, projectionContext), 1024);
+        }
+
+        internal async Task<MutationRoutedProjectionHint> WaitProjectionHint(MutationDatabaseTarget supplied,
+            MutationDatabaseProof proof, Guid correlation, CancellationToken stop)
+        {
+            var call = Authenticate(supplied, proof, MutationCallOperation.WaitProjectionHint, correlation);
+            var pulse = await host.Submit(host.Resolve(call), call,
+                service => service.ObserveProjectionPulse(call, correlation), 1024).ConfigureAwait(false);
+            // The owning Ledger scheduler is free before this wait starts.
+            var discovered = Interlocked.Exchange(ref projectionDiscoveryPulse, null);
+            bool signaled = await ProjectionAdvisory.WaitAfterDiscovery(discovered, pulse, TimeSpan.FromSeconds(1), stop)
+                .ConfigureAwait(false);
+            Errors.Require(projectionContext.Connected, "SERVICE_RESPONSE_UNAVAILABLE", 4,
+                "The original advisory connection is no longer available.");
+            return new(target, correlation, signaled);
+        }
+
+        internal Task<MutationRoutedProjectionWork> DiscoverProjectionWork(MutationDatabaseTarget supplied,
+            MutationDatabaseProof proof, Guid correlation)
+        {
+            var call = Authenticate(supplied, proof, MutationCallOperation.DiscoverProjectionWork, correlation);
+            return host.Submit(host.Resolve(call), call, service => service.DiscoverProjectionWork(call, correlation, projectionContext,
+                pulse => Volatile.Write(ref projectionDiscoveryPulse, pulse)), 1024);
+        }
 
         private Task<MutationRoutedObservation> Call(MutationAuthenticatedCall call,
-            Func<MutationService, MutationRequestObservation> operation, int payloadBytes = 1024, bool authorityTraffic = false)
-            => host.Submit(host.Resolve(call), call, service => new MutationRoutedObservation(target, operation(service)), payloadBytes, authorityTraffic);
+            Func<MutationService, MutationRequestObservation> operation, int payloadBytes = 1024, bool authorityTraffic = false, FrozenIntent? resume = null)
+            => host.Submit(host.Resolve(call), call, service => new MutationRoutedObservation(target, operation(service)), payloadBytes, authorityTraffic, resume);
 
         internal Task<MutationRoutedConsent> CountersignConsent(MutationDatabaseTarget supplied,
             MutationDatabaseProof proof, Guid request, MutationConsentInput input, bool recoverOnly)
@@ -555,6 +704,13 @@ internal sealed class MutationHost : IDisposable
             var call = Authenticate(supplied, proof, MutationCallOperation.ReadHistory, correlation, historyInput: input);
             return host.Submit(host.Resolve(call), call, service => service.ReadHistory(call, correlation, input), input.ResidentBound);
         }
+        internal Task<MutationRoutedHistory> ProjectionHistory(MutationDatabaseTarget supplied,
+            MutationDatabaseProof proof, Guid correlation)
+        {
+            var call = Authenticate(supplied, proof, MutationCallOperation.ProjectionHistory, correlation);
+            return host.Submit(host.Resolve(call), call, service => service.ProjectionHistory(call, correlation),
+                (int)MutationHistorySelection.MaxResultWorkingBytes);
+        }
         internal Task<MutationRoutedImport> ImportHistory(MutationDatabaseTarget supplied,
             MutationDatabaseProof proof, Guid correlation, MutationHistoryInput input)
         {
@@ -569,10 +725,11 @@ internal sealed class MutationHost : IDisposable
             return host.Submit(host.Resolve(call), call, service => service.ClassifyHistory(call, correlation, input),
                 input.ResidentBound);
         }
-        internal Task<MutationRoutedStatus> Status(MutationDatabaseTarget supplied, MutationDatabaseProof proof, Guid correlation)
+        internal Task<MutationRoutedStatus> Status(MutationDatabaseTarget supplied, MutationDatabaseProof proof, Guid correlation, Guid? replayId = null)
         {
-            var call = Authenticate(supplied, proof, MutationCallOperation.Status, correlation);
-            return host.Submit(host.Resolve(call), call, service => service.Status(call, correlation), 1024);
+            var call = Authenticate(supplied, proof, replayId is null ? MutationCallOperation.Status : MutationCallOperation.ReadReplay,
+                correlation, replayId: replayId);
+            return host.Submit(host.Resolve(call), call, service => service.Status(call, correlation, replayId), 1024);
         }
         internal Task<MutationRoutedRegistration> Identity(MutationDatabaseTarget supplied, MutationDatabaseProof proof, Guid request)
         {
@@ -594,7 +751,7 @@ internal sealed class MutationHost : IDisposable
         internal Task<Session> Reopen(MutationDatabaseTarget supplied, MutationDatabaseProof proof, Guid request)
         {
             var call = Authenticate(supplied, proof, MutationCallOperation.Reopen, request);
-            return host.Reopen(host.Resolve(call), call);
+            return host.Reopen(host.Resolve(call), call, peer, transportAlive);
         }
         internal Task<MutationRoutedObservation> Lookup(MutationDatabaseTarget supplied, MutationDatabaseProof proof, Guid request, FrozenIntent? intent = null)
         {
@@ -632,7 +789,7 @@ internal sealed class MutationHost : IDisposable
         {
             ArgumentNullException.ThrowIfNull(intent);
             var call = Authenticate(supplied, proof, MutationCallOperation.Resume, intent.Request, intent);
-            return Call(call, service => service.Resume(call, intent), checked(intent.EncodedSize + 1024), IsRevocation(intent));
+            return Call(call, service => service.Resume(call, intent), checked(intent.EncodedSize + 1024), IsRevocation(intent), resume: intent);
         }
         internal Task<MutationRoutedObservation> ResumeRetained(MutationDatabaseTarget supplied, MutationDatabaseProof proof, Guid request)
         {
@@ -650,6 +807,9 @@ internal sealed class MutationHost : IDisposable
         public void Dispose()
         {
             if (Interlocked.Exchange(ref closed, 1) != 0) return;
+            projectionContext.Disconnect();
+            if(projectionDiagnostic is {} diagnostic)
+                diagnostic.Emit("PROJECTOR_CONTEXT_CHANGED",new{availability="CONNECTION_UNAVAILABLE",reason="DISCONNECT"});
             challenges.Dispose();
             host.Release(this);
             // Already queued P/A work remains owned by its context. Closing
@@ -662,6 +822,7 @@ internal sealed class MutationHost : IDisposable
     // under that lock. Independent groups keep separate threads.
     internal sealed class ContextGroup
     {
+        internal Guid DiagnosticOwner { get; } = Guid.NewGuid();
         private readonly object lifecycleGate = new();
         private readonly List<Context> members;
         private readonly MutationDatabaseTarget[] bindings;
@@ -825,9 +986,29 @@ internal sealed class MutationHost : IDisposable
 
     internal sealed class Context
     {
-        private sealed record Call(Action<MutationService> Execute, Action<Exception> Refuse);
+        internal sealed record Call(Action<MutationService> Execute, Action<Exception> Refuse,
+            Action<bool,long>? Removed=null, FrozenIntent? Resume=null, Task? Capture=null)
+        {
+            internal long? Admitted { get; private set; }
+            internal bool TryEnqueue(BlockingCollection<Call> destination)
+            {
+                // A consumer may take this call before TryAdd returns. Sample at
+                // the nonblocking admission boundary, before publishing the call.
+                // An unsuccessful add never exposes this sample to a consumer.
+                if (Removed is not null) Admitted=System.Diagnostics.Stopwatch.GetTimestamp();
+                return destination.TryAdd(this);
+            }
+            internal void Selected() => Removed?.Invoke(false,Admitted!.Value);
+            internal void Drain(Exception error)
+            {
+                try { Removed?.Invoke(true,Admitted!.Value); }
+                catch(Exception) { /* original refusal remains primary; queued context carries the fault */ }
+                Refuse(error);
+            }
+        }
         private readonly MutationDatabaseRegistration registration;
-        private readonly BlockingCollection<Call> queue = new(MaxQueuedCalls);
+        private readonly ConcurrentQueue<Call> ordinary = new();
+        private readonly BlockingCollection<Call> queue;
         private readonly BlockingCollection<Call> historyQueue = new(8);
         private readonly TaskCompletionSource stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -836,8 +1017,31 @@ internal sealed class MutationHost : IDisposable
         private MutationService? service;
         private MutationSharedOwnership? sharedOwnership;
         private MutationSharedHistory? sharedHistory;
-        private bool started, queuesDisposed, backgroundLast, preferMaintenance;
+        private bool started, queuesDisposed, preferMaintenance;
+        private const int MaxOrdinaryBurst = 2;
+        // Start eligible for due work. Only ordinary FIFO selections consume this burst.
+        private int ordinarySinceBackground = MaxOrdinaryBurst;
         private int authorityBurst;
+        private bool recoveryOwed;
+
+        // Only the group owner removes calls. Peek without searching or taking
+        // an unready head. Retirement and admission serialize with the final take.
+        private Call? TakeMatchingResume(FrozenIntent pending)
+        {
+            if (recoveryOwed || !ordinary.TryPeek(out var head) ||
+                head.Capture?.IsCompletedSuccessfully != true || head.Resume is not { } intent ||
+                intent.Request != pending.Request ||
+                !intent.ManifestCopy().AsSpan().SequenceEqual(pending.ManifestCopy()) ||
+                !intent.PayloadCopy().AsSpan().SequenceEqual(pending.PayloadCopy())) return null;
+            lock (lifecycleGate)
+            {
+                if (Retired || !queue.TryTake(out var taken)) return null;
+                recoveryOwed = true;
+                authorityBurst = 0;
+                ordinarySinceBackground = MaxOrdinaryBurst;
+                return taken;
+            }
+        }
         private long nextRecovery, nextMaintenance;
         internal Task Ready => ready.Task;
         internal bool Stopped => stopped.Task.IsCompleted;
@@ -856,7 +1060,9 @@ internal sealed class MutationHost : IDisposable
         internal MutationDatabaseRegistration Registration => registration;
         internal ContextGroup Group => group ?? throw new InvalidOperationException("Context lacks a registered owner.");
         internal bool IsOwnerThread => group?.IsOwnerThread == true;
-        internal Context(MutationDatabaseRegistration registration) => this.registration = registration;
+        private readonly MutationHost host;
+        internal Context(MutationDatabaseRegistration registration, MutationHost host)
+        { this.registration = registration; this.host=host; queue = new(ordinary, MaxQueuedCalls); }
 
         internal void Bind(ContextGroup owner)
         {
@@ -866,20 +1072,102 @@ internal sealed class MutationHost : IDisposable
 
         // Admission retains this exact Context object. Later reacquisition cannot
         // retarget queued work or replace the original request/P/A evidence.
-        internal Task<T> Enqueue<T>(Func<MutationService, T> operation, Action releaseBudget, bool history = false)
+        internal Task<T> Enqueue<T>(Func<MutationService, T> operation, Action releaseBudget, bool history = false, EventDiagnosticContext? diagnostic = null, FrozenIntent? resume = null)
         {
             if (IsOwnerThread) throw new InvalidOperationException("Reentrant host dispatch is unsupported.");
-            lock (lifecycleGate)
+            var queued=diagnostic?.Correlation.RequestId is not null?
+                diagnostic.Prepare("SERVICE_REQUEST_STATE"):null;
+            var completion=diagnostic?.Correlation.RequestId is not null?
+                diagnostic.Prepare("SERVICE_REQUEST_STATE"):null;
+            var captured=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            EventDiagnosticObligation? dequeue=null;
+            void Removed(bool refuse,long inserted)
             {
-                _ = Start();
-                if (Retired) throw new LedgerException("CONTEXT_RETIRED", 4, "Context cannot accept this call.");
-                var reply = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
-                if (!(history ? historyQueue : queue).TryAdd(new(
-                    service => { try { reply.TrySetResult(operation(service)); } finally { releaseBudget(); } },
-                    error => { try { reply.TrySetException(error); } finally { releaseBudget(); } })))
-                    throw new LedgerException("RESOURCE_LIMIT", 5, "Context queue is full; this call was not submitted to the service.");
+                long removed=System.Diagnostics.Stopwatch.GetTimestamp();
+                // Take may race with the QUEUED append. Measure before waiting for
+                // that exact record, and never include retarget checks or execution.
+                captured.Task.GetAwaiter().GetResult();
+                diagnostic!.Exchange!.Removed(dequeue!,queued!.RecordId,Group.DiagnosticOwner,refuse,inserted,removed);
+            }
+            var executed=new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int released=0,executionStarted=0;
+            void Release(){if(Interlocked.Exchange(ref released,1)==0)releaseBudget();}
+            try
+            {
+                if(diagnostic?.Exchange is not null)
+                    dequeue=diagnostic.Prepare("PUBLICATION_DEQUEUED");
+                lock (lifecycleGate)
+                {
+                    _ = Start();
+                    if (Retired) throw new LedgerException("CONTEXT_RETIRED", 4, "Context cannot accept this call.");
+                    var selectedQueue=history ? historyQueue : queue;
+                    var call = new Call(
+                        service => {
+                            using var diagnosticScope=EventDiagnostics.Enter(diagnostic);
+                            try
+                            {
+                                // No host/lifecycle lock is held here. Queue
+                                // custody has its own bounded logging wait.
+                                captured.Task.GetAwaiter().GetResult();
+                                EventDiagnostics.State("EXECUTION_STARTED");
+                                EventDiagnostics.RequireHealthy();
+                                Volatile.Write(ref executionStarted,1);
+                                executed.TrySetResult(operation(service));
+                            }
+                            catch(Exception error){executed.TrySetException(error);}
+                            finally {Release();}
+                        },
+                        error => {executed.TrySetException(error);Release();},dequeue is null ? null : Removed, resume, captured.Task);
+                    if (!call.TryEnqueue(selectedQueue))
+                        throw new LedgerException("RESOURCE_LIMIT", 5, "Context queue is full; this call was not submitted to the service.") {
+                            DiagnosticLimit=Errors.Measured("RESOURCE",null,selectedQueue.BoundedCapacity,
+                                (long)selectedQueue.BoundedCapacity+1,"COUNT")
+                        };
+                }
+                try
+                {
+                    queued?.Complete(EventDiagnostics.StateDetails("QUEUED"));
+                    diagnostic?.RequireHealthy();
+                    captured.TrySetResult();
+                }
+                catch(Exception error){captured.TrySetException(error);}
                 Group.Wake();
-                return reply.Task;
+            }
+            catch(Exception error)
+            {
+                try { dequeue?.ResolveNotOccurred(); }
+                catch(Exception logging) { diagnostic?.Failed(logging); }
+                // No queue effect occurred. Both private reservations are
+                // completed with the actual refusal, never a fictional queue.
+                try {queued?.Complete(EventDiagnostics.StateDetails("BLOCKED","BLOCKED",
+                    code:error is LedgerException le?le.Code:"UNEXPECTED_EXCEPTION",next:"WAIT_REPAIR"));}
+                catch(Exception logging){diagnostic?.Failed(logging);}
+                captured.TrySetException(error);executed.TrySetException(error);Release();
+            }
+            return CompleteReply();
+            async Task<T> CompleteReply()
+            {
+                T result;
+                try {result=await executed.Task.ConfigureAwait(false);}
+                catch(Exception error)
+                {
+                    try
+                    {
+                        completion?.Complete(EventDiagnostics.StateDetails(
+                            Volatile.Read(ref executionStarted)!=0?"EXECUTION_FINISHED":"BLOCKED",
+                            Volatile.Read(ref executionStarted)!=0?"UNCERTAIN":"BLOCKED",
+                            code:error is LedgerException le?le.Code:error is EventLogFailure?
+                                "EVENT_LOG_PERSISTENCE_FAILED":"UNEXPECTED_EXCEPTION",
+                            next:"LOOKUP"));
+                    }
+                    catch(Exception logging){diagnostic?.Failed(logging);}
+                    throw EventDiagnostics.WithLoggingFailure(error,diagnostic);
+                }
+                if(result is MutationRoutedObservation observed)
+                    completion?.Complete(EventDiagnostics.ObservationDetails("EXECUTION_FINISHED",observed.Request));
+                else completion?.Complete(EventDiagnostics.StateDetails("EXECUTION_FINISHED"));
+                diagnostic?.RequireHealthy();
+                return result;
             }
         }
 
@@ -943,6 +1231,9 @@ internal sealed class MutationHost : IDisposable
         internal bool RunTurn(MutationIdentityOwnership identityOwnership, MutationSharedOwnership shared, MutationSharedHistory knownHistory)
         {
             lock (lifecycleGate) { if (!started || Stopped) return false; }
+            var background=host.EventLog?.ForTarget(Target);
+            using var backgroundDiagnostic=EventDiagnostics.Enter(background is null ? null :
+                background with {DispatchOwner=Group.DiagnosticOwner});
             if (service is null)
             {
                 if (Retired) { FailOwner(new LedgerException("CONTEXT_RETIRED", 4, "Context closed before opening.")); return true; }
@@ -956,33 +1247,46 @@ internal sealed class MutationHost : IDisposable
                     service.BindSharedOwnership(shared);
                     sharedHistory = knownHistory;
                     service.BindSharedHistory(knownHistory);
+                    service.ReconcileServiceLog(EventDiagnostics.Current);
+                    EventDiagnostics.RequireHealthy();
                     ready.TrySetResult();
                 }
-                catch (Exception e) { FailOwner(e); }
+                catch (Exception e) { FailOwner(e, EventDiagnostics.Current); }
                 return true;
             }
 
             Call? next = null;
-            bool backgroundAllowed = !Retired && (!backgroundLast || queue.Count == 0);
+            bool backgroundAllowed = !Retired && (ordinarySinceBackground == MaxOrdinaryBurst || queue.Count == 0);
             bool recoveryDue = Environment.TickCount64 >= nextRecovery;
             bool maintenanceDue = knownHistory.HasOtherLocations && Environment.TickCount64 >= nextMaintenance;
             if (authorityBurst < 4 && historyQueue.TryTake(out next)) authorityBurst++;
             else if (backgroundAllowed && recoveryDue && (!maintenanceDue || !preferMaintenance))
             {
-                backgroundLast = true; preferMaintenance = true;
                 next = new(service => {
-                    try { Volatile.Write(ref RecoveryObservation,
-                        service.AdvanceRetainedImport() ?? service.AdvanceRegistrationRecovery() ?? service.AdvanceNextPending()); }
-                    finally { nextRecovery = Environment.TickCount64 + 1000; }
+                    Call? preferred = null;
+                    service.MaintainProjectionReaderLeases();
+                    var observed = service.AdvanceRetainedImport() ?? service.AdvanceRegistrationRecovery() ??
+                        service.AdvanceNextPending(intent => (preferred = TakeMatchingResume(intent)) is not null);
+                    if (preferred is not null)
+                    {
+                        // Keep the recovery due, including on ordinary refusal.
+                        next = preferred;
+                        Dispatch(preferred);
+                        return;
+                    }
+                    Volatile.Write(ref RecoveryObservation, observed);
+                    FinishRecovery();
                 }, error => {
                     Volatile.Write(ref RecoveryObservation, new(null,
                         error is LedgerException ledgerError ? ledgerError.Code : "RECOVERY_UNCERTAIN", false));
-                    nextRecovery = Environment.TickCount64 + 1000;
+                    FinishRecovery();
                 });
             }
             else if (backgroundAllowed && maintenanceDue)
             {
-                backgroundLast = true; preferMaintenance = false;
+                // Maintenance cannot renew the FIFO allowance for an already due recovery.
+                if (!recoveryDue) ordinarySinceBackground = 0;
+                preferMaintenance = false;
                 next = new(service => {
                     try
                     {
@@ -999,7 +1303,11 @@ internal sealed class MutationHost : IDisposable
                     nextMaintenance = Environment.TickCount64 + 1000;
                 });
             }
-            else if (queue.TryTake(out next)) { authorityBurst = 0; backgroundLast = false; }
+            else if (queue.TryTake(out next))
+            {
+                authorityBurst = 0;
+                ordinarySinceBackground = Math.Min(ordinarySinceBackground + 1, MaxOrdinaryBurst);
+            }
             else if (historyQueue.TryTake(out next)) authorityBurst = 1;
 
             if (next is null)
@@ -1007,7 +1315,20 @@ internal sealed class MutationHost : IDisposable
                 if (Retired && queue.IsCompleted && historyQueue.IsCompleted) { Finish(); return true; }
                 return false;
             }
-            try { service.ValidateTarget(Target); next.Execute(service); }
+            void FinishRecovery()
+            {
+                recoveryOwed = false;
+                ordinarySinceBackground = 0;
+                preferMaintenance = true;
+                nextRecovery = Environment.TickCount64 + 1000;
+            }
+            void Dispatch(Call selected)
+            {
+                selected.Selected();
+                service.ValidateTarget(Target);
+                selected.Execute(service);
+            }
+            try { Dispatch(next); }
             catch (Exception e)
             {
                 if (e is LedgerException { Code: "LOCATION_IDENTITY_UNAVAILABLE" or "LOCATION_UNAVAILABLE" })
@@ -1025,14 +1346,17 @@ internal sealed class MutationHost : IDisposable
             return true;
         }
 
-        internal void FailOwner(Exception error)
+        internal void FailOwner(Exception error, EventDiagnosticContext? opening = null)
         {
             if (Stopped) return;
+            using var diagnosticScope=EventDiagnostics.Enter(opening ?? host.EventLog?.ForTarget(Target));
+            EventDiagnostics.Emit("COMPONENT_FAILED",new{error=EventDiagnostics.Error(error)});
+            error = EventDiagnostics.ColdOpenFailure(error, opening);
             ready.TrySetException(error);
             _ = Stop();
             if (Stopped) return; // Never started; Stop released only empty queues.
-            while (historyQueue.TryTake(out var call)) call.Refuse(error);
-            while (queue.TryTake(out var call)) call.Refuse(error);
+            while (historyQueue.TryTake(out var call)) call.Drain(error);
+            while (queue.TryTake(out var call)) call.Drain(error);
             Finish();
         }
 

@@ -78,21 +78,46 @@ internal static class MutationLegacyRouting
             throw new LedgerException("SERVICE_RESPONSE_INVALID", 4, "Historical selection is unavailable.");
     }
 
-    internal static ResourceLimits Configuration(MutationDatabaseTarget target, MutationConfigurationInput? change)
+    internal static MutationRoutedConfiguration Configuration(MutationDatabaseTarget target, MutationConfigurationInput? change)
     {
         if (change is not null) _ = change.Encode();
         using var key = MutationClientConnection.ReadOriginal(target);
         using var client = MutationInstalledClient.Resolve(target).Connect(target, new MutationDatabaseProofSigner(key, target));
         var reply = client.Configuration(change, CancellationToken.None).GetAwaiter().GetResult();
         if (!reply.Retrieved)
-            throw new LedgerException(reply.Code, reply.PossibleSubmission ? 6 : 4,
+            throw new LedgerException(reply.Code, reply.Code is "RESOURCE_LIMIT" or "PROCESSING_TIMEOUT" ? 5 :
+                reply.Code is "IO_ERROR" or "DURABILITY_UNCERTAIN" || reply.PossibleSubmission ? 6 : 4,
                 "Read the current configuration before deciding whether to issue another explicit update; no automatic retry was made.",
-                new { correlation = reply.Request, database_path = target.DatabasePath,
-                    possible_update = reply.PossibleSubmission,
-                    next = change is null ? "RECHECK_CONFIGURATION" : "RECONCILE_CONFIGURATION" });
-        return reply.Configuration?.Limits ??
+                new { schema_version = 2, correlation_id = reply.Request, target = ManagementTarget(target),
+                    possible_effect = change is not null && reply.PossibleSubmission ? (bool?)null : false,
+                    next_action = change is null ? "REPAIR_PREREQUISITE" : "RECONCILE_CONFIG" });
+        return reply.Configuration ??
             throw new LedgerException("SERVICE_RESPONSE_INVALID", change is null ? 4 : 6, "Configuration receipt is unavailable.");
     }
+
+    internal static MutationRoutedReplay Replay(MutationDatabaseTarget target, Guid replayId)
+    {
+        using var key = MutationClientConnection.ReadOriginal(target);
+        using var client = MutationInstalledClient.Resolve(target).Connect(target, new MutationDatabaseProofSigner(key, target));
+        var reply = client.Replay(replayId, CancellationToken.None).GetAwaiter().GetResult();
+        if (!reply.Retrieved)
+            throw new LedgerException(reply.Code, reply.Code is "RESOURCE_LIMIT" or "PROCESSING_TIMEOUT" ? 5 :
+                reply.Code is "REPLAY_BUSY" or "REPLAY_ID_CONFLICT" ? 4 :
+                reply.Code is "IO_ERROR" or "DURABILITY_UNCERTAIN" || reply.PossibleSubmission ? 6 : 4,
+                "Replay evidence is unavailable. Reconcile on the same registered target and replay ID.",
+                new { schema_version = 2, replay_id = replayId, correlation_id = reply.Request,
+                    target = ManagementTarget(target), active_replay_id = reply.ActiveReplayId,
+                    possible_effect = reply.Code is "REPLAY_BUSY" or "REPLAY_ID_CONFLICT" || !reply.PossibleSubmission ? false : (bool?)null,
+                    next_action = "QUERY_SAME_REPLAY" });
+        return reply.Replay ?? throw new LedgerException("SERVICE_RESPONSE_INVALID", 6,
+            "Exact replay receipt is unavailable.");
+    }
+
+    private static object ManagementTarget(MutationDatabaseTarget target) => new {
+        database_path = target.DatabasePath, instance_root = target.InstanceRoot,
+        instance_guid = target.InstanceId, public_key_hex = target.Signer,
+        ledger_id_hex = target.LedgerId, genesis_sha512 = target.GenesisHash
+    };
 
     internal static BlockDisposition Import(MutationDatabaseTarget target, byte[] raw, out bool duplicate)
     {
@@ -128,12 +153,12 @@ internal static class MutationLegacyRouting
             throw new LedgerException("SERVICE_RESPONSE_INVALID", 4, "Classification result is unavailable.");
     }
 
-    internal static MutationRoutedStatus Status(MutationDatabaseTarget target)
+    internal static MutationRoutedStatus Status(MutationDatabaseTarget target, Guid? replayId = null)
     {
         // Existing registration only: status must not enroll a new location.
         using var key = MutationClientConnection.ReadOriginal(target);
         using var client = MutationInstalledClient.Resolve(target).Connect(target, new MutationDatabaseProofSigner(key, target));
-        var reply = client.Status(Guid.NewGuid(), CancellationToken.None).GetAwaiter().GetResult();
+        var reply = client.Status(Guid.NewGuid(), CancellationToken.None, replayId).GetAwaiter().GetResult();
         Require(reply);
         return reply.Status ?? throw new LedgerException("SERVICE_RESPONSE_INVALID", 4, "Advisory status is unavailable.");
     }

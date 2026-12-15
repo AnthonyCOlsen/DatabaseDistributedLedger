@@ -744,6 +744,60 @@ static MemFile *memdbFromDbSchema(sqlite3 *db, const char *zSchema){
   return p;
 }
 
+#ifdef UDDL_PROJECTION_NATIVE
+/*
+** Install authenticated volatile bytes without invoking an application SQL
+** compiler, authorizer or trace callback. The caller owns the physical and
+** service read leases. No statement or transaction can retain the old Btree.
+** This consumes pData on every path.
+*/
+int sqlite3UddlReplaceIdleMemdb(sqlite3 *db, u8 *pData, i64 nData, unsigned int flags){
+  Btree *pNew = 0;
+  Btree *pOld = db->aDb[0].pBt;
+  Schema *pSchema;
+  sqlite3_vfs *pVfs = sqlite3_vfs_find("memdb");
+  MemFile *pFile;
+  MemStore *pStore;
+  int rc = SQLITE_BUSY;
+  assert( sqlite3_mutex_held(db->mutex) );
+  if( !pVfs || !pOld || db->nDb!=2 || db->aDb[1].pBt
+   || db->pVdbe || !db->autoCommit || db->nVdbeActive
+   || sqlite3BtreeTxnState(pOld)!=SQLITE_TXN_NONE || sqlite3BtreeIsInBackup(pOld) ){
+    goto done;
+  }
+  rc = sqlite3BtreeOpen(pVfs,"x\0",db,&pNew,0,
+                        SQLITE_OPEN_MAIN_DB | (db->openFlags & SQLITE_OPEN_READONLY));
+  if( rc!=SQLITE_OK ) goto done;
+  pSchema = sqlite3SchemaGet(db,pNew);
+  if( !pSchema ){
+    rc = SQLITE_NOMEM;
+    goto done;
+  }
+  pFile = (MemFile*)sqlite3PagerFile(sqlite3BtreePager(pNew));
+  if( !pFile || pFile->base.pMethods!=&memdb_io_methods ){
+    rc = SQLITE_INTERNAL;
+    goto done;
+  }
+  pStore = pFile->pStore;
+  assert( !pStore->aData && !pStore->zFName );
+  pStore->aData = pData;
+  pData = 0;
+  pStore->sz = pStore->szAlloc = nData;
+  pStore->szMax = MAX(nData,sqlite3GlobalConfig.mxMemdbSize);
+  pStore->mFlags = flags;
+  sqlite3VtabEponymousTableClearAll(db);
+  sqlite3BtreeClose(pOld);
+  db->aDb[0].pBt = pNew;
+  db->aDb[0].pSchema = pSchema;
+  pNew = 0;
+  sqlite3ResetAllSchemasOfConnection(db);
+done:
+  if( pNew ) sqlite3BtreeClose(pNew);
+  sqlite3_free(pData);
+  return rc;
+}
+#endif
+
 /*
 ** Return the serialization of a database
 */
@@ -772,10 +826,10 @@ unsigned char *sqlite3_serialize(
   sqlite3_mutex_enter(db->mutex);
 
 #ifdef SQLITE_ENABLE_UDDL_NATIVE
-  /* Do not expose either a copied image or a borrowed memory pointer before
-  ** the same local view gate used by SQL. This path holds the connection mutex
-  ** and performs no service call or request-state change on refusal. */
-  if( sqlite3UddlEvaluationGuard(db)!=SQLITE_OK ){
+  /* A statement lease does not authorize exporting or borrowing the managed
+  ** private image through the public serialization API. */
+  if( db->publicationManaged==3 ){
+    sqlite3ErrorWithMsg(db,SQLITE_AUTH,"UDDL: managed serialization is unsupported");
     if( piSize ) *piSize = -1;
     goto serialize_out;
   }
@@ -896,9 +950,16 @@ int sqlite3_deserialize(
   if( rc ) goto end_deserialize;
   db->init.iDb = (u8)iDb;
   db->init.reopenMemdb = 1;
+#ifdef SQLITE_ENABLE_UDDL_STEP2A
+  rc = sqlite3VdbeUddlMemdbReopen(pStmt);
+  if( rc==SQLITE_OK )
+#endif
   sqlite3_step(pStmt);
   db->init.reopenMemdb = 0;
-  rc = sqlite3_finalize(pStmt);
+  {
+    int finalizeRc = sqlite3_finalize(pStmt);
+    if( rc==SQLITE_OK ) rc = finalizeRc;
+  }
   if( rc!=SQLITE_OK ){
     goto end_deserialize;
   }

@@ -4,16 +4,16 @@ using System.Security.Cryptography;
 
 namespace UserDimensions.Ledger;
 
-internal enum MutationCheckpointKind : byte { Request, Registration, History, Reset, ResetRequest, Consent, ResetAbandonment, ResetConsent, ResetOriginal, ResetActivation }
+internal enum MutationCheckpointKind : byte { Request, Registration, History, Reset, ResetRequest, Consent, ResetAbandonment, ResetConsent, ResetOriginal, ResetActivation, ProjectionReplay, ProjectionInstall, ProjectionObsolete }
 internal sealed record MutationCheckpointValue(ulong Version, string Digest);
-internal sealed record MutationCheckpointView(MutationCheckpointValue? Committed, MutationCheckpointValue? Pending);
+internal sealed record MutationCheckpointView(MutationCheckpointValue? Committed, MutationCheckpointValue? Pending,
+    MutationCheckpointValue? LastAbandoned = null);
 
 // Independent service-owned freshness witness, deliberately outside both instance
 // and request-store backups. Rolling back every witness is not locally detectable.
 // Each transition has a durable pending record BEFORE the local effect, followed
-// by a durable commit record AFTER exact local persistence. Transition records
-// are immutable; history may promote an authenticated compact base and retain
-// its covered records outside the bounded active chain. Other kinds do not compact.
+// by a durable commit record AFTER exact local persistence. History and projection
+// install chains can compact the bounded active chain while retaining covered records.
 [SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
 internal sealed partial class MutationCheckpoints : IDisposable
@@ -80,8 +80,56 @@ internal sealed partial class MutationCheckpoints : IDisposable
         MutationCheckpointKind.ResetConsent => "reset-consents",
         MutationCheckpointKind.ResetOriginal => "reset-originals",
         MutationCheckpointKind.ResetActivation => "reset-activations",
+        MutationCheckpointKind.ProjectionReplay => "projection-replay",
+        MutationCheckpointKind.ProjectionInstall => "projection-install",
+        MutationCheckpointKind.ProjectionObsolete => "projection-obsolete",
         _ => throw new ArgumentOutOfRangeException(nameof(kind))
     };
+
+    internal MutationCheckpointView ReadProjectionReplay(Guid originalId)
+        => ReadProjectionWitness(MutationCheckpointKind.ProjectionReplay, originalId);
+
+    internal MutationCheckpointView ReadProjectionInstall(Guid originalId)
+        => ReadProjectionWitness(MutationCheckpointKind.ProjectionInstall, originalId);
+
+    private MutationCheckpointView ReadProjectionWitness(MutationCheckpointKind kind, Guid originalId)
+    {
+        CheckOwner();
+        var directory = Path.Combine(root, DirectoryName(kind));
+        if (!MutationServiceStorage.ExistsOrRefuse(directory)) return new(null, null);
+        MutationServiceStorage.ValidatePrivateRoot(directory);
+        Errors.Require(Identities(kind).All(id => id == originalId),
+            "PROJECTION_RECOVERY_REQUIRED", 4, "Projection witness contains another original identity.");
+        return Read(kind, originalId);
+    }
+
+    internal void StageProjectionReplay(Guid originalId, MutationCheckpointValue expected)
+    {
+        _ = ReadProjectionReplay(originalId);
+        files.Directory(Path.Combine(root, "projection-replay"));
+        Stage(MutationCheckpointKind.ProjectionReplay, originalId, expected);
+    }
+
+    internal void StageProjectionInstall(Guid originalId, MutationCheckpointValue expected)
+    {
+        _ = ReadProjectionInstall(originalId);
+        files.Directory(Path.Combine(root, DirectoryName(MutationCheckpointKind.ProjectionInstall)));
+        Stage(MutationCheckpointKind.ProjectionInstall, originalId, expected);
+    }
+
+    internal MutationCheckpointView ReadProjectionObsolete(Guid block)
+    {
+        var path = Path.Combine(root, DirectoryName(MutationCheckpointKind.ProjectionObsolete));
+        if (!MutationServiceStorage.ExistsOrRefuse(path)) return new(null, null);
+        MutationServiceStorage.ValidatePrivateRoot(path);
+        return Read(MutationCheckpointKind.ProjectionObsolete, block);
+    }
+
+    internal void StageProjectionObsolete(Guid block, MutationCheckpointValue expected)
+    {
+        files.Directory(Path.Combine(root, DirectoryName(MutationCheckpointKind.ProjectionObsolete)));
+        Stage(MutationCheckpointKind.ProjectionObsolete, block, expected);
+    }
     // Optional private domain for an explicitly requested reset workflow.
     // Ordinary opens never create it. Absence of BOTH mapping and independent
     // evidence means no observed workflow, not permission to activate a new key.
@@ -253,7 +301,8 @@ internal sealed partial class MutationCheckpoints : IDisposable
         return Path.Combine(root, DirectoryName(kind), id.ToString("N"));
     }
     private static string Name(int sequence) => sequence.ToString("D4", System.Globalization.CultureInfo.InvariantCulture) + ".checkpoint";
-    private byte[] Record(MutationCheckpointKind kind, Guid id, int sequence, bool committed, MutationCheckpointValue value, byte[] predecessor)
+    private byte[] Record(MutationCheckpointKind kind, Guid id, int sequence, bool committed,
+        MutationCheckpointValue value, byte[] predecessor, bool abandoned = false)
     {
         var bytes = new byte[RecordSize];
         "UDDLMCP1"u8.CopyTo(bytes);
@@ -261,7 +310,7 @@ internal sealed partial class MutationCheckpoints : IDisposable
         bytes[40] = (byte)kind;
         id.TryWriteBytes(bytes.AsSpan(41, 16), true, out _);
         BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(57), sequence);
-        bytes[61] = committed ? (byte)1 : (byte)0;
+        bytes[61] = abandoned ? (byte)2 : committed ? (byte)1 : (byte)0;
         BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(62), value.Version);
         StrictJson.Hex(value.Digest, 32).CopyTo(bytes, 70);
         predecessor.CopyTo(bytes, 102);
@@ -274,8 +323,13 @@ internal sealed partial class MutationCheckpoints : IDisposable
 
     private (MutationCheckpointView View, List<byte[]> Records) ReadCore(MutationCheckpointKind kind, Guid id,
         out CompactionCandidate? compaction)
+        => ReadCore(kind, id, out compaction, out _);
+
+    private (MutationCheckpointView View, List<byte[]> Records) ReadCore(MutationCheckpointKind kind, Guid id,
+        out CompactionCandidate? compaction, out MutationCheckpointValue? stagedProjectionAbandonment)
     {
         compaction = null;
+        stagedProjectionAbandonment = null;
         var slot = Slot(kind, id);
         if (!Paths.ExistsOrRefuse(slot))
             return (new(null, null), new());
@@ -305,7 +359,7 @@ internal sealed partial class MutationCheckpoints : IDisposable
         if (compact is not null && !names.Remove(BaseName))
             throw new InvalidDataException("Compact checkpoint disappeared.");
         var records = new List<byte[]>();
-        MutationCheckpointValue? committed = compact?.Committed, pending = null;
+        MutationCheckpointValue? committed = compact?.Committed, pending = null, abandoned = compact?.LastAbandoned;
         var previous = compact?.LastDigest ?? new byte[32];
         int next = compact?.NextSequence ?? 0;
         var active = new SortedDictionary<int, string>();
@@ -316,10 +370,10 @@ internal sealed partial class MutationCheckpoints : IDisposable
             if (name == temporaryName)
             {
                 var candidate = Paths.ReadBounded(Path.Combine(slot, name), MaxBaseBytes);
-                if (candidate.AsSpan().StartsWith("UDDLMCB1"u8))
+                if (candidate.AsSpan().StartsWith("UDDLMCB1"u8) || candidate.AsSpan().StartsWith("UDDLMCB2"u8))
                 {
-                    Errors.Require(kind == MutationCheckpointKind.History, "CHECKPOINT_INVALID", 4,
-                        "Only history checkpoints support a compact temporary.");
+                    Errors.Require(SupportsCompaction(kind), "CHECKPOINT_INVALID", 4,
+                        "This checkpoint kind cannot have a compact temporary.");
                     compactCandidateBytes = candidate;
                     continue; // Validate against the complete OLD committed chain below.
                 }
@@ -353,8 +407,9 @@ internal sealed partial class MutationCheckpoints : IDisposable
             var bytes = Paths.ReadBounded(path, RecordSize);
             if (bytes.Length != RecordSize) throw new InvalidDataException("Truncated checkpoint record.");
             bool isCommit = (sequence & 1) != 0;
+            bool isAbandonment = isCommit && kind == MutationCheckpointKind.ProjectionInstall && bytes[61] == 2;
             var value = new MutationCheckpointValue(BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(62)), Binary.Hex(bytes.AsSpan(70, 32)));
-            if (!CryptographicOperations.FixedTimeEquals(bytes, Record(kind, id, sequence, isCommit, value, previous)))
+            if (!CryptographicOperations.FixedTimeEquals(bytes, Record(kind, id, sequence, isCommit, value, previous, isAbandonment)))
                 throw new InvalidDataException("Checkpoint authentication, identity or chain mismatch.");
             if (isCommit)
             {
@@ -362,8 +417,13 @@ internal sealed partial class MutationCheckpoints : IDisposable
                 // A complete temporary commit is authenticated candidate evidence,
                 // not a confirmed checkpoint. Commit must finish its exact durable
                 // namespace transition before any action can rely on the advance.
-                if (temporary) break;
-                committed = value;
+                if (temporary)
+                {
+                    if (isAbandonment) stagedProjectionAbandonment = value;
+                    break;
+                }
+                if (isAbandonment) abandoned = value;
+                else committed = value;
                 pending = null;
             }
             else
@@ -373,6 +433,7 @@ internal sealed partial class MutationCheckpoints : IDisposable
                 if (committed is null && value.Version != (kind == MutationCheckpointKind.Registration ? 1UL : 0UL))
                     throw new InvalidDataException("Invalid initial checkpoint version.");
                 pending = value;
+                abandoned = null;
             }
             previous = SHA256.HashData(bytes);
             records.Add(bytes);
@@ -380,12 +441,12 @@ internal sealed partial class MutationCheckpoints : IDisposable
         }
         if (compactCandidateBytes is not null)
         {
-            Errors.Require(pending is null && committed is not null && records.Count >= 2,
+            Errors.Require(pending is null && (committed is not null || abandoned is not null) && records.Count >= 2,
                 "CHECKPOINT_INVALID", 4, "A compact temporary cannot cover pending or absent history.");
             var initial = compact?.Initial ?? new MutationCheckpointValue(
                 BinaryPrimitives.ReadUInt64LittleEndian(records[0].AsSpan(62)),
                 Binary.Hex(records[0].AsSpan(70, 32)));
-            var expected = EncodeBase(kind, id, records, initial, committed!, compact);
+            var expected = EncodeBase(kind, id, records, initial, new(committed, pending, abandoned), compact);
             Errors.Require(CryptographicOperations.FixedTimeEquals(compactCandidateBytes, expected),
                 "CHECKPOINT_CONFLICT", 4,
                 "Compact temporary does not exactly cover this authenticated committed chain and predecessor.");
@@ -393,7 +454,7 @@ internal sealed partial class MutationCheckpoints : IDisposable
         }
         // Merely finding an exact compact temporary never promotes it. The old
         // authenticated view remains the observation until an owned confirmation.
-        return (new(committed, pending), records);
+        return (new(committed, pending, abandoned), records);
     }
     internal MutationCheckpointView Read(MutationCheckpointKind kind, Guid id) => ReadCore(kind, id).View;
 
@@ -543,6 +604,32 @@ internal sealed partial class MutationCheckpoints : IDisposable
         PublishOrConfirmRecord(Path.Combine(Slot(kind, id), Name(sequence)), bytes);
         var readback = Read(kind, id);
         Errors.Require(readback.Pending is null && readback.Committed == expected, "CHECKPOINT_UNKNOWN", 6, "Checkpoint commit readback failed.");
+    }
+
+    internal MutationCheckpointValue? ReadStagedProjectionAbandonment(Guid id)
+    {
+        _ = ReadCore(MutationCheckpointKind.ProjectionInstall, id, out _, out var staged);
+        return staged;
+    }
+
+    internal void AbandonProjectionInstall(Guid id, MutationCheckpointValue expected)
+    {
+        const MutationCheckpointKind kind = MutationCheckpointKind.ProjectionInstall;
+        var (view, records) = ReadCore(kind, id);
+        if (view.Pending is null && view.LastAbandoned == expected)
+        {
+            ConfirmRecords(kind, id, records);
+            return;
+        }
+        Errors.Require(view.Pending == expected, "CHECKPOINT_UNKNOWN", 6,
+            "The exact unpublished projection reservation is not established.");
+        ConfirmRecords(kind, id, records);
+        int sequence = checked(BinaryPrimitives.ReadInt32LittleEndian(records[^1].AsSpan(57)) + 1);
+        var bytes = Record(kind, id, sequence, true, expected, SHA256.HashData(records[^1]), abandoned: true);
+        PublishOrConfirmRecord(Path.Combine(Slot(kind, id), Name(sequence)), bytes);
+        var readback = Read(kind, id);
+        Errors.Require(readback.Pending is null && readback.LastAbandoned == expected && readback.Committed == view.Committed,
+            "CHECKPOINT_UNKNOWN", 6, "Projection abandonment changed or lost the prior committed checkpoint.");
     }
     public void Dispose()
     {

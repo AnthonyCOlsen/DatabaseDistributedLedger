@@ -7,28 +7,67 @@ using System.Text;
 namespace UserDimensions.Ledger;
 
 // Private hostfxr ABI for the shipped native SQLite adapter, not a public SQL or
-// ledger-signing API. Every operational call uses the normal authenticated pipe.
+// ledger-signing API. A dedicated authenticated stream controls local reads.
+// Mutations continue on the independent original authenticated connection.
 // Buffers are caller-owned and bounded. No managed exception may cross the ABI.
 [SupportedOSPlatform("windows")]
 [SupportedOSPlatform("linux")]
 public static class MutationNativeBridge
 {
+    internal static MutationDatabaseTarget? DiagnosticTarget(long handle)
+    {
+        try{lock(gate)return connections.TryGetValue(handle,out var c)?c.Client?.DiagnosticTarget:null;}catch{return null;}
+    }
+
+    [ThreadStatic] private static int callLogFailure;
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static int EmitDiagnostic(IntPtr input,int length,IntPtr callback,int unused)
+    {
+        try
+        {
+            if(unused==3)return callLogFailure;
+            if(unused==2)
+            {
+                bool drained;lock(gate)drained=connections.Count==0 && opening==0;
+                if(drained)NativeEventLog.Shutdown();
+                return 0;
+            }
+            if(unused==1)
+            {
+                callLogFailure=0;
+                NativeEventLog.SetCallContext(input,length,callback);
+                return 0;
+            }
+            if(input==IntPtr.Zero || length<8 || length>8192)return 10;
+            long handle=Marshal.ReadInt64(input);
+            var bytes=new byte[length-8];Marshal.Copy(IntPtr.Add(input,8),bytes,0,bytes.Length);
+            NativeEventLog.Receive(bytes,callback,DiagnosticTarget(handle));
+        }
+        catch (EventLogFailure failure) { return callLogFailure=failure.NativeCode; }
+        catch { return callLogFailure=10; }
+        return 0;
+    }
+
     private const int Header = 32, ResultSize = 136, MaximumInput = FrozenIntent.MaxTotal + 8192;
-    private const int Ok = 0, Error = 1, Busy = 5, NoMemory = 7, Interrupt = 9, CantOpen = 14, Misuse = 21;
+    private const int Ok = 0, Error = 1, Abort = 4, Busy = 5, NoMemory = 7, Interrupt = 9, CantOpen = 14, Misuse = 21;
     private const int MaxConnections = 64, MaxRequests = 64;
+    internal const int ProjectionLeasePayloadSize = 32;
+    private const int ProjectionLeaseOutputSize = ProjectionLeasePayloadSize + 64;
     private static readonly object gate = new();
     private static readonly Dictionary<long, Connection> connections = new();
     private static long nextHandle;
     private static int opening;
 
-    private enum Operation { Open = 1, Capture, Submit, Lookup, Resume, Reconnect, CloseRequest, Recover, Snapshot, Close, OriginalIdentity, AllocateIdentities, RetainNativeError, NativeDiagnostics, Cancel, ReadBarrier, ProjectionPreflight }
+    private enum Operation { Open = 1, Capture, Submit, Lookup, Resume, Reconnect, CloseRequest, Recover, Snapshot, Close, OriginalIdentity, AllocateIdentities, RetainNativeError, NativeDiagnostics, Cancel, ReadBarrier, AcquireProjectionRead, ReleaseProjectionRead, AcquirePinnedProjectionRead, ProbeUnpinnedProjection }
 
     [SupportedOSPlatform("windows")]
     [SupportedOSPlatform("linux")]
     private sealed class Connection(MutationClientConnection client)
     {
         internal readonly MutationClientConnection Client = client;
+        internal readonly ProjectionSession Projection = new(client.DiagnosticTarget);
         internal readonly Dictionary<long, MutationNativeRequest> Requests = new();
+        internal readonly Dictionary<Guid, Guid?> ProjectionReads = new();
         internal readonly CancellationTokenSource Stop = new();
         internal bool Active, Closing, CloseNotifying;
         internal void Dispose()
@@ -43,6 +82,8 @@ public static class MutationNativeBridge
                 catch (Exception e) { failure ??= e; }
             }
             Requests.Clear();
+            try { Projection.Dispose(); }
+            catch (Exception e) { failure ??= e; }
             try { Client.Dispose(); }
             catch (Exception e) { failure ??= e; }
             try { Stop.Dispose(); }
@@ -60,12 +101,17 @@ public static class MutationNativeBridge
     // OriginalIdentity appends instance GUID[16], signer[32], ledger ID[32],
     // full genesis hash[64]. These public bytes establish no current authority,
     // projection generation, request custody or publication evidence.
+    // Projection acquire/release append the exact lease GUID[16] and generation
+    // GUID[16]. Acquire may request a new lease with a zero ID and may omit
+    // its generation only while opening a new native connection. On acquire
+    // the reply concludes with the witnessed image SHA-512[64].
     // A successful Lookup/Snapshot is NOT SQL COMMIT success. Submit/Resume
     // success additionally requires all exact frozen events durably published
     // and successful native evaluation. Actual autocommit remains SQLite-owned.
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
     public static int Invoke(IntPtr input, int inputLength, IntPtr output, int outputCapacity)
     {
+        using var diagnosticCall=EventCallCorrelation.Enter(NativeEventLog.TakeCallContext());
         if (input == IntPtr.Zero || output == IntPtr.Zero || inputLength < Header ||
             inputLength > MaximumInput || outputCapacity < ResultSize) return Misuse;
         if (inputLength == Header && outputCapacity >= ResultSize + 16 &&
@@ -73,6 +119,7 @@ public static class MutationNativeBridge
             return ReadDiagnostics(input, output);
         byte[]? result = null;
         int rc = Error;
+        EventDiagnosticContext? diagnosticContext=null;
         try
         {
             // Allocate result before any potentially effect-capable operation.
@@ -106,32 +153,50 @@ public static class MutationNativeBridge
                 result = new byte[ResultSize + 16];
                 "UDDLNR01"u8.CopyTo(result);
             }
-            if (OperatingSystem.IsLinux() && BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(8)) == (int)Operation.ProjectionPreflight)
+            if (BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(8)) is (int)Operation.AcquireProjectionRead or (int)Operation.ReleaseProjectionRead or (int)Operation.AcquirePinnedProjectionRead or (int)Operation.ProbeUnpinnedProjection)
             {
-                Errors.Require(
-                    BinaryPrimitives.ReadInt64LittleEndian(bytes.AsSpan(12)) == 0 &&
-                    BinaryPrimitives.ReadInt64LittleEndian(bytes.AsSpan(20)) == 0 &&
-                    bytes.Length > Header && bytes.Length - Header <= 128000, "NATIVE_CALL_INVALID", 2,
-                    "Linux preflight requires an original database open.");
-                var path = Binary.Utf8.GetString(bytes, Header, bytes.Length - Header);
-                Errors.Require(!path.Contains('\0'), "NATIVE_CALL_INVALID", 2, "Native path contains a terminator.");
-                var endpoint = LinuxMutationEndpoint.Installed();
-                var target = MutationOriginalIdentity.Target(path);
-                using var original = MutationOriginalIdentity.ReadOriginal(target);
-                var reply = endpoint.Identity(target, new(original, target), Guid.NewGuid(), CancellationToken.None)
-                    .GetAwaiter().GetResult();
-                Code(result, reply.Retrieved ? "PROJECTION_UNAVAILABLE" : reply.Code);
-                rc = CantOpen;
+                Errors.Require(bytes.Length == Header + ProjectionLeasePayloadSize &&
+                    outputCapacity >= ResultSize + ProjectionLeaseOutputSize,
+                    "NATIVE_CALL_INVALID", 2, "Projection lease requires its complete fixed-width buffers.");
+                result = new byte[ResultSize + ProjectionLeaseOutputSize];
+                "UDDLNR01"u8.CopyTo(result);
             }
-            else if (MutationClientPlatform.Supported) rc = Run(bytes, result);
-            else throw new LedgerException("UNSUPPORTED_PLATFORM", 4, "Unsupported native adapter platform.");
+            if (!MutationClientPlatform.Supported)
+                throw new LedgerException("UNSUPPORTED_PLATFORM", 4, "Unsupported native adapter platform.");
+            diagnosticContext=NativeEventLog.Context(
+                DiagnosticTarget(BinaryPrimitives.ReadInt64LittleEndian(bytes.AsSpan(12))),EventCallCorrelation.Current);
+            using var storageDiagnostics=EventDiagnostics.Enter(diagnosticContext);
+            rc = Run(bytes, result);
         }
         catch (OutOfMemoryException) { rc = NoMemory; if (result is not null) Code(result, "CLIENT_ALLOCATION_FAILED"); }
         catch (Exception e)
         {
-            rc = e is LedgerException le && le.Code is "CLIENT_CONNECTION_BUSY" or "CLIENT_REQUEST_BUSY" ? Busy : Error;
-            if (result is not null) Code(result, e is LedgerException failure ? failure.Code : "NATIVE_ADAPTER_FAILURE");
+            // This private adapter boundary preserves its existing native result.
+            // A prebinding refusal never selects an unvalidated requested path.
+            try
+            {
+                var context=diagnosticContext??NativeEventLog.Context(null,EventCallCorrelation.Current);
+                if(e is not (LedgerException or IOException or UnauthorizedAccessException or OperationCanceledException))
+                    context?.Emit("UNEXPECTED_EXCEPTION",new {
+                        error=new EventLogSchema.Error("UNEXPECTED_EXCEPTION"),possible_effect=(bool?)null});
+                else context?.Emit("REQUEST_REJECTED",new {
+                    reason=EventDiagnostics.RejectionReason(e),error=EventDiagnostics.Error(e),
+                    limit=new EventLogSchema.Limit("UNKNOWN")});
+                if (context?.Failure is {} unavailable) callLogFailure = unavailable.NativeCode;
+            }catch{}
+            if(e is EventLogFailure logging)callLogFailure=logging.NativeCode;
+            rc = e is EventLogFailure failed?failed.NativeCode:
+                e is LedgerException le && le.Code is "CLIENT_CONNECTION_BUSY" or "CLIENT_REQUEST_BUSY" ? Busy : Error;
+            if (result is not null) Code(result, e is EventLogFailure ? "EVENT_LOG_PERSISTENCE_FAILED" : e is LedgerException failure ? failure.Code : "NATIVE_ADAPTER_FAILURE");
         }
+        if(diagnosticContext?.Failure is {} loggingFailure)callLogFailure=loggingFailure.NativeCode;
+        if(callLogFailure!=0 && (rc==Ok || rc==Error && result is not null &&
+            result.AsSpan(56,80).StartsWith("EVENT_LOG_PERSISTENCE_FAILED\0"u8)))
+        {
+            rc=callLogFailure;
+            if(result is not null)Code(result,"EVENT_LOG_PERSISTENCE_FAILED");
+        }
+        // Existing result custody fields and any earlier primary error survive.
         if (result is not null)
         {
             BinaryPrimitives.WriteInt32LittleEndian(result.AsSpan(8), rc);
@@ -140,6 +205,34 @@ public static class MutationNativeBridge
         return rc;
     }
 
+
+    // Linux projection admission hashes the original native snapshot before SQLite
+    // translates its header. The packaged SHA-512 implementation needs no kernel
+    // crypto socket. Keep managed memory bounded independently of the image size.
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static int HashProjectionImage(IntPtr image, int length, IntPtr output, int capacity)
+    {
+        if (image == IntPtr.Zero || length is < 0 or > 64 * 1024 * 1024 ||
+            output == IntPtr.Zero || capacity != 64) return Misuse;
+        try
+        {
+            var hash = new Org.BouncyCastle.Crypto.Digests.Sha512Digest();
+            var chunk = new byte[Math.Min(length, 65536)];
+            for (int offset = 0; offset < length;)
+            {
+                int count = Math.Min(chunk.Length, length - offset);
+                Marshal.Copy(IntPtr.Add(image, offset), chunk, 0, count);
+                hash.BlockUpdate(chunk, 0, count);
+                offset += count;
+            }
+            var digest = new byte[64];
+            if (hash.DoFinal(digest, 0) != digest.Length) return Error;
+            Marshal.Copy(digest, 0, output, digest.Length);
+            return Ok;
+        }
+        catch (OutOfMemoryException) { return NoMemory; }
+        catch (Exception) { return Error; }
+    }
 
     // Local retained diagnostics must remain queryable after an allocation
     // failure. No input/output arrays, timer, task, transport or disk operation
@@ -263,8 +356,19 @@ public static class MutationNativeBridge
         }
         try
         {
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(connection.Stop.Token);
-            deadline.CancelAfter(TimeSpan.FromSeconds(30));
+            // Submit/Resume may require one acknowledged exchange per frozen
+            // event. Their bounded, progress-checked loop and each transport
+            // exchange already impose limits. A second 30-second budget for
+            // the entire batch would interrupt healthy publication mid-batch.
+            // Keep connection-close cancellation and all per-exchange deadlines.
+            using var deadline = new OperationDeadline(connection.Stop.Token,
+                operation is Operation.Submit or Operation.Resume ? null : 30000, independentInput: true);
+            using var deadlineScope = deadline.Enter();
+            if (operation is Operation.AcquireProjectionRead or Operation.ReleaseProjectionRead or Operation.AcquirePinnedProjectionRead or Operation.ProbeUnpinnedProjection)
+            {
+                Errors.Require(requestId == 0, "NATIVE_CALL_INVALID", 2, "A projection lease is independent of mutation custody.");
+                return ProjectionRead(connection, bytes.AsSpan(Header), result, operation, deadline.Token);
+            }
             if (operation is Operation.Capture or Operation.Recover)
             {
                 Errors.Require(requestId == 0, "NATIVE_CALL_INVALID", 2, "Capture/recover requires an original GUID, not another handle.");
@@ -315,6 +419,9 @@ public static class MutationNativeBridge
             {
                 RequireNoPayload(bytes);
                 Errors.Require(requestId == 0, "NATIVE_CALL_INVALID", 2, "Reconnect names only its connection.");
+                Errors.Require(connection.ProjectionReads.Count == 0, "PROJECTION_LEASE_UNRESOLVED", 4,
+                    "Release the original projection leases before replacing the transport.");
+                connection.Projection.Dispose();
                 connection.Client.Reconnect();
                 // Bind the refreshed transport through a normal per-call proof;
                 // it does not change request epochs or service lifecycle fences.
@@ -404,6 +511,111 @@ public static class MutationNativeBridge
         }
     }
 
+    internal static (Guid Lease, Guid? Generation) DecodeProjectionLease(ReadOnlySpan<byte> payload, bool release)
+    {
+        Errors.Require(payload.Length == ProjectionLeasePayloadSize, "NATIVE_CALL_INVALID", 2,
+            "Projection lease framing differs.");
+        var lease = new Guid(payload[..16], true);
+        var generation = new Guid(payload[16..], true);
+        Errors.Require(!release || lease != Guid.Empty && generation != Guid.Empty,
+            "NATIVE_CALL_INVALID", 2, "Projection lease or original generation is missing.");
+        return (lease, generation == Guid.Empty ? null : generation);
+    }
+
+    private static int ProjectionRead(Connection connection, ReadOnlySpan<byte> payload, byte[] result,
+        Operation operation, CancellationToken stop)
+    {
+        bool release = operation == Operation.ReleaseProjectionRead;
+        bool diagnostic = operation == Operation.ProbeUnpinnedProjection;
+        int position = operation switch
+        {
+            Operation.AcquirePinnedProjectionRead => MutationCallBinding.FenceFirstOpen,
+            Operation.ProbeUnpinnedProjection => MutationCallBinding.UnpinnedOpenDiagnostic,
+            _ => -1
+        };
+        var (lease, generation) = DecodeProjectionLease(payload, release);
+        Errors.Require(position == -1 || generation is null, "NATIVE_CALL_INVALID", 2,
+            "This operation requires a fresh projection open.");
+        if (!release && lease == Guid.Empty) lease = Guid.NewGuid();
+        if (release)
+            Errors.Require(connection.ProjectionReads.TryGetValue(lease, out var acquired) && acquired == generation,
+                "PROJECTION_LEASE_MISMATCH", 4, "No exact acquired native lease is available for release.");
+        else if (!diagnostic)
+        {
+            Errors.Require(connection.ProjectionReads.Count < MaxRequests, "RESOURCE_LIMIT", 5,
+                "Native projection lease capacity exhausted.");
+            Errors.Require(connection.ProjectionReads.TryAdd(lease, null), "PROJECTION_LEASE_UNRESOLVED", 4,
+                "The original lease attempt must not be repeated.");
+        }
+        MutationRoutedProjectionRead observed;
+        if (release)
+        {
+            // C has already released the physical pin or retained the parent
+            // operation's pin. Only the connection-local token remains.
+            observed = new(connection.Client.DiagnosticTarget, lease, generation!.Value, true, null);
+        }
+        else if (operation == Operation.AcquireProjectionRead)
+        {
+            try
+            {
+                if (generation is null ||
+                    connection.Client.LocalRead(connection.Projection, lease, generation.Value, stop) is not { } local)
+                {
+                    return UnavailableProjection(connection.Projection, result);
+                }
+                observed = local;
+            }
+            finally
+            {
+                if (connection.ProjectionReads[lease] is null) connection.ProjectionReads.Remove(lease);
+            }
+        }
+        else
+        {
+            var reply = diagnostic
+                ? connection.Client.ProjectionRead(lease, generation, false, position, stop).GetAwaiter().GetResult()
+                : connection.Client.OpenProjection(connection.Projection, lease, stop).GetAwaiter().GetResult();
+            if (!reply.Retrieved || reply.ProjectionRead is null)
+            {
+                if (!diagnostic) connection.ProjectionReads.Remove(lease);
+                Code(result, reply.PossibleSubmission ? "PROJECTION_LEASE_UNRESOLVED" : reply.Code);
+                return ProjectionRefusal(reply.Code, generation.HasValue, reply.PossibleSubmission, reply.ReplayNativeExtendedCode);
+            }
+            observed = reply.ProjectionRead;
+        }
+        Errors.Require(!diagnostic, "SERVICE_RESPONSE_INVALID", 4, "An unpinned diagnostic cannot acquire a reader lease.");
+        if (release) connection.ProjectionReads.Remove(lease);
+        else connection.ProjectionReads[lease] = observed.Generation;
+        lease.TryWriteBytes(result.AsSpan(ResultSize, 16), true, out _);
+        observed.Generation.TryWriteBytes(result.AsSpan(ResultSize + 16, 16), true, out _);
+        if (observed.ImageHash is { } hash) Convert.FromHexString(hash).CopyTo(result, ResultSize + ProjectionLeasePayloadSize);
+        Code(result, release ? "PROJECTION_LEASE_RELEASED" : "PROJECTION_LEASE_ACQUIRED");
+        return Ok;
+    }
+
+    [SupportedOSPlatform("linux")]
+    [SupportedOSPlatform("windows")]
+    internal static int UnavailableProjection(ProjectionSession session, Span<byte> result)
+    {
+        Code(result, session.Retired ? "REPLAY_REOPEN_REQUIRED" : "READ_BARRIER_UNAVAILABLE");
+        return session.Retired ? Abort : Busy;
+    }
+
+    internal static int ProjectionRefusal(string code, bool existingGeneration, bool uncertain, int? nativeExtended = null)
+    {
+        if (code == "CALL_INTERRUPTED") return Interrupt;
+        if (uncertain) return Busy;
+        return code switch
+        {
+            "REPLAY_REOPEN_REQUIRED" => existingGeneration ? Abort : Busy,
+            "REPLAY_FAILED" => existingGeneration ? Abort : nativeExtended ?? Error,
+            "PROJECTOR_CONTEXT_UNAVAILABLE" or "PROJECTOR_NOT_INSTALLED" or "RECOVERY_REQUIRED" or
+                "PROJECTION_RECOVERY_REQUIRED" or "REPLAY_RECOVERY_REQUIRED" or "HISTORY_RECONCILIATION_REQUIRED" =>
+                existingGeneration ? Abort : CantOpen,
+            _ => Busy
+        };
+    }
+
     [SupportedOSPlatform("windows")]
     [SupportedOSPlatform("linux")]
     private static int Open(byte[] bytes, byte[] result)
@@ -421,7 +633,9 @@ public static class MutationNativeBridge
         Connection? opened = null;
         try
         {
-            client = MutationInstalledClient.Open(path);
+            var target = MutationInstalledClient.Target(path);
+            var route = MutationInstalledClient.Resolve(target);
+            client = MutationInstalledClient.Open(target, route);
             using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             var reply = client.Identity(Guid.NewGuid(), stop.Token).GetAwaiter().GetResult();
             if (!reply.Retrieved || reply.Registration is null)
@@ -429,6 +643,9 @@ public static class MutationNativeBridge
                 Code(result, reply.Code);
                 return CantOpen;
             }
+            ProjectionApplicationWorker.EnsureStarted(target, MutationInstalledClient.SpoolRoot(target), route);
+            // Only a successful authenticated identity reply establishes the fork's sink.
+            NativeEventLog.Context(target, EventCallCorrelation.Current)?.Check();
             opened = new(client);
             lock (gate)
             {
@@ -504,7 +721,7 @@ public static class MutationNativeBridge
         catch { request.Dispose(); throw; } // Preserve staged files on failed delivery.
     }
 
-    private static void Completion(Span<byte> result, MutationClientCompletion completion)
+    internal static void Completion(Span<byte> result, MutationClientCompletion completion)
     {
         BinaryPrimitives.WriteInt32LittleEndian(result.Slice(12), completion.NativeResult);
         uint flags = (completion.NativeResultKnown ? 8u : 0u) | (completion.PossibleSubmission ? 1u : 0u);
@@ -516,7 +733,8 @@ public static class MutationNativeBridge
             flags |= (completion.PublicationComplete ? 2u : 0u) | (completion.Retrieved ? 4u : 0u) |
                 (completion.PreparationConfirmed ? 16u : 0u) | (completion.AcceptanceConfirmed ? 32u : 0u) |
                 (completion.CancellationObserved ? 64u : 0u) | (completion.CancellationConfirmed ? 128u : 0u) |
-                (completion.ExecutionAbandoned ? 256u : 0u) | (completion.AbandonmentConfirmed ? 512u : 0u);
+                (completion.ExecutionAbandoned ? 256u : 0u) | (completion.AbandonmentConfirmed ? 512u : 0u) |
+                (MutationClientEvidence.IsObsoleteTerminal(completion.Observation) ? 1024u : 0u);
         // Historical P/A comes from independently committed checkpoint evidence,
         // never from merely matching observed head bytes or transport success.
         BinaryPrimitives.WriteUInt32LittleEndian(result.Slice(16), flags);

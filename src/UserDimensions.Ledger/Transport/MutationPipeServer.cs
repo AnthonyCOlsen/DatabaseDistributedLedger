@@ -113,9 +113,19 @@ internal sealed class MutationPipeServer(MutationHost host, string pipeName = Mu
         {
             if (!GetNamedPipeClientProcessId(pipe.SafePipeHandle, out uint process) || process == 0)
                 throw new IOException("Local kernel peer identity is unavailable.");
+            var peer = ProjectionPeerLifetime.Capture(process);
+            if (!GetNamedPipeClientProcessId(pipe.SafePipeHandle, out uint currentPeer) || currentPeer != process)
+                throw new IOException("The original kernel pipe peer changed before it could be pinned.");
+            var originalHandle = pipe.SafePipeHandle;
+            bool PipeAlive()
+            {
+                if (originalHandle.IsClosed) return false;
+                try { return PeekNamedPipe(originalHandle, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero); }
+                catch (ObjectDisposedException) { return false; }
+            }
             // Identification only; never impersonate a caller to open arbitrary
             // paths. PIPE_REJECT_REMOTE_CLIENTS and the ACL establish locality.
-            await MutationStreamServer.Serve(host, pipe, stop).ConfigureAwait(false);
+            await MutationStreamServer.Serve(host, pipe, stop, peer, PipeAlive).ConfigureAwait(false);
         }
     }
 
@@ -127,4 +137,7 @@ internal sealed class MutationPipeServer(MutationHost host, string pipeName = Mu
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint process);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool PeekNamedPipe(SafePipeHandle pipe, IntPtr buffer, uint size, IntPtr read, IntPtr available, IntPtr remaining);
 }

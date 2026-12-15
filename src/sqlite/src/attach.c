@@ -123,6 +123,7 @@ static void attachFunc(
     ** from sqlite3_deserialize() to close database db->init.iDb and
     ** reopen it as a MemDB */
     Btree *pNewBt = 0;
+    int openFlags = SQLITE_OPEN_MAIN_DB;
 
     pNew = &db->aDb[db->init.iDb];
     assert( pNew->pBt!=0 );
@@ -135,7 +136,13 @@ static void attachFunc(
 
     pVfs = sqlite3_vfs_find("memdb");
     if( pVfs==0 ) return;
-    rc = sqlite3BtreeOpen(pVfs, "x\0", db, &pNewBt, 0, SQLITE_OPEN_MAIN_DB);
+#ifdef UDDL_PROJECTION_NATIVE
+    /* Keep the projection pager in the mode requested for the managed main. */
+    if( db->publicationManaged==2 && db->init.iDb==0 ){
+      openFlags |= db->openFlags & SQLITE_OPEN_READONLY;
+    }
+#endif
+    rc = sqlite3BtreeOpen(pVfs, "x\0", db, &pNewBt, 0, openFlags);
     if( rc==SQLITE_OK ){
       Schema *pNewSchema = sqlite3SchemaGet(db, pNewBt);
       if( pNewSchema ){

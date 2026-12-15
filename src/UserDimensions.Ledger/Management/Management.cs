@@ -12,17 +12,57 @@ public static class Management
     /// <summary>Explicit dependency injection for test-only fault observation. The CLI uses the three-argument overload with no callbacks.</summary>
     public static int Run(string[] args, TextWriter stdout, TextWriter stderr, DurableFiles? files)
     {
-        try { var data=Execute(args,files); stdout.Write(JsonSerializer.Serialize(new { ok=true,data,error=(object?)null })+"\n"); return 0; }
+        using var loggingBoundary=EventLogBoundary.Enter();
+        Arguments? parsed = null;
+        try
+        {
+            parsed = new Arguments(args);
+            var data = Execute(parsed, files);
+            if(EventLogBoundary.Failure is {} incompleteLogging)throw incompleteLogging;
+            stdout.Write(JsonSerializer.Serialize(new { ok=true,data,error=(object?)null })+"\n");
+            return 0;
+        }
         catch(Exception exception)
         {
-            var e=exception as LedgerException ?? (exception is IOException or UnauthorizedAccessException
+            if(exception is LedgerException {Code:"EVENT_LOG_PERSISTENCE_FAILED"} &&
+                EventLogBoundary.Failure is {} routedLogging)exception=routedLogging;
+            var e=exception is EventLogFailure logging
+                ? new LedgerException("EVENT_LOG_PERSISTENCE_FAILED",6,"EVENT_LOG_PERSISTENCE_FAILED",
+                    logging.ManagementDetails(parsed?.Command??"UNKNOWN"))
+                : exception as LedgerException ?? (exception is IOException or UnauthorizedAccessException
                 ? new LedgerException("IO_ERROR",6,"Filesystem operation failed: "+exception.Message)
                 : new LedgerException("INTERNAL_ERROR",6,"Internal operation failed."));
+            if(e.Code!="EVENT_LOG_PERSISTENCE_FAILED" && EventLogBoundary.Failure is not null &&
+                !e.Message.Contains("EVENT_LOG_PERSISTENCE_FAILED",StringComparison.Ordinal))
+                e=new LedgerException(e.Code,e.ExitCode,e.Message+" EVENT_LOG_PERSISTENCE_FAILED",e.Details);
             var details=e.Details is ImportInterruption receipt ? new { ledger_id_hex=receipt.Disposition.Block.LedgerId,block_guid=receipt.Disposition.Block.Id,sha512=receipt.Disposition.Block.Hash,durable=true,reason=receipt.Cause } : e.Details;
+            if(e.Code!="EVENT_LOG_PERSISTENCE_FAILED")
+                details = ProjectionErrorDetails(args, parsed is null, e.Code, details);
             stdout.Write(JsonSerializer.Serialize(new { ok=false,data=(object?)null,error=new { code=e.Code,message=e.Message,retryable=e.Code is "IO_ERROR" or "DUPLICATE_INSTANCE" or "AUTHORITY_UNRESOLVED",details } })+"\n");
             stderr.WriteLine(e.Code+": "+e.Message); return e.ExitCode;
         }
     }
+    private static object ProjectionErrorDetails(string[] args, bool beforeDispatch, string code, object details)
+    {
+        string? action = args switch
+        {
+            ["--instance-root", _, "config", "set", ..] => "RECONCILE_CONFIG",
+            ["--instance-root", _, "instance", "replay", ..] => "QUERY_SAME_REPLAY",
+            ["--instance-root", _, "config", "get", ..] or ["--instance-root", _, "status", ..] => "REPAIR_PREREQUISITE",
+            _ => null
+        };
+        if (action is null) return details;
+
+        var fields = JsonSerializer.SerializeToNode(details)!.AsObject();
+        // The authenticated route can supply a more precise effect, target and correlation.
+        // Preserve those fields, including a deliberately unknown (null) effect.
+        fields.TryAdd("schema_version", 2);
+        bool readOnly = action == "REPAIR_PREREQUISITE";
+        fields.TryAdd("possible_effect", beforeDispatch || readOnly ? false : (bool?)null);
+        fields.TryAdd("next_action", code == "INVALID_ARGUMENT" ? "FIX_ARGUMENT" : action);
+        return fields;
+    }
+
     private sealed class Arguments
     {
         public string Root { get; }
@@ -33,12 +73,14 @@ public static class Management
             Errors.Require(args.Length>=3 && args[0]=="--instance-root","INVALID_ARGUMENT",2,"Use ledgerctl --instance-root ABS COMMAND."); Root=Paths.Absolute(args[1]);
             var position=3; Command=args[2]; if(Command!="status") { Errors.Require(args.Length>=4 && !args[3].StartsWith("--",StringComparison.Ordinal),"INVALID_ARGUMENT",2,"Missing subcommand."); Command+="."+args[3]; position=4; }
             var allowed=Command switch {
-                "instance.init" or "instance.status" or "ledger.init" or "status" or "config.get" => Array.Empty<string>(),
+                "instance.init" or "instance.status" or "ledger.init" or "config.get" => Array.Empty<string>(),
+                "status" => ["replay-id"],
                 "instance.recover" => ["from","confirm-unbound-initialization"], "ledger.join" => ["ledger-id","genesis-sha512","genesis-file"], "ledger.recover-genesis" => ["ledger-id","genesis-sha512"],
                 "key.backup" or "key.restore" => ["directory"], "block.publish" => ["event-file","block-guid","revocation-consent-file"],
                 "block.import" => ["input"], "block.get" => ["id","output","ledger-id","sha512"],
                 "block.export" => ["output","ledger-id","id","sha512","from-timestamp-ms","to-timestamp-ms"],
                 "master.countersign-revocation" => ["outer-signer-public-key","revoked-public-key","output","request-id"],
+                "instance.replay" => ["replay-id"],
                 "config.set" => ["name","value"], _ => throw new LedgerException("INVALID_ARGUMENT",2,"Unknown Phase 1 command.") };
             while(position<args.Length)
             {
@@ -51,19 +93,23 @@ public static class Management
             string[] required=Command switch {
                 "instance.recover" => ["from"], "ledger.join" => ["ledger-id","genesis-sha512","genesis-file"], "ledger.recover-genesis" => ["ledger-id","genesis-sha512"],
                 "key.backup" or "key.restore" => ["directory"], "block.publish" => [], "block.import" => ["input"],
-                "block.get" => ["id","output"], "block.export" => ["output"], "config.set" => ["name","value"],
+                "block.get" => ["id","output"], "block.export" => ["output"], "config.set" => ["name","value"], "instance.replay" => ["replay-id"],
                 "master.countersign-revocation" => ["outer-signer-public-key","revoked-public-key","output"], _ => [] };
             foreach(var r in required) Need(r);
             foreach(var pair in options)
             {
                 if(pair.Key is "from" or "directory" or "event-file" or "genesis-file" or "revocation-consent-file" or "input" or "output") Paths.Absolute(pair.Value);
-                if(pair.Key is "id" or "block-guid" or "request-id") StrictJson.Uuid(pair.Value,"INVALID_ARGUMENT");
+                if(pair.Key is "id" or "block-guid" or "request-id" or "replay-id") StrictJson.Uuid(pair.Value,"INVALID_ARGUMENT");
                 if(pair.Key is "sha512" or "genesis-sha512") StrictJson.Hex(pair.Value,64,"INVALID_ARGUMENT");
                 if(pair.Key is "outer-signer-public-key" or "revoked-public-key" or "ledger-id") StrictJson.Hex(pair.Value,32,"INVALID_ARGUMENT");
                 if(pair.Key is "from-timestamp-ms" or "to-timestamp-ms" or "value") Number(pair.Key);
             }
             if(Command=="block.publish") Errors.Require((Get("event-file")!=null) != (Get("revocation-consent-file")!=null) && (Get("revocation-consent-file")==null || Get("block-guid")==null),"INVALID_ARGUMENT",2,"Choose ordinary event-file with optional GUID, or revocation-consent-file alone.");
-            if(Command=="config.set") Errors.Require(new[]{"max_raw_block_bytes","max_decompressed_event_bytes","max_inflight_import_bytes","per_block_timeout_seconds"}.Contains(Need("name")),"INVALID_ARGUMENT",2,"Unknown Phase 1 configuration setting.");
+            if (Command == "config.set")
+            {
+                var change = new MutationConfigurationInput(Need("name"), Number("value")!.Value);
+                _ = change.Encode();
+            }
             if(Command=="block.export") Errors.Require((Get("sha512")==null || Get("id")!=null) && (Get("id")==null || (Get("from-timestamp-ms")==null && Get("to-timestamp-ms")==null)) && (Number("from-timestamp-ms")==null || Number("to-timestamp-ms")==null || Number("from-timestamp-ms")<=Number("to-timestamp-ms")),"INVALID_ARGUMENT",2,"Incompatible export filters.");
             if(Command=="instance.recover" && Get("confirm-unbound-initialization")==null && File.Exists(Need("from"))) throw new LedgerException("INVALID_ARGUMENT",2,"Key-only recovery requires explicit --confirm-unbound-initialization.");
         }
@@ -78,9 +124,9 @@ public static class Management
             return long.Parse(text,CultureInfo.InvariantCulture);
         }
     }
-    private static object Execute(string[] rawArgs,DurableFiles? files)
+    private static object Execute(Arguments a,DurableFiles? files)
     {
-        var a=new Arguments(rawArgs); var op=a.Command;
+        var op=a.Command;
         if(op=="instance.init") { var m=LedgerInstance.Initialize(a.Root,files); return new { operation=op,instance_guid=m.InstanceId,public_key_hex=m.PublicKey,instance_root=a.Root,durable=true }; }
         if(op=="instance.recover" || op=="key.restore")
         {
@@ -88,16 +134,41 @@ public static class Management
             if(op=="key.restore") return new { operation=op,instance_guid=m.InstanceId,public_key_hex=m.PublicKey,restored=true,state=m.Binding==null?"unbound":"bound" };
             return new { operation=op,instance_guid=m.InstanceId,public_key_hex=m.PublicKey,recovered=true,state=m.Binding==null?"unbound":"bound",recovery_kind=keyOnly?"key_only_unbound":"original_backup" };
         }
-        if(op is "instance.status" or "status") return Status(a.Root,op);
+        if(op is "instance.status" or "status") return Status(a.Root,op,a.Guid("replay-id"));
         using var instance=OpenForOperation(a.Root,files); instance.EnsureConfig();
         switch(op)
         {
+            case "instance.replay":
+                var replay = instance.RequestLocalProjectionReplay(a.Guid("replay-id")!.Value);
+                return new { operation = op, schema_version = 2, target = new {
+                    database_path = replay.Target.DatabasePath, instance_root = replay.Target.InstanceRoot,
+                    instance_guid = replay.Target.InstanceId, public_key_hex = replay.Target.Signer,
+                    ledger_id_hex = replay.Target.LedgerId, genesis_sha512 = replay.Target.GenesisHash
+                }, correlation_id = replay.Correlation, replay_id = replay.Replay.ReplayId,
+                    disposition = replay.Disposition, request_durable = replay.RequestDurable,
+                    replay = ReplayFields(replay.Replay) };
             case "ledger.init": var genesis=instance.InitializeLedger(); return new { operation=op,ledger_id_hex=genesis.LedgerId,genesis_sha512=genesis.Hash,genesis_block_guid=genesis.Id,durable=true,binding_durable=true };
             case "ledger.join": genesis=instance.Join(a.Need("ledger-id"),a.Need("genesis-sha512"),Paths.ReadBounded(a.Need("genesis-file"),Math.Min(instance.Limits.MaxRawBlockBytes,instance.Limits.MaxInflightImportBytes/4))); return new { operation=op,ledger_id_hex=genesis.LedgerId,genesis_sha512=genesis.Hash,genesis_block_guid=genesis.Id,binding_durable=true };
             case "ledger.recover-genesis": genesis=instance.RecoverGenesis(a.Need("ledger-id"),a.Need("genesis-sha512")); return new { operation=op,ledger_id_hex=genesis.LedgerId,genesis_sha512=genesis.Hash,genesis_block_guid=genesis.Id,recovered=true,binding_durable=true };
             case "key.backup": instance.Backup(a.Need("directory")); return new { operation=op,directory=Paths.Absolute(a.Need("directory")),instance_guid=instance.Manifest.InstanceId,public_key_hex=instance.PublicKey,durable=true };
-            case "config.get": return new { operation=op,limits=instance.LimitFields() };
-            case "config.set": instance.Configure(a.Need("name"),a.Number("value")!.Value); return new { operation=op,limits=instance.CapturedLimitFields(),changed_name=a.Need("name") };
+            case "config.get":
+            case "config.set":
+                var change = op == "config.set"
+                    ? new MutationConfigurationInput(a.Need("name"), a.Number("value")!.Value)
+                    : null;
+                var configuration = instance.RouteManagementConfiguration(change);
+                if (configuration is not null)
+                    return new { operation = op, schema_version = 2, target = new {
+                        database_path = configuration.Target.DatabasePath, instance_root = configuration.Target.InstanceRoot,
+                        instance_guid = configuration.Target.InstanceId, public_key_hex = configuration.Target.Signer,
+                        ledger_id_hex = configuration.Target.LedgerId, genesis_sha512 = configuration.Target.GenesisHash
+                    }, correlation_id = configuration.Correlation, config_file_version = configuration.ConfigFileVersion,
+                        limits = instance.CapturedLimitFields(),
+                        projection = new { projection_delay_seconds = configuration.ProjectionDelaySeconds },
+                        changed_name = configuration.ChangedName, durable = configuration.Durable };
+                if (change is null) return new { operation = op, limits = instance.LimitFields() };
+                instance.Configure(change.Name, change.Value);
+                return new { operation = op, limits = instance.CapturedLimitFields(), changed_name = change.Name };
             case "block.publish":
                 var isRevocation=a.Get("revocation-consent-file")!=null;
                 var eventBytes=Paths.ReadBounded(a.Need(isRevocation?"revocation-consent-file":"event-file"),isRevocation?229:Math.Min(instance.Limits.MaxDecompressedEventBytes,instance.Limits.MaxInflightImportBytes/8));
@@ -135,6 +206,22 @@ public static class Management
             default: throw new LedgerException("INVALID_ARGUMENT",2,"Unknown operation.");
         }
     }
+    private static object ReplayFields(ProjectionReplayEntry entry, string? activePhase = null) => new {
+        replay_id = entry.ReplayId, reason = entry.EffectiveReason,
+        state = activePhase is not null ? "running" : entry.State == "complete" ? "completed" : entry.State,
+        phase = activePhase ?? (entry.State == "pending" ? "awaiting_context" : entry.State),
+        processed_event_count = entry.EvaluatedEvents, total_event_count = entry.EvaluatedEvents,
+        started_at_utc_ms = entry.StartedUtcMs?.ToString(CultureInfo.InvariantCulture),
+        completed_at_utc_ms = entry.CompletedUtcMs?.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        result_generation = entry.Generation,
+        failure = entry.State == "failed" ? ReplayFailure(entry) : null
+    };
+
+    private static object ReplayFailure(ProjectionReplayEntry? entry) => new {
+        code = entry?.FailureCode ?? "REPLAY_FAILED", phase = "failed",
+        native_primary_code = entry?.NativeExtendedCode & 255,
+        native_extended_code = entry?.NativeExtendedCode, retryable = false, message = "Replay failed before validated completion."
+    };
     private static LedgerInstance OpenForOperation(string root,DurableFiles? files)
     {
         try { return LedgerInstance.Open(root,files); }
@@ -263,12 +350,13 @@ public static class Management
         }
         return new { operation="block.import",counts.results,counts.durable_count,counts.duplicate_count,counts.rejected_count,counts.total_count };
     }
-    private static object Status(string root,string operation)
+    private static object Status(string root,string operation,Guid? replayId)
     {
         InstanceManifest? manifest = null;
         var available = false;
         var authorized = false;
         var historyUnavailable = false;
+        var projectorAbsent = false;
         var codes = new List<string>();
         AuthorizationSnapshot? snapshot = null;
         MutationRoutedStatus? serviceStatus = null;
@@ -285,17 +373,22 @@ public static class Management
                 if (instance.ConfigError != null) codes.Add(instance.ConfigError);
                 else
                 {
-                    serviceStatus = instance.ReadServiceStatus();
+                    serviceStatus = instance.ReadServiceStatus(replayId);
                     if (serviceStatus is not null) authorized = serviceStatus.Authorized;
                     else
                     {
                         snapshot = instance.Snapshot();
+                        // A successfully qualified standalone instance and explicit
+                        // absence of the installed Linux profile establish absence.
+                        // Recovery or unreadable configuration stays unavailable.
+                        projectorAbsent = OperatingSystem.IsLinux() && !LinuxMutationEndpoint.ProfileDirectoryPresent();
                         authorized = manifest.Binding != null && snapshot.AuthorizedKeys.Contains(manifest.PublicKey);
                     }
                 }
             }
         }
-        catch (Exception e) when (e is LedgerException or IOException or UnauthorizedAccessException)
+        catch (Exception e) when (e is not EventLogFailure && EventLogBoundary.Failure is null &&
+            e is LedgerException or IOException or UnauthorizedAccessException)
         {
             snapshot = null;
             authorized = false;
@@ -328,6 +421,16 @@ public static class Management
             };
 
         var blocks = snapshot?.Blocks;
+        var replayRecovery = serviceStatus?.ReplayRecoveryCode ??
+            (serviceStatus is null && replayId is not null ? "REPLAY_STATUS_UNKNOWN" : null);
+        var projection = serviceStatus?.Projection;
+        var checkpoint = projection?.Checkpoint;
+        var age = projection?.Age;
+        string? ActivePhase(ProjectionReplayEntry entry) =>
+            projection?.ActiveReplayId == entry.ReplayId ? projection.ActivePhase : null;
+        var observation = serviceStatus?.Correlation ?? Guid.NewGuid();
+        var recoveryCodes = sorted.Concat(new[] { replayRecovery, projection?.RecoveryCode }.OfType<string>())
+            .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
         object? blockFields = blocks==null && serviceStatus==null && !newRoot?null:new
         {
             retained_count=serviceStatus?.RetainedCount ?? blocks?.Count ?? 0,
@@ -335,15 +438,53 @@ public static class Management
             quarantined_count=serviceStatus?.QuarantinedCount ?? blocks?.Count(x=>x.Status=="quarantined") ?? 0,
             disputed_count=0,opaque_count=0
         };
-        return new
+        var status = new Dictionary<string, object?>
         {
-            operation,
-            instance=new {state,instance_guid=manifest?.InstanceId,public_key_hex=manifest?.PublicKey,recovery_codes=sorted},
-            binding=new {ledger_id_hex=manifest?.Binding?.LedgerId,genesis_sha512=manifest?.Binding?.GenesisHash,state=manifest?.Binding==null?"unbound":"bound"},
-            signing=new {available,authorized},
-            blocks=blockFields,
-            projection=new {state="not_installed",applied_count=(int?)null},
-            peers=(!available || historyUnavailable) && !newRoot?null:new {state="not_installed",connected_count=(int?)null}
+            ["operation"] = operation,
+            ["schema_version"] = 2,
+            ["target"] = serviceStatus is null ? null : new {
+                database_path = serviceStatus.Target.DatabasePath, instance_root = serviceStatus.Target.InstanceRoot,
+                instance_guid = serviceStatus.Target.InstanceId, public_key_hex = serviceStatus.Target.Signer,
+                ledger_id_hex = serviceStatus.Target.LedgerId, genesis_sha512 = serviceStatus.Target.GenesisHash
+            },
+            ["correlation_id"] = observation,
+            ["instance"] = new {state,instance_guid=manifest?.InstanceId,public_key_hex=manifest?.PublicKey,recovery_codes=sorted},
+            ["binding"] = new {ledger_id_hex=manifest?.Binding?.LedgerId,genesis_sha512=manifest?.Binding?.GenesisHash,state=manifest?.Binding==null?"unbound":"bound"},
+            ["signing"] = new {available,authorized},
+            ["blocks"] = blockFields,
+            ["projection"] = new {
+                schema_version = 1, state = projection?.State ?? (newRoot || projectorAbsent ? "not_installed" : "unavailable"),
+                observation_id = observation,
+                observed_at_utc_ms = (serviceStatus?.ObservedUtcMs ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()).ToString(CultureInfo.InvariantCulture),
+                generation = checkpoint?.Generation, last_completed_generation = serviceStatus?.LastCompletedGeneration,
+                applied_checkpoint = checkpoint is null ? null : new {
+                    id = checkpoint.Id, generation = checkpoint.Generation, history_revision = checkpoint.HistoryRevision,
+                    applied_event_count = checkpoint.AppliedEventCount
+                },
+                applied_count = checkpoint?.AppliedEventCount,
+                projection_delay_seconds = serviceStatus?.ProjectionDelaySeconds,
+                age_evaluation = age is null ? null : new {
+                    evaluated_at_utc_ms = age.EvaluatedUtcMs.ToString(CultureInfo.InvariantCulture),
+                    cutoff_utc_ms = age.CutoffUtcMs.ToString(CultureInfo.InvariantCulture),
+                    delay_seconds = age.DelaySeconds, history_revision = age.HistoryRevision
+                },
+                pending = new { by_age = projection?.PendingByAge, authorization = projection?.PendingAuthorization, dependencies = projection?.PendingDependencies },
+                read_gate = new { state = projection?.State == "ready" ? "open" : "blocked",
+                    reason = projection is null ? (newRoot || projectorAbsent ? "NOT_INSTALLED" : "PROJECTOR_UNAVAILABLE") : projection.ReadGateReason },
+                projector = new { availability = projection?.Availability ?? "unknown", reconstruction_required = projection?.ReconstructionRequired },
+                replay = serviceStatus?.LatestReplay is { } latest ? ReplayFields(latest, ActivePhase(latest)) : null,
+                failure = projection?.State == "failed" ? ReplayFailure(serviceStatus?.LatestReplay) : null,
+                recovery_codes = recoveryCodes
+            },
+            ["peers"] = (!available || historyUnavailable) && !newRoot?null:new {state="not_installed",connected_count=(int?)null}
         };
+        if (replayId is { } id)
+            status["replay_lookup"] = new {
+                replay_id = id,
+                result = serviceStatus is null || serviceStatus.ReplayRecoveryCode is not null ? "unknown" :
+                    serviceStatus.SelectedReplay is null ? "not_found" : "found",
+                replay = serviceStatus?.SelectedReplay is { } selected ? ReplayFields(selected, ActivePhase(selected)) : null
+            };
+        return status;
     }
 }

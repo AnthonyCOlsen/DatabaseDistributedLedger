@@ -1,0 +1,1 @@
+{"version":1,"files":[{"path":"libsqlite3.projector.so","copy":"libsqlite3-uddl.so"},{"path":"projection-engine.v1.json","text":"{\"format\":\"UDDL-PROJECTION-ENGINE\",\"version\":1,\"sqlite_sha256\":\"$SHA256{libsqlite3-uddl.so}\"}\n"}]}

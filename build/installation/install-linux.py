@@ -1,0 +1,397 @@
+#!/usr/bin/python3 -I
+"""Trusted, offline Linux provisioning and launch for the Step 3 installation receipt."""
+import argparse
+import contextlib
+import ctypes
+import fcntl
+import hashlib
+import os
+import pwd
+import stat
+import subprocess
+import sys
+import uuid
+
+# Package directory is installed read-only by the trusted provisioner.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from receipt import NAME, canonical, decode, encode, identifier, make, require, validate
+
+DIRECTORY = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+PROFILE = "/etc/uddl/service.json"
+
+
+@contextlib.contextmanager
+def protected_dir(path, owners, leaf_owner=None, leaf_mode=None):
+    canonical(path)
+    fd = os.open("/", DIRECTORY)
+    try:
+        for component in path.split("/")[1:]:
+            if not component:
+                continue
+            check_dir(fd, owners)
+            child = os.open(component, DIRECTORY, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        info = check_dir(fd, owners)
+        require(leaf_owner is None or info.st_uid == leaf_owner, "unexpected directory owner")
+        require(leaf_mode is None or stat.S_IMODE(info.st_mode) in leaf_mode, "unsafe directory access")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def check_dir(fd, owners):
+    info = os.fstat(fd)
+    require(info.st_uid in owners and info.st_mode & 0o022 == 0, "untrusted directory traversal")
+    return info
+
+
+def local_ext4(fd):
+    # Require the same positively identified local ext4 mount as the Linux backend.
+    with open("/proc/self/fdinfo/" + str(fd), encoding="ascii") as source:
+        mount = next(line.split()[1] for line in source if line.startswith("mnt_id:"))
+    with open("/proc/self/mountinfo", encoding="utf-8") as source:
+        row, = [line for line in source if line.split(" ", 1)[0] == mount]
+    mount_fields, fs_fields = (part.split() for part in row.split(" - ", 1))
+    options = set(mount_fields[5].split(",") + fs_fields[2].split(","))
+    require(fs_fields[0] == "ext4" and not options.intersection(
+            {"ro", "nobarrier", "barrier=0", "noload", "norecovery"}), "receipt requires qualified ext4 storage")
+
+
+def read_at(directory, name, owner, modes, limit=65536, restricted_group=None):
+    fd = os.open(name, READ, dir_fd=directory)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == owner
+                and stat.S_IMODE(info.st_mode) in modes, "unsafe file type, owner or permissions")
+        if restricted_group is not None and info.st_mode & 0o040:
+            require(info.st_gid == restricted_group, "unexpected collector group")
+        require(info.st_size <= limit, "oversized input")
+        raw = source.read(limit + 1)
+        require(len(raw) == info.st_size, "unstable input")
+        return raw
+
+
+def write_at(directory, name, raw, gid, replace=False):
+    # Directory must already be held under exclusive provisioning ownership.
+    tmp = ".install-" + uuid.uuid4().hex
+    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600,
+                 dir_fd=directory)
+    with os.fdopen(fd, "wb") as out:
+        os.fchown(out.fileno(), -1, gid)
+        os.fchmod(out.fileno(), 0o640)
+        out.write(raw)
+        out.flush()
+        os.fsync(out.fileno())
+    if replace:
+        os.replace(tmp, name, src_dir_fd=directory, dst_dir_fd=directory)
+    else:
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.renameat2(directory, os.fsencode(tmp), directory, os.fsencode(name), 1) != 0:
+            raise OSError(ctypes.get_errno(), "exclusive receipt publication failed")
+    os.fsync(directory)
+
+
+def protected_binary(path):
+    with protected_dir(os.path.dirname(canonical(path)), {0}) as parent:
+        fd = os.open(os.path.basename(path), READ, dir_fd=parent)
+        try:
+            info = os.fstat(fd)
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_mode & 0o6022 == 0,
+                    "untrusted package binary")
+        finally:
+            os.close(fd)
+
+
+def launch_environment(dotnet, account):
+    return {"DOTNET_ROOT": os.path.dirname(dotnet), "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
+           "HOME": account.pw_dir, "PATH": "/usr/bin:/bin"}
+
+
+def effective(args, isolated=False):
+    directory, state, registry = map(canonical, (args.deployment, args.state, args.registry))
+    require(os.path.dirname(registry) == state and
+            os.path.commonpath([directory, state]) not in (directory, state), "state/registry/deployment mismatch")
+    uid = args.uid
+    require(0 < uid < 4294967295, "dedicated service account required")
+    with protected_dir(os.path.dirname(PROFILE), {0}) as p:
+        profile = decode(read_at(p, os.path.basename(PROFILE), 0, {0o600, 0o640, 0o644}, 4096))
+        require(set(profile) == {"version", "service_uid", "socket_path"} and
+                type(profile["version"]) is int and profile["version"] == 1 and
+                type(profile["service_uid"]) is int and profile["service_uid"] == uid, "installed service UID mismatch")
+    account = pwd.getpwuid(uid)
+    require(account.pw_gid != 0, "dedicated service group required")
+    with protected_dir(state, {0, uid}, uid, {0o700}) as root:
+        local_ext4(root)
+        registry_bytes = read_at(root, os.path.basename(registry), uid, {0o600}, 2 * 1024 * 1024)
+        reg = decode(registry_bytes)
+        if isolated:
+            require(os.path.basename(registry) == "registry.json" and
+                    reg.get("format") == "UDDL-SERVICE-REGISTRY" and
+                    type(reg.get("version")) is int and reg["version"] in (1, 2, 3) and
+                    reg.get("service_principal") == "uid:" + str(uid) and
+                    isinstance(reg.get("databases"), list), "invalid published registry")
+            identifier(reg["registry_id"])
+        else:
+            marker = decode(read_at(root, "eventlog-host.v1.json", uid, {0o600}))
+            require(reg.get("format") == "UDDL-SERVICE-REGISTRY" and marker.get("format") == "UDDL-EVENTLOG-HOST"
+                    and marker.get("version") == 1 and marker["registry_id"] == reg["registry_id"]
+                    and marker["service_principal"] == reg["service_principal"] == "uid:" + str(uid),
+                    "registry and explicit eventlog provisioning are not bound")
+            identifier(reg["registry_id"])
+            require(type(reg.get("version")) is int and reg["version"] in (1, 2, 3) and
+                    isinstance(reg.get("databases"), list) and set(marker) ==
+                    {"format", "version", "registry_id", "service_principal", "locations"} and
+                    isinstance(marker["locations"], list) and len(marker["locations"]) <= 64,
+                    "unsupported registry or host marker")
+            digests, locations = set(), set()
+            for row in marker["locations"]:
+                require(set(row) == {"target_digest", "location_id"}, "invalid host location")
+                digest = row["target_digest"]
+                require(isinstance(digest, str) and len(digest) == 64 and
+                        all(c in "0123456789abcdef" for c in digest) and digest not in digests and
+                        identifier(row["location_id"]) not in locations, "invalid or duplicate host location")
+                digests.add(digest)
+                locations.add(row["location_id"])
+        with protected_dir(os.path.join(state, "eventlog"), {0, uid}, uid, {0o700}) as log:
+            local_ext4(log)
+            if not isolated:
+                read_at(log, "rotation.v1.json", uid, {0o600}, 2 * 1024 * 1024)
+                read_at(log, "allocation.lock", uid, {0o600})
+            data_identity = [os.fstat(root).st_dev, os.fstat(root).st_ino,
+                             os.fstat(log).st_dev, os.fstat(log).st_ino]
+    for path in (args.dotnet, args.cli):
+        protected_binary(path)
+    require((isolated or os.path.basename(args.cli) == "ledgerctl.dll") and os.path.basename(args.dotnet) == "dotnet",
+            "expected installed runtime and Ledger CLI")
+    argv = [args.dotnet, args.cli, "service", "run", "--registry", registry]
+    env = launch_environment(args.dotnet, account)
+    # Check access with the exact launch UID/GID and no supplementary privileges.
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.setgroups([])
+            os.setresgid(account.pw_gid, account.pw_gid, account.pw_gid)
+            os.setresuid(uid, uid, uid)
+            usable = (os.access(state, os.R_OK | os.W_OK | os.X_OK) and
+                      os.access(os.path.join(state, "eventlog"), os.R_OK | os.W_OK | os.X_OK) and
+                      os.access(registry, os.R_OK) and os.access(args.dotnet, os.X_OK) and os.access(args.cli, os.R_OK))
+        except OSError:
+            usable = False
+        os._exit(0 if usable else 1)
+    require(os.waitpid(pid, 0)[1] == 0, "effective service account cannot use the launch configuration")
+    settings = {"argv": argv, "env": env, "uid": uid, "gid": account.pw_gid,
+                "registry_id": reg["registry_id"], "effective_directories": data_identity}
+    if isolated:
+        settings.update(registry_sha256=hashlib.sha256(registry_bytes).hexdigest(),
+                        socket_path=profile["socket_path"], registry=registry, state=state,
+                        service_eventlog=os.path.join(state, "eventlog"))
+    return settings
+
+
+def verify_isolated_package(args):
+    # The supervisor supplies the protected package and independently retained seal.
+    from isolated_profile import load, relative, verify
+
+    root = canonical(args.package)
+    with protected_dir(root, {0}) as package_dir:
+        inventory = read_at(package_dir, "SHA256SUMS", 0, {0o400, 0o440, 0o444, 0o600, 0o640, 0o644},
+                            2 * 1024 * 1024)
+        require(hashlib.sha256(inventory).hexdigest() == args.inventory_sha256, "package seal mismatch")
+        profile = load(root, installed=True)
+    sealed = {}
+    for line in inventory.decode("utf-8").splitlines():
+        expected, separator, name = line.partition("  ./")
+        require(separator and len(expected) == 64 and name not in sealed, "invalid package seal entry")
+        path = os.path.join(root, relative(name))
+        protected_binary(path)
+        verify(root, name, expected)
+        sealed[name] = expected
+    for key, digest in (("ledgerctl", args.cli_sha256), ("sqlite", args.sqlite_sha256)):
+        require(sealed.get(profile[key]) == digest, "selected artifact differs from retained seal")
+    require(args.cli == os.path.join(root, profile["ledgerctl"]), "selected CLI mismatch")
+    require(os.path.basename(args.dotnet) == "dotnet", "expected installed dotnet runtime")
+    protected_binary(args.dotnet)
+    verify(os.path.dirname(args.dotnet), os.path.basename(args.dotnet), args.dotnet_sha256)
+    return {"inventory_sha256": args.inventory_sha256,
+            "dotnet": {"path": args.dotnet, "sha256": args.dotnet_sha256},
+            "ledgerctl": {"path": args.cli, "sha256": args.cli_sha256},
+            "sqlite": {"path": os.path.join(root, profile["sqlite"]), "sha256": args.sqlite_sha256}}
+
+
+def provision_isolated(args):
+    account = pwd.getpwuid(args.uid)
+    require(args.uid > 0 and account.pw_gid > 0, "dedicated service identity required")
+    state = canonical(args.state)
+    registry = canonical(args.registry)
+    source = canonical(args.input)
+    require(registry == os.path.join(state, "registry.json") and source != registry,
+            "isolated publication requires a new registry in the state root")
+    with protected_dir(state, {0, args.uid}, args.uid, {0o700}) as root:
+        local_ext4(root)
+        require("registry.json" not in os.listdir(root), "registry destination already exists")
+    with protected_dir(os.path.dirname(source), {0, args.uid}) as parent:
+        source_fd = os.open(os.path.basename(source), READ, dir_fd=parent)
+        try:
+            info = os.fstat(source_fd)
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and
+                    info.st_uid in (0, args.uid) and not info.st_mode & 0o022, "unprotected registry input")
+        finally:
+            os.close(source_fd)
+    env = launch_environment(args.dotnet, account)
+    def command(operation, *arguments):
+        result = subprocess.run([args.dotnet, args.cli, "service", operation, *arguments],
+                                user=args.uid, group=account.pw_gid, extra_groups=[], env=env,
+                                cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True)
+        row = decode(result.stdout)
+        require(row.get("ok") is True and row.get("operation") == "service." + operation,
+                "unexpected administration result")
+        return row
+
+    provisioned = command("provision", "--registry", source)
+    published = command("registry-publish", "--input", source, "--output", registry)
+    with protected_dir(state, {0, args.uid}, args.uid, {0o700}) as root:
+        raw = read_at(root, "registry.json", args.uid, {0o600}, 2 * 1024 * 1024)
+    require(identifier(decode(raw)["registry_id"]) == published["registry_id"] == provisioned["registry_id"]
+            and hashlib.sha256(raw).hexdigest() == published["sha256"],
+            "administration results differ from the published registry")
+
+
+def isolated_receipt(args, deploy, gid):
+    artifacts = verify_isolated_package(args)
+    account = {"kind": "POSIX_UID", "value": str(args.uid)}
+    if args.action == "isolated-create":
+        state = canonical(args.state)
+        require(os.path.dirname(canonical(args.registry)) == state
+                and os.path.basename(args.registry) == "registry.json"
+                and os.path.commonpath([args.deployment, state]) not in (args.deployment, state),
+                "state/registry/deployment mismatch")
+        require(args.expect is None, "fresh deployment required")
+        require(not any(n == NAME or n.startswith(".install-")
+                        for n in os.listdir(deploy)), "prior installation evidence exists")
+        provision_isolated(args)
+    settings = effective(args, isolated=True)
+    if args.action == "isolated-create":
+        installation = str(uuid.uuid4())
+        require(installation != settings["registry_id"], "installation identity collision")
+        raw = make(args.deployment, args.state, account, installation, "1")
+        write_at(deploy, NAME, raw, gid)
+    received_raw = read_at(deploy, NAME, 0, {0o640}, restricted_group=gid)
+    if args.action == "isolated-create":
+        require(received_raw == raw, "published receipt readback mismatch")
+    raw = received_raw
+    received = validate(raw, args.deployment)
+    expected = make(args.deployment, args.state, account, received["installation_id"], "1")
+    require(raw == expected, "effective isolated binding differs from receipt")
+    settings.update(artifacts=artifacts, receipt_sha256=hashlib.sha256(raw).hexdigest(),
+                    receipt=os.path.join(args.deployment, NAME))
+    launch_digest = hashlib.sha256(encode(settings)).hexdigest()
+    if args.action != "isolated-create":
+        require(args.expect_launch_sha256 == launch_digest, "effective launch differs from retained inputs")
+        require(args.expect == received["configuration_id"], "installation receipt differs from retained identity")
+    settings["launch_sha256"] = launch_digest
+    if args.action == "isolated-launch":
+        launch(settings)
+    return received["configuration_id"], settings
+
+
+def configure(args):
+    require(os.geteuid() == 0, "trusted provisioner identity required")
+    directory = canonical(args.deployment)
+    gid = args.collector_gid
+    require(0 <= gid < 4294967295, "invalid authorized collector group")
+    with protected_dir(directory, {0}, 0, {0o700, 0o750}) as deploy:
+        require(os.fstat(deploy).st_gid == gid, "deployment collector group mismatch")
+        local_ext4(deploy)
+        fcntl.flock(deploy, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.action.startswith("isolated-"):
+            return isolated_receipt(args, deploy, gid)
+        settings = effective(args)
+        read = lambda name: read_at(deploy, name, 0, {0o640}, restricted_group=gid)
+        if args.action == "create":
+            require(args.expect is None, "first installation has no prior receipt")
+            try:
+                os.stat(NAME, dir_fd=deploy, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise ValueError("installation receipt already exists")
+            # A missing receipt in a used deployment is uncertain. Never regenerate an identity.
+            require(not any(n.startswith((".uddl-association-", ".install-")) for n in os.listdir(deploy)),
+                    "prior provisioning evidence exists")
+            installation, rev = str(uuid.uuid4()), 1
+            require(installation != settings["registry_id"], "installation identity must be independently allocated")
+        else:
+            oldraw = read(NAME)
+            old = validate(oldraw, directory)
+            require(args.expect == old["configuration_id"], "stale or mismatched trusted launch association")
+            installation, rev = old["installation_id"], int(old["revision"])
+            oldassoc = read(".uddl-association-" + old["configuration_id"])
+            prior = decode(oldassoc)
+            require(prior["receipt_utf8"].encode("utf-8") == oldraw and prior["receipt_sha256"] == hashlib.sha256(oldraw).hexdigest(),
+                    "incomplete prior mapping")
+            if args.action != "update":
+                require(prior["launch"] == settings and
+                        oldraw == make(directory, args.state, {"kind": "POSIX_UID", "value": str(args.uid)},
+                                       installation, str(rev)), "effective launch differs from receipt")
+                if args.action == "launch":
+                    launch(settings)
+                return old["configuration_id"], settings
+            old_uid = int(old["service_account"]["value"])
+            with protected_dir(old["service_state_root"], {0, old_uid}, old_uid, {0o700}) as old_state:
+                with protected_dir(old["eventlog_directory"], {0, old_uid}, old_uid, {0o700}) as old_logs:
+                    local_ext4(old_state)
+                    local_ext4(old_logs)
+                    previous_dirs = [os.fstat(old_state).st_dev, os.fstat(old_state).st_ino,
+                                     os.fstat(old_logs).st_dev, os.fstat(old_logs).st_ino]
+                    require(previous_dirs == prior["launch"]["effective_directories"],
+                            "prior retained log directory is no longer available")
+            require(rev < 2**63 - 1 and (args.state != old["service_state_root"] or
+                    str(args.uid) != old["service_account"]["value"]), "update needs a changed logging configuration")
+            rev += 1
+        raw = make(directory, args.state, {"kind": "POSIX_UID", "value": str(args.uid)}, installation, str(rev))
+        value = validate(raw, directory)
+        digest = value["configuration_id"]
+        assoc = encode({"receipt_utf8": raw.decode("utf-8"), "receipt_sha256": hashlib.sha256(raw).hexdigest(), "launch": settings})
+        require(len(assoc) <= 65536, "launch association exceeds protected reader limit")
+        write_at(deploy, ".uddl-association-" + digest, assoc, gid)
+        write_at(deploy, NAME, raw, gid, replace=args.action == "update")
+        require(read(NAME) == raw and read(".uddl-association-" + digest) == assoc, "receipt readback mismatch")
+        return digest, settings
+
+
+def launch(settings):
+    os.chdir("/")
+    os.setgroups([])
+    os.setresgid(settings["gid"], settings["gid"], settings["gid"])
+    os.setresuid(settings["uid"], settings["uid"], settings["uid"])
+    require(os.getresuid() == (settings["uid"],) * 3 and os.getresgid() == (settings["gid"],) * 3,
+            "effective service identity mismatch")
+    os.execve(settings["argv"][0], settings["argv"], settings["env"])
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=["create", "update", "verify", "launch",
+                                         "isolated-create", "isolated-verify", "isolated-launch"])
+    for name in ("deployment", "state", "registry", "dotnet", "cli"):
+        parser.add_argument("--" + name, required=True)
+    parser.add_argument("--uid", type=int, required=True)
+    parser.add_argument("--collector-gid", type=int, required=True)
+    parser.add_argument("--expect", help="configuration ID from the retained trusted provisioning association")
+    for name in ("package", "inventory-sha256", "cli-sha256", "sqlite-sha256", "dotnet-sha256"):
+        parser.add_argument("--" + name)
+    parser.add_argument("--input", help="protected registry input for isolated-create")
+    parser.add_argument("--expect-launch-sha256", help="retained isolated launch digest")
+    args = parser.parse_args()
+    if args.action == "isolated-create" and not args.input:
+        parser.error("isolated-create requires the protected input registry")
+    if args.action.startswith("isolated-") and not all(
+            (args.package, args.inventory_sha256, args.cli_sha256, args.sqlite_sha256, args.dotnet_sha256)):
+        parser.error("isolated provisioning requires the protected package and sealed artifact hashes")
+    digest, settings = configure(args)
+    if args.action.startswith("isolated-"):
+        print(encode({"configuration_id": digest, "launch": settings}).decode("utf-8"), end="")
+    else:
+        print(digest)

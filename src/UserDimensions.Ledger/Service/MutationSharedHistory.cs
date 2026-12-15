@@ -52,10 +52,16 @@ internal sealed class MutationSharedHistory
         return member;
     }
 
+    internal void RevalidateReaders()
+    {
+        foreach (var member in members.Values) member.Service?.RevalidateReaders();
+    }
+
     internal void Attach(MutationService service)
     {
         var member = Find(service);
         if (member.Service is not null) throw new InvalidOperationException("History location already has an owner.");
+        RevalidateReaders();
         member.Service = service;
         member.Trusted = false;
         Refresh(service);

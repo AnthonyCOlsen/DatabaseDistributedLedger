@@ -8,9 +8,11 @@ namespace UserDimensions.Ledger;
 [System.Runtime.Versioning.SupportedOSPlatform("windows")]
 internal static class MutationStreamServer
 {
-    internal static async Task Serve(MutationHost host, Stream pipe, CancellationToken stop)
+    internal static async Task Serve(MutationHost host, Stream pipe, CancellationToken stop,
+        ProjectionPeerLifetime? peer = null, Func<bool>? transportAlive = null)
     {
         MutationHost.Session? session = null;
+        ProjectionReadiness.Subscription? subscription = null;
         try
         {
             while (!stop.IsCancellationRequested)
@@ -21,29 +23,52 @@ internal static class MutationStreamServer
                 MutationPipeProtocol.Call? call = null;
                 bool mayHaveBeenSubmitted = false;
                 byte[] reply;
+                bool loggingResponse=false, subscribed=false;
+                PublicationEventLog? publicationAck=null;
+                MutationRequestObservation? responseObservation=null;
+                session?.ClearDiagnostic();
                 try
                 {
                     call = MutationPipeProtocol.Decode(bytes);
-                    session ??= host.Connect(call.Target);
+                    using var diagnosticCall=EventCallCorrelation.Enter(call.Diagnostic);
+                    session ??= host.Connect(call.Target, peer, transportAlive);
                     object data;
                     if (call.Challenge)
-                        data = session.Challenge(call.Target, call.Operation, call.Request, call.Intent, call.Position, call.Consent, call.HistoryInput, call.Configuration);
+                        data = session.Challenge(call.Target, call.Operation, call.Request, call.Intent, call.Position, call.Consent, call.HistoryInput, call.Configuration, call.ReplayId, call.ProjectionGeneration);
                     else
                     {
                         // Cancellation of I/O does not cancel the owned call.
                         // Conservative transport knowledge is distinct from
                         // the eventual service publication outcome.
-                        mayHaveBeenSubmitted = call.Operation is MutationCallOperation.Prepare or MutationCallOperation.PreparePublication or MutationCallOperation.Resume or MutationCallOperation.CreateConsent or MutationCallOperation.RecoverConsent or MutationCallOperation.HistoricalPublication or MutationCallOperation.ImportHistory or MutationCallOperation.Configure or MutationCallOperation.RecoverGenesis;
+                        mayHaveBeenSubmitted = call.Operation is MutationCallOperation.Prepare or MutationCallOperation.PreparePublication or MutationCallOperation.Resume or MutationCallOperation.CreateConsent or MutationCallOperation.RecoverConsent or MutationCallOperation.HistoricalPublication or MutationCallOperation.ImportHistory or MutationCallOperation.Configure or MutationCallOperation.RecoverGenesis or MutationCallOperation.RequestReplay or MutationCallOperation.DiscoverProjectionWork;
                         data = call.Operation switch {
                             MutationCallOperation.CreateConsent or MutationCallOperation.RecoverConsent =>
                                 await session.CountersignConsent(call.Target, call.Proof!, call.Request, call.Consent!,
                                     call.Operation == MutationCallOperation.RecoverConsent).ConfigureAwait(false),
                             MutationCallOperation.RecoverGenesis => await session.RecoverGenesis(call.Target, call.Proof!, call.Request).ConfigureAwait(false),
+                            MutationCallOperation.RequestReplay =>
+                                await session.Replay(call.Target, call.Proof!, call.Operation, call.Request, call.ReplayId!.Value).ConfigureAwait(false),
+                            MutationCallOperation.ReadReplay =>
+                                await session.Status(call.Target, call.Proof!, call.Request, call.ReplayId).ConfigureAwait(false),
                             MutationCallOperation.Route => await session.Locate(call.Target, call.Proof!, call.Request).ConfigureAwait(false),
                             MutationCallOperation.ReadConfiguration or MutationCallOperation.Configure =>
                                 await session.Configuration(call.Target, call.Proof!, call.Request, call.Configuration).ConfigureAwait(false),
                             MutationCallOperation.ReadHistory => await session.ReadHistory(call.Target, call.Proof!,
                                 call.Request, call.HistoryInput!).ConfigureAwait(false),
+                            MutationCallOperation.ProjectionHistory =>
+                                await session.ProjectionHistory(call.Target, call.Proof!, call.Request).ConfigureAwait(false),
+                            MutationCallOperation.ClaimProjection =>
+                                await session.ClaimProjection(call.Target, call.Proof!, call.Request, call.ReplayId!.Value).ConfigureAwait(false),
+                            MutationCallOperation.ExecuteProjection => await ExecuteProjection().ConfigureAwait(false),
+                            MutationCallOperation.WaitProjectionHint =>
+                                await session.WaitProjectionHint(call.Target, call.Proof!, call.Request, stop).ConfigureAwait(false),
+                            MutationCallOperation.DiscoverProjectionWork =>
+                                await session.DiscoverProjectionWork(call.Target, call.Proof!, call.Request).ConfigureAwait(false),
+                            MutationCallOperation.AcquireProjectionRead or MutationCallOperation.ReleaseProjectionRead =>
+                                await session.ProjectionRead(call.Target, call.Proof!, call.Operation, call.Request, call.ProjectionGeneration, call.Position,
+                                    call.Operation == MutationCallOperation.AcquireProjectionRead &&
+                                    call.Position == MutationCallBinding.SubscribePinned
+                                        ? subscription = new(pipe) : null).ConfigureAwait(false),
                             MutationCallOperation.ImportHistory => await session.ImportHistory(call.Target, call.Proof!,
                                 call.Request, call.HistoryInput!).ConfigureAwait(false),
                             MutationCallOperation.ClassifyHistory => await session.ClassifyHistory(call.Target, call.Proof!,
@@ -65,8 +90,23 @@ internal static class MutationStreamServer
                             MutationCallOperation.ReadBarrier => await session.ReadBarrier(call.Target, call.Proof!, call.Request).ConfigureAwait(false),
                             _ => throw new LedgerException("INVALID_ARGUMENT", 2, "Unsupported operation.")
                         };
+                        if (call.Operation is MutationCallOperation.AcquireProjectionRead or MutationCallOperation.ReleaseProjectionRead)
+                            mayHaveBeenSubmitted = true;
                     }
+                    subscribed = subscription is not null && data is MutationRoutedProjectionRead;
+                    if(!call.Challenge && data is MutationRoutedObservation observation)
+                    {
+                        responseObservation=observation.Request;
+                        publicationAck=PublicationEventLog.Observe(observation.Request);
+                    }
+                    else if(!call.Challenge && data is MutationRoutedEvent published)
+                        publicationAck=PublicationEventLog.ObserveEvent(published.Event,published.Event.DiagnosticRequired);
+                    session.LastDiagnostic?.RequireHealthy();
                     reply = JsonSerializer.SerializeToUtf8Bytes(new {
+                        diagnostic = call.Challenge ? null : new {
+                            location_id=session.LastDiagnostic?.Correlation.LocationId,
+                            ack_id=publicationAck?.AckId
+                        },
                         version = 1, request_id = call.Request, operation = (int)call.Operation,
                         binding = MutationPipeProtocol.ReplyBinding(call), ok = true, data, error = (object?)null
                     });
@@ -77,25 +117,143 @@ internal static class MutationStreamServer
                         session = replacement;
                         return new { Reopened = true, Target = replacement.Target };
                     }
+                    async Task<object> ExecuteProjection()
+                    {
+                        mayHaveBeenSubmitted = true;
+                        return await session.ExecuteProjection(call.Target, call.Proof!, call.Request, call.ReplayId!.Value, stop).ConfigureAwait(false);
+                    }
                 }
                 catch (Exception e) when (e is LedgerException or IOException or UnauthorizedAccessException or
                     ArgumentException or JsonException or FormatException or InvalidOperationException)
                 {
                     // No exception text/paths/payloads or private key material
                     // are echoed across this boundary.
+                    var code = e is EventLogFailure ? "EVENT_LOG_PERSISTENCE_FAILED" : e is LedgerException le ? le.Code : "REQUEST_FAILED";
+                    var rejection=new {
+                        reason=EventDiagnostics.RejectionReason(e),error=EventDiagnostics.Error(e),
+                        limit=(e as LedgerException)?.DiagnosticLimit??new EventLogSchema.Limit(e is LedgerException {Code:"RESOURCE_LIMIT"}?"RESOURCE":"NONE")
+                    };
+                    try
+                    {
+                        if(session?.LastDiagnostic is {} authenticated)authenticated.Emit("REQUEST_REJECTED",rejection);
+                        else host.EventLog?.Emit("REQUEST_REJECTED",rejection);
+                    }
+                    catch(EventLogFailure){loggingResponse=true;}
+                    if(e is not (LedgerException or IOException or UnauthorizedAccessException or ArgumentException or JsonException or FormatException))
+                    {
+                        var unexpected=new{error=new EventLogSchema.Error("UNEXPECTED_EXCEPTION"),possible_effect=(bool?)mayHaveBeenSubmitted};
+                        if(session?.LastDiagnostic is {} owner)owner.Emit("UNEXPECTED_EXCEPTION",unexpected);
+                        else host.EventLog?.Emit("UNEXPECTED_EXCEPTION",unexpected);
+                    }
+                    var next = MutationPipeProtocol.DiagnosticNext(call?.Operation);
+                    object diagnostic = new { code, possible_submission = mayHaveBeenSubmitted, next };
+                    if (call is { Operation: MutationCallOperation.AcquireProjectionRead, ProjectionGeneration: null, Proof: not null } &&
+                        e is LedgerException { Code: "REPLAY_FAILED", Details: ProjectionSqliteFailure native } &&
+                        !mayHaveBeenSubmitted && ProjectionReplayEntry.ValidFailure("PROJECTION_SQLITE_FAILED", native.ExtendedCode))
+                        diagnostic = new { code, possible_submission = false, next, native_extended_code = native.ExtendedCode };
+                    if (call is { Challenge: false, Operation: MutationCallOperation.RequestReplay, Proof: not null } &&
+                        e is LedgerException { Code: "REPLAY_BUSY", Details: ProjectionReplayBusy busy })
+                        diagnostic = new { code, possible_submission = false, next, active_replay_id = busy.ActiveReplayId };
+                    loggingResponse |= EventDiagnostics.HasLoggingFailure(e, session?.LastDiagnostic);
+                    publicationAck=null;
                     reply = JsonSerializer.SerializeToUtf8Bytes(new {
+                        diagnostic=loggingResponse?new{logging_failure=true}:null,
                         version = 1, request_id = call?.Request, operation = (int?)call?.Operation,
                         binding = MutationPipeProtocol.ReplyBinding(call), ok = false, data = (object?)null,
-                        error = new { code = e is LedgerException le ? le.Code : "REQUEST_FAILED",
-                            possible_submission = mayHaveBeenSubmitted, next = MutationPipeProtocol.DiagnosticNext(call?.Operation) }
+                        error = diagnostic
                     });
                 }
-                using var writeDeadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
-                writeDeadline.CancelAfter(TimeSpan.FromSeconds(30));
-                await MutationPipeProtocol.Write(pipe, reply, writeDeadline.Token).ConfigureAwait(false);
+                using var writeDeadline = new OperationDeadline(stop, 30000, independentInput: true);
+                using var responseScope=EventDiagnostics.Enter(session?.LastDiagnostic);
+                Guid? responseId=null;
+                if(responseObservation is not null)
+                    responseId=session?.LastDiagnostic?.EmitRecord("SERVICE_REQUEST_STATE",
+                        EventDiagnostics.ObservationDetails("RESPONSE_ATTEMPTED",responseObservation),responseObservation.Request);
+                else if(session?.LastDiagnostic is {Correlation.RequestId:not null} responseContext)
+                    responseId=responseContext.EmitRecord("SERVICE_REQUEST_STATE",new{
+                        phase="RESPONSE_ATTEMPTED",outcome="PENDING",required_count=(string?)null,
+                        durable_count=(string?)null,error=new EventLogSchema.Error(null),next_action="NONE"
+                    });
+                EventDiagnosticObligation? terminal=null;
+                var exchange=session?.LastDiagnostic?.Exchange;
+                EventOperation? responseOperation=null;
+                IReadOnlyList<EventDiagnosticObligation>? sentObservations=null;
+                try
+                {
+                    if(exchange is not null && responseId is not null && session?.LastDiagnostic?.Failure is null)
+                        terminal=session!.LastDiagnostic!.Prepare("PUBLICATION_REPLY_FINISHED");
+                    if(!loggingResponse)
+                    {
+                        EventDiagnostics.RequireHealthy();
+                        responseOperation=publicationAck is null?null:EventOperation.Service("ACK_TRANSPORT",30000,writeDeadline);
+                        sentObservations=call is not null?publicationAck?.PrepareSend(session?.LastDiagnostic,call.Request):null;
+                    }
+                }
+                catch(EventLogFailure failure)
+                {
+                    // The replacement reply contains no publication ACK. Finish
+                    // its operation at the refusal, before sending that reply.
+                    responseOperation?.Fail(failure,"EVENT_LOG_PERSISTENCE_FAILED");
+                    // Explicit logging failure is the exception to ordinary
+                    // readability completion. Preserve original refusal details.
+                    using var previous=JsonDocument.Parse(reply);
+                    var envelope=previous.RootElement;
+                    object error=envelope.GetProperty("ok").GetBoolean()?
+                        new{code="EVENT_LOG_PERSISTENCE_FAILED",possible_submission=mayHaveBeenSubmitted,
+                            next=MutationPipeProtocol.DiagnosticNext(call?.Operation)}:
+                        envelope.GetProperty("error").Clone();
+                    reply=JsonSerializer.SerializeToUtf8Bytes(new {
+                        diagnostic=new{logging_failure=true},version=1,request_id=call?.Request,
+                        operation=(int?)call?.Operation,binding=MutationPipeProtocol.ReplyBinding(call),
+                        ok=false,data=(object?)null,error
+                    });
+                    publicationAck=null;loggingResponse=true;
+                }
+                using var responseLifetime=responseOperation;
+                bool handedOff=false;
+                try {
+                    if(terminal is not null)
+                        await exchange!.Write(pipe,reply,writeDeadline.Token,terminal,responseId!.Value,
+                            publicationAck is null ? null : responseOperation?.Id,publicationAck?.AckId,writeDeadline).ConfigureAwait(false);
+                    else await MutationPipeProtocol.Write(pipe, reply, writeDeadline.Token).ConfigureAwait(false);
+                    handedOff=true;
+                    responseOperation?.Finish(true,observedEnd:exchange?.WriteEnded);
+                    publicationAck?.CompleteSend(sentObservations,session?.LastDiagnostic);
+                    if(terminal is not null)session?.LastDiagnostic?.RequireHealthy();
+                } catch(Exception error) {
+                    var cause=error is OperationCanceledException interrupted
+                        ? exchange?.WriteCause??OperationDeadline.Interrupted(interrupted,stop,writeDeadline) : null;
+                    responseOperation?.Finish(false,error is LedgerException le?le.Code:"SERVICE_RESPONSE_UNAVAILABLE",
+                        canceled:error is OperationCanceledException,cause:cause,observedEnd:exchange?.WriteEnded);
+                    // A failed Write has no confirmed successful handoff. The
+                    // live failure observation precedes retiring conditional
+                    // ACK_SENT reservations; a crash before here stays unknown.
+                    if(!handedOff && session?.LastDiagnostic?.Failure is null && sentObservations is not null)
+                        foreach(var observation in sentObservations)
+                            try{observation.ResolveNotOccurred();}catch(EventLogFailure){break;}
+                    throw;
+                }
+                if (subscription is not null)
+                {
+                    // An ordinary refusal never dedicated the stream. Let the
+                    // client read that reply without discarding buffered bytes.
+                    if (!subscribed && !subscription.Bound) { subscription = null; continue; }
+                    if (!subscribed || loggingResponse) return;
+                    subscription.Published();
+                    // No further requests or idle request timer on a dedicated channel.
+                    // A peer byte, EOF or shutdown retires it. No second stream reader.
+                    try { await pipe.ReadAsync(new byte[1], stop).ConfigureAwait(false); }
+                    catch (InvalidOperationException) when (subscription.Closed) { }
+                    return;
+                }
             }
         }
-        catch (Exception e) when (e is IOException or OperationCanceledException or LedgerException) { }
-        finally { session?.Dispose(); }
+        catch (Exception e) when (e is IOException or OperationCanceledException or LedgerException ||
+            subscription?.Closed == true && e is InvalidOperationException) { }
+        finally
+        {
+            try { subscription?.Dispose(); }
+            finally { session?.Dispose(); }
+        }
     }
 }
