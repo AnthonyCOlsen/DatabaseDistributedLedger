@@ -343,7 +343,10 @@ internal static partial class Tests
                 await waiting;
                 if(disconnect) pipe.Disconnect();
                 else await Serve(pipe,updated,image.Generation,control);
-                if(control.HasValue) Assert(await pipe.ReadAsync(new byte[1],stop.Token)==0);
+                // Like MutationStreamServer, leave an unbound refusal readable
+                // until the client closes. Disconnect can discard the queued reply.
+                if(control.HasValue || (!disconnect && !updated.Bound))
+                    Assert(await pipe.ReadAsync(new byte[1],stop.Token)==0);
                 else if(updated.Bound) await reader.WaitForExitAsync(stop.Token);
             }
             if(mode is "accept-defer" or "accept-replay" or "accept-unknown")
