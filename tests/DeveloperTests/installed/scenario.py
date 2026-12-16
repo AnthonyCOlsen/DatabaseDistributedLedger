@@ -52,12 +52,12 @@ def provision(replay):
     # This scenario is never an installer for the developer's own system.
     check(Path("/.dockerenv").exists() and os.getuid() == 0 and UID != 0, "container only")
     os.umask(0o077)
+    sp.run(["install", "-d", "-o", "app", "-g", "app", "-m", "0755", "/run/uddl"], check=True)
     for directory in ("/data/db", "/data/service", "/data/checkpoints", "/data/state",
                       "/home/app/.local", "/home/app/.local/share", "/run/uddl/private"):
         sp.run(["install", "-d", "-o", "app", "-g", "app", "-m", "0700", directory], check=True)
     sp.run(["install", "-o", "app", "-g", "app", "-m", "0600", "/dev/null",
             "/run/uddl/private/normal-host.lock"], check=True)
-    os.chown("/run/uddl", UID, ACCOUNT.pw_gid)
     Path("/data/deployment").mkdir()
     identity = manage("instance", "init")
     genesis = manage("ledger", "init")
@@ -69,9 +69,10 @@ def provision(replay):
     entry = dict(instance_root=str(ROOT), database_path=str(DB), instance_id=target["instance_guid"],
                  signer=target["public_key_hex"], ledger_id=target["ledger_id_hex"],
                  genesis_hash=target["genesis_sha512"])
+    database = dict(target=entry, service_root="/data/service/ledger",
+                    checkpoint_root="/data/checkpoints/local")
     registry = dict(format="UDDL-SERVICE-REGISTRY", version=1, registry_id=str(uuid4()),
-                    service_principal=f"uid:{UID}", databases=[dict(target=entry,
-                    service_root="/data/service/ledger", checkpoint_root="/data/checkpoints/local")])
+                    service_principal=f"uid:{UID}", databases=[database])
     source = Path("/data/state/input.json")
     source.write_text(json.dumps(registry))
     os.chown(source, UID, ACCOUNT.pw_gid)
@@ -114,7 +115,8 @@ def readiness(directory, scope, end, process, target=None, generation=None):
             # A concurrently appended tail is not a record until the LF arrives.
             for line in path.read_bytes().split(b"\n")[:-1]:
                 row = json.loads(line)
-                if row["component"] != component or row["sink"] != sink:
+                if (row["component"] != component or row["sink"] != sink or
+                        row["evidence_origin"] != "OBSERVED" or not row["writer_id"]):
                     continue
                 if row["event"] == "COMPONENT_STARTED":
                     started[row["writer_id"]] = row
@@ -124,9 +126,10 @@ def readiness(directory, scope, end, process, target=None, generation=None):
                         continue
                     ready.append(row)
         for row in ready:
-            if row["writer_id"] in started:
+            start = started.get(row["writer_id"])
+            if start and int(start["sequence"]) < int(row["sequence"]):
                 remaining(end)
-                print(json.dumps(started[row["writer_id"]]))
+                print(json.dumps(start))
                 print(json.dumps(row))
                 return
         time.sleep(min(0.1, remaining(end)))
@@ -233,8 +236,10 @@ def replay_test(client, channel, target):
     check(item["state"] == "running" and p["generation"] is None and
           p["read_gate"] == {"state": "blocked", "reason": "REPLAY_IN_PROGRESS"},
           "no matching held replay with unavailable generation")
+    print("HELD", rid, p["read_gate"]["reason"], "no admitted generation")
     exchange(client, "probe", "busy", hold)
     frame("RELEASED", f"RELEASE {run}")
+    print("RELEASED", rid)
 
     end = time.monotonic() + 300
     current = projected(target, 4, end, rid)
@@ -246,7 +251,9 @@ def replay_test(client, channel, target):
 
 
 def exercise(target, channel, replay):
+    print("SETUP authenticated client")
     run_json([DOTNET, CLI, "service", "client-provision", "--database", DB], **APP)
+    print("STARTUP DATABASE")
     end = time.monotonic() + 300
     client = sp.Popen(["/data/src/client", DB, "replay" if replay else "startup"],
                       stdin=sp.PIPE, stdout=sp.PIPE, bufsize=0, **APP)
@@ -273,8 +280,11 @@ def exercise(target, channel, replay):
 
 
 def main(mode):
+    check(mode in ("startup", "replay"), "choose startup or replay")
     replay = mode == "replay"
     command, launch, target = provision(replay)
+    check(not any((ROOT / "eventlog").glob("*.jsonl")) and
+          not any(Path(launch["service_eventlog"]).glob("*.jsonl")), "expected empty log routes")
     with tempfile.TemporaryFile() as output:
         env = dict(launch["env"])
         parent, child = socket.socketpair()
@@ -284,7 +294,7 @@ def main(mode):
                 config.write_text(json.dumps(dict(version=1, enabled_hooks=["REPLAY_HOLD"])))
                 config.chmod(0o644)
                 env.update(UDDL_TEST_CONFIG=str(config), UDDL_TEST_CONTROL=str(child.fileno()))
-            print("STARTUP", mode)
+            print("STARTUP HOST", mode)
             end = time.monotonic() + 300
             host = sp.Popen(command, env=env, stdout=output, stdin=sp.DEVNULL,
                             pass_fds=(child.fileno(),) if replay else ())

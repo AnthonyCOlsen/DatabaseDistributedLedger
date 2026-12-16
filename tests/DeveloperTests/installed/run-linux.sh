@@ -1,13 +1,17 @@
 #!/bin/bash
 # From the repository root: bash tests/DeveloperTests/installed/run-linux.sh IMAGE startup|replay
 set -euo pipefail
-test "$#" = 2 && [[ "$2" == startup || "$2" == replay ]] || exit 2
+if [[ $# != 2 || ( "$2" != startup && "$2" != replay ) ]]; then
+    echo "Usage: bash $0 CACHED_IMAGE startup|replay" >&2
+    exit 2
+fi
 test -f UserDimensions.Ledger.slnx
-image=$(docker image inspect --format '{{.Id}}' "$1")
-echo "BUILD $2 $(git rev-parse HEAD) $image"
+image=$(docker image inspect --format '{{.Id}}' -- "$1")
+revision=$(git rev-parse HEAD)
+echo "BUILD $2 $revision $image"
 # Use only tracked inputs from this commit. Never mount the host checkout or a
 # Docker socket. Both anonymous volumes belong to this one disposable run.
-git archive HEAD -- src build scripts docs/architecture tests/DeveloperTests/installed \
+git archive "$revision" -- src build scripts docs/architecture tests/DeveloperTests/installed \
     Directory.Build.props global.json UserDimensions.Ledger.slnx LICENSE THIRD_PARTY_NOTICES.txt \
     uddl-installation.json uddl-projector-setup.json |
     docker run --rm --init --network=none --pull=never -i \
