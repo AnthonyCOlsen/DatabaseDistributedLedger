@@ -1,6 +1,7 @@
 """Installed Linux scenario. Run only inside the disposable run-linux.sh container."""
 import hashlib
 import json
+import lzma
 import os
 from pathlib import Path
 import pwd
@@ -160,12 +161,12 @@ def projected(target, count, end, rid=None):
         time.sleep(min(0.25, remaining(end)))
 
 
-def signed_history(target, rows=3):
+def signed_history(target):
     # The isolated master signed all blocks. Check the original 1.03 envelopes
     # with OpenSSL independently of the SQLite projection.
     key = bytes.fromhex(target["public_key_hex"])
     blocks = sorted(p.read_bytes() for p in (ROOT / "BLK").rglob("*.BLK"))
-    check(len(set(blocks)) == len(blocks) == 2 + rows, "signed block inventory")
+    history = {}
     check(any(hashlib.sha512(b).hexdigest() == target["genesis_sha512"] for b in blocks), "genesis")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -178,7 +179,36 @@ def signed_history(target, rows=3):
             sp.run(["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", "public",
                     "-keyform", "DER", "-rawin", "-in", "message", "-sigfile", "signature"],
                    check=True, timeout=10, cwd=root, stdout=sp.DEVNULL)
-    return blocks
+            # Protocol 1.03 block UUID follows the version and 32-byte ledger ID.
+            guid = str(UUID(bytes=block[34:50]))
+            check(guid not in history, "duplicate signed block identity")
+            history[guid] = block
+    return history
+
+
+def row_effects(before, after):
+    check(before.items() <= after.items(), "schema history changed")
+    added = after.keys() - before.keys()
+    check(len(added) == 3, "expected three new signed row effects")
+    for guid in added:
+        block = after[guid]
+        payload = block[163:-64]
+        check(len(payload) == int.from_bytes(block[154:162], "big") and
+              hashlib.sha512(payload).digest() == block[90:154], "invalid signed payload")
+        # Technical Design sections 5 and 6. Inspect only the event kind. The fresh
+        # SQLite read checks the materialized values independently.
+        if block[162] == 1:
+            check(payload[:1] == b"\x14", "invalid LZMA2 property")
+            filters = [dict(id=lzma.FILTER_LZMA2, dict_size=4 << 20)]
+            decoder = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=filters)
+            payload = decoder.decompress(payload[1:], max_length=1)
+            while not decoder.eof and not decoder.needs_input:
+                decoder.decompress(b"", max_length=65536)
+            check(decoder.eof and not decoder.unused_data, "incomplete or trailing LZMA2 data")
+        else:
+            check(block[162] == 0, "unknown payload encoding")
+        check(payload[:1] == b"\x01", "expected INSERT_ROW")
+    return added
 
 
 def line(stream, end):
@@ -201,25 +231,27 @@ def seed(client, target, publication):
           cfg["projection"]["projection_delay_seconds"] == 0, "projection configuration")
     end = time.monotonic() + 300
     exchange(client, "seed", "schema", end)
-    projected(target, 1, end)
+    # This fresh ledger contains only genesis and the schema COMMIT so far.
+    # Each non-genesis signed block is one event. Do not assume a DDL count.
+    before = signed_history(target)
+    schema_count = len(before) - 1
+    projected(target, schema_count, end)
+    print("Signed schema baseline", schema_count, "events")
     if publication:
-        before = signed_history(target, rows=0)
         print("PUBLICATION three inserts in one explicit COMMIT")
     exchange(client, "insert", "inserted", end)
-    original = projected(target, 4, end)
+    after = signed_history(target)
+    effects = row_effects(before, after)
+    original = projected(target, schema_count + len(effects), end)
     if publication:
         exchange(client, "read", "verified", end)
-        after = signed_history(target)
-        check(set(before).issubset(after), "schema history changed")
-        # Protocol 1.03 block UUID follows the version and 32-byte ledger ID.
-        return {str(UUID(bytes=b[34:50])) for b in after if b not in before}
+        return effects
     exchange(client, "read", "prepared", end)
-    return original
+    return original, after
 
 
 def replay_test(client, channel, target):
-    original = seed(client, target, publication=False)
-    history = signed_history(target)
+    original, history = seed(client, target, publication=False)
 
     run, rid = str(uuid4()), str(uuid4())
     print("REPLAY", rid, "original generation", original["generation"])
@@ -256,7 +288,7 @@ def replay_test(client, channel, target):
     print("RELEASED", rid)
 
     end = time.monotonic() + 300
-    current = projected(target, 4, end, rid)
+    current = projected(target, original["applied_event_count"], end, rid)
     check(current["generation"] != original["generation"] and
           current["history_revision"] == original["history_revision"], "reconstructed checkpoint")
     exchange(client, "recovered", "verified", end)
@@ -297,9 +329,17 @@ def publication_test(target, service, effects):
     fork = list(publication_records(ROOT / "eventlog", "DATABASE", "SQLITE_FORK",
                 {"COMMIT_STARTED", "MUTATION_FROZEN", "PUBLICATION_ACK_RECEIVED",
                  "COMMIT_FINISHED", "COMMIT_RETURN_OVERRIDDEN"}))
-    # Only the row transaction freezes three events. The schema has its own request.
-    frozen, = [x for x in fork if x["event"] == "MUTATION_FROZEN" and x["details"]["required_count"] == "3"]
-    request, attempt = frozen["request_id"], frozen["attempt_id"]
+    service_rows = list(publication_records(service, "SERVICE", "LEDGER_SERVICE",
+                        {"PUBLICATION_DURABLE", "PUBLICATION_ACK_SENT"}))
+    # A schema request may have the same count. Identify the row request from
+    # its signed UUIDs, then require the entire durable manifest to match below.
+    requests = {row["request_id"] for row in service_rows
+                if row["event"] == "PUBLICATION_DURABLE" and row["details"]["event_guid"] in effects}
+    check(len(requests) == 1, "missing or ambiguous row publication request")
+    request, = requests
+    frozen, = [x for x in fork if x["event"] == "MUTATION_FROZEN" and x["request_id"] == request]
+    check(frozen["details"]["required_count"] == str(len(effects)), "wrong row manifest size")
+    attempt = frozen["attempt_id"]
     check(request and attempt and frozen["connection_id"] and frozen["location_id"], "missing COMMIT identity")
     local = sorted((x for x in fork if x["attempt_id"] == attempt), key=lambda x: int(x["sequence"]))
     for row in local:
@@ -321,8 +361,7 @@ def publication_test(target, service, effects):
           "completion does not corroborate the native COMMIT")
 
     manifest, sends = {}, []
-    for row in publication_records(service, "SERVICE", "LEDGER_SERVICE",
-                                   {"PUBLICATION_DURABLE", "PUBLICATION_ACK_SENT"}):
+    for row in service_rows:
         if row["request_id"] != request:
             continue
         check(row["database_id"] == target["instance_guid"] and row["location_id"] == frozen["location_id"],

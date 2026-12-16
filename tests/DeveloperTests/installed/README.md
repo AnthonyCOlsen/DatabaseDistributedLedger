@@ -30,18 +30,22 @@ The package recipe uses the repository lock files.
   for a consistent generation and opening a fresh handle. The test checks
   DATABASE records for that instance and generation. Each stage allows 300 s.
 - **publication** uses the default package. After startup it sets projection
-  delay to zero, creates a table and inserts three typed rows in one explicit
-  transaction. It checks the native COMMIT and reads the rows on a fresh
-  connection. After shutdown it joins the [publication and ACK records](../../../docs/architecture/UDDL_EVENT_LOG_CONTRACT.md#6-publication-correlation-and-commit-termination)
-  from both log destinations to the new signed block IDs. It checks the
-  exact ACK ranges received for this request and attempt, counts each
-  position once, and checks the final ACK against the completion decision.
+  delay to zero and commits the table schema first. The verified signed
+  history at that point is the baseline, regardless of the schema event count.
+  A second transaction inserts three typed rows and commits them together.
+  The test checks the native result and reads the rows on a fresh connection.
+  After shutdown it identifies the row request by the three new signed
+  INSERT_ROW IDs and joins the [publication and ACK records](../../../docs/architecture/UDDL_EVENT_LOG_CONTRACT.md#6-publication-correlation-and-commit-termination)
+  from both log destinations. It checks the exact ACK ranges received
+  for this request and attempt, counts each position once, and checks the
+  final ACK against the completion decision.
   A negative control substitutes an unrelated ACK ID in memory only.
 - **replay** builds a separate package with `UddlReplayTest=true` and repeats
   startup. Only its service inherits the private [replay control channel](../../../docs/architecture/SQLite_Architecture_and_Implementation_Plan.md#193-test-only-replay-hold).
-  The test sets projection delay to zero on the disposable database, commits
-  a table and three rows, checks their types and values, and verifies the
-  original Ed25519 signatures. With replay held and no admitted generation,
+  The test sets projection delay to zero and commits the schema, then commits
+  all three rows in a second transaction. It checks their types and values
+  and verifies the original Ed25519 signatures. With replay held and no
+  admitted generation,
   a fresh OPEN must report `SQLITE_BUSY` and `REPLAY_IN_PROGRESS`. After
   release, an unstepped statement must report `SQLITE_ABORT` and
   `REPLAY_CONNECTION_RETIRED`. A new connection must read the same integer,
