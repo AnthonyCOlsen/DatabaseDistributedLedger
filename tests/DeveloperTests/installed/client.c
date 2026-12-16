@@ -80,7 +80,7 @@ static void read_rows(sqlite3 *db) {
     CHECK(sqlite3_finalize(s) == SQLITE_OK);
 }
 
-static void replay(const char *path, sqlite3 *reader) {
+static void seed(const char *path) {
     sqlite3 *writer = open_db(path, 0);
     sql(writer, "BEGIN");
     sql(writer, "CREATE TABLE samples(i INTEGER,t TEXT,v BLOB)");
@@ -92,7 +92,9 @@ static void replay(const char *path, sqlite3 *reader) {
     populate(writer);
     CHECK(sqlite3_close(writer) == SQLITE_OK);
     puts("inserted");
+}
 
+static void replay(const char *path, sqlite3 *reader) {
     expect("read\n");
     read_rows(reader);
     sqlite3_stmt *old = prepare(reader); /* Deliberately never stepped before replay. */
@@ -123,9 +125,19 @@ int main(int argc, char **argv) {
         db = open_db(argv[1], 0);
     }
     puts("opened");
-    if (strcmp(argv[2], "replay") == 0) {
+    if (strcmp(argv[2], "replay") == 0 || strcmp(argv[2], "publication") == 0) {
         expect("seed\n");
-        replay(argv[1], db);
+        seed(argv[1]);
+        if (strcmp(argv[2], "replay") == 0) {
+            replay(argv[1], db);
+        } else {
+            expect("read\n");
+            sqlite3 *fresh = open_db(argv[1], 0);
+            read_rows(fresh);
+            CHECK(sqlite3_close(fresh) == SQLITE_OK);
+            CHECK(sqlite3_close(db) == SQLITE_OK);
+            puts("verified");
+        }
     } else {
         expect("close\n");
         CHECK(sqlite3_close(db) == SQLITE_OK);
