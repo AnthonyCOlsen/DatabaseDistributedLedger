@@ -1,0 +1,135 @@
+/* Native side of the installed Linux test. One process keeps the application
+ * context alive even when the initial OPEN needs reconstruction. */
+#include <sqlite3.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK(expr) do { if (!(expr)) { \
+    fprintf(stderr, "client.c:%d: %s\n", __LINE__, #expr); exit(1); \
+} } while (0)
+
+static void expect(const char *command) {
+    char line[32];
+    CHECK(fgets(line, sizeof line, stdin) && strcmp(line, command) == 0);
+}
+
+static void result(sqlite3 *db, int rc, int wanted, const char *token) {
+    int extended = db ? sqlite3_extended_errcode(db) : -1;
+    const char *message = db ? sqlite3_errmsg(db) : "";
+    fprintf(stderr, "native %d/%d %s\n", rc, extended, message);
+    CHECK(rc == wanted && extended == wanted);
+    if (token) CHECK(strstr(message, token));
+}
+
+static sqlite3 *open_db(const char *path, int allow_busy) {
+    sqlite3 *db = NULL;
+    int rc = sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
+    if (allow_busy && rc == SQLITE_BUSY) {
+        result(db, rc, SQLITE_BUSY, "REPLAY_IN_PROGRESS");
+        CHECK(sqlite3_close(db) == SQLITE_OK);
+        return NULL;
+    }
+    result(db, rc, SQLITE_OK, NULL);
+    return db;
+}
+
+static void sql(sqlite3 *db, const char *text) {
+    int rc = sqlite3_exec(db, text, NULL, NULL, NULL);
+    if (rc != SQLITE_OK) result(db, rc, SQLITE_OK, NULL);
+}
+
+static const char *labels[] = {"red", "green", "blue"};
+static const unsigned char values[][3] = {{0, 1, 255}, {2, 0, 3}, {4, 5, 0}};
+
+static void populate(sqlite3 *db) {
+    sql(db, "BEGIN");
+    for (int i = 0; i < 3; ++i) {
+        sqlite3_stmt *write = NULL;
+        CHECK(sqlite3_prepare_v2(db, "INSERT INTO samples(i,t,v) VALUES(?,?,?)",
+                                 -1, &write, NULL) == SQLITE_OK);
+        CHECK(sqlite3_bind_int(write, 1, i + 1) == SQLITE_OK);
+        CHECK(sqlite3_bind_text(write, 2, labels[i], -1, SQLITE_STATIC) == SQLITE_OK);
+        CHECK(sqlite3_bind_blob(write, 3, values[i], 3, SQLITE_STATIC) == SQLITE_OK);
+        CHECK(sqlite3_step(write) == SQLITE_DONE);
+        CHECK(sqlite3_finalize(write) == SQLITE_OK);
+    }
+    sql(db, "COMMIT");
+    CHECK(sqlite3_get_autocommit(db));
+}
+
+static sqlite3_stmt *prepare(sqlite3 *db) {
+    sqlite3_stmt *query = NULL;
+    CHECK(sqlite3_prepare_v2(db, "SELECT i,t,v FROM samples ORDER BY i",
+                             -1, &query, NULL) == SQLITE_OK);
+    return query;
+}
+
+static void read_rows(sqlite3 *db) {
+    sqlite3_stmt *s = prepare(db);
+    for (int i = 0; i < 3; ++i) {
+        CHECK(sqlite3_step(s) == SQLITE_ROW);
+        CHECK(sqlite3_column_type(s, 0) == SQLITE_INTEGER && sqlite3_column_int64(s, 0) == i + 1);
+        CHECK(sqlite3_column_type(s, 1) == SQLITE_TEXT);
+        CHECK(sqlite3_column_bytes(s, 1) == (int)strlen(labels[i]));
+        CHECK(memcmp(sqlite3_column_text(s, 1), labels[i], strlen(labels[i])) == 0);
+        CHECK(sqlite3_column_type(s, 2) == SQLITE_BLOB && sqlite3_column_bytes(s, 2) == 3);
+        CHECK(memcmp(sqlite3_column_blob(s, 2), values[i], 3) == 0);
+    }
+    CHECK(sqlite3_step(s) == SQLITE_DONE);
+    CHECK(sqlite3_finalize(s) == SQLITE_OK);
+}
+
+static void replay(const char *path, sqlite3 *reader) {
+    sqlite3 *writer = open_db(path, 0);
+    sql(writer, "BEGIN");
+    sql(writer, "CREATE TABLE samples(i INTEGER,t TEXT,v BLOB)");
+    sql(writer, "COMMIT");
+    puts("schema");
+    expect("insert\n");
+    CHECK(sqlite3_close(writer) == SQLITE_OK);
+    writer = open_db(path, 0);
+    populate(writer);
+    CHECK(sqlite3_close(writer) == SQLITE_OK);
+    puts("inserted");
+
+    expect("read\n");
+    read_rows(reader);
+    sqlite3_stmt *old = prepare(reader); /* Deliberately never stepped before replay. */
+    puts("prepared");
+    expect("probe\n");
+    CHECK(open_db(path, 1) == NULL);
+    puts("busy");
+
+    expect("recovered\n");
+    int rc = sqlite3_step(old);
+    result(reader, rc, SQLITE_ABORT, "REPLAY_CONNECTION_RETIRED");
+    rc = sqlite3_finalize(old);
+    CHECK(rc == SQLITE_OK || rc == SQLITE_ABORT);
+    CHECK(sqlite3_close(reader) == SQLITE_OK);
+    sqlite3 *fresh = open_db(path, 0);
+    read_rows(fresh);
+    CHECK(sqlite3_close(fresh) == SQLITE_OK);
+    puts("verified");
+}
+
+int main(int argc, char **argv) {
+    CHECK(argc == 3);
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    sqlite3 *db = open_db(argv[1], 1);
+    if (!db) {
+        puts("reconstruct");
+        expect("ready\n");
+        db = open_db(argv[1], 0);
+    }
+    puts("opened");
+    if (strcmp(argv[2], "replay") == 0) {
+        expect("seed\n");
+        replay(argv[1], db);
+    } else {
+        expect("close\n");
+        CHECK(sqlite3_close(db) == SQLITE_OK);
+    }
+    CHECK(sqlite3_shutdown() == SQLITE_OK);
+    return 0;
+}
