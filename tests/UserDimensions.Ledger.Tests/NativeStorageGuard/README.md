@@ -133,3 +133,35 @@ COMMIT/signing was used. Upstream devtest was attempted again and remained
 unavailable because tclsh is absent. This is not exhaustive SQLite or platform
 qualification; STAT4 was compiled, but no complete STAT4 workload suite was run.
 Callback log delivery does not certify a production log sink.
+
+## Additional Windows regression checks
+
+Run both variants of the function and storage harnesses above with API armor
+and STAT4 enabled. Link advapi32.lib for Windows builds that need it. The
+recorded counts above predate the following cases.
+
+- The function harness also exercises legacy UTF-8 and UTF-16 prepare calls.
+  It checks that the UDDL build rejects five trigger forms with SQLITE_AUTH
+  and a trigger diagnostic. The ordinary build must fire each trigger exactly
+  once. Both builds reject unsupported procedure and function definitions.
+- The storage harness checks managed SQL refusals on fresh handles, including
+  trigger DDL, procedure syntax, scalar, aggregate, window and table-valued
+  function calls. It checks the managed diagnostic and the projection bytes.
+
+### Ordinary CLI reopen
+
+From the same fresh build directory in the x64 tools prompt, build an ordinary
+shell without SQLITE_ENABLE_UDDL_STEP2A. Record its SHA-256 before testing.
+
+    nmake /f "%REPO%\src\sqlite\Makefile.msc" TOP="%REPO%\src\sqlite" sqlite3.c shell.c
+    cl /nologo /MT /W3 /Od /I. /DSQLITE_ENABLE_API_ARMOR /DSQLITE_ENABLE_STAT4 shell.c sqlite3.c advapi32.lib /Fe:sqlite3.exe
+    certutil -hashfile "%BUILD%\sqlite3.exe" SHA256
+
+Replace SHA256_FROM_BUILD with the 64 hexadecimal digits from that build.
+
+    pwsh -NoProfile -NonInteractive -File "%REPO%\tests\UserDimensions.Ledger.Tests\NativeStorageGuard\run-ordinary-reopen.ps1" -SqliteExe "%BUILD%\sqlite3.exe" -ExpectedSha256 SHA256_FROM_BUILD
+
+The script checks the executable digest before launch, commits a single row
+and opens the same database read-only in a second process. It requires exactly
+one output line matching integer|7. It keeps the disposable database, process
+receipts and output in a unique temporary directory and prints its path.

@@ -6,7 +6,7 @@
 #include <wchar.h>
 #include "sqlite3.h"
 
-static int checks, failures, logEvents, blockEvents, logFailure;
+static int checks, failures, logEvents, blockEvents, triggerEvents, logFailure;
 static int scalarCalls, stepCalls, finalCalls, valueCalls, inverseCalls;
 static FILE *exceptionLog;
 
@@ -20,6 +20,8 @@ static void errorLog(void *unused,int code,const char *message){
   ++logEvents;
   if( code==SQLITE_AUTH && strstr(message,"SQL functions are unsupported") )
     ++blockEvents;
+  if( code==SQLITE_AUTH && strstr(message,"SQL triggers are unsupported") )
+    ++triggerEvents;
   if( fprintf(exceptionLog,"code=%d message=%s\n",code,message)<0 )
     logFailure=1;
 }
@@ -50,7 +52,7 @@ static void windowInverse(sqlite3_context *c,int n,sqlite3_value **v){
 static int callbackCount(void){
   return scalarCalls+stepCalls+finalCalls+valueCalls+inverseCalls;
 }
-/* mode 0: prepare_v2, 1: prepare_v3, 2: prepare16_v2, 3: exec. */
+/* Modes: v2, v3, UTF16-v2, exec, legacy prepare, legacy UTF16. */
 static int execute(sqlite3 *db,const char *sql,int mode){
   sqlite3_stmt *stmt=0;
   int rc,finalRc;
@@ -62,10 +64,13 @@ static int execute(sqlite3 *db,const char *sql,int mode){
     sqlite3_free(error);
     return rc;
   }
-  if( mode==2 ){
+  if( mode==2 || mode==5 ){
     if( !MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,sql,-1,wide,1024) )
       return SQLITE_MISUSE;
-    rc=sqlite3_prepare16_v2(db,wide,-1,&stmt,0);
+    rc=mode==5 ? sqlite3_prepare16(db,wide,-1,&stmt,0)
+               : sqlite3_prepare16_v2(db,wide,-1,&stmt,0);
+  }else if( mode==4 ){
+    rc=sqlite3_prepare(db,sql,-1,&stmt,0);
   }else if( mode==1 ){
     rc=sqlite3_prepare_v3(db,sql,-1,SQLITE_PREPARE_PERSISTENT,&stmt,0);
   }else{
@@ -92,6 +97,75 @@ static void functionCase(sqlite3 *db,const char *name,const char *sql,int mode){
   check(name,rc==SQLITE_OK);
   check("control has no function-block event",blockEvents==beforeLog);
 #endif
+}
+/* Use valid definitions and exercise each trigger in the ordinary build. */
+static void triggerCases(void){
+  static const struct { const char *definition, *mutation; } cases[]={
+    {"CREATE TRIGGER tr BEFORE INSERT ON source BEGIN INSERT INTO effects VALUES(1); END",
+     "INSERT INTO source VALUES(2)"},
+    {"CREATE TRIGGER tr AFTER UPDATE ON source BEGIN INSERT INTO effects VALUES(1); END",
+     "UPDATE source SET v=2"},
+    {"CREATE TRIGGER tr AFTER DELETE ON source BEGIN INSERT INTO effects VALUES(1); END",
+     "DELETE FROM source"},
+    {"CREATE TEMP TRIGGER tr AFTER INSERT ON source BEGIN INSERT INTO effects VALUES(1); END",
+     "INSERT INTO source VALUES(2)"},
+    {"CREATE TRIGGER tr INSTEAD OF INSERT ON source_view BEGIN INSERT INTO effects VALUES(1); END",
+     "INSERT INTO source_view VALUES(2)"}
+  };
+  int i;
+  for(i=0;i<(int)(sizeof(cases)/sizeof(cases[0]));i++){
+    sqlite3 *db=0;
+    int before,rc=sqlite3_open(":memory:",&db);
+    check("trigger isolated memory connection",rc==SQLITE_OK);
+    if( rc==SQLITE_OK ){
+      rc=execute(db,
+        "CREATE TABLE source(v); INSERT INTO source VALUES(1);"
+        "CREATE TABLE effects(v); CREATE VIEW source_view AS SELECT v FROM source;",3);
+      check("trigger fixture",rc==SQLITE_OK);
+    }
+    if( rc==SQLITE_OK ){
+      before=triggerEvents;
+      rc=execute(db,cases[i].definition,i%4);
+      printf("RESULT trigger-form=%d rc=%d logDelta=%d\n",i,rc,triggerEvents-before);
+#ifdef EXPECT_UDDL
+      check("UDDL trigger definition rejected",rc==SQLITE_AUTH);
+      check("UDDL trigger rejection logged",triggerEvents>before);
+#else
+      check("ordinary trigger definition",rc==SQLITE_OK);
+      check("no trigger rejection logged",triggerEvents==before);
+      if( rc==SQLITE_OK ){
+        sqlite3_stmt *s=0;
+        check("ordinary trigger invocation",execute(db,cases[i].mutation,3)==SQLITE_OK);
+        rc=sqlite3_prepare_v2(db,"SELECT v FROM effects",-1,&s,0);
+        check("trigger effect prepare",rc==SQLITE_OK);
+        if( rc==SQLITE_OK ){
+          rc=sqlite3_step(s);
+          check("ordinary trigger effect observed",rc==SQLITE_ROW);
+          if( rc==SQLITE_ROW ){
+            check("ordinary trigger exact value",sqlite3_column_int(s,0)==1);
+            check("one ordinary trigger effect",sqlite3_step(s)==SQLITE_DONE);
+          }
+        }
+        check("trigger effect finalize",sqlite3_finalize(s)==SQLITE_OK);
+      }
+#endif
+    }
+    check("close trigger fixture",sqlite3_close(db)==SQLITE_OK);
+  }
+}
+static void procedureCases(sqlite3 *db){
+  static const char *forms[]={
+    "CREATE PROCEDURE p AS SELECT 1", "CALL p()", "EXEC p",
+    "CREATE FUNCTION f() RETURNS INTEGER BEGIN RETURN 1; END"
+  };
+  int i;
+  for(i=0;i<(int)(sizeof(forms)/sizeof(forms[0]));i++){
+    int before=logEvents;
+    int rc=execute(db,forms[i],i);
+    printf("RESULT unsupported-procedure-form=%d rc=%d logDelta=%d\n",i,rc,logEvents-before);
+    check("native procedure/function-definition syntax unsupported",rc==SQLITE_ERROR);
+    check("unsupported syntax logged",logEvents>before);
+  }
 }
 int wmain(int argc,wchar_t **argv){
   wchar_t path[1024];
@@ -149,7 +223,7 @@ int wmain(int argc,wchar_t **argv){
   functionCase(db,"table-valued JSON function","SELECT * FROM json_each('[1]')",0);
   functionCase(db,"table-valued PRAGMA function","SELECT * FROM pragma_table_info('t')",0);
   functionCase(db,"eponymous function without parentheses","SELECT * FROM json_each",0);
-  for(i=0;i<4;i++)
+  for(i=0;i<6;i++)
     functionCase(db,"application scalar entry point","SELECT uddl_scalar(1)",i);
   functionCase(db,"application aggregate","SELECT uddl_aggregate(v) FROM t",0);
   functionCase(db,"application empty aggregate","SELECT uddl_aggregate(v) FROM empty",0);
@@ -179,7 +253,9 @@ int wmain(int argc,wchar_t **argv){
     check("literal arithmetic and CAST complete",sqlite3_step(positive)==SQLITE_DONE);
   }
   check("positive finalize",sqlite3_finalize(positive)==SQLITE_OK);
+  procedureCases(db);
   check("close memory handle",sqlite3_close(db)==SQLITE_OK);
+  triggerCases();
 #ifdef EXPECT_UDDL
   check("no scalar/aggregate/window callback ran",callbackCount()==0);
   check("rejection errors were logged",blockEvents>0);

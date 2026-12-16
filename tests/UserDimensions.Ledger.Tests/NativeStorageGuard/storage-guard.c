@@ -173,6 +173,15 @@ static void guardedTests(const wchar_t *root,const wchar_t *plain,
   const char *unsupported[]={
     "INSERT INTO items VALUES(randomblob(16))",
     "CREATE TRIGGER t AFTER INSERT ON items BEGIN DELETE FROM items; END",
+    "CREATE TRIGGER t BEFORE UPDATE ON items BEGIN DELETE FROM items; END",
+    "CREATE TRIGGER t AFTER DELETE ON items BEGIN DELETE FROM items; END",
+    "CREATE TEMP TRIGGER t AFTER INSERT ON items BEGIN DELETE FROM items; END",
+    "CREATE TRIGGER t INSTEAD OF INSERT ON items BEGIN SELECT 1; END",
+    "DROP TRIGGER t",
+    "CREATE PROCEDURE p AS SELECT 1", "CALL p()", "EXEC p",
+    "CREATE FUNCTION f() RETURNS INTEGER BEGIN RETURN 1; END",
+    "SELECT abs(-1)", "SELECT coalesce(NULL,1)", "SELECT count(*) FROM items",
+    "SELECT row_number() OVER () FROM items", "SELECT * FROM json_each('[1]')",
     "PRAGMA journal_mode=WAL","VACUUM","SELECT load_extension('not-a-library')"
   };
   join(missing,root,L"must-not-exist.db");
