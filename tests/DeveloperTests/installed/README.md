@@ -5,6 +5,7 @@ local Linux/amd64 SDK image. Use a local Docker engine with ext4-backed volumes.
 
 ~~~sh
 bash tests/DeveloperTests/installed/run-linux.sh "$IMAGE" startup
+bash tests/DeveloperTests/installed/run-linux.sh "$IMAGE" publication
 bash tests/DeveloperTests/installed/run-linux.sh "$IMAGE" replay
 ~~~
 
@@ -28,6 +29,14 @@ The package recipe uses the repository lock files.
   require reconstruction. Only the documented replay refusal permits waiting
   for a consistent generation and opening a fresh handle. The test checks
   DATABASE records for that instance and generation. Each stage allows 300 s.
+- **publication** uses the default package. After startup it sets projection
+  delay to zero, creates a table and inserts three typed rows in one explicit
+  transaction. It checks the native COMMIT and reads the rows on a fresh
+  connection. After shutdown it joins the [publication and ACK records](../../../docs/architecture/UDDL_EVENT_LOG_CONTRACT.md#6-publication-correlation-and-commit-termination)
+  from both log destinations to the new signed block IDs. It checks the
+  exact ACK ranges received for this request and attempt, counts each
+  position once, and checks the final ACK against the completion decision.
+  A negative control substitutes an unrelated ACK ID in memory only.
 - **replay** builds a separate package with `UddlReplayTest=true` and repeats
   startup. Only its service inherits the private [replay control channel](../../../docs/architecture/SQLite_Architecture_and_Implementation_Plan.md#193-test-only-replay-hold).
   The test sets projection delay to zero on the disposable database, commits
@@ -42,5 +51,5 @@ A successful run ends with **PASS** after client and service shutdown. A
 nonzero exit during BUILD or SETUP leaves subsequent behavior untested.
 Use the last phase and native diagnostics to distinguish a missing prerequisite
 from an observed failure. The replay control exchange has a single 120 s
-limit. The outer 30-minute timeout bounds the whole disposable run. Neither
+limit. The outer 30-minute timeout bounds the whole disposable run. No
 test retries a write or replay request.

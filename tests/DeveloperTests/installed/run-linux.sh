@@ -1,8 +1,8 @@
 #!/bin/bash
-# From the repository root: bash tests/DeveloperTests/installed/run-linux.sh IMAGE startup|replay
+# From the repository root: bash tests/DeveloperTests/installed/run-linux.sh IMAGE startup|publication|replay
 set -euo pipefail
-if [[ $# != 2 || ( "$2" != startup && "$2" != replay ) ]]; then
-    echo "Usage: bash $0 CACHED_IMAGE startup|replay" >&2
+if [[ $# != 2 || ( "$2" != startup && "$2" != publication && "$2" != replay ) ]]; then
+    echo "Usage: bash $0 CACHED_IMAGE startup|publication|replay" >&2
     exit 2
 fi
 test -f UserDimensions.Ledger.slnx

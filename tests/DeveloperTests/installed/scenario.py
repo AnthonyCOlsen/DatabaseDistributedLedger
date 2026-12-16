@@ -10,7 +10,7 @@ import subprocess as sp
 import sys
 import tempfile
 import time
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 PKG = Path("/data/package")
 INSTALL = PKG / "installation"
@@ -160,12 +160,12 @@ def projected(target, count, end, rid=None):
         time.sleep(min(0.25, remaining(end)))
 
 
-def signed_history(target):
+def signed_history(target, rows=3):
     # The isolated master signed all blocks. Check the original 1.03 envelopes
     # with OpenSSL independently of the SQLite projection.
     key = bytes.fromhex(target["public_key_hex"])
     blocks = sorted(p.read_bytes() for p in (ROOT / "BLK").rglob("*.BLK"))
-    check(len(set(blocks)) == len(blocks) == 5, "expected genesis, schema and three effects")
+    check(len(set(blocks)) == len(blocks) == 2 + rows, "signed block inventory")
     check(any(hashlib.sha512(b).hexdigest() == target["genesis_sha512"] for b in blocks), "genesis")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -194,17 +194,31 @@ def exchange(client, command, expected, end):
     check(line(client.stdout, end) == expected, f"native {command}")
 
 
-def replay_test(client, channel, target):
-    print("SETUP signed replay history")
+def seed(client, target, publication):
+    print("SETUP signed history")
     cfg = manage("config", "set", "--name", "projection_delay_seconds", "--value", "0")
     check(cfg["target"] == target and cfg["durable"] and
           cfg["projection"]["projection_delay_seconds"] == 0, "projection configuration")
     end = time.monotonic() + 300
     exchange(client, "seed", "schema", end)
     projected(target, 1, end)
+    if publication:
+        before = signed_history(target, rows=0)
+        print("PUBLICATION three inserts in one explicit COMMIT")
     exchange(client, "insert", "inserted", end)
     original = projected(target, 4, end)
+    if publication:
+        exchange(client, "read", "verified", end)
+        after = signed_history(target)
+        check(set(before).issubset(after), "schema history changed")
+        # Protocol 1.03 block UUID follows the version and 32-byte ledger ID.
+        return {str(UUID(bytes=b[34:50])) for b in after if b not in before}
     exchange(client, "read", "prepared", end)
+    return original
+
+
+def replay_test(client, channel, target):
+    original = seed(client, target, publication=False)
     history = signed_history(target)
 
     run, rid = str(uuid4()), str(uuid4())
@@ -250,12 +264,109 @@ def replay_test(client, channel, target):
     print("Reconstructed generation", current["generation"], "three typed rows, signed history unchanged")
 
 
-def exercise(target, channel, replay):
+def publication_records(directory, sink, component, events):
+    for path in directory.glob("*.jsonl"):
+        with path.open("rb") as stream:
+            for line in stream:
+                check(line.endswith(b"\n"), "incomplete terminal log record")
+                row = json.loads(line)
+                if row["event"] in events:
+                    check(row["sink"] == sink and row["component"] == component, "wrong publication route")
+                    yield row
+
+
+def envelopes(records, manifest):
+    # Section 6 permits retransmission, cumulative ACKs and disjoint ranges.
+    # Compare logical envelopes, not one ACK per insert or a presumed prefix.
+    grouped = {}
+    for row in records:
+        d = row["details"]
+        first, last = d["coverage_first"], d["coverage_last"]
+        check(d["required_count"] == "3" and type(first) is int and type(last) is int
+              and 1 <= first <= last <= 3 and UUID(d["ack_id"]).int, "invalid ACK scope")
+        member = (first, manifest[first]) if first == last else (None, None)
+        check((d["ordinal"], d["event_guid"]) == member, "wrong ACK member")
+        grouped.setdefault(d["ack_id"], set()).add((first, last))
+    for ranges in grouped.values():
+        ordered = sorted(ranges)
+        check(all(a[1] + 1 < b[0] for a, b in zip(ordered, ordered[1:])), "nonmaximal ACK ranges")
+    return grouped
+
+
+def publication_test(target, service, effects):
+    fork = list(publication_records(ROOT / "eventlog", "DATABASE", "SQLITE_FORK",
+                {"COMMIT_STARTED", "MUTATION_FROZEN", "PUBLICATION_ACK_RECEIVED",
+                 "COMMIT_FINISHED", "COMMIT_RETURN_OVERRIDDEN"}))
+    # Only the row transaction freezes three events. The schema has its own request.
+    frozen, = [x for x in fork if x["event"] == "MUTATION_FROZEN" and x["details"]["required_count"] == "3"]
+    request, attempt = frozen["request_id"], frozen["attempt_id"]
+    check(request and attempt and frozen["connection_id"] and frozen["location_id"], "missing COMMIT identity")
+    local = sorted((x for x in fork if x["attempt_id"] == attempt), key=lambda x: int(x["sequence"]))
+    for row in local:
+        check(all(row[k] == frozen[k] for k in ("writer_id", "connection_id", "location_id")) and
+              row["database_id"] == target["instance_guid"], "different fork or destination")
+        if row["event"] != "COMMIT_STARTED":
+            check(row["request_id"] == request, "different mutation request")
+    check([x["event"] for x in local[:2]] == ["COMMIT_STARTED", "MUTATION_FROZEN"] and
+          local[0]["details"]["boundary"] == "EXPLICIT_COMMIT" and
+          local[-1]["event"] == "COMMIT_FINISHED", "wrong COMMIT boundary")
+    receipts = local[2:-1]
+    check(receipts and all(x["event"] == "PUBLICATION_ACK_RECEIVED" for x in receipts),
+          "missing ACK or conflicting completion")
+    finish = local[-1]["details"]
+    check(finish["boundary"] == "EXPLICIT_COMMIT" and finish["result"] == "SUCCESS" and
+          finish["terminal_reason"] == "COMPLETED" and finish["publication_state"] == "COMPLETE" and
+          finish["native_primary"] == finish["native_extended"] in (0, 101) and
+          finish["required_count"] == finish["durable_count"] == finish["acknowledged_count"] == "3",
+          "completion does not corroborate the native COMMIT")
+
+    manifest, sends = {}, []
+    for row in publication_records(service, "SERVICE", "LEDGER_SERVICE",
+                                   {"PUBLICATION_DURABLE", "PUBLICATION_ACK_SENT"}):
+        if row["request_id"] != request:
+            continue
+        check(row["database_id"] == target["instance_guid"] and row["location_id"] == frozen["location_id"],
+              "different service destination")
+        if row["event"] == "PUBLICATION_DURABLE":
+            d = row["details"]
+            n = d["ordinal"]
+            check(type(n) is int and 1 <= n <= 3 and d["required_count"] == "3" and
+                  d["ack_id"] is d["coverage_first"] is d["coverage_last"] is None and
+                  manifest.setdefault(n, d["event_guid"]) == d["event_guid"], "conflicting durable ordinal")
+        elif row["attempt_id"] == attempt:
+            sends.append(row)
+    check(len(effects) == 3 and set(manifest.values()) == effects, "durable UUIDs differ from signed effects")
+    sent = envelopes(sends, manifest)
+    received = envelopes(receipts, manifest)
+
+    def matched(groups):
+        return all(sent.get(key) == ranges for key, ranges in groups.items())
+
+    check(matched(received), "unmatched ACK identity or coverage")
+    covered = {n for ranges in received.values() for a, b in ranges for n in range(a, b + 1)}
+    check(covered == set(manifest), "incomplete validated ACK coverage")
+    latest = receipts[-1]["details"]["ack_id"]
+    ranges = received[latest]
+    last = next(iter(ranges)) if len(ranges) == 1 else (None, None)
+    check(finish["last_ack_id"] == latest and
+          (finish["last_ack_coverage_first"], finish["last_ack_coverage_last"]) == last,
+          "last ACK disagrees with COMMIT_FINISHED")
+    print("Matched request", request, "attempt", attempt, "effects", manifest, "ACKs", received)
+
+    # Negative control on a copy. Keep coverage identical but substitute an
+    # unrelated envelope ID. Never edit the live records or repeat a write.
+    altered = dict(received)
+    altered[str(uuid4())] = altered.pop(latest)
+    check(not matched(altered), "accepted a substituted ACK ID")
+    print("Substituted ACK ID rejected")
+
+
+def exercise(target, channel, mode):
     print("SETUP authenticated client")
     run_json([DOTNET, CLI, "service", "client-provision", "--database", DB], **APP)
     print("STARTUP DATABASE")
     end = time.monotonic() + 300
-    client = sp.Popen(["/data/src/client", DB, "replay" if replay else "startup"],
+    client = sp.Popen(["/data/src/client", DB, mode],
                       stdin=sp.PIPE, stdout=sp.PIPE, bufsize=0, **APP)
     try:
         opened = line(client.stdout, end)
@@ -267,11 +378,15 @@ def exercise(target, channel, replay):
         first = projected(target, 0, end)
         readiness(ROOT / "eventlog", "DATABASE", end, client, target, first["generation"])
         print("DATABASE ready")
-        if replay:
+        effects = None
+        if mode == "publication":
+            effects = seed(client, target, publication=True)
+        elif mode == "replay":
             replay_test(client, channel, target)
         else:
             client.stdin.write(b"close\n")
         check(client.wait(timeout=30) == 0, "native shutdown")
+        return effects
     finally:
         client.stdin.close()
         if client.poll() is None:
@@ -280,7 +395,7 @@ def exercise(target, channel, replay):
 
 
 def main(mode):
-    check(mode in ("startup", "replay"), "choose startup or replay")
+    check(mode in ("startup", "publication", "replay"), "unknown scenario")
     replay = mode == "replay"
     command, launch, target = provision(replay)
     check(not any((ROOT / "eventlog").glob("*.jsonl")) and
@@ -303,7 +418,7 @@ def main(mode):
                 readiness(Path(launch["service_eventlog"]), "HOST", end, host)
                 check(Path(launch["socket_path"]).is_socket(), "missing HOST socket")
                 print("HOST ready")
-                exercise(target, parent, replay)
+                effects = exercise(target, parent, mode)
                 check(host.poll() is None, "premature host exit")
             finally:
                 parent.close()
@@ -313,6 +428,10 @@ def main(mode):
             output.seek(0)
             check(host.returncode == 0 and json.loads(output.readlines()[-1])["operation"] == "service.stopped"
                   and not Path(launch["socket_path"]).exists(), "service shutdown")
+    if mode == "publication":
+        # ACK_SENT can be appended after the fork returns. Inspect both drained
+        # writers, never compare clocks or assume delivery from a send alone.
+        publication_test(target, Path(launch["service_eventlog"]), effects)
     print("PASS", mode)
 
 
