@@ -111,6 +111,9 @@ int sqlite3_finalize(sqlite3_stmt *pStmt){
   }else{
     Vdbe *v = (Vdbe*)pStmt;
     sqlite3 *db = v->db;
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+    u8 diagnosticStatement[16];
+#endif
     if( vdbeSafety(v) ) return SQLITE_MISUSE_BKPT;
     sqlite3_mutex_enter(db->mutex);
 #ifdef SQLITE_ENABLE_UDDL_NATIVE
@@ -120,12 +123,22 @@ int sqlite3_finalize(sqlite3_stmt *pStmt){
       return rc; /* Only reentry/invalid ownership; the active call owns v. */
     }
 #endif
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+    memcpy(diagnosticStatement,v->uddlLogStatement,16);
+#endif
     checkProfileCallback(db, v);
     assert( v->eVdbeState>=VDBE_READY_STATE );
     rc = sqlite3VdbeReset(v);
     sqlite3VdbeDelete(v);
     rc = sqlite3ApiExit(db, rc);
 #ifdef SQLITE_ENABLE_UDDL_NATIVE
+    if(rc!=SQLITE_OK && db->uddlLogInitialized){
+      char detail[192];
+      sqlite3_snprintf(sizeof(detail),detail,
+        "{\"action\":\"FINALIZE_FAILED\",\"native_primary\":%d,\"native_extended\":%d,\"error_role\":\"CLEANUP\"}",
+        rc&255,rc);
+      sqlite3UddlLogEvent(db,diagnosticStatement,"CONNECTION_CLEANUP",detail);
+    }
     sqlite3UddlOperationLeave(db);
 #endif
     sqlite3LeaveMutexAndCloseZombie(db);
@@ -1049,23 +1062,56 @@ int sqlite3_step(sqlite3_stmt *pStmt){
     sqlite3_mutex_leave(db->mutex);
     return rc;
   }
+  if(db->uddlUsers==1){db->uddlLogFailure=0;db->uddlLogDiagnostic[0]=0;}
+  sqlite3UddlLogCommitStart(v,0);
+  if(db->uddlLogFailure){
+    rc=sqlite3UddlLogResult(db,SQLITE_OK);
+    sqlite3UddlLogCommitFinish(v,rc);
+    sqlite3UddlOperationLeave(db);
+    sqlite3_mutex_leave(db->mutex);
+    return rc;
+  }
   if( db->publicationManaged==3 && db->eOpenState!=SQLITE_STATE_OPEN ){
+    sqlite3UddlLogCommitFinish(v,SQLITE_MISUSE);
     sqlite3UddlOperationLeave(db);
     sqlite3_mutex_leave(db->mutex);
     return SQLITE_MISUSE_BKPT;
   }
   if( db->publicationManaged==3 && !db->pUddlFrozen
    && !sqlite3UddlLocalControl(v) ){
+    if(v->eVdbeState!=VDBE_RUN_STATE && !v->uddlLogCommitBoundary)sqlite3UddlLogId(db->uddlLogAttempt);
     rc=sqlite3UddlReadBarrier(db);
+    if(v->eVdbeState!=VDBE_RUN_STATE)sqlite3UddlLogAdmission(db,v->uddlLogStatement,3,rc);
+    rc=sqlite3UddlLogResult(db,rc);
     if( rc!=SQLITE_OK ){
+      if( db->uddlProjectionRetired && v->readOnly
+       && v->eVdbeState==VDBE_RUN_STATE && !sqlite3UddlHasRequest(db) ){
+        int incomplete = rc==SQLITE_ABORT && v->pc>0;
+        int haltRc;
+        v->rc=SQLITE_ABORT;
+        haltRc=sqlite3VdbeHalt(v);
+        if( rc==SQLITE_ABORT && (haltRc!=SQLITE_OK || v->rc!=SQLITE_ABORT) ){
+          rc=haltRc!=SQLITE_OK ? haltRc : v->rc;
+          incomplete=0;
+          sqlite3ErrorWithMsg(db,rc,"UDDL: replay cursor cleanup failed");
+        }
+        if( incomplete ){
+          rc=SQLITE_INTERRUPT;
+          sqlite3ErrorWithMsg(db,rc,"UDDL: REPLAY_ABORTED");
+          sqlite3UddlLogEvent(db,v->uddlLogStatement,"READER_INTERRUPTED",
+              "{\"native_primary\":9,\"native_extended\":9}");
+        }
+      }
       v->rc=rc;
       sqlite3VdbeError(v,"%s",sqlite3_errmsg(db));
       rc=sqlite3ApiExit(db,rc);
-      sqlite3UddlOperationLeave(db);
-      sqlite3_mutex_leave(db->mutex);
-      return ((v->prepFlags & SQLITE_PREPARE_SAVESQL)!=0
+      rc=((v->prepFlags & SQLITE_PREPARE_SAVESQL)!=0
            || (rc&255)==SQLITE_BUSY || rc==SQLITE_MISUSE)
            ? (rc & db->errMask) : SQLITE_ERROR;
+      sqlite3UddlLogCommitFinish(v,rc);
+      sqlite3UddlOperationLeave(db);
+      sqlite3_mutex_leave(db->mutex);
+      return rc;
     }
   }
 #endif
@@ -1181,12 +1227,64 @@ int sqlite3_step(sqlite3_stmt *pStmt){
   }
 #endif
 #ifdef SQLITE_ENABLE_UDDL_NATIVE
+  sqlite3UddlLogCommitFinish(v,rc);
+  rc=sqlite3UddlLogResult(db,rc);
   sqlite3UddlOperationLeave(db);
 #endif
   sqlite3_mutex_leave(db->mutex);
   return rc;
 }
 
+
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+/* OP_ParseSchema's engine-generated SELECT uses the outer VM's generation
+** lease. Keep public prepare/step reentry on the ordinary admission path.
+** No callback supplied by an application is accepted by this helper.
+*/
+int sqlite3UddlExecSchema(Vdbe *outer, const char *sql, InitData *init){
+  /* A null outer is reserved for the idle, fenced checkpoint recapture. */
+  sqlite3 *db = outer ? outer->db : init->db;
+  sqlite3_stmt *stmt = 0;
+  const char *tail = 0;
+  Vdbe *v;
+  int rc, finalRc, i;
+  char *values[5];
+  assert( sqlite3_mutex_held(db->mutex) );
+  if( db->publicationManaged!=3 || !db->init.busy
+   || (outer ? (db->nVdbeExec!=1 || outer->eVdbeState!=VDBE_RUN_STATE)
+             : (!db->uddlProjectionRefreshing || db->nVdbeExec || db->pVdbe
+                || db->nVdbeActive || !db->autoCommit))
+   || init->db!=db ){
+    return SQLITE_BUSY;
+  }
+  rc = sqlite3UddlEvaluationGuard(db);
+  if( rc!=SQLITE_OK ) return rc;
+  rc = sqlite3UddlPrepareSchema(db, sql, &stmt, &tail);
+  v = (Vdbe*)stmt;
+  if( rc==SQLITE_OK && (!v || !tail || *tail || !v->readOnly
+                       || sqlite3_column_count(stmt)!=5) ){
+    rc = SQLITE_AUTH;
+  }
+  while( rc==SQLITE_OK ){
+    rc = sqlite3UddlEvaluationGuard(db);
+    if( rc!=SQLITE_OK ) break;
+    rc = sqlite3Step(v);
+    if( rc!=SQLITE_ROW ) break;
+    for(i=0; i<5; i++){
+      values[i] = (char*)sqlite3_column_text(stmt, i);
+    }
+    if( db->mallocFailed ){
+      rc = SQLITE_NOMEM;
+      break;
+    }
+    rc = sqlite3InitCallback(init, 5, values, 0) ? SQLITE_ABORT : SQLITE_OK;
+  }
+  if( rc==SQLITE_DONE ) rc = SQLITE_OK;
+  finalRc = v ? sqlite3VdbeFinalize(v) : SQLITE_OK;
+  if( rc==SQLITE_OK ) rc = finalRc;
+  return rc;
+}
+#endif
 
 /*
 ** Extract the user data from a sqlite3_context structure and return a

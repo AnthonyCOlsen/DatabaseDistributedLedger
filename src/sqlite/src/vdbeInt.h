@@ -485,6 +485,10 @@ struct Vdbe {
 
   Op *aOp;                /* Space to hold the virtual machine's program */
 #ifdef SQLITE_ENABLE_UDDL_NATIVE
+  u8 uddlLogStatement[16];
+  u8 uddlLogCommitBoundary;
+  u8 uddlLogHasEffects;
+  u8 uddlLogRollbackState;
   u64 uddlExecution;       /* Non-reused connection-local execution number. */
   UddlMutation *pUddlFirst, *pUddlLast;
   UddlMutation *pUddlSchemaActive; /* Borrowed connection trace, never a GUID. */

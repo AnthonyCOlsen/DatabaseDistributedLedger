@@ -125,6 +125,39 @@ public sealed partial class LedgerInstance
     {
         var binding = Bound();
         var inventory = Inventory(allowMutationConfirmation: true);
+        return ObserveMutationOriginal(blockId, exactBody, binding, inventory,
+            () => AuthorizationReplay.Evaluate(KnownMutationHistory(inventory), binding));
+    }
+
+    // The exclusive ledger worker invokes this only for one read-only observation.
+    // Neither the verified inventory nor its authorization view escapes this call.
+    // The visitor must remain read-only; publication, import and recovery use fresh
+    // observations on each side of their transitions, never this view.
+    internal void ObserveMutationOriginals(FrozenIntent intent, Action<int, BlockDisposition?> observe,
+        Action<Guid>? beforeLocal = null)
+    {
+        LedgerBinding? binding = null;
+        List<(SignedBlock Block, string Path)>? inventory = null;
+        AuthorizationSnapshot? authorization = null;
+        for (int i = 0; i < intent.Count; i++)
+        {
+            var e = intent.EventAt(i);
+            // Fresh Prepare must check this event's shared location before local
+            // evidence, including the first inventory read. Keep the view in this call.
+            beforeLocal?.Invoke(e.BlockId);
+            binding ??= Bound();
+            inventory ??= Inventory(allowMutationConfirmation: true);
+            AuthorizationSnapshot Authorized() =>
+                authorization ??= AuthorizationReplay.Evaluate(KnownMutationHistory(inventory), binding);
+            // Visit in original order so receipt/compression errors retain their
+            // precedence over a later event's original-evidence error.
+            observe(i, ObserveMutationOriginal(e.BlockId, e.Body, binding, inventory, Authorized));
+        }
+    }
+
+    private BlockDisposition? ObserveMutationOriginal(Guid blockId, byte[] exactBody, LedgerBinding binding,
+        List<(SignedBlock Block, string Path)> inventory, Func<AuthorizationSnapshot> authorized)
+    {
         var matches = inventory.Where(x => x.Block.Id == blockId && x.Block.LedgerId == binding.LedgerId).ToArray();
         if (matches.Length == 0)
         {
@@ -141,7 +174,7 @@ public sealed partial class LedgerInstance
             "Retained original differs from the frozen event or signing identity.");
         // This is authenticated retained-byte evidence, not a new durability receipt.
         // Archive classification does not mean missing work and never permits re-signing.
-        return AuthorizationReplay.Evaluate(KnownMutationHistory(inventory), binding).Blocks.Single(x => x.Block.Hash == original.Hash);
+        return authorized().Blocks.Single(x => x.Block.Hash == original.Hash);
     }
 
     // Attempt-byte egress is read-only and must not implicitly repair archive
@@ -330,11 +363,12 @@ public sealed partial class LedgerInstance
         files.Checkpoint("mutation-before-sign");
         var raw = identity.CreateBlock(binding.LedgerId, blockId, utc, exactBody, compress);
         var candidate = BlockCodec.Parse(raw, Limits);
-        var disposition = AuthorizationReplay.Evaluate(inventory.Select(x => x.Block).Append(candidate), binding)
+        var prospective = AuthorizationReplay.Evaluate(inventory.Select(x => x.Block).Append(candidate), binding);
+        var disposition = prospective
             .Blocks.Single(x => x.Block.Hash == candidate.Hash);
         RequireIncomingAuthority(disposition);
         publicationStarted = true;
-        beforePersistence(AuthorizationReplay.Evaluate(inventory.Select(x => x.Block).Append(candidate), binding), candidate);
+        beforePersistence(prospective, candidate);
         return Import(raw, out _);
     }
 }

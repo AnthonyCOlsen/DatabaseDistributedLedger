@@ -1,0 +1,148 @@
+using System.Runtime.Versioning;
+using State = UserDimensions.Ledger.ProjectionReadiness.State;
+
+namespace UserDimensions.Ledger;
+
+// Owned by one native connection. Serialized with the connection's other
+// calls. Only an explicit revalidation signal can refresh the registration
+// in place, always authenticated for the same opened generation.
+[SupportedOSPlatform("linux")]
+[SupportedOSPlatform("windows")]
+internal sealed class ProjectionSession(MutationDatabaseTarget target) : IDisposable
+{
+    private readonly int process = Environment.ProcessId;
+    private MutationPipeClient? channel;
+    private MutationRoutedProjectionRead? ready;
+    private string? fenceId, imageId;
+    private Guid? pendingGeneration;
+    private bool started;
+    internal bool Retired { get; private set; }
+
+    internal async Task<MutationPipeReply> Open(MutationPipeClient pipe, Guid request, CancellationToken stop)
+    {
+        if (started) pipe.Dispose();
+        Errors.Require(!started, "REPLAY_REOPEN_REQUIRED", 4, "Projection registration cannot be renewed.");
+        started = true;
+        return (await Register(pipe, request, null, stop).ConfigureAwait(false)).Reply;
+    }
+
+    private async Task<(MutationPipeReply Reply, State? Withdrawal)> Register(MutationPipeClient pipe, Guid request, Guid? original,
+        CancellationToken stop)
+    {
+        channel = pipe;
+        try
+        {
+            fenceId ??= FenceIdentity();
+            Errors.Require(fenceId == FenceIdentity(), "PROJECTION_FENCE_UNAVAILABLE", 4,
+                "The original physical fence is unavailable.");
+            var reply = await pipe.ProjectionRead(request, original, false, MutationCallBinding.SubscribePinned, stop)
+                .ConfigureAwait(false);
+            if (original.HasValue && reply.ProjectionRefreshAnswered && !reply.Retrieved && !reply.PossibleSubmission &&
+                reply.Code == "REPLAY_REOPEN_REQUIRED") Retired = true;
+            if (reply.Retrieved && reply.ProjectionRead is { } selected &&
+                selected.Correlation == request && !selected.Released && selected.Generation != Guid.Empty &&
+                selected.ImageHash is not null && MutationCallBinding.SameTarget(target, selected.Target) &&
+                (original is null || selected.Generation == original) &&
+                fenceId == FenceIdentity() &&
+                selected.ValidBeforeUtcMs > DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
+            {
+                // A control byte can already follow the verified invocation reply.
+                // Never install that grant. Only a refresh has an original handle.
+                var state = pipe.ProjectionState;
+                if (state != State.Ready)
+                {
+                    // No generation was admitted on a fresh open. Use the normal
+                    // refusal path so the bridge removes its provisional lease.
+                    if (original is null && state == State.Replay && !reply.PossibleSubmission && !reply.LoggingFailure)
+                        return (reply with { Retrieved = false, Code = "REPLAY_IN_PROGRESS",
+                            Data = null, ProjectionRead = null }, null);
+                    if (original.HasValue && reply.ProjectionRefreshAnswered && !reply.PossibleSubmission)
+                        return (reply, state);
+                    throw new LedgerException("REPLAY_IN_PROGRESS", 4, "Projection changed during registration.");
+                }
+                // The opening shared fence still pins the named image. Detect a
+                // byte-identical replacement even if revocation was missed.
+                imageId = ImageIdentity();
+                ready = selected;
+            }
+            else if (reply.Retrieved)
+                throw new LedgerException("REPLAY_IN_PROGRESS", 4, "Projection changed during registration.");
+            return (reply, null);
+        }
+        finally { if (ready is null) Dispose(); }
+    }
+
+    private string FenceIdentity() =>
+        ProjectionPhysicalStorage.PhysicalFileIdentity(Path.Combine(target.InstanceRoot, ProjectionReadFence.Leaf));
+
+    private string ImageIdentity() =>
+        ProjectionPhysicalStorage.PhysicalFileIdentity(target.DatabasePath);
+
+    private bool StillInstalled(MutationRoutedProjectionRead grant)
+    {
+        try
+        {
+            return fenceId == FenceIdentity() && imageId == ImageIdentity() &&
+                ProjectionImageInstaller.MatchesClosedImage(target.DatabasePath, grant.ImageHash!);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or LedgerException)
+        { return false; }
+    }
+
+    // The fork holds the original shared physical fence for this entire check
+    // and all subsequent pager access. Poll last, including when re-entering
+    // a retained cursor. An already admitted reader prevents exclusive swap.
+    internal MutationRoutedProjectionRead? Acquire(Guid request, Guid generation, Action verifyOriginal,
+        Func<MutationPipeClient>? refresh = null, CancellationToken stop = default)
+    {
+        bool retain = false;
+        try
+        {
+            if (process != Environment.ProcessId || generation != (pendingGeneration ?? ready?.Generation)) return null;
+            var state = pendingGeneration.HasValue ? State.Revalidate : channel?.ProjectionState ?? State.Unknown;
+            if (state == State.Replay) { Retired = true; return null; }
+            if (state == State.Unknown) return null;
+            verifyOriginal();
+            if (state == State.Revalidate)
+            {
+                // A withdrawal is neither retirement nor a grant. While still
+                // physically pinned, reauthenticate once for the SAME generation.
+                // No transparent refresh on EOF or other ambiguous state.
+                Dispose();
+                if (refresh is null) return null;
+                var (reply, withdrawal) = Register(refresh(), request, generation, stop).GetAwaiter().GetResult();
+                if (reply.LoggingFailure) throw new EventLogFailure("EVENT_LOG_PERSISTENCE_FAILED");
+                if (withdrawal == State.Replay) { Retired = true; return null; }
+                if (withdrawal == State.Unknown) return null;
+                // An answered invocation can explicitly defer the decision.
+                // Keep only the original generation, never stale permission.
+                // Challenge failures and uncertain exchanges stay terminal.
+                if (withdrawal == State.Revalidate || reply is { ProjectionRefreshAnswered: true, Retrieved: false,
+                    PossibleSubmission: false, Code: "REPLAY_IN_PROGRESS" })
+                {
+                    pendingGeneration = generation;
+                    retain = true;
+                    return null;
+                }
+            }
+            if (ready is not { } grant || channel is null) return null;
+            bool installed = StillInstalled(grant);
+            state = channel.ProjectionState;
+            if (state == State.Replay) { Retired = true; return null; }
+            if (state == State.Unknown || !installed || grant.ValidBeforeUtcMs is not long until ||
+                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() >= until) return null;
+            retain = true;
+            // Another withdrawal raced this check. Do not loop or use old data.
+            return state == State.Ready ? grant with { Correlation = request } : null;
+        }
+        finally { if (!retain) Dispose(); }
+    }
+
+    public void Dispose()
+    {
+        started = true;
+        pendingGeneration = null;
+        ready = null;
+        Interlocked.Exchange(ref channel, null)?.Dispose();
+    }
+}

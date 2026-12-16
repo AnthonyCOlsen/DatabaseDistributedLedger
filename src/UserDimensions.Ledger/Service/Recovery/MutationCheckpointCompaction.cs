@@ -7,14 +7,19 @@ namespace UserDimensions.Ledger;
 internal sealed partial class MutationCheckpoints
 {
     private const string BaseName = "base";
-    private const int MaxBaseBytes = 245 + MaxRecords * 32;
+    private const int BaseHeaderBytes = 245;
+    private const int ProjectionStateBytes = 42;
+    private const int MaxBaseBytes = BaseHeaderBytes + ProjectionStateBytes + MaxRecords * 32;
     private sealed record CompactionCandidate(string Path, byte[] Bytes);
     private sealed record CompactBase(byte[] Bytes, int FirstSequence, int NextSequence,
-        MutationCheckpointValue Initial, MutationCheckpointValue Committed,
-        byte[] LastDigest, byte[][] CoveredDigests);
+        MutationCheckpointValue Initial, MutationCheckpointValue? Committed,
+        byte[] LastDigest, byte[][] CoveredDigests, MutationCheckpointValue? LastAbandoned);
 
-    // Only history chains need rollover in this increment. Request and
-    // registration lifecycles keep their original finite bounds and fences.
+    private static bool SupportsCompaction(MutationCheckpointKind kind) =>
+        kind is MutationCheckpointKind.History or MutationCheckpointKind.ProjectionInstall or MutationCheckpointKind.ProjectionReplay;
+
+    // History and projection install chains advance independently over time.
+    // Request and registration lifecycles keep their existing bounds.
     // This is an authenticated witness base, not a publication or acceptance.
     private CompactBase? ReadBase(MutationCheckpointKind kind, Guid id)
     {
@@ -24,7 +29,7 @@ internal sealed partial class MutationCheckpoints
         var path = Path.Combine(slot, BaseName);
         var source = MutationPrivateStorage.ConfirmationSourceOrRefuse(path);
         if (!Paths.ExistsOrRefuse(source)) return null;
-        Errors.Require(kind == MutationCheckpointKind.History, "CHECKPOINT_INVALID", 4,
+        Errors.Require(SupportsCompaction(kind), "CHECKPOINT_INVALID", 4,
             "A compact base is not supported for this checkpoint kind.");
         MutationPrivateStorage.ValidatePrivateFile(source);
         var bytes = Paths.ReadBounded(source, MaxBaseBytes);
@@ -39,39 +44,76 @@ internal sealed partial class MutationCheckpoints
                 throw new InvalidDataException("Truncated compact checkpoint.");
             return reader.ReadBytes(count);
         }
-        if (!Read(8).AsSpan().SequenceEqual("UDDLMCB1"u8) ||
+        bool projection = kind == MutationCheckpointKind.ProjectionInstall;
+        if (!Read(8).AsSpan().SequenceEqual(projection ? "UDDLMCB2"u8 : "UDDLMCB1"u8) ||
             !Read(32).AsSpan().SequenceEqual(binding) || reader.ReadByte() != (byte)kind ||
             new Guid(Read(16), true) != id)
             throw new InvalidDataException("Compact checkpoint identity differs.");
         int first = reader.ReadInt32(), next = reader.ReadInt32();
         var initial = new MutationCheckpointValue(reader.ReadUInt64(), Binary.Hex(Read(32)));
-        var committed = new MutationCheckpointValue(reader.ReadUInt64(), Binary.Hex(Read(32)));
+        MutationCheckpointValue? committed = new(reader.ReadUInt64(), Binary.Hex(Read(32)));
+        MutationCheckpointValue? abandoned = null;
+        if (projection)
+        {
+            bool committedPresent = ReadPresence();
+            if (!committedPresent)
+            {
+                if (committed.Version != 0 || !StrictJson.Hex(committed.Digest, 32).AsSpan().SequenceEqual(new byte[32]))
+                    throw new InvalidDataException("Invalid empty compact projection commitment.");
+                committed = null;
+            }
+            bool present = ReadPresence();
+            ulong version = reader.ReadUInt64();
+            var digest = Read(32);
+            if (present && (committed is null ? version == 0 :
+                committed.Version < ulong.MaxValue && version == committed.Version + 1))
+                abandoned = new(version, Binary.Hex(digest));
+            else if (present || version != 0 || !digest.AsSpan().SequenceEqual(new byte[32]))
+                throw new InvalidDataException("Invalid compact projection abandonment.");
+        }
         var last = Read(32);
         _ = Read(32); // Digest of the preserved previous base, or zero initially.
         int count = reader.ReadInt32();
         if (first < 0 || (first & 1) != 0 || next <= first || (next & 1) != 0 ||
             count is < 2 or > MaxRecords || next - first != count || initial.Version != 0 ||
-            committed.Version != (ulong)next / 2 - 1 || bytes.Length != 245 + count * 32)
+            (projection ? committed?.Version > (ulong)next / 2 - 1 : committed!.Version != (ulong)next / 2 - 1) ||
+            (projection && committed is null && abandoned is null) ||
+            (abandoned is not null && abandoned.Version > (ulong)next / 2 - 1) ||
+            bytes.Length != BaseHeaderBytes + (projection ? ProjectionStateBytes : 0) + count * 32)
             throw new InvalidDataException("Invalid compact checkpoint range or version.");
         var digests = new byte[count][];
         for (int i = 0; i < count; i++) digests[i] = Read(32);
         if (stream.Position != stream.Length || !last.AsSpan().SequenceEqual(digests[^1]))
             throw new InvalidDataException("Compact checkpoint does not bind its covered tail.");
-        return new(bytes, first, next, initial, committed, last, digests);
+        return new(bytes, first, next, initial, committed, last, digests, abandoned);
+
+        bool ReadPresence() => reader.ReadByte() switch
+        {
+            0 => false, 1 => true, _ => throw new InvalidDataException("Invalid compact projection field presence.")
+        };
     }
 
     private byte[] EncodeBase(MutationCheckpointKind kind, Guid id, List<byte[]> records,
-        MutationCheckpointValue initial, MutationCheckpointValue committed, CompactBase? previous)
+        MutationCheckpointValue initial, MutationCheckpointView view, CompactBase? previous)
     {
         using var stream = new MemoryStream();
         using (var writer = new BinaryWriter(stream, Binary.Utf8, true))
         {
-            writer.Write("UDDLMCB1"u8);
+            bool projection = kind == MutationCheckpointKind.ProjectionInstall;
+            writer.Write(projection ? "UDDLMCB2"u8 : "UDDLMCB1"u8);
             writer.Write(binding); writer.Write((byte)kind); writer.Write(Binary.GuidBytes(id));
             writer.Write(BinaryPrimitives.ReadInt32LittleEndian(records[0].AsSpan(57)));
             writer.Write(checked(BinaryPrimitives.ReadInt32LittleEndian(records[^1].AsSpan(57)) + 1));
             writer.Write(initial.Version); writer.Write(StrictJson.Hex(initial.Digest, 32));
-            writer.Write(committed.Version); writer.Write(StrictJson.Hex(committed.Digest, 32));
+            writer.Write(view.Committed?.Version ?? 0);
+            writer.Write(view.Committed is { } committed ? StrictJson.Hex(committed.Digest, 32) : new byte[32]);
+            if (projection)
+            {
+                writer.Write((byte)(view.Committed is null ? 0 : 1));
+                writer.Write((byte)(view.LastAbandoned is null ? 0 : 1));
+                writer.Write(view.LastAbandoned?.Version ?? 0);
+                writer.Write(view.LastAbandoned is { } abandoned ? StrictJson.Hex(abandoned.Digest, 32) : new byte[32]);
+            }
             writer.Write(SHA256.HashData(records[^1]));
             writer.Write(previous is null ? new byte[32] : SHA256.HashData(previous.Bytes));
             writer.Write(records.Count);
@@ -182,7 +224,7 @@ internal sealed partial class MutationCheckpoints
     // changes representation only: it cannot advance the logical history head.
     private void CompleteCompactionCandidate(MutationCheckpointKind kind, Guid id)
     {
-        if (kind != MutationCheckpointKind.History) return;
+        if (!SupportsCompaction(kind)) return;
         var (view, records) = ReadCore(kind, id, out var candidate);
         if (candidate is null) return;
         var previous = ReadBase(kind, id);
@@ -214,15 +256,15 @@ internal sealed partial class MutationCheckpoints
         var (view, records) = ReadCore(kind, id);
         long needed = 2L * transitions - (view.Pending is null ? 0 : 1);
         if (records.Count + needed <= MaxRecords) return;
-        Errors.Require(kind == MutationCheckpointKind.History && view.Pending is null &&
-            view.Committed is not null && records.Count >= 2 && needed <= MaxRecords,
+        Errors.Require(SupportsCompaction(kind) && view.Pending is null &&
+            (view.Committed is not null || view.LastAbandoned is not null) && records.Count >= 2 && needed <= MaxRecords,
             "RESOURCE_LIMIT", 5, "Checkpoint capacity must preserve existing obligations and authority processing.");
         var previous = ReadBase(kind, id);
         if (previous is not null) RetireCovered(kind, id, previous);
         ConfirmRecords(kind, id, records);
         var initial = ReadInitial(kind, id) ??
-            throw new InvalidDataException("Initial history checkpoint binding is absent.");
-        var bytes = EncodeBase(kind, id, records, initial, view.Committed!, previous);
+            throw new InvalidDataException("Initial checkpoint binding is absent.");
+        var bytes = EncodeBase(kind, id, records, initial, view, previous);
         var slot = Slot(kind, id);
         if (previous is not null) PreservePreviousBase(kind, id, previous);
         files.Publish(Path.Combine(slot, BaseName), bytes, previous is not null);

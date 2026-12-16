@@ -169,7 +169,7 @@ internal sealed class MutationResetMapping : IDisposable
             Binary.Hex(destination), Value(packet.Bytes).Digest);
     }
 
-    internal IReadOnlyDictionary<string, byte[]> CopyReplacementComponents(ResourceLimits originalLimits)
+    internal IReadOnlyDictionary<string, byte[]> CopyReplacementComponents(LedgerInstance.InstanceConfiguration original)
     {
         var (packet, witness) = ReadCore();
         Errors.Require(packet is not null && packet.Canonical && witness.Pending is null &&
@@ -182,16 +182,17 @@ internal sealed class MutationResetMapping : IDisposable
         return new Dictionary<string, byte[]>(StringComparer.Ordinal) {
             ["signing-key.v1.json"] = packet.Bytes.AsSpan(HeaderSize + manifestSize, keySize).ToArray(),
             ["instance.config.json"] = LedgerInstance.EncodeRecoveryConfiguration(
-                packet.Replacement.InstanceId, originalLimits),
+                packet.Replacement.InstanceId, original.Limits,
+                original.Version == 2 ? original.ProjectionDelaySeconds : null),
             ["instance.identity.json"] = packet.Bytes.AsSpan(HeaderSize, manifestSize).ToArray()
         };
     }
 
-    internal MutationResetFiles.Observation InspectReplacementFiles(ResourceLimits originalLimits)
-        => MutationResetFiles.Inspect(replacementRoot, CopyReplacementComponents(originalLimits));
+    internal MutationResetFiles.Observation InspectReplacementFiles(LedgerInstance.InstanceConfiguration original)
+        => MutationResetFiles.Inspect(replacementRoot, CopyReplacementComponents(original));
 
-    internal MutationResetFiles.Observation MaterializeReplacementFiles(ResourceLimits originalLimits, CancellationToken stop)
-        => MutationResetFiles.Materialize(replacementRoot, CopyReplacementComponents(originalLimits), files, stop);
+    internal MutationResetFiles.Observation MaterializeReplacementFiles(LedgerInstance.InstanceConfiguration original, CancellationToken stop)
+        => MutationResetFiles.Materialize(replacementRoot, CopyReplacementComponents(original), files, stop);
 
     private static MutationCheckpointValue Value(byte[] bytes)
         => new(0, Binary.Hex(SHA256.HashData(bytes)));

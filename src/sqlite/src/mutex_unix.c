@@ -26,10 +26,11 @@
 
 /*
 ** The sqlite3_mutex.id, sqlite3_mutex.nRef, and sqlite3_mutex.owner fields
-** are necessary under two conditions:  (1) Debug builds and (2) using
-** home-grown mutexes.  Encapsulate these conditions into a single #define.
+** are needed for debug builds, home-grown mutexes, and UDDL native
+** qualification of built-in pthread mutex depth.
 */
-#if defined(SQLITE_DEBUG) || defined(SQLITE_HOMEGROWN_RECURSIVE_MUTEX)
+#if defined(SQLITE_DEBUG) || defined(SQLITE_HOMEGROWN_RECURSIVE_MUTEX) \
+ || defined(SQLITE_UDDL_PTHREAD_DEPTH)
 # define SQLITE_MUTEX_NREF 1
 #else
 # define SQLITE_MUTEX_NREF 0
@@ -409,5 +410,27 @@ sqlite3_mutex_methods const *sqlite3DefaultMutex(void){
 
   return &sMutex;
 }
+
+#ifdef SQLITE_UDDL_PTHREAD_DEPTH
+int sqlite3UddlMutexDepth(sqlite3_mutex *p){
+  const sqlite3_mutex_methods *m = &sqlite3GlobalConfig.mutex;
+  const sqlite3_mutex_methods *builtin = sqlite3DefaultMutex();
+  int depth = -1;
+  if( !p ) return 0;
+  /* A custom provider may use a different object layout or lock semantics. */
+  if( m->xMutexInit!=builtin->xMutexInit || m->xMutexEnd!=builtin->xMutexEnd
+   || m->xMutexAlloc!=builtin->xMutexAlloc || m->xMutexFree!=builtin->xMutexFree
+   || m->xMutexEnter!=builtin->xMutexEnter || m->xMutexTry!=builtin->xMutexTry
+   || m->xMutexLeave!=builtin->xMutexLeave || m->xMutexHeld!=builtin->xMutexHeld
+   || m->xMutexNotheld!=builtin->xMutexNotheld ) return -1;
+  if( p->id!=SQLITE_MUTEX_RECURSIVE ) return -1;
+  /* Pin the bookkeeping without blocking or incrementing SQLite's nRef.
+  ** If another thread owns the mutex, do not read its mutable fields. */
+  if( pthread_mutex_trylock(&p->mutex)!=0 ) return -1;
+  if( p->nRef>0 && pthread_equal(p->owner,pthread_self()) ) depth = p->nRef;
+  if( pthread_mutex_unlock(&p->mutex)!=0 ) return -1;
+  return depth;
+}
+#endif
 
 #endif /* SQLITE_MUTEX_PTHREADS */

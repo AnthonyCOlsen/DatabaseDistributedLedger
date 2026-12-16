@@ -34,6 +34,9 @@ internal sealed record MutationClientCompletion(Guid Request, int NativeResult,
 // reply, establish durability, or turn a successful lookup into publication.
 internal static class MutationClientEvidence
 {
+    internal static bool IsObsoleteTerminal(MutationRequestObservation? observation)
+        => observation?.Code == "OBSOLETE_NOT_PUBLISHED";
+
     internal static void RequireContinuation(MutationRequestObservation? previous,
         MutationRequestObservation current)
     {
@@ -59,7 +62,8 @@ internal static class MutationClientEvidence
             var after = current.Events[i];
             Errors.Require(before.Position == after.Position && before.Block == after.Block &&
                 (before.Hash is null || before.Hash == after.Hash) &&
-                (!before.RecordedDurable || after.RecordedDurable),
+                (!before.RecordedDurable || after.RecordedDurable) &&
+                (before.RetainedStatus != "obsolete_not_published" || after.RetainedStatus == "obsolete_not_published"),
                 "SERVICE_RESPONSE_INVALID", 4,
                 "Original event identity, signed hash or recorded durable publication changed.");
         }
@@ -88,7 +92,8 @@ internal static class MutationClientEvidence
             var before = previous.Events[i];
             var after = current.Events[i];
             if ((before.Hash is null && after.Hash is not null) ||
-                (!before.RecordedDurable && after.RecordedDurable)) return true;
+                (!before.RecordedDurable && after.RecordedDurable) ||
+                (before.RetainedStatus != "obsolete_not_published" && after.RetainedStatus == "obsolete_not_published")) return true;
         }
         return false;
     }
@@ -217,7 +222,8 @@ internal sealed class MutationClientRequest : MutationNativeRequest
             Errors.Require(!abandoned || (prepared && !canceled && !complete), "SERVICE_RESPONSE_INVALID", 4,
                 "Abandonment preserves original preparation and is neither cancellation nor successful publication.");
             bool possible = prepared || latest.PossibleSubmission || frozen.MayHaveSubmitted || reply.PossibleSubmission;
-            var next = complete || cancellationConfirmed || abandonmentConfirmed ? MutationClientNext.None :
+            var next = complete || cancellationConfirmed || abandonmentConfirmed ||
+                MutationClientEvidence.IsObsoleteTerminal(observed ?? latest.Observation) ? MutationClientNext.None :
                 canceled ? (reply.Retrieved && observed?.CancellationObserved == true
                     ? MutationClientNext.Resume : MutationClientNext.Lookup) :
                 reply.Retrieved && observed is not null
@@ -230,6 +236,8 @@ internal sealed class MutationClientRequest : MutationNativeRequest
                     CancellationObserved = canceled, CancellationConfirmed = cancellationConfirmed,
                     ExecutionAbandoned = abandoned, AbandonmentConfirmed = abandonmentConfirmed
                 };
+            if(reply.Retrieved && observed is not null)
+                NativeCommitEventLog.Observed(EventCallCorrelation.Current,connection.DiagnosticTarget,observed,reply.Receipt);
             return latest;
         }
     }
@@ -241,7 +249,8 @@ internal sealed class MutationClientRequest : MutationNativeRequest
             latest = latest with {
                 NativeResult = nativeResult, Retrieved = false,
                 PossibleSubmission = latest.PossibleSubmission || frozen.MayHaveSubmitted,
-                Code = code, Next = latest.PublicationComplete || latest.CancellationConfirmed || latest.AbandonmentConfirmed ? MutationClientNext.None :
+                Code = code, Next = latest.PublicationComplete || latest.CancellationConfirmed || latest.AbandonmentConfirmed ||
+                    MutationClientEvidence.IsObsoleteTerminal(latest.Observation) ? MutationClientNext.None :
                     !latest.CancellationObserved && !latest.PossibleSubmission && !frozen.MayHaveSubmitted &&
                         diagnostics.StorageConfirmed && frozen.CanMakeFirstSubmission
                         ? MutationClientNext.Submit : MutationClientNext.Lookup
@@ -258,6 +267,7 @@ internal sealed class MutationClientRequest : MutationNativeRequest
         Begin();
         try
         {
+            NativeEventLog.BindActiveRequest(connection.DiagnosticTarget,Request,frozen.Intent.Count);
             lock (gate)
             {
                 Errors.Require(latest.Next == MutationClientNext.Submit &&
@@ -272,7 +282,7 @@ internal sealed class MutationClientRequest : MutationNativeRequest
         }
         catch (Exception e) when (Recoverable(e))
         {
-            return Unavailable(ErrorCode(e));
+            return InterruptedOrUnavailable(e,stop);
         }
         finally { End(); }
     }
@@ -306,13 +316,14 @@ internal sealed class MutationClientRequest : MutationNativeRequest
         Begin();
         try
         {
+            NativeEventLog.BindActiveRequest(connection.DiagnosticTarget,Request,frozen.Intent.Count);
             // First re-establish exact original custody. An absent/unreadable
             // observation is not permission to turn Resume into Prepare.
             var result = Record(await connection.Lookup(frozen, stop).ConfigureAwait(false));
             if (result.PublicationComplete || result.Next != MutationClientNext.Resume) return result;
             return await Continue(stop).ConfigureAwait(false);
         }
-        catch (Exception e) when (Recoverable(e)) { return Unavailable(ErrorCode(e)); }
+        catch (Exception e) when (Recoverable(e)) { return InterruptedOrUnavailable(e,stop); }
         finally { End(); }
     }
 
@@ -334,7 +345,22 @@ internal sealed class MutationClientRequest : MutationNativeRequest
                 !result.Retrieved || !MutationClientEvidence.Advanced(previous, result.Observation))
                 return result; // Preserve the exact blocked/no-progress diagnostic.
         }
+        int consumed=frozen.Intent.Count+1;
+        var count=EventLogSchema.Number(consumed);
+        NativeCommitEventLog.Terminated(EventCallCorrelation.Current,connection.DiagnosticTarget,Request,
+            "COMPLETION_PENDING",new("RESOURCE",null,null,count,count,"COUNT"));
         return Unavailable("COMPLETION_PENDING");
+    }
+
+    private MutationClientCompletion InterruptedOrUnavailable(Exception error,CancellationToken stop)
+    {
+        if(error is OperationCanceledException interrupted)
+            NativeCommitEventLog.Terminated(EventCallCorrelation.Current,connection.DiagnosticTarget,Request,
+                "CALL_INTERRUPTED",OperationDeadline.Interrupted(interrupted,stop,null));
+        else if(error is LedgerException { DiagnosticLimit:{} limit } known)
+            NativeCommitEventLog.Terminated(EventCallCorrelation.Current,connection.DiagnosticTarget,Request,known.Code,limit);
+        else NativeCommitEventLog.Returned(EventCallCorrelation.Current,connection.DiagnosticTarget,Request,ErrorCode(error));
+        return Unavailable(ErrorCode(error));
     }
 
     private static bool Recoverable(Exception e) => e is LedgerException or IOException or

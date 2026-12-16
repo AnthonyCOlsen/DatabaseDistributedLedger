@@ -21,7 +21,13 @@ internal static class LinuxDurableFiles
     private struct Stat
     {
         [FieldOffset(0)] public uint Mask;
+        [FieldOffset(16)] public uint Links;
+        [FieldOffset(20)] public uint Owner;
         [FieldOffset(28)] public ushort Mode;
+        [FieldOffset(80)] public long BirthSeconds;
+        [FieldOffset(88)] public uint BirthNanoseconds;
+        [FieldOffset(136)] public uint DeviceMajor;
+        [FieldOffset(140)] public uint DeviceMinor;
         [FieldOffset(32)] public ulong Inode;
         [FieldOffset(144)] public ulong MountId;
         public readonly int Type => Mode & TypeMask;
@@ -41,18 +47,19 @@ internal static class LinuxDurableFiles
         using var handle = OpenDirectory(directory, root, out _);
     }
 
-    internal static void Publish(string path, string temporary, byte[] bytes, bool replace, Action<string> checkpoint)
+    internal static void Publish(string path, string temporary, byte[] bytes, bool replace, Action<string> checkpoint,
+        bool projectionReaderAccess = false)
     {
         using var parent = OpenParent(path, out _);
         var name = Leaf(path);
         var staged = Leaf(temporary);
         Flush(parent, path);
         checkpoint("before-write:" + name);
-        using (var handle = Open(Descriptor(parent), staged, WriteOnly | Create | Exclusive, path, mode: 0x180))
+        using (var handle = Open(Descriptor(parent), staged, WriteOnly | Create | Exclusive, path, mode: projectionReaderAccess ? ProjectionCreateMode(parent, path) : 0x180u))
         using (var stream = new FileStream(handle, FileAccess.Write))
         {
-            stream.Write(bytes);
-            stream.Flush();
+            ProductStorageEventLog.Run(path,"WRITE",()=>stream.Write(bytes),true);
+            ProductStorageEventLog.Run(path,"FLUSH",stream.Flush,true);
             Flush(handle, temporary);
         }
         Flush(parent, temporary);
@@ -67,7 +74,7 @@ internal static class LinuxDurableFiles
         var staged = Leaf(temporary);
         Flush(parent, path);
         if (MkdirAt(parent, staged, 0x1c0) != 0) // 0700
-            throw Io("create staging directory", temporary, Marshal.GetLastPInvokeError());
+            throw ProductStorageEventLog.ObservedFailure(path, "CREATE", Io("create staging directory", temporary, Marshal.GetLastPInvokeError()), false);
         using (var directory = Open(Descriptor(parent), staged, DirectoryOnly, temporary))
             Flush(directory, temporary);
         Flush(parent, temporary);
@@ -85,7 +92,7 @@ internal static class LinuxDurableFiles
         if (MkdirAt(parent, staged, 0x1c0) != 0)
         {
             int error = Marshal.GetLastPInvokeError();
-            if (error != Exists) throw Io("create reserved directory", staging, error);
+            if (error != Exists) throw ProductStorageEventLog.ObservedFailure(path, "CREATE", Io("create reserved directory", staging, error), false);
         }
         checkpoint("after-reserved-directory-create:" + Leaf(path));
         LinuxServicePaths.RequirePrivateRoot(staging);
@@ -97,7 +104,7 @@ internal static class LinuxDurableFiles
         Flush(parent, staging);
         var named = ReadStat(parent, staged, AtNoFollow, staging);
         if (named.MountId != identity.MountId || named.Inode != identity.Inode)
-            throw Uncertain("Reserved staging directory changed before publication.", staging);
+            throw ProductStorageEventLog.ObservedFailure(path, "CREATE", Uncertain("Reserved staging directory changed before publication.", staging), true);
         Rename(parent, staged, parent, Leaf(path), path, replace: false, sameParent: true, checkpoint);
         checkpoint("after-reserved-directory-publish:" + Leaf(path));
     }
@@ -131,13 +138,13 @@ internal static class LinuxDurableFiles
         using var parent = OpenParent(path, out var parentStat);
         using var handle = OpenExisting(parent, path, parentStat.MountId, regularOnly: true);
         using var stream = new FileStream(handle, FileAccess.Read);
-        DurableFiles.VerifyExistingBytes(stream, expected);
+        DurableFiles.VerifyExistingBytes(stream, expected, path);
         checkpoint("before-confirm-flush:" + Leaf(path));
         Flush(handle, path);
         var opened = ReadStat(handle, "", AtEmptyPath, path);
         var current = ReadStat(parent, Leaf(path), AtNoFollow, path);
         if (opened.MountId != current.MountId || opened.Inode != current.Inode || current.Type != RegularFile)
-            throw Uncertain("The confirmed file no longer occupies its original name.", path);
+            throw ProductStorageEventLog.ObservedFailure(path, "FLUSH", Uncertain("The confirmed file no longer occupies its original name.", path), true);
         checkpoint("after-confirm-flush:" + Leaf(path));
     }
 
@@ -153,14 +160,16 @@ internal static class LinuxDurableFiles
             if (RenameAt2(from, oldName, to, newName, destination is null ? RenameNoReplace : 0) != 0)
             {
                 int error = Marshal.GetLastPInvokeError();
-                throw error is InvalidArgument or CrossDevice or NotImplemented or NotSupported
+                var failure=error is InvalidArgument or CrossDevice or NotImplemented or NotSupported
                     ? Uncertain("The mount refused an atomic durable rename.", path, error)
                     : Io("rename", path, error);
+                ProductStorageEventLog.Failed(path,"RENAME",failure);
+                throw failure;
             }
         }
         catch (EntryPointNotFoundException)
         {
-            throw Uncertain("Atomic renameat2 is unavailable.", path);
+            throw ProductStorageEventLog.ObservedFailure(path, "RENAME", Uncertain("Atomic renameat2 is unavailable.", path), false);
         }
 
         // Once the rename succeeds, either parent flush can leave an uncertain
@@ -178,7 +187,7 @@ internal static class LinuxDurableFiles
         {
             int error = Marshal.GetLastPInvokeError();
             if (error == 2) return null;
-            throw Io("inspect replacement destination", path, error);
+            throw ProductStorageEventLog.ObservedFailure(path, "READ", Io("inspect replacement destination", path, error), false);
         }
         var mount = ReadStat(parent, "", AtEmptyPath, path).MountId;
         var handle = OpenExisting(parent, path, mount, regularOnly: true);
@@ -186,11 +195,11 @@ internal static class LinuxDurableFiles
         {
             const int lockExclusive = 2, lockNonblocking = 4;
             if (Flock(handle, lockExclusive | lockNonblocking) != 0)
-                throw Io("lock replacement destination", path, Marshal.GetLastPInvokeError());
+                throw ProductStorageEventLog.ObservedFailure(path, "LOCK", Io("lock replacement destination", path, Marshal.GetLastPInvokeError()), false);
             var locked = ReadStat(handle, "", AtEmptyPath, path);
             var named = ReadStat(parent, name, AtNoFollow, path);
             if (locked.MountId != named.MountId || locked.Inode != named.Inode)
-                throw Uncertain("The replacement destination changed before its lock was acquired.", path);
+                throw ProductStorageEventLog.ObservedFailure(path, "LOCK", Uncertain("The replacement destination changed before its lock was acquired.", path), null);
             return handle;
         }
         catch
@@ -198,6 +207,178 @@ internal static class LinuxDurableFiles
             handle.Dispose();
             throw;
         }
+    }
+
+    // Private by default. An explicit default POSIX ACL on the protected
+    // parent may grant read access to provisioned clients. The create mode
+    // caps the inherited ACL mask at read and grants no access to other.
+    private static uint ProjectionCreateMode(SafeFileHandle parent, string path)
+    {
+        LinuxServicePaths.RequireParents(path, LinuxServicePaths.EffectiveUid());
+        nint size = GetAttribute(parent, "system.posix_acl_default", IntPtr.Zero, 0);
+        if (size > 0) return 0x1a0; // 0640
+        if (size == 0 || Marshal.GetLastPInvokeError() == 61) return 0x180; // ENODATA: 0600
+        throw ProductStorageEventLog.ObservedFailure(path, "READ", Io("inspect provisioned projection access", path, Marshal.GetLastPInvokeError()), false);
+    }
+
+    internal static FileStream CreateProjectionStage(string path)
+    {
+        using var parent = OpenParent(path, out _);
+        const int readWrite = 2;
+        var stage = Open(Descriptor(parent), Leaf(path), readWrite | Create | Exclusive, path,
+            mode: ProjectionCreateMode(parent, path));
+        try { return new FileStream(stage, FileAccess.ReadWrite); }
+        catch { stage.Dispose(); throw; }
+    }
+
+    [DllImport("libc", EntryPoint = "fgetxattr", SetLastError = true)]
+    private static extern nint GetAttribute(SafeFileHandle file, [MarshalAs(UnmanagedType.LPUTF8Str)] string name,
+        IntPtr value, nuint length);
+
+    internal static void RequireProjectionPath(string path)
+    {
+        using var parent = OpenParent(path, out var parentIdentity);
+        if (StatAt(parent, Leaf(path), AtNoFollow, StatFields, out _) != 0)
+        {
+            int error = Marshal.GetLastPInvokeError();
+            if (error == 2) return;
+            throw ProductStorageEventLog.ObservedFailure(path, "READ", Io("inspect projection object", path, error), false);
+        }
+        using var file = OpenExisting(parent, path, parentIdentity.MountId, regularOnly: false);
+        var identity = ReadStat(file, "", AtEmptyPath, path);
+        _ = ProjectionIdentity(file, identity.Type == DirectoryType);
+    }
+
+    internal static string ProjectionIdentity(string path, bool directory)
+    {
+        using var parent = OpenParent(path, out var parentIdentity);
+        using var file = OpenExisting(parent, path, parentIdentity.MountId, regularOnly: !directory);
+        return ProjectionIdentity(file, directory);
+    }
+
+    internal static string ProjectionIdentity(SafeFileHandle file, bool directory)
+    {
+        const uint fields = StatFields | 0x80e; // MODE, NLINK, UID and BTIME
+        if (StatAt(file, "", AtEmptyPath, fields, out var node) != 0 || (node.Mask & fields) != fields ||
+            node.Type != (directory ? DirectoryType : RegularFile) ||
+            (!directory && node.Links != 1) || (node.Owner != 0 && node.Owner != LinuxServicePaths.EffectiveUid()) ||
+            (node.Mode & 0x12) != 0)
+            throw new LedgerException("PROJECTION_RECOVERY_REQUIRED", 4, "Cannot establish protected projection object identity.");
+        return FormattableString.Invariant($"linux:{node.DeviceMajor:x8}:{node.DeviceMinor:x8}:{node.Inode:x16}:{node.BirthSeconds:x16}:{node.BirthNanoseconds:x8}");
+    }
+
+    // Diagnostic owners call this only after retiring a verified private
+    // payload/closed segment under its existing custody/allocation lock.
+    // Absence plus a qualified parent fsync establishes deletion durability;
+    // no existing name is removed or classified by this confirmation.
+    internal static void ConfirmLoggingDeletion(string path)
+    {
+        path=Paths.Absolute(path);
+        LinuxServicePaths.RequirePrivateRoot(Parent(path));
+        LinuxServicePaths.RequireParents(path,LinuxServicePaths.EffectiveUid());
+        using var parent=OpenParent(path,out _);
+        RequireAbsent();
+        Flush(parent,path);
+        RequireAbsent();
+
+        void RequireAbsent()
+        {
+            if(StatAt(parent,Leaf(path),AtNoFollow,StatFields,out _)==0)
+                throw new IOException("The retired diagnostic name is still present.");
+            int error=Marshal.GetLastPInvokeError();
+            if(error!=2)throw Io("confirm diagnostic deletion",path,error);
+        }
+    }
+
+    internal static void RemoveProjectionStage(string root, string path, string hash)
+    {
+        path = Paths.Absolute(path);
+        if (Parent(path) != Paths.Absolute(root) || !ProjectionInstallEvidence.IsStageLeaf(Leaf(path)))
+            throw new IOException("Cannot identify the original projection stage.");
+        LinuxServicePaths.RequireParents(path, LinuxServicePaths.EffectiveUid());
+        using var parent = OpenParent(path, out var volume);
+        using var stage = OpenExisting(parent, path, volume.MountId, regularOnly: true);
+        var identity = ProjectionIdentity(stage, directory: false);
+        LockForRemoval(stage, path);
+        using var bytes = new FileStream(stage, FileAccess.Read);
+        if (bytes.Length is < 100 or > 64 * 1024 * 1024 ||
+            Binary.Hex(System.Security.Cryptography.SHA512.HashData(bytes)) != hash)
+            throw new IOException("Cannot confirm the unreserved stage bytes.");
+        RemoveVerifiedName(parent, path, volume.MountId, identity, directory: false);
+    }
+
+    internal static void RemoveRetiredProjectionStat(string root, string leaf, Func<string, bool> ownsIdentity, CancellationToken stop)
+    {
+        if (!leaf.StartsWith("DEL", StringComparison.Ordinal) || !uint.TryParse(leaf.AsSpan(3), out uint slot) ||
+            slot == 0 || leaf != "DEL" + slot.ToString(System.Globalization.CultureInfo.InvariantCulture))
+            throw new IOException("Invalid retired STAT slot.");
+        string path = Path.Combine(Paths.Absolute(root), leaf);
+        LinuxServicePaths.RequireParents(path, LinuxServicePaths.EffectiveUid());
+        using var parent = OpenParent(path, out var volume);
+        Remove(parent, path, 0);
+
+        void Remove(SafeFileHandle directory, string child, int depth)
+        {
+            stop.ThrowIfCancellationRequested();
+            if (depth > 8) throw new IOException("Retired STAT tree exceeds its depth bound.");
+            using var pinned = OpenExisting(directory, child, volume.MountId, regularOnly: false);
+            bool isDirectory = ReadStat(pinned, "", AtEmptyPath, child).Type == DirectoryType;
+            string identity = ProjectionIdentity(pinned, isDirectory);
+            if (depth == 0 && (!isDirectory || !ownsIdentity(identity)))
+                throw new IOException("Retired STAT directory differs from its recorded custody.");
+            LockForRemoval(pinned, child);
+            if (isDirectory)
+                foreach (var entry in Directory.EnumerateFileSystemEntries("/proc/self/fd/" + Descriptor(pinned)))
+                    Remove(pinned, Path.Combine(child, Leaf(entry)), depth + 1);
+            RemoveVerifiedName(directory, child, volume.MountId, identity, isDirectory);
+        }
+    }
+
+    private static void LockForRemoval(SafeFileHandle pinned, string path)
+    {
+        if (Flock(pinned, 2 | 4) != 0)
+            throw ProductStorageEventLog.ObservedFailure(path, "LOCK", new IOException("The original projection object is in use."), false, "CLEANUP");
+    }
+
+    // Caller owns this namespace. All parents are service/admin controlled,
+    // including POSIX ACL write masks, and every child lookup is relative to
+    // its pinned parent. Recheck identity immediately before unlink.
+    private static void RemoveVerifiedName(SafeFileHandle parent, string path, ulong mount, string identity, bool directory)
+    {
+        using var named = OpenExisting(parent, path, mount, regularOnly: !directory);
+        if (ProjectionIdentity(named, directory) != identity ||
+            UnlinkAt(parent, Leaf(path), directory ? 0x200 : 0) != 0)
+        {
+            var failure=new IOException("Unable to remove the verified projection object.");
+            ProductStorageEventLog.Failed(path,"DELETE",failure,role:"CLEANUP");
+            throw failure;
+        }
+        Flush(parent, path);
+    }
+
+    [DllImport("libc", EntryPoint = "unlinkat", SetLastError = true)]
+    private static extern int UnlinkAt(SafeFileHandle parent, [MarshalAs(UnmanagedType.LPUTF8Str)] string name, int flags);
+
+    internal static FileStream AcquireProjectionWriter(string path)
+    {
+        using var parent = OpenParent(path, out var parentIdentity);
+        var file = OpenExisting(parent, path, parentIdentity.MountId, regularOnly: true);
+        try
+        {
+            if (Flock(file, 2 | 4) != 0)
+            {
+                int error = Marshal.GetLastPInvokeError();
+                if (error == 11) throw new LedgerException("REPLAY_IN_PROGRESS", 4, "An original reader holds the physical projection fence.");
+                var failure=Io("lock projection fence", path, error);
+                ProductStorageEventLog.Failed(path,"LOCK",failure,false);
+                throw failure;
+            }
+            var identity = ProjectionIdentity(file, directory: false);
+            Errors.Require(identity == ProjectionIdentity(path, directory: false), "PROJECTION_RECOVERY_REQUIRED", 4,
+                "The locked projection fence differs from its original name.");
+            return new FileStream(file, FileAccess.Read);
+        }
+        catch { file.Dispose(); throw; }
     }
 
     private static SafeFileHandle OpenParent(string path, out Stat identity) =>
@@ -274,7 +455,7 @@ internal static class LinuxDurableFiles
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            throw Uncertain("The Linux mount table could not be verified.", path);
+            throw ProductStorageEventLog.ObservedFailure(path, "READ", Uncertain("The Linux mount table could not be verified.", path), false);
         }
         throw Uncertain("Linux durability requires a supported writable ext4 mount with barriers enabled.", path);
     }
@@ -284,14 +465,14 @@ internal static class LinuxDurableFiles
         try
         {
             if (StatAt(directory, name, flags, StatFields, out var stat) != 0)
-                throw Uncertain("Linux object and mount identity could not be verified.", path, Marshal.GetLastPInvokeError());
+                throw ProductStorageEventLog.ObservedFailure(path, "READ", Uncertain("Linux object and mount identity could not be verified.", path, Marshal.GetLastPInvokeError()), false);
             if ((stat.Mask & StatFields) != StatFields)
-                throw Uncertain("Linux did not return the required object and mount identity.", path);
+                throw ProductStorageEventLog.ObservedFailure(path, "READ", Uncertain("Linux did not return the required object and mount identity.", path), false);
             return stat;
         }
         catch (EntryPointNotFoundException)
         {
-            throw Uncertain("Linux statx is unavailable.", path);
+            throw ProductStorageEventLog.ObservedFailure(path, "READ", Uncertain("Linux statx is unavailable.", path), false);
         }
     }
 
@@ -304,14 +485,21 @@ internal static class LinuxDurableFiles
     private static SafeFileHandle Open(int parent, string name, int flags, string path, uint mode = 0)
     {
         int fd = OpenAt(parent, name, flags | NoFollow | CloseOnExec, mode);
-        if (fd < 0) throw Io("open", path, Marshal.GetLastPInvokeError());
+        if (fd < 0) {
+            var failure=Io("open", path, Marshal.GetLastPInvokeError());
+            ProductStorageEventLog.Failed(path,(flags&Create)!=0?"CREATE":(flags&WriteOnly)!=0?"WRITE":"READ",failure,false);
+            throw failure;
+        }
         return new SafeFileHandle(new IntPtr(fd), ownsHandle: true);
     }
 
     private static void Flush(SafeFileHandle handle, string path)
     {
-        if (Sync(handle) != 0)
-            throw Uncertain("Linux could not confirm the file or directory flush.", path, Marshal.GetLastPInvokeError());
+        if (Sync(handle) != 0) {
+            var failure=Uncertain("Linux could not confirm the file or directory flush.", path, Marshal.GetLastPInvokeError());
+            ProductStorageEventLog.Failed(path,"FLUSH",failure,true);
+            throw failure;
+        }
     }
 
     private static LedgerException Io(string operation, string path, int error) =>

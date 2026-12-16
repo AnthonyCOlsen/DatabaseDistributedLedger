@@ -28,6 +28,8 @@ internal sealed class LinuxMutationEndpoint
 
     internal uint ServiceUid => serviceUid;
     internal string SocketPath => path;
+    internal bool SameRoute(LinuxMutationEndpoint other) =>
+        serviceUid == other.serviceUid && path == other.path && hostLockPath == other.hostLockPath;
 
     internal static LinuxMutationEndpoint Installed()
     {
@@ -107,7 +109,13 @@ internal sealed class LinuxMutationEndpoint
         {
             using (stream)
             {
-                try { await MutationStreamServer.Serve(host, stream, shutdown.Token).ConfigureAwait(false); }
+                bool Alive()
+                {
+                    try { return !(stream.Socket.Poll(0, SelectMode.SelectRead) && stream.Socket.Available == 0); }
+                    catch (Exception e) when (e is SocketException or ObjectDisposedException) { return false; }
+                }
+                try { await MutationStreamServer.Serve(host, stream, shutdown.Token,
+                    ProjectionPeerLifetime.Capture(stream.Socket), Alive).ConfigureAwait(false); }
                 catch (Exception e) when (e is IOException or OperationCanceledException or LedgerException) { }
             }
         }

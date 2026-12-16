@@ -113,7 +113,8 @@ internal static class MutationClientAdministration
                     "Lookup lacks a correlated retained service observation.");
                 completion = new(request, 0, true, observed!.PublicationComplete, true,
                     observed.PublicationComplete ? "RETAINED_PUBLICATION_NATIVE_UNKNOWN" : observed.Code,
-                    observed.PublicationComplete || observed.CancellationConfirmed || observed.AbandonmentConfirmed
+                    observed.PublicationComplete || observed.CancellationConfirmed || observed.AbandonmentConfirmed ||
+                        MutationClientEvidence.IsObsoleteTerminal(observed)
                         ? MutationClientNext.None : MutationClientNext.Lookup,
                     observed) {
                     NativeResultKnown = false, ExactFrozenContent = false,

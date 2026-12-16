@@ -1,6 +1,44 @@
 using System.Security.Cryptography;
 using UserDimensions.Ledger;
 
+if (OperatingSystem.IsWindows() && args is ["--projection-push-cost"])
+{ Tests.PushCost().GetAwaiter().GetResult(); return 0; }
+if (OperatingSystem.IsWindows() && args is ["--projection-push-native"])
+{ Tests.PushNative(); return Tests.Finish(); }
+if (OperatingSystem.IsWindows() && args is ["--projection-push-native-reader",var nativeFixture,var mode])
+{ return Tests.ProjectionPushReader(Guid.ParseExact(nativeFixture,"N"),int.Parse(mode)); }
+if (OperatingSystem.IsWindows() && args is ["--projection-push"])
+{ Tests.RunProjectionPush(); return Tests.Finish(); }
+if (OperatingSystem.IsWindows() && args is ["--projection-push-reader",var fixture])
+{ return Tests.ProjectionPushReader(Guid.ParseExact(fixture,"N")); }
+if (args is ["--event-log-publication"] && (OperatingSystem.IsLinux() || OperatingSystem.IsWindows()))
+{ PublicationLogTests.Run(); return 0; }
+if ((OperatingSystem.IsLinux() || OperatingSystem.IsWindows()) && args is ["--event-log-lifecycle"]) { EventLogTimerTests.Lifecycle(); return 0; }
+if (OperatingSystem.IsWindows() && args is ["--event-log-callback", "sync" or "close" or "clean"])
+{ EventLogTimerTests.NativeGenerations(args[1]); return 0; }
+if (args is ["--event-log-timer"]) { EventLogTimerTests.Run(); return 0; }
+if (args is ["--event-log-timer-real"]) { EventLogTimerTests.RealMinute(); return 0; }
+if (args is ["--event-log-reader"]) { EventLogReaderTests.Run(); return 0; }
+if (args is ["--replay-hold-production-exclusion"]) return ReplayHoldControl.Production();
+#if UDDL_REPLAY_TEST
+if (args is ["--replay-hold-control"]) return ReplayHoldControl.Run();
+#endif
+
+if(args is ["--event-log-writer-child",var logRoot])
+{
+    using var sink=new EventLogDirectory(logRoot,Guid.NewGuid());
+    var observation=new EventLogSchema.Observation("COMPONENT_STARTED","INFO",DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+        0,1,new(),EventLogSchema.Capture("COMPONENT_STARTED",new{reason="PROCESS_START"},new()),Guid.NewGuid());
+    sink.Append(EventLogSchema.Encode(observation,"LEDGER_SERVICE","component-control",Guid.NewGuid(),"SERVICE"),observation.Timestamp!.Value);
+    Console.WriteLine("READY");
+    if(Console.ReadLine()!="release")return 2;
+    return 0;
+}
+
+if ((OperatingSystem.IsLinux() || OperatingSystem.IsWindows()) &&
+    args is ["--native-batch-deadline", var deadlineMode])
+    return NativeBatchDeadlineTests.Run(deadlineMode);
+
 if (OperatingSystem.IsLinux() && args is ["--linux-service-worker", var serviceRegistry, var address, var ownerFile])
 {
     using var stopped = new CancellationTokenSource(TimeSpan.FromSeconds(45));
@@ -73,6 +111,42 @@ if (args.Length > 0 && args[0] == "--stored-commit-fixture")
     return Step2aCommand.Run(["serve-projection-write", args[1], args[2]], args[3]);
 }
 if(args.Length>0 && args[0]=="--worker") return Tests.Worker(args[1..]);
+if (args is ["--installation-sinks"])
+{
+    if (!OperatingSystem.IsLinux()) return 2;
+    Tests.InstallationSinks();
+    return Tests.Finish();
+}
+if (args is ["--checkpoint-stop-order"])
+{
+    if (!OperatingSystem.IsLinux() && !OperatingSystem.IsWindows()) return 2;
+    Tests.CheckCheckpointStopOrder();
+    return Tests.Finish();
+}
+if (args is ["--cold-open-indication"]) { Tests.CheckColdOpenIndication(); return Tests.Finish(); }
+if ((OperatingSystem.IsLinux() || OperatingSystem.IsWindows()) && args is ["--mandatory-event-triggers"]) { Tests.CheckMandatoryTriggers(); return Tests.Finish(); }
+if ((OperatingSystem.IsLinux() || OperatingSystem.IsWindows()) && args is ["--event-log-config-attempt"]) { Tests.CheckConfigurationAttempt(); return Tests.Finish(); }
+if (OperatingSystem.IsLinux() && args is ["--commit-origin-terminal-capture",
+    "exchange" or "enclosing" or "ambient-cancel" or "outer-deadline" or "context-deadline" or
+    "exhausted" or "write-failure"])
+{
+    Tests.CheckTerminalCapture(args[1]);
+    return 0;
+}
+if ((OperatingSystem.IsLinux() || OperatingSystem.IsWindows()) && args is ["--commit-origin"]) { Tests.CheckCommitOrigin(); return Tests.Finish(); }
+if(args.Length==1 && args[0]=="--event-log-native-v2") { Tests.RunNativeEventLogV2(); return Tests.Finish(); }
+if (OperatingSystem.IsLinux() && args is ["--event-log-checkpoint-recovery",var module,var digest])
+{
+    Tests.CheckLinuxCheckpointRecovery(module,digest);
+    return Tests.Finish();
+}
+if(args.Length==1 && args[0]=="--event-log-v2") {
+    if(OperatingSystem.IsLinux() || OperatingSystem.IsWindows())
+    { Tests.RunEventLogV2(); return Tests.Finish(); }
+    throw new PlatformNotSupportedException("Event-log custody controls require Linux or Windows.");
+}
+if(args.Length==1 && args[0]=="--event-log") { Tests.RunEventLog(); return Tests.Finish(); }
+if(args.Length==1 && args[0]=="--mutation-observation-view") { Tests.RunMutationObservationView(); return Tests.Finish(); }
 if(args.Length==1 && args[0]=="--intent-progress-journal") { Tests.RunProgressJournal(); return Tests.Finish(); }
 if(args.Length==1 && args[0]=="--frozen-intent-store") { Tests.RunFrozenIntentStore(); return Tests.Finish(); }
 if(args.Length==1 && args[0]=="--qa015-d01") { Tests.RunMissingGenesis(); return Tests.Finish(); }
@@ -101,6 +175,7 @@ Tests.RunCompressionInterop();
 Tests.RunArch014();
 Tests.RunQa010Resolution();
 Tests.RunQa014Resolution();
+Tests.RunMutationObservationView();
 Tests.RunPreSigningRecovery();
 Tests.RunMissingGenesis();
 return Tests.Finish();

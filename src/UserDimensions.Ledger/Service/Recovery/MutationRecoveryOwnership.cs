@@ -242,7 +242,7 @@ internal sealed class MutationRecoveryOwnership : IDisposable
         CheckOwner();
         using var snapshot = new MutationResetOriginal(Registration, Original,
             mapping.RequireStagedBinding(), credential.Key, checkpoints, files);
-        return mapping.InspectReplacementFiles(snapshot.RequireRetainedLimits());
+        return mapping.InspectReplacementFiles(snapshot.RequireRetainedConfiguration());
     }
 
     internal sealed record ResetPreparation(string Phase, MutationResetMapping.Observation Mapping,
@@ -317,7 +317,7 @@ internal sealed class MutationRecoveryOwnership : IDisposable
             using var snapshot = new MutationResetOriginal(Registration, Original,
                 mapping.RequireStagedBinding(), credential.Key, checkpoints, files);
             var retained = snapshot.Retain(Limits, stop);
-            var replacementFiles = mapping.MaterializeReplacementFiles(snapshot.RequireRetainedLimits(), stop);
+            var replacementFiles = mapping.MaterializeReplacementFiles(snapshot.RequireRetainedConfiguration(), stop);
             // Exact previously confirmed receipts survive; the remainder will
             // not execute. This is not all-events-published success or a claim
             // that no signed copy could exist outside the accounted location.

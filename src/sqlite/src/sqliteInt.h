@@ -1699,9 +1699,20 @@ typedef int (*sqlite3_xauth)(void*,int,const char*,const char*,const char*,
 int sqlite3UddlBridgeInvoke(const unsigned char*, int, unsigned char*, int);
 void sqlite3UddlNativeClose(i64);
 int sqlite3UddlNativeControl(sqlite3*, sqlite3_uddl_request*);
+void sqlite3UddlLogId(u8*);
+const u8 *sqlite3UddlStatementId(Vdbe*);
+void sqlite3UddlLogCommitStart(Vdbe*,int);
+void sqlite3UddlLogCommitFinish(Vdbe*,int);
+int sqlite3UddlLogResult(sqlite3*,int);
+void sqlite3UddlLogEvent(sqlite3*,const u8*,const char*,const char*);
+void sqlite3UddlLogAdmission(sqlite3*,const u8*,int,int);
 int sqlite3UddlOperationEnter(sqlite3*, int);
 void sqlite3UddlOperationLeave(sqlite3*);
 int sqlite3UddlReadBarrier(sqlite3*);
+#if !defined(SQLITE_OMIT_DESERIALIZE) && ((defined(_WIN32) && defined(_WIN64)) || (defined(__linux__) && defined(__x86_64__)))
+# define UDDL_PROJECTION_NATIVE 1
+int sqlite3UddlReplaceIdleMemdb(sqlite3*, u8*, i64, unsigned int);
+#endif
 int sqlite3UddlHasRequest(sqlite3*);
 int sqlite3UddlEvaluationGuard(sqlite3*);
 int sqlite3UddlMutexDepth(sqlite3_mutex*);
@@ -1905,10 +1916,25 @@ struct sqlite3 {
   int uddlRollbackRc, uddlLocalRc;
   u8 uddlLocalState;       /* Scratch settlement only, not custody/publication. */
   u8 uddlDiagnosticKnown, uddlDiagnosticStored; /* Per-category evidence bits. */
+  u8 uddlLogConnection[16], uddlLogAttempt[16];
+  u8 uddlLogInitialized, uddlLogRetired, uddlLogReplayDenied;
+  int uddlLogFailure;
+  char uddlLogDiagnostic[384];
   i64 uddlConnection; /* Private installed-service owner; no signing capability. */
   i64 uddlRequest;    /* Same-request owner, never a SQL retry token. */
   u8 uddlIdentity[144]; /* Original instance/signer/ledger/full genesis only. */
+  u8 uddlProjectionGeneration[16]; /* Witnessed generation of the private copy. */
+  u8 uddlProjectionHash[64]; /* Exact bytes acquired while the open lease lived. */
+  u8 uddlProjectionLease[32]; /* Pins evaluation, cursors and private transactions. */
+  u8 uddlProjectionProbe[32]; /* Retained only if probe cleanup is uncertain. */
+  u8 uddlProjectionLeaseActive;
+  u8 uddlProjectionRefreshing; /* Engine-only schema validation under the new lease. */
+  u8 uddlProjectionProbeActive;
+  char *zUddlProjectionFence;
+  char *zUddlProjectionPath;
+  void *pUddlProjectionFence;
   u8 uddlIdentityKnown; /* Not master authority or projection freshness. */
+  u8 uddlProjectionRetired; /* Permanent. Only reopening creates a new handle. */
   sqlite3_mutex *pUddlOperationMutex; /* Serializes native operation lifetimes. */
   unsigned int uddlUsers, uddlWaiters; /* Pins owners and unlocked waiters. */
   u8 uddlBusy;        /* Keeps this connection alive across an unlocked RPC. */
@@ -5325,6 +5351,10 @@ u32 sqlite3ExprListFlags(const ExprList*);
 int sqlite3IndexHasDuplicateRootPage(Index*);
 int sqlite3Init(sqlite3*, char**);
 int sqlite3InitCallback(void*, int, char**, char**);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+int sqlite3UddlExecSchema(Vdbe*, const char*, InitData*);
+int sqlite3UddlPrepareSchema(sqlite3*, const char*, sqlite3_stmt**, const char**);
+#endif
 int sqlite3InitOne(sqlite3*, int, char**, u32);
 void sqlite3Pragma(Parse*,Token*,Token*,Token*,int);
 #ifndef SQLITE_OMIT_VIRTUALTABLE

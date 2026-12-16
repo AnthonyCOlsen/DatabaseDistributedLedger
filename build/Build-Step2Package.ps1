@@ -136,6 +136,8 @@ foreach ($leaf in @('sqlite3.dll', 'sqlite3.h')) {
     [IO.File]::Copy((Join-Path $native $leaf), (Join-Path $package $leaf), $false)
 }
 [IO.File]::Copy($nethost, (Join-Path $package 'nethost.dll'), $false)
+$installation = [IO.Directory]::CreateDirectory((Join-Path $package 'installation')).FullName
+[IO.File]::Copy((Join-Path $repo 'build/installation/windows/Install-EventLog.ps1'), (Join-Path $installation 'Install-EventLog.ps1'), $false)
 $files = @(Get-ChildItem -LiteralPath $package -File -Recurse | Sort-Object FullName | ForEach-Object {
     [ordered]@{ path=$_.FullName.Substring($package.Length + 1); bytes=$_.Length; sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }
 })

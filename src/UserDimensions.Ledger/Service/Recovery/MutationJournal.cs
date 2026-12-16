@@ -68,6 +68,7 @@ internal sealed partial class MutationJournal : IDisposable
     private bool disposed;
     private readonly int ownerThread = Environment.CurrentManagedThreadId;
     private readonly Dictionary<Guid, Acceptance> confirmations = new();
+    internal Func<FrozenIntent, IReadOnlyList<(int Position, Guid Block)>>? ConfirmedUnsignedTerminals { private get; set; }
 
     internal MutationJournal(string root, InstanceManifest original, ReadOnlySpan<byte> credential, DurableFiles files, MutationCheckpoints checkpoints)
     {
@@ -100,8 +101,10 @@ internal sealed partial class MutationJournal : IDisposable
         var source = MutationPrivateStorage.ConfirmationSourceOrRefuse(path);
         MutationPrivateStorage.ValidatePrivateFile(source);
         var bytes = Paths.ReadBounded(source, maximum);
-        Errors.Require(bytes.Length >= 40 && CryptographicOperations.FixedTimeEquals(bytes.AsSpan(^32),
-            HMACSHA256.HashData(key, bytes.AsSpan(..^32))), "REQUEST_EVIDENCE_INVALID", 4, "Request evidence cannot be authenticated.");
+        bool authenticated=bytes.Length >= 40 && CryptographicOperations.FixedTimeEquals(bytes.AsSpan(^32),
+            HMACSHA256.HashData(key, bytes.AsSpan(..^32)));
+        if(!authenticated)ProductStorageEventLog.Corrupt(path,"REQUEST_EVIDENCE_INVALID");
+        Errors.Require(authenticated, "REQUEST_EVIDENCE_INVALID", 4, "Request evidence cannot be authenticated.");
         return bytes;
     }
     private byte[] Packet(FrozenIntent intent, MutationRegistration registration)
@@ -785,11 +788,14 @@ internal sealed partial class MutationJournal : IDisposable
         // Receipt sequence counts durable observations, not frozen event positions.
         // A later event may already have an authenticated publication receipt;
         // preserve that subset while checking the missing event's prerequisites.
-        var publishedPositions = read.RecordedPublications.Select(x => x.Position).ToHashSet();
+        var terminalPositions = read.RecordedPublications.Select(x => x.Position).ToHashSet();
+        var unsigned = ConfirmedUnsignedTerminals?.Invoke(read.Intent) ?? [];
+        _ = new MutationTerminalProgress(read.Intent, read.RecordedPublications, unsigned);
+        terminalPositions.UnionWith(unsigned.Select(item => item.Position));
         Errors.Require(read.PreparationConfirmed && read.AcceptanceConfirmed && read.Ahead is null &&
             read.RecordedPublications.Count == read.ConfirmedPublicationCount &&
-            position >= 0 && position < read.Intent.Count && !publishedPositions.Contains(position) &&
-            Enumerable.Range(0, position).All(publishedPositions.Contains),
+            position >= 0 && position < read.Intent.Count && !terminalPositions.Contains(position) &&
+            Enumerable.Range(0, position).All(terminalPositions.Contains),
             "ACCEPTANCE_UNESTABLISHED", 4,
             "Exact preparation, acceptance, recorded subset and earlier event prerequisites must remain confirmed.");
         var packet = ReadPacket(Slot(acceptance.Request), acceptance.Request);

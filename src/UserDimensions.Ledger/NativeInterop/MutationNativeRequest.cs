@@ -81,7 +81,8 @@ internal sealed class MutationRetainedNativeRequest : MutationNativeRequest
         {
             latest = latest with {
                 Retrieved = false, Code = code,
-                Next = latest.PublicationComplete || latest.CancellationConfirmed || latest.AbandonmentConfirmed
+                Next = latest.PublicationComplete || latest.CancellationConfirmed || latest.AbandonmentConfirmed ||
+                    MutationClientEvidence.IsObsoleteTerminal(latest.Observation)
                     ? MutationClientNext.None : MutationClientNext.Lookup
             };
             return latest;
@@ -100,7 +101,8 @@ internal sealed class MutationRetainedNativeRequest : MutationNativeRequest
         {
             var previous = latest.Observation;
             MutationClientEvidence.RequireContinuation(previous, observed!);
-            bool terminal = observed!.PublicationComplete || observed.CancellationConfirmed || observed.AbandonmentConfirmed;
+            bool terminal = observed!.PublicationComplete || observed.CancellationConfirmed || observed.AbandonmentConfirmed ||
+                MutationClientEvidence.IsObsoleteTerminal(observed);
             latest = new(Request, 0, true, observed.PublicationComplete, true,
                 observed.PublicationComplete ? "RETAINED_PUBLICATION_NATIVE_UNKNOWN" : observed.Code,
                 terminal ? MutationClientNext.None :

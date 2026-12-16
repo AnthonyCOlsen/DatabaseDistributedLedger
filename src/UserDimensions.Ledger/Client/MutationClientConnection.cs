@@ -8,6 +8,7 @@ namespace UserDimensions.Ledger;
 [SupportedOSPlatform("linux")]
 internal sealed class MutationClientConnection : IDisposable
 {
+    internal MutationDatabaseTarget DiagnosticTarget => target;
     private readonly object gate = new();
     private readonly MutationDatabaseTarget target;
     private readonly SigningIdentity identity;
@@ -120,7 +121,15 @@ internal sealed class MutationClientConnection : IDisposable
                 "Obtain the authenticated database binding before freezing a new request.");
             var original = new InstanceManifest(target.InstanceId, target.Signer, new(target.LedgerId, target.GenesisHash));
             var frozen = FrozenIntent.Capture(new(originalRequest, business, original, binding!.Epoch), effects);
-            return spool.Freeze(frozen);
+            var frozenObservation=NativeCommitEventLog.PrepareFrozen(target,frozen.Request,frozen.Count);
+            var retained=spool.Freeze(frozen);
+            try
+            {
+                frozenObservation?.Complete(new{required_count=EventLogSchema.Number(frozen.Count)});
+                EventDiagnostics.RequireHealthy();
+                return retained;
+            }
+            catch {retained.Dispose();throw;} // Preserve frozen evidence; release only this lease.
         }
         finally { End(); }
     }
@@ -237,6 +246,73 @@ internal sealed class MutationClientConnection : IDisposable
         => Call(c => c.Identity(correlation, stop));
     internal Task<MutationPipeReply> ReadBarrier(Guid correlation, CancellationToken stop)
         => Call(c => c.ReadBarrier(correlation, stop));
+    internal async Task<MutationPipeReply> OpenProjection(ProjectionSession session, Guid request, CancellationToken stop)
+    {
+        _ = Begin();
+        try
+        {
+            VerifyOriginal();
+            Errors.Require(binding is not null, "CLIENT_BINDING_UNAVAILABLE", 4,
+                "A projection requires the authenticated original identity.");
+            return await session.Open(route.Connect(target, proof), request, stop).ConfigureAwait(false);
+        }
+        finally { End(); }
+    }
+
+    internal MutationRoutedProjectionRead? LocalRead(ProjectionSession session, Guid request, Guid generation, CancellationToken stop)
+    {
+        _ = Begin();
+        try { return session.Acquire(request, generation, VerifyOriginal, () => route.Connect(target, proof), stop); }
+        finally { End(); }
+    }
+
+    internal Task<MutationPipeReply> ProjectionRead(Guid leaseId, Guid? generation, bool release, int position, CancellationToken stop)
+        => Call(c => c.ProjectionRead(leaseId, generation, release, position, stop));
+    internal async Task<MutationRoutedProjectionHint> WaitProjectionHint(CancellationToken stop)
+    {
+        var reply = await Call(c => c.WaitProjectionHint(Guid.NewGuid(), stop)).ConfigureAwait(false);
+        return reply.ProjectionHint ?? throw new LedgerException(reply.Code, reply.Code == "RESOURCE_LIMIT" ? 5 : 4,
+            "The original projection advisory stream is unavailable.");
+    }
+    internal async Task<Guid?> DiscoverProjectionWork(CancellationToken stop)
+    {
+        var reply = await Call(c => c.DiscoverProjectionWork(Guid.NewGuid(), stop)).ConfigureAwait(false);
+        if (reply.ProjectionWork is not { } work)
+            throw new LedgerException(reply.Code, reply.PossibleSubmission ? 6 : 4,
+                "Reconcile the original projection work before proceeding.");
+        return work.ReplayId;
+    }
+
+    internal async Task<MutationRoutedConfiguration> ReadProjectionConfiguration(CancellationToken stop)
+    {
+        var reply = await Call(c => c.Configuration(null, stop)).ConfigureAwait(false);
+        return reply.Configuration ?? throw new LedgerException(reply.Code, 4,
+            "The original projection configuration could not be read.");
+    }
+    internal async Task<MutationRoutedProjectionClaim> ClaimProjection(Guid replayId, CancellationToken stop)
+    {
+        var reply = await Call(c => c.ClaimProjection(replayId, stop)).ConfigureAwait(false);
+        return reply.ProjectionClaim ?? throw new LedgerException(reply.Code, reply.Code == "RESOURCE_LIMIT" ? 5 : 4,
+            "The original projector context could not reserve this replay.");
+    }
+    internal async Task<MutationRoutedProjectionExecution> ExecuteProjection(Guid replayId, CancellationToken stop)
+    {
+        var reply = await Call(c => c.ExecuteProjection(replayId, stop)).ConfigureAwait(false);
+        return reply.ProjectionExecution ?? throw new LedgerException(reply.Code, reply.PossibleSubmission ? 6 : 4,
+            "The original projection execution requires reconciliation.");
+    }
+    internal async Task<ProjectionReplayPlan> CaptureProjectionPlan(long delaySeconds, ResourceLimits limits,
+        IReadOnlySet<string>? previouslyProjectedSignedHashes, CancellationToken stop)
+    {
+        LedgerInstance.ValidateProjectionDelay(delaySeconds);
+        var reply = await Call(c => c.ProjectionHistory(Guid.NewGuid(), stop)).ConfigureAwait(false);
+        if (!reply.Retrieved || reply.History is null)
+            throw new LedgerException(reply.Code, reply.Code == "RESOURCE_LIMIT" ? 5 : 4,
+                "The authenticated original projection history is unavailable.");
+        long cutoff = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - delaySeconds * 1000;
+        return ProjectionReplayPlan.Create(target, reply.History.Select(block => block.Raw), cutoff, limits,
+            stop, previouslyProjectedSignedHashes);
+    }
     internal Task<MutationPipeReply> DiscoverRetained(Guid correlation, CancellationToken stop)
         => Call(c => c.Discover(correlation, stop));
     internal Task<MutationPipeReply> Cancel(MutationClientSpool.Lease frozen, CancellationToken stop)

@@ -410,7 +410,7 @@ sqlite3_mutex_methods const *sqlite3DefaultMutex(void){
 
 #endif /* SQLITE_MUTEX_W32 */
 
-#if defined(SQLITE_ENABLE_UDDL_NATIVE) && !defined(SQLITE_MUTEX_W32)
+#if defined(SQLITE_ENABLE_UDDL_NATIVE) && !defined(SQLITE_MUTEX_W32) && !defined(SQLITE_UDDL_PTHREAD_DEPTH)
 int sqlite3UddlMutexDepth(sqlite3_mutex *p){
   return p ? -1 : 0;
 }

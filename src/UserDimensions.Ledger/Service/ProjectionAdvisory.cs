@@ -1,0 +1,50 @@
+using System.Runtime.Versioning;
+
+namespace UserDimensions.Ledger;
+
+// Subscribers share the next pulse; there is no per-event output queue. A
+// missed or coalesced pulse is recovered by reconciliation on the next tick.
+internal sealed class ProjectionAdvisory
+{
+    private TaskCompletionSource pulse = NewPulse();
+    private static TaskCompletionSource NewPulse() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+    internal Task ObserveNext() => Volatile.Read(ref pulse).Task;
+    internal void Signal() => Interlocked.Exchange(ref pulse, NewPulse()).TrySetResult();
+
+    internal static async Task<bool> WaitForPulse(Task pulse, TimeSpan maximum, CancellationToken stop)
+    {
+        try { await pulse.WaitAsync(maximum, stop).ConfigureAwait(false); return true; }
+        catch (TimeoutException) { return false; }
+    }
+
+    // A discovery snapshot is taken on the same owning service before examining
+    // the backlog. Detect a pulse consumed in the discovery-to-wait interval
+    // without retaining a backlog of hints or recapturing history on this path.
+    internal static Task<bool> WaitAfterDiscovery(Task? baseline, Task current, TimeSpan maximum, CancellationToken stop)
+    {
+        stop.ThrowIfCancellationRequested();
+        return baseline is not null && !ReferenceEquals(baseline, current)
+            ? Task.FromResult(true) : WaitForPulse(current, maximum, stop);
+    }
+}
+
+internal sealed record MutationRoutedProjectionHint(MutationDatabaseTarget Target, Guid Correlation, bool Changed);
+
+[SupportedOSPlatform("linux")]
+[SupportedOSPlatform("windows")]
+internal sealed partial class MutationService
+{
+    private readonly ProjectionAdvisory projectionAdvisory = new();
+
+    internal Task ObserveProjectionPulse(MutationAuthenticatedCall call, Guid correlation)
+    {
+        Enter();
+        try
+        {
+            RequireCall(call, MutationCallOperation.WaitProjectionHint, correlation);
+            _ = DatabaseBinding();
+            return projectionAdvisory.ObserveNext();
+        }
+        finally { entered = false; }
+    }
+}

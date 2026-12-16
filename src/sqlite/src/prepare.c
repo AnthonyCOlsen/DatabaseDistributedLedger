@@ -404,7 +404,14 @@ int sqlite3InitOne(sqlite3 *db, int iDb, char **pzErrMsg, u32 mFlags){
       xAuth = db->xAuth;
       db->xAuth = 0;
 #endif
-      rc = sqlite3_exec(db, zSql, sqlite3InitCallback, &initData, 0);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+      if( db->uddlProjectionRefreshing ){
+        rc = sqlite3UddlExecSchema(0, zSql, &initData);
+      }else
+#endif
+      {
+        rc = sqlite3_exec(db, zSql, sqlite3InitCallback, &initData, 0);
+      }
 #ifndef SQLITE_OMIT_AUTHORIZATION
       db->xAuth = xAuth;
     }
@@ -925,6 +932,23 @@ static int uddlLocalControlSql(
 }
 #endif
 
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+/* Only engine-owned schema SELECTs use this local parser. */
+int sqlite3UddlPrepareSchema(
+  sqlite3 *db, const char *sql, sqlite3_stmt **stmt, const char **tail
+){
+  int rc;
+  *stmt = 0;
+  if( db->publicationManaged!=3 || !db->init.busy
+   || db->nVdbeExec!=(db->uddlProjectionRefreshing ? 0 : 1) ){
+    return SQLITE_BUSY;
+  }
+  rc = sqlite3UddlEvaluationGuard(db);
+  if( rc!=SQLITE_OK ) return rc;
+  return sqlite3Prepare(db, sql, -1, SQLITE_PREPARE_SAVESQL, 0, stmt, tail);
+}
+#endif
+
 static int sqlite3LockAndPrepare(
   sqlite3 *db,              /* Database handle. */
   const char *zSql,         /* UTF-8 encoded SQL statement. */
@@ -951,6 +975,9 @@ static int sqlite3LockAndPrepare(
     sqlite3_mutex_leave(db->mutex);
     return rc;
   }
+  if(!pOld && db->publicationManaged==3 && db->uddlUsers==1){
+    db->uddlLogFailure=0;db->uddlLogDiagnostic[0]=0;
+  }
   if( db->publicationManaged==3 && db->eOpenState!=SQLITE_STATE_OPEN ){
     sqlite3UddlOperationLeave(db);
     sqlite3LeaveMutexAndCloseZombie(db);
@@ -959,7 +986,13 @@ static int sqlite3LockAndPrepare(
   {
     int localControl=0;
     rc=uddlLocalControlSql(db,zSql,nBytes,&localControl);
-    if( rc==SQLITE_OK && !localControl ) rc=sqlite3UddlReadBarrier(db);
+    if( rc==SQLITE_OK && !localControl ){
+      /* Opening schema probes belong to the outer OPEN attempt. */
+      if(!pOld && db->publicationManaged!=2)sqlite3UddlLogId(db->uddlLogAttempt);
+      rc=sqlite3UddlReadBarrier(db);
+      sqlite3UddlLogAdmission(db,pOld ? sqlite3UddlStatementId(pOld) : 0,pOld ? 4 : 2,rc);
+      rc=sqlite3UddlLogResult(db,rc);
+    }
   }
   if( rc!=SQLITE_OK ){
     if( pzTail ) *pzTail=zSql;

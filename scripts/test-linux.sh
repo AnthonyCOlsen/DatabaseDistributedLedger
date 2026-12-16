@@ -36,4 +36,5 @@ run_suite default
 run_suite linux-local-persistence --linux-local-persistence "$batch/ledger"
 run_suite intent-progress-journal --intent-progress-journal
 run_suite frozen-intent-store --frozen-intent-store
+run_suite event-log --event-log
 exit "$failed"

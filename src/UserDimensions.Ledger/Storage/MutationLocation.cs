@@ -5,6 +5,15 @@ namespace UserDimensions.Ledger;
 // accepted ledger work remains independent of Step 3 reconstruction.
 internal static class MutationLocation
 {
+    // Only discovery of an already required projection uses this observation.
+    // Bootstrap/existence probes elsewhere keep their existing semantics.
+    internal static bool ObserveRequiredProjectionMissing(string databasePath)
+    {
+        bool missing = ProjectionMissing(databasePath);
+        if (missing) ProductStorageEventLog.Missing(databasePath);
+        return missing;
+    }
+
     internal static bool ProjectionMissing(string databasePath)
     {
         try

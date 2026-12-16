@@ -3,7 +3,11 @@ using System.Runtime.Versioning;
 namespace UserDimensions.Ledger;
 
 internal sealed record MutationPublishedEvent(Guid Request, int Position, Guid Block, string Hash,
-    string RetainedStatus, byte[] Bytes);
+    string RetainedStatus, byte[] Bytes)
+{
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal int? DiagnosticRequired { get; init; }
+}
 internal sealed record MutationRecoveryObservation(Guid? Request, string Code, bool Progressed);
 internal sealed record MutationDiscoveredRequest(Guid Request, Guid Business, string FrozenContentHash);
 // A correlated refusal, not a read-generation grant or a publication observation.
@@ -11,7 +15,7 @@ internal sealed record MutationDiscoveredRequest(Guid Request, Guid Business, st
 // before any future consumer can admit a relational view.
 internal sealed record MutationReadBarrierObservation(Guid Correlation, string Code, bool ProjectionFileMissing);
 internal sealed record MutationEventObservation(int Position, Guid Block, string? Hash,
-    bool RecordedDurable, string RetainedStatus);
+    bool RecordedDurable, string RetainedStatus, MutationEventProjection? Projection = null);
 internal sealed record MutationRequestObservation(Guid Request, bool PreparedObserved, bool HeadObserved,
     bool PublicationComplete, string Code, IReadOnlyList<MutationEventObservation> Events, string FrozenContentHash)
 {
@@ -39,6 +43,8 @@ internal sealed partial class MutationService : IDisposable
     private readonly int ownerThread = Environment.CurrentManagedThreadId;
     private readonly LedgerInstance ledger;
     private readonly MutationDatabaseTarget databaseTarget;
+    private readonly ProjectionReconstruction reconstruction;
+    private readonly ProjectionReadLeases projectionReads;
     private readonly IdentityLease serviceLease;
     private readonly MutationCredential credential;
     private readonly MutationJournal journal;
@@ -50,8 +56,12 @@ internal sealed partial class MutationService : IDisposable
     private readonly string serviceRoot;
     private readonly string checkpointRoot;
     private readonly string requestRoot;
+    private readonly CancellationTokenSource stopStatCleanup = new();
+    private readonly Task statCleanup;
+    private readonly ProjectionStatManager projectionStat;
     private readonly Dictionary<(Guid Request, int Position), string> currentPublicationReceipts = new();
-    private bool entered, disposed, registrationUncertain, historyUncertain;
+    private bool entered, disposed, historyUncertain;
+    private volatile bool registrationUncertain;
     private Guid? recoveryCursor;
     internal bool ProjectionFileMissing { get; private set; }
 
@@ -60,6 +70,8 @@ internal sealed partial class MutationService : IDisposable
         MutationRetainedGenerations retainedGenerations)
     {
         this.databaseTarget = databaseTarget;
+        reconstruction = new(databaseTarget);
+        projectionReads = new(reconstruction);
         this.retainedGenerations = retainedGenerations;
         serviceFiles = files;
         this.ledger = ledger;
@@ -82,6 +94,9 @@ internal sealed partial class MutationService : IDisposable
         try { history.Reconcile(ledger.EvaluateRetained()); }
         catch (Exception e) when (e is LedgerException or IOException or UnauthorizedAccessException) { historyUncertain = true; }
         catch { try { history.Dispose(); } finally { try { journal.Dispose(); } finally { checkpoints.Dispose(); } } throw; }
+        projectionStat = new(databaseTarget, serviceFiles, serviceRoot);
+        journal.ConfirmedUnsignedTerminals = intent => ObsoletePositions(intent);
+        statCleanup = Task.Run(() => projectionStat.RunCleanup(() => !registrationUncertain, stopStatCleanup.Token));
     }
 
     internal static MutationService Open(string instanceRoot, string serviceRoot, string checkpointRoot, DurableFiles? files = null,
@@ -200,10 +215,10 @@ internal sealed partial class MutationService : IDisposable
         RequireWritableFacts();
         var canceled = new Dictionary<Guid, MutationCancellationRead>();
         var requests = InventoryRequests(canceled, intent.Request);
-        Errors.Require(requests.Count + canceled.Count < MaxRequests &&
-            requests.Values.Sum(x => (long)x.EncodedSize) + intent.EncodedSize <=
-                Math.Min(8 * 1024 * 1024, ledger.Limits.MaxInflightImportBytes / 16),
-            "RESOURCE_LIMIT", 5, "Preparation recovery exceeds the bounded ownership inventory.");
+        const string inventoryError="Preparation recovery exceeds the bounded ownership inventory.";
+        Errors.Within((long)requests.Count+canceled.Count+1,MaxRequests,null,"COUNT",inventoryError);
+        Errors.Within(requests.Values.Sum(x=>(long)x.EncodedSize)+intent.EncodedSize,
+            Math.Min(8*1024*1024,ledger.Limits.MaxInflightImportBytes/16),null,"BYTES",inventoryError);
         var ids = Enumerable.Range(0, intent.Count).Select(i => intent.EventAt(i).BlockId).ToHashSet();
         Errors.Require(!canceled.Values.Any(c => c.Blocks.Any(ids.Contains)), "REQUEST_CONFLICT", 4,
             "A retired event identity cannot be claimed by preparation recovery.");
@@ -294,10 +309,10 @@ internal sealed partial class MutationService : IDisposable
     }
 
     private void RequireCall(MutationAuthenticatedCall call, MutationCallOperation operation, Guid request,
-        FrozenIntent? intent = null, int position = -1, MutationConsentInput? consent = null, MutationHistoryInput? historyInput = null, MutationConfigurationInput? configuration = null)
+        FrozenIntent? intent = null, int position = -1, MutationConsentInput? consent = null, MutationHistoryInput? historyInput = null, MutationConfigurationInput? configuration = null, Guid? replayId = null, Guid? projectionGeneration = null)
     {
         ArgumentNullException.ThrowIfNull(call);
-        Errors.Require(call.Binding.Matches(MutationCallBinding.Create(databaseTarget, operation, request, intent, position, consent, historyInput, configuration)),
+        Errors.Require(call.Binding.Matches(MutationCallBinding.Create(databaseTarget, operation, request, intent, position, consent, historyInput, configuration, replayId, projectionGeneration)),
             "DATABASE_PROOF_MISMATCH", 4, "Verified call does not match this original context and exact operation.");
         ValidateOriginalTarget(ledger, databaseTarget);
         MutationServiceStorage.ValidateBinding(ledger, serviceRoot, checkpointRoot, databaseTarget);
@@ -387,7 +402,7 @@ internal sealed partial class MutationService : IDisposable
             _ = registrations.AuthenticateDatabase(databaseTarget);
             registrationUncertain = false;
         }
-        catch { registrationUncertain = true; throw; }
+        catch { WithdrawReaders(); registrationUncertain = true; throw; }
     }
 
     internal void ReconcileRegistrations()
@@ -408,8 +423,10 @@ internal sealed partial class MutationService : IDisposable
             if (!registrationUncertain) return null;
             try
             {
-                ReconcileRegistrationsCore();
-                return new(null, "REGISTRATION_EVIDENCE_RECONCILED", true);
+                return RecoveryWork.Run("REGISTRATION",null,()=>{
+                    ReconcileRegistrationsCore();
+                    return new(null, "REGISTRATION_EVIDENCE_RECONCILED", true);
+                });
             }
             catch (LedgerException e) { return new(null, e.Code, false); }
             catch (IOException) { return new(null, "REGISTRATION_RECOVERY_IO_ERROR", false); }
@@ -431,7 +448,7 @@ internal sealed partial class MutationService : IDisposable
         foreach (var path in Directory.EnumerateFileSystemEntries(requestRoot))
         {
             var name = Path.GetFileName(path);
-            Errors.Require(++slots <= MaxRequests, "RESOURCE_LIMIT", 5,
+            Errors.Within(++slots,MaxRequests,null,"COUNT",
                 "Request/disposition allocation inventory exceeds its bound.");
             if (incompleteRequestSlot is { } pending && journal.IsPendingAllocation(path, pending)) continue;
             if (!Directory.Exists(path) ||
@@ -450,7 +467,7 @@ internal sealed partial class MutationService : IDisposable
             }
             var entry = journal.ReadIntent(id);
             retainedBytes = checked(retainedBytes + entry.EncodedSize);
-            Errors.Require(retainedBytes <= bound, "RESOURCE_LIMIT", 5, "Request index exceeds its bounded working set; preserve intents.");
+            Errors.Within(retainedBytes,bound,null,"BYTES", "Request index exceeds its bounded working set; preserve intents.");
             requests.Add(id, entry);
         }
         foreach (var id in checkpoints.Identities(MutationCheckpointKind.Request))
@@ -528,6 +545,23 @@ internal sealed partial class MutationService : IDisposable
 
     private MutationRequestObservation PrepareCore(MutationAuthenticatedCall call, FrozenIntent intent, bool management)
     {
+        using var operation=EventOperation.Service("PUBLICATION_CALL");
+        try
+        {
+            var result=PrepareOwned(call,intent,management);
+            operation?.Finish(true);
+            return result;
+        }
+        catch(Exception error)
+        {
+            operation?.Fail(error,error is LedgerException failure?failure.Code:
+                error is EventLogFailure?"EVENT_LOG_PERSISTENCE_FAILED":"UNEXPECTED_EXCEPTION");
+            throw;
+        }
+    }
+
+    private MutationRequestObservation PrepareOwned(MutationAuthenticatedCall call, FrozenIntent intent, bool management)
+    {
         Enter();
         try
         {
@@ -556,14 +590,18 @@ internal sealed partial class MutationService : IDisposable
                 SamePermission(old.Registration, permission);
                 // Prepare verifies complete packet equality, not just a request key.
                 ChangingRequestOwnership();
+                var reconciliation=EventDiagnostics.Prepare("SERVICE_REQUEST_STATE",request:intent.Request);
                 journal.Prepare(intent, permission);
-                return ObserveCore(journal.Read(intent.Request));
+                var original=ObserveCore(journal.Read(intent.Request));
+                reconciliation?.Complete(EventDiagnostics.ObservationDetails("RECONCILED",original));
+                EventDiagnostics.RequireHealthy();
+                return original;
             }
-            Errors.Require(requests.Count + canceled.Count < MaxRequests, "RESOURCE_LIMIT", 5, "Request capacity exhausted; retained dispositions still own their slots.");
+            Errors.Within((long)requests.Count+canceled.Count+1,MaxRequests,null,"COUNT", "Request capacity exhausted; retained dispositions still own their slots.");
             history.ReserveCapacity(checked(1 + intent.Count + OutstandingPublications(requests)));
             long workingSet = requests.Values.Sum(x => (long)x.EncodedSize) + intent.EncodedSize;
-            Errors.Require(workingSet <= Math.Min(8 * 1024 * 1024, ledger.Limits.MaxInflightImportBytes / 16),
-                "RESOURCE_LIMIT", 5, "Candidate would exceed the bounded request ownership index; no preparation was attempted.");
+            Errors.Within(workingSet,Math.Min(8 * 1024 * 1024, ledger.Limits.MaxInflightImportBytes / 16),
+                null,"BYTES", "Candidate would exceed the bounded request ownership index; no preparation was attempted.");
             var business = intent.Business;
             var ids = Enumerable.Range(0, intent.Count).Select(i => intent.EventAt(i).BlockId).ToHashSet();
             Errors.Require(!canceled.Values.Any(c => c.Blocks.Any(ids.Contains)), "REQUEST_CONFLICT", 4,
@@ -580,16 +618,16 @@ internal sealed partial class MutationService : IDisposable
                         "A frozen event identity is already owned by another request.");
             }
             ledger.RequireMutationAuthority();
-            for (int i = 0; i < intent.Count; i++)
-            {
-                var e = intent.EventAt(i);
-
-                sharedHistory?.RequireNoOtherOriginal(this, e.BlockId);
-                Errors.Require(ledger.ObserveMutationOriginal(e.BlockId, e.Body) is null, "REQUEST_CONFLICT", 4,
-                    "A new request cannot claim existing signed history as its own publication.");
-            }
+            ledger.ObserveMutationOriginals(intent,
+                (_, original) => Errors.Require(original is null, "REQUEST_CONFLICT", 4,
+                    "A new request cannot claim existing signed history as its own publication."),
+                block => sharedHistory?.RequireNoOtherOriginal(this, block));
             ChangingRequestOwnership();
+            var preparation=EventDiagnostics.Current?.Prepare("SERVICE_REQUEST_STATE",request:intent.Request,
+                recovery:ServiceLogRecovery.For("P",databaseTarget,intent));
             journal.Prepare(intent, permission);
+            preparation?.Complete(EventDiagnostics.StateDetails("PREPARATION_CONFIRMED",required:intent.Count));
+            EventDiagnostics.RequireHealthy();
             return ObserveCore(journal.Read(intent.Request));
         }
         finally { entered = false; }
@@ -668,7 +706,7 @@ internal sealed partial class MutationService : IDisposable
         if (!canceled.ContainsKey(intent.Request))
         {
             RequireWritableFacts();
-            Errors.Require(requests.Count + canceled.Count < MaxRequests, "RESOURCE_LIMIT", 5,
+            Errors.Within((long)requests.Count+canceled.Count+1,MaxRequests,null,"COUNT",
                 "Request/disposition capacity exhausted; preserve existing evidence.");
             var ids = Enumerable.Range(0, intent.Count).Select(i => intent.EventAt(i).BlockId).ToHashSet();
             Errors.Require(!canceled.Values.Any(c => c.Blocks.Any(ids.Contains)), "REQUEST_CONFLICT", 4,
@@ -765,9 +803,89 @@ internal sealed partial class MutationService : IDisposable
             Errors.Require(original!.Status == "retained" && original.Authorization == "authorized", "BLOCK_ARCHIVED", 4,
                 "Original publication is archived or unresolved; attempt egress cannot bypass classification rules.");
             return new(request, position, frozen.BlockId, original.Block.Hash, original.Status,
-                ledger.ReadActiveMutationOriginal(frozen.BlockId, frozen.Body, receipt!.Hash));
+                ledger.ReadActiveMutationOriginal(frozen.BlockId, frozen.Body, receipt!.Hash))
+                {DiagnosticRequired=stored.Intent.Count};
         }
         finally { entered = false; }
+    }
+
+    internal void ReconcileServiceLog(EventDiagnosticContext? context)
+    {
+        if(context is null)return;
+        var outstanding = context.Writer.Outstanding(databaseTarget)
+            .Where(ticket => ticket.Correlation.LocationId == context.Correlation.LocationId).ToArray();
+        ReconcileCommittedCheckpointLog(context,outstanding);
+        foreach (var group in outstanding.Where(t => t.Recovery is ReplayLogRecovery).GroupBy(t => t.Correlation.ReplayId!.Value))
+        {
+            ProjectionReplayEntry? replay;
+            try
+            {
+                _ = DatabaseBinding();
+                replay = new ProjectionReplayJournal(serviceRoot,databaseTarget,checkpoints,serviceFiles)
+                    .Observe(group.Key).Selected;
+            }
+            catch (Exception error) when (error is LedgerException or IOException or UnauthorizedAccessException)
+            {
+                continue;
+            }
+            foreach (var ticket in group)
+                if (((ReplayLogRecovery)ticket.Recovery!).VerifiedDetail(group.Key,replay) is {} details)
+                    context.Writer.Establish(ticket,details,context.Root);
+        }
+        foreach(var group in outstanding.Where(t => t.Recovery is ServiceLogRecovery).GroupBy(t=>t.Correlation.RequestId!.Value))
+        {
+            MutationRequestObservation observation;
+            try
+            {
+                var stored=journal.Read(group.Key);
+                SamePermission(stored.Registration,DatabaseBinding());
+                observation=ObserveCore(stored);
+            }
+            catch(Exception error) when(error is LedgerException or IOException or UnauthorizedAccessException)
+            {
+                // Missing or conflicting independent evidence leaves this request fenced.
+                continue;
+            }
+            foreach (var ticket in group)
+            {
+                if (ticket.Correlation.RequestId != observation.Request) continue;
+                var proof = (ServiceLogRecovery)ticket.Recovery!;
+                if (proof.VerifiedDetail(observation) is { } details)
+                    context.Writer.Establish(ticket, details, context.Root);
+                else if (proof.ConfirmsUnsigned(observation))
+                    context.Writer.ResolveConfirmedUnsigned(ticket, observation, context.Root);
+            }
+        }
+    }
+
+    private void ReconcileCommittedCheckpointLog(EventDiagnosticContext context, EventLogCustody.Ticket[] outstanding)
+    {
+        var checkpointsToVerify=outstanding.Where(t=>t.Recovery is CheckpointLogRecovery).ToArray();
+        if (checkpointsToVerify.Length == 0) return;
+        ProjectionInstallEvidence? confirmed;
+        ProjectionStagingWriter.VerifiedProgress? verified;
+        try
+        {
+            _ = DatabaseBinding();
+            // Historical inspection only. Require an existing original fence and
+            // qualified engine. Read a closed image into memory. Do not install,
+            // recover an unfinished image, run replay, or open ordinary SQL access.
+            using var engine=ProjectionNativeImage.OpenInstalled(serviceRoot);
+            using var fence=ProjectionReadFence.AcquireWriter(databaseTarget,serviceFiles,requireExisting:true);
+            var receipts=new ProjectionInstallReceipt(serviceRoot,databaseTarget,checkpoints,serviceFiles,engine);
+            confirmed=receipts.ReadConfirmedEvidence();
+            if (!checkpointsToVerify.Any(t=>((CheckpointLogRecovery)t.Recovery!).Matches(confirmed))) return;
+            verified=receipts.VerifyCommitted();
+        }
+        catch(Exception error) when(error is LedgerException or IOException or UnauthorizedAccessException)
+        {
+            // Missing/replaced images, an active reader, or conflicting witnesses
+            // cannot establish the original obligation. Preserve the debt.
+            return;
+        }
+        foreach(var ticket in checkpointsToVerify)
+            if(((CheckpointLogRecovery)ticket.Recovery!).VerifiedDetail(confirmed,verified) is {} details)
+                context.Writer.Establish(ticket,details,context.Root);
     }
 
     private MutationRequestObservation ObserveCore(MutationJournalRead stored)
@@ -777,13 +895,22 @@ internal sealed partial class MutationService : IDisposable
         Errors.Require(!historyUncertain, "HISTORY_CHECKPOINT_UNKNOWN", 4, "Known history must be reconciled before publication facts are returned.");
         history.Verify(ledger.EvaluateRetained());
         var events = new List<MutationEventObservation>();
-        bool complete = stored.AcceptanceConfirmed && stored.Ahead is null && stored.ConfirmedPublicationCount == stored.Intent.Count;
+        var obsolete = ReadObsoleteEvidence(stored.Intent).ToDictionary(item => item.Position);
+        var projection = ObserveRequestProjection();
+        int remainingOmissions = MutationEventProjection.DetailLimit;
+        var confirmed = new MutationTerminalProgress(stored.Intent,
+            stored.RecordedPublications.Take(stored.ConfirmedPublicationCount),
+            obsolete.Values.Select(item => (item.Position, item.Block)));
+        bool complete = stored.AcceptanceConfirmed && stored.Ahead is null && confirmed.AllPublished;
         bool archived = false;
-        for (int i = 0; i < stored.Intent.Count; i++)
+        ledger.ObserveMutationOriginals(stored.Intent, (i, original) =>
         {
             var e = stored.Intent.EventAt(i);
-            var original = ledger.ObserveMutationOriginal(e.BlockId, e.Body);
             var receipt = stored.RecordedPublications.SingleOrDefault(x => x.Position == i);
+            bool unsigned = obsolete.TryGetValue(i, out var obsoleteEvidence);
+            Errors.Require(!unsigned || (original is null && receipt is null && stored.Ahead?.Position != i &&
+                history.ReadCandidate(e.BlockId, ledger.Limits) is null),
+                "PUBLICATION_UNCERTAIN", 6, "Unsigned disposition conflicts with evidence of original publication.");
             Errors.Require(original is null || original.Block.Compression == (e.Compress ? 1 : 0),
                 "REQUEST_CONFLICT", 4, "Retained original differs from the frozen representation option.");
             bool matching = receipt is not null && original is not null && receipt.Hash == original.Block.Hash;
@@ -792,13 +919,17 @@ internal sealed partial class MutationService : IDisposable
                 throw new LedgerException("REQUEST_HISTORY_INCOMPLETE", 4, "Recorded publication differs from authenticated retained history.");
             complete &= proven;
             archived |= original is not null && original.Status != "retained";
-            events.Add(new(i, e.BlockId, original?.Block.Hash, proven, original?.Status ?? "unproven"));
-        }
+            var disposition = e.Body[0] < 0x20 ? MutationEventProjection.Observe(e.BlockId,
+                original?.Block.Hash, original?.Status, projection, obsoleteEvidence, ref remainingOmissions) : null;
+            events.Add(new(i, e.BlockId, original?.Block.Hash, proven,
+                unsigned ? "obsolete_not_published" : original?.Status ?? "unproven", disposition));
+        });
         return new(stored.Intent.Request, true, stored.HeadPresent, complete,
             complete ? (archived ? "ORIGINAL_ARCHIVED" : "PUBLICATION_COMPLETE") :
             abandonment is not null ? (abandonment.Confirmed ? "REQUEST_RESET_ABANDONED" : "REQUEST_RESET_ABANDONMENT_UNCONFIRMED") :
             resetFence is not null ? (resetFence.Confirmed ? "REQUEST_RESET_FENCED" : "REQUEST_RESET_FENCE_UNCONFIRMED") :
             stored.Ahead is not null ? "PUBLICATION_CHECKPOINT_UNKNOWN" :
+            stored.AcceptanceConfirmed && confirmed.AllTerminal ? "OBSOLETE_NOT_PUBLISHED" :
             stored.HeadPresent ? "ACCEPTANCE_OBSERVED" : "PREPARED_OBSERVED", events.AsReadOnly(),
             MutationCallBinding.ContentDigest(stored.Intent)) {
                 PreparationConfirmed = stored.PreparationConfirmed,
@@ -814,6 +945,14 @@ internal sealed partial class MutationService : IDisposable
     // can process revocation/ingestion promptly. No transaction-lifetime lock and
     // no automatic SQL retry. The host must not equate this result with SQLite DONE.
     internal MutationRequestObservation Advance(Guid request)
+    {
+        using var diagnosticContext=EventDiagnostics.Enter(EventDiagnostics.Current is {} existing ?
+            existing with {Correlation=existing.Correlation with {RequestId=request}}:null);
+        using var operation=EventOperation.Service("PUBLICATION_CALL");
+        try { var result=AdvanceCore(request);operation?.Finish(true);return result; }
+        catch(Exception e){operation?.Fail(e,e is LedgerException le?le.Code:e is EventLogFailure?"EVENT_LOG_PERSISTENCE_FAILED":"UNEXPECTED_EXCEPTION");throw;}
+    }
+    private MutationRequestObservation AdvanceCore(Guid request)
     {
         Enter();
         try
@@ -839,33 +978,49 @@ internal sealed partial class MutationService : IDisposable
                 SamePermission(fenced.Registration, DatabaseBinding());
                 return ObserveCore(fenced);
             }
+            _ = ObsoletePositions(originalIntent, reconcile: true);
             if (TryCompleteCandidate(request) is { } recovered) return recovered;
             RequireWritableFacts();
             var stored = journal.Read(request);
             var permission = DatabaseBinding();
             SamePermission(stored.Registration, permission);
             var observed = ObserveCore(stored);
-            if (observed.PublicationComplete) return observed;
+            if (observed.PublicationComplete || observed.Code == "OBSOLETE_NOT_PUBLISHED") return observed;
             journal.ReconcilePublicationProgress(request, receipt => {
                 var frozen = stored.Intent.EventAt(receipt.Position);
                 var original = ledger.ObserveMutationOriginal(frozen.BlockId, frozen.Body);
                 Errors.Require(receipt.Block == frozen.BlockId && original?.Block.Hash == receipt.Hash,
                     "REQUEST_HISTORY_INCOMPLETE", 4, "Authenticated publication receipt does not match its retained original.");
             });
+            var acceptanceObservation=EventDiagnostics.Current?.Prepare("SERVICE_REQUEST_STATE",request:request,
+                recovery:ServiceLogRecovery.For("A",databaseTarget,stored.Intent));
             var acceptance = journal.ConfirmAcceptance(request);
+            acceptanceObservation?.Complete(EventDiagnostics.StateDetails(
+                stored.AcceptanceConfirmed?"RECONCILED":"ACCEPTANCE_CONFIRMED",required:stored.Intent.Count));
+            EventDiagnostics.RequireHealthy();
             stored = journal.Read(request);
             observed = ObserveCore(stored);
             if (observed.PublicationComplete) return observed;
-            int position = Enumerable.Range(0, stored.Intent.Count).First(i =>
-                !stored.RecordedPublications.Any(x => x.Position == i));
+            var obsolete = ObsoletePositions(stored.Intent);
+            var progress = new MutationTerminalProgress(stored.Intent, stored.RecordedPublications, obsolete);
+            int position = progress.NextPosition();
+            Errors.Require(position >= 0, "PUBLICATION_UNCERTAIN", 6,
+                "All positions are recorded, but their original publication is not fully confirmed.");
             var e = stored.Intent.EventAt(position);
+            EventDiagnosticObligation? publicationObservation = null;
+            bool publicationMayHaveOccurred=false;
+            try
+            {
             string hash;
+            bool retainedPublication = currentPublicationReceipts.ContainsKey((request,position));
             if (currentPublicationReceipts.TryGetValue((request, position), out var currentHash))
             {
                 var original = ledger.ObserveMutationOriginal(e.BlockId, e.Body);
                 Errors.Require(original?.Block.Hash == currentHash, "REQUEST_HISTORY_INCOMPLETE", 4,
                     "Current publication receipt no longer matches retained original bytes.");
+                publicationObservation = PublicationEventLog.PrepareDurable(databaseTarget, stored.Intent, position);
                 hash = currentHash;
+                publicationMayHaveOccurred=true;
             }
             else
             {
@@ -874,29 +1029,53 @@ internal sealed partial class MutationService : IDisposable
                 var storedCandidate = history.ReadCandidate(e.BlockId, ledger.Limits);
                 Errors.Require(storedCandidate is null, "SIGNED_ORIGINAL_REQUIRES_RECOVERY", 4,
                     "An exact signed candidate is retained privately. Complete that original under recovery; do not create another signature.");
-                string? prerequisite = null;
-                if (position > 0)
+                if (EvaluateObsolete(stored.Intent, position, obsolete.Any(item => item.Position < position), out _) is { } disposition)
                 {
-                    var prior = observed.Events[position - 1];
+                    ObsoleteJournal().Confirm(stored.Intent, position, disposition);
+                    return ObserveCore(stored);
+                }
+                string? prerequisite = null;
+                var confirmed = new MutationTerminalProgress(stored.Intent,
+                    stored.RecordedPublications.Take(stored.ConfirmedPublicationCount), obsolete);
+                if (confirmed.PriorPublished(position) is { } previous)
+                {
+                    var prior = observed.Events[previous.Position];
                     Errors.Require(prior.RecordedDurable && prior.RetainedStatus == "retained", "DEPENDENCY_UNRESOLVED", 4,
                         "Original ordered prerequisite is not established for fresh signing.");
                     prerequisite = prior.Hash;
                 }
+                // An established unsigned disposition owes no publication record.
+                // Reserve immediately before entering the operation that can publish.
+                publicationObservation = PublicationEventLog.PrepareDurable(databaseTarget, stored.Intent, position);
                 bool publicationStarted = false;
                 try { hash = ledger.PublishMutationEvent(databaseTarget, acceptance, position, e.BlockId, e.Body, prerequisite, (prospective, candidate) => {
-                    ChangingSharedHistory();
+                    ChangingSharedHistory(candidate);
                     history.StagePublication(prospective, candidate, request, position, ledger.Limits);
                 }, out publicationStarted, e.Compress).Block.Hash; }
-                catch { if (publicationStarted) historyUncertain = true; throw; }
+                catch
+                {
+                    publicationMayHaveOccurred=publicationStarted;
+                    if (publicationStarted) { WithdrawReaders(); historyUncertain = true; }
+                    throw;
+                }
+                publicationMayHaveOccurred=true;
                 try { history.Complete(ledger.EvaluateRetained()); }
-                catch { historyUncertain = true; throw; }
+                catch { WithdrawReaders(); historyUncertain = true; throw; }
                 // This receipt is created only after the real publication call has
                 // returned. A lost process/failed allocation cannot invent it.
                 currentPublicationReceipts.Add((request, position), hash);
             }
+            PublicationEventLog.Durable(request,e.BlockId,position,stored.Intent.Count,retainedPublication,publicationObservation);
             journal.RecordPublication(acceptance, position, hash);
             currentPublicationReceipts.Remove((request, position));
             return ObserveCore(journal.Read(request));
+            }
+            catch
+            {
+                if(!publicationMayHaveOccurred && EventDiagnostics.Current?.Failure is null)
+                    try{publicationObservation?.ResolveNotOccurred();}catch(EventLogFailure){}
+                throw;
+            }
         }
         finally { entered = false; }
     }
@@ -934,8 +1113,9 @@ internal sealed partial class MutationService : IDisposable
         var stored = journal.Read(request);
         SamePermission(stored.Registration,
             DatabaseBinding());
-        int position = Enumerable.Range(0, stored.Intent.Count).FirstOrDefault(i =>
-            !stored.RecordedPublications.Any(x => x.Position == i), -1);
+        var obsolete = ObsoletePositions(stored.Intent);
+        var progress = new MutationTerminalProgress(stored.Intent, stored.RecordedPublications, obsolete);
+        int position = progress.NextPosition();
         if (position < 0 || currentPublicationReceipts.ContainsKey((request, position))) return null;
         var frozen = stored.Intent.EventAt(position);
         var candidate = history.ReadCandidate(frozen.BlockId, ledger.Limits);
@@ -951,13 +1131,14 @@ internal sealed partial class MutationService : IDisposable
         string? prerequisite = null;
         if (position > 0)
         {
-            var prior = stored.RecordedPublications.Take(stored.ConfirmedPublicationCount).SingleOrDefault(x => x.Position == position - 1);
-            Errors.Require(prior is not null, "DEPENDENCY_UNRESOLVED", 4, "Original completion requires its confirmed durable predecessor.");
-            prerequisite = prior!.Hash;
+            var confirmed = new MutationTerminalProgress(stored.Intent,
+                stored.RecordedPublications.Take(stored.ConfirmedPublicationCount), obsolete);
+            prerequisite = confirmed.PriorPublished(position)?.Hash;
         }
         MutationJournal.Acceptance? acceptance = null;
         bool historyTransitionStarted = false;
         bool historyTransitionCompleted = false;
+        var publicationObservation=PublicationEventLog.PrepareDurable(databaseTarget, stored.Intent, position);
         try
         {
             var result = ledger.CompleteMutationCandidate(databaseTarget, candidate.Block.Raw, position, frozen.BlockId, frozen.Body, prerequisite,
@@ -968,13 +1149,19 @@ internal sealed partial class MutationService : IDisposable
                     historyTransitionStarted = true;
                     ChangingSharedHistory();
                     history.StagePublication(prospective, original, request, position, ledger.Limits);
+                    var acceptedObservation=EventDiagnostics.Current?.Prepare("SERVICE_REQUEST_STATE",request:request,
+                        recovery:ServiceLogRecovery.For("A",databaseTarget,stored.Intent));
                     acceptance = journal.ConfirmAcceptance(request);
+                    acceptedObservation?.Complete(EventDiagnostics.StateDetails(
+                        stored.AcceptanceConfirmed?"RECONCILED":"ACCEPTANCE_CONFIRMED",required:stored.Intent.Count));
+                    EventDiagnostics.RequireHealthy();
                     return acceptance;
                 }, frozen.Compress);
             history.Complete(ledger.EvaluateRetained());
             historyTransitionCompleted = true;
             historyUncertain = false;
             currentPublicationReceipts[(request, position)] = result.Block.Hash;
+            PublicationEventLog.Durable(request,frozen.BlockId,position,stored.Intent.Count,retained:true,obligation:publicationObservation);
             journal.RecordPublication(acceptance ?? throw new InvalidOperationException("Original completion lacks confirmed acceptance."),
                 position, result.Block.Hash);
             currentPublicationReceipts.Remove((request, position));
@@ -983,6 +1170,8 @@ internal sealed partial class MutationService : IDisposable
         catch
         {
             if (historyTransitionStarted && !historyTransitionCompleted) historyUncertain = true;
+            if(!historyTransitionStarted && EventDiagnostics.Current?.Failure is null)
+                try{publicationObservation?.ResolveNotOccurred();}catch(EventLogFailure){}
             throw;
         }
     }
@@ -990,9 +1179,11 @@ internal sealed partial class MutationService : IDisposable
     // own accepted recovery; permission and all shared facts are checked again by
     // Advance. A blocked request does not prevent trying another independent
     // request, but a shared-history gate still blocks every dependent signature.
-    internal MutationRecoveryObservation AdvanceNextPending()
+    internal MutationRecoveryObservation? AdvanceNextPending(Func<FrozenIntent, bool> takeResume)
     {
         Guid? selected = null;
+        var priorCursor = recoveryCursor;
+        FrozenIntent? pending = null;
         bool compact = false, compactAbandoned = false;
         Enter();
         try
@@ -1034,6 +1225,20 @@ internal sealed partial class MutationService : IDisposable
                     if (stored.CompletionRetired && stored.PayloadRetired) continue;
                     compact = true;
                 }
+                else if (stored.Ahead is null && stored.AcceptanceConfirmed)
+                {
+                    try
+                    {
+                        var progress = new MutationTerminalProgress(stored.Intent,
+                            stored.RecordedPublications.Take(stored.ConfirmedPublicationCount), ObsoletePositions(stored.Intent));
+                        if (progress.AllTerminal) continue;
+                    }
+                    catch (LedgerException e) when (e.Code == "PROJECTION_RECOVERY_REQUIRED")
+                    {
+                        // Let the original request advance through exact witness reconciliation.
+                    }
+                }
+                if (!compact) pending = stored.Intent;
                 selected = id;
                 recoveryCursor = id;
                 break;
@@ -1041,14 +1246,22 @@ internal sealed partial class MutationService : IDisposable
         }
         finally { entered = false; }
         if (selected is null) return new(null, "IDLE", false);
-        // No queue operation or callback interleaves selection and Advance on the
-        // acquiring thread. Expected failures are diagnostics; they never create
-        // a cancellation or abandon prepared/accepted work.
+        // Only an actual request advance can yield. No recovery event has
+        // started. Re-select from fresh state next turn, without skipping this
+        // position or sharing an advancement with the ordinary call.
+        if (pending is not null && takeResume(pending))
+        {
+            recoveryCursor = priorCursor;
+            return null;
+        }
         try
         {
-            if (compact) return CompactTerminalRequest(selected.Value, compactAbandoned);
-            var result = Advance(selected.Value);
-            return new(selected, result.Code, !result.ExecutionFenced);
+            return RecoveryWork.Run(compact?"REQUEST_COMPACTION":"REQUEST_ADVANCE",selected.Value,()=>{
+                if (compact) return CompactTerminalRequest(selected.Value, compactAbandoned);
+                var result = Advance(selected.Value);
+                EventDiagnostics.Observation("RECONCILED",result);
+                return new(selected, result.Code, !result.ExecutionFenced);
+            });
         }
         catch (LedgerException e) { return new(selected, e.Code, false); }
         catch (IOException) { return new(selected, "IO_ERROR", false); }
@@ -1156,9 +1369,19 @@ internal sealed partial class MutationService : IDisposable
         if (Environment.CurrentManagedThreadId != ownerThread || entered)
             throw new InvalidOperationException("Dispose the idle service on its acquiring thread.");
         if (disposed) return;
+        reconstruction.Withdraw();
         disposed = true;
+        stopStatCleanup.Cancel();
         currentPublicationReceipts.Clear();
-        try { try { journal.Dispose(); } finally { try { history.Dispose(); } finally { checkpoints.Dispose(); } } }
+        try
+        {
+            try { statCleanup.GetAwaiter().GetResult(); }
+            finally
+            {
+                stopStatCleanup.Dispose();
+                try { journal.Dispose(); } finally { try { history.Dispose(); } finally { checkpoints.Dispose(); } }
+            }
+        }
         finally
         {
             try { retainedGenerations.Dispose(); }

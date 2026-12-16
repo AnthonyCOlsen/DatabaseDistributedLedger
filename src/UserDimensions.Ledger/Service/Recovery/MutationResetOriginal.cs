@@ -148,12 +148,15 @@ internal sealed class MutationResetOriginal : IDisposable
     }
 
     internal ResourceLimits RequireRetainedLimits()
+        => RequireRetainedConfiguration().Limits;
+
+    internal LedgerInstance.InstanceConfiguration RequireRetainedConfiguration()
     {
         var (packet, witness) = ReadCore();
         Errors.Require(packet is not null && packet.Canonical && witness.Pending is null &&
             witness.Committed == Value(packet.Bytes), "RESET_ORIGINAL_UNRESOLVED", 4,
             "Original recovery requires its exact independently confirmed configuration.");
-        return LedgerInstance.DecodeRecoveryLimits(packet!.Configuration, original.InstanceId);
+        return LedgerInstance.DecodeInstanceConfiguration(packet!.Configuration, original.InstanceId);
     }
 
     // Only the explicit offline reset owner calls this, after complete accounting

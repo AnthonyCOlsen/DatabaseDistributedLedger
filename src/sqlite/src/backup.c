@@ -176,19 +176,13 @@ sqlite3_backup *sqlite3_backup_init(
   }
 #endif
 #ifdef SQLITE_ENABLE_UDDL_NATIVE
-  /* A private managed image is not, by itself, an admitted read view. Check
-  ** before allocating/attaching a backup or touching its destination. This is
-  ** a local non-waiting guard: do not perform IPC while both mutexes are held.
-  ** Positive support also requires qualified ownership for the backup lifetime. */
+  /* The SQL operation lease does not authorize a backup object which can
+  ** survive its acquiring call and read the private image independently. */
   if( pSrcDb->publicationManaged==3 ){
-    int rc = sqlite3UddlEvaluationGuard(pSrcDb);
-    if( rc!=SQLITE_OK ){
-      sqlite3ErrorWithMsg(pDestDb, rc,
-                         "UDDL: backup source has no qualified read admission");
-      sqlite3_mutex_leave(pDestDb->mutex);
-      sqlite3_mutex_leave(pSrcDb->mutex);
-      return 0;
-    }
+    sqlite3ErrorWithMsg(pDestDb, SQLITE_AUTH,"UDDL: managed backup source is unsupported");
+    sqlite3_mutex_leave(pDestDb->mutex);
+    sqlite3_mutex_leave(pSrcDb->mutex);
+    return 0;
   }
 #endif
   if( pSrcDb==pDestDb ){

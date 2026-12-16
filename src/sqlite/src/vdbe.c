@@ -7453,7 +7453,14 @@ case OP_ParseSchema: {
       initData.rc = SQLITE_OK;
       initData.nInitRow = 0;
       assert( !db->mallocFailed );
-      rc = sqlite3_exec(db, zSql, sqlite3InitCallback, &initData, 0);
+#ifdef SQLITE_ENABLE_UDDL_NATIVE
+      if( db->publicationManaged==3 ){
+        rc = sqlite3UddlExecSchema(p, zSql, &initData);
+      }else
+#endif
+      {
+        rc = sqlite3_exec(db, zSql, sqlite3InitCallback, &initData, 0);
+      }
       if( rc==SQLITE_OK ) rc = initData.rc;
       if( rc==SQLITE_OK && initData.nInitRow==0 ){
         /* The OP_ParseSchema opcode with a non-NULL P4 argument should parse
