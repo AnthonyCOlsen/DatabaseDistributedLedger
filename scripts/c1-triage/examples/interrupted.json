@@ -1,0 +1,47 @@
+{
+  "format": 1,
+  "stage": "COMMIT_REACHED",
+  "attempt_id": "00000000-0000-4000-8000-000000000001",
+  "request_id": "00000000-0000-4000-8000-000000000002",
+  "verdict": "INCONCLUSIVE",
+  "native_extended": null,
+  "events": [
+    {
+      "schema_version": 4,
+      "record_id": "00000000-0000-4000-8000-000000000005",
+      "event": "COMMIT_STARTED",
+      "component": "SQLITE_FORK",
+      "evidence_origin": "OBSERVED",
+      "attempt_id": "00000000-0000-4000-8000-000000000001",
+      "request_id": null,
+      "writer_id": "00000000-0000-4000-8000-000000000003",
+      "connection_id": "00000000-0000-4000-8000-000000000004",
+      "sequence": "5",
+      "details": {
+        "boundary": "EXPLICIT_COMMIT"
+      }
+    },
+    {
+      "schema_version": 4,
+      "record_id": "00000000-0000-4000-8000-000000000007",
+      "event": "COMMIT_FINISHED",
+      "component": "SQLITE_FORK",
+      "evidence_origin": "OBSERVED",
+      "attempt_id": "00000000-0000-4000-8000-000000000009",
+      "request_id": "00000000-0000-4000-8000-000000000002",
+      "writer_id": "00000000-0000-4000-8000-000000000003",
+      "connection_id": "00000000-0000-4000-8000-000000000004",
+      "sequence": "7",
+      "details": {
+        "boundary": "EXPLICIT_COMMIT",
+        "result": "SUCCESS",
+        "native_extended": 101,
+        "terminal_reason": "COMPLETED",
+        "publication_state": "COMPLETE",
+        "required_count": "3",
+        "durable_count": "3",
+        "acknowledged_count": "3"
+      }
+    }
+  ]
+}
