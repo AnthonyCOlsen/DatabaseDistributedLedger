@@ -1,0 +1,44 @@
+{
+  "format": 1,
+  "stage": "COMMIT_REACHED",
+  "attempt_id": "00000000-0000-4000-8000-000000000001",
+  "request_id": "00000000-0000-4000-8000-000000000002",
+  "verdict": "FAIL",
+  "native_extended": 10,
+  "events": [
+    {
+      "schema_version": 4,
+      "record_id": "00000000-0000-4000-8000-000000000005",
+      "event": "COMMIT_STARTED",
+      "component": "SQLITE_FORK",
+      "evidence_origin": "OBSERVED",
+      "attempt_id": "00000000-0000-4000-8000-000000000001",
+      "request_id": null,
+      "writer_id": "00000000-0000-4000-8000-000000000003",
+      "connection_id": "00000000-0000-4000-8000-000000000004",
+      "sequence": "5",
+      "details": {
+        "boundary": "EXPLICIT_COMMIT"
+      }
+    },
+    {
+      "schema_version": 4,
+      "record_id": "00000000-0000-4000-8000-000000000008",
+      "event": "COMMIT_FINISHED",
+      "component": "SQLITE_FORK",
+      "evidence_origin": "OBSERVED",
+      "attempt_id": "00000000-0000-4000-8000-000000000001",
+      "request_id": "00000000-0000-4000-8000-000000000002",
+      "writer_id": "00000000-0000-4000-8000-000000000003",
+      "connection_id": "00000000-0000-4000-8000-000000000004",
+      "sequence": "8",
+      "details": {
+        "boundary": "EXPLICIT_COMMIT",
+        "result": "FAILURE",
+        "native_extended": 10,
+        "terminal_reason": "STORAGE_FAILURE",
+        "publication_state": "UNKNOWN"
+      }
+    }
+  ]
+}
