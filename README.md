@@ -2,6 +2,8 @@
 
 # Database Distributed Ledger
 
+[Run UDDL tests](tests/README.md) | Developer regressions and offline LangGraph checks
+
 **Created and directed by Anthony Charles Olsen, developed with AI assistance.**
 
 Project Owner: **Anthony Charles Olsen (Tony Olsen)**. OpenAI ChatGPT and Codex
