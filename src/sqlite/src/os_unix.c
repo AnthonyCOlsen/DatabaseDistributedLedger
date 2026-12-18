@@ -5030,8 +5030,13 @@ static int unixOpenSharedMemory(unixFile *pDbFd){
 
     if( pInode->bProcessLock==0 ){
       if( 0==sqlite3_uri_boolean(pDbFd->zPath, "readonly_shm", 0) ){
+#ifdef UDDL_WAL_READER
+        /* Only Ledger initializes SHM. Keep the reader's mapping read-only. */
+        pShmNode->hShm = -1;
+#else
         pShmNode->hShm = robust_open(zShm, O_RDWR|O_CREAT|O_NOFOLLOW,
                                      (sStat.st_mode&0777));
+#endif
       }
       if( pShmNode->hShm<0 ){
         pShmNode->hShm = robust_open(zShm, O_RDONLY|O_NOFOLLOW,
@@ -5047,7 +5052,9 @@ static int unixOpenSharedMemory(unixFile *pDbFd){
       ** is owned by the same user that owns the original database.  Otherwise,
       ** the original owner will not be able to connect.
       */
+#ifndef UDDL_WAL_READER
       robustFchown(pShmNode->hShm, sStat.st_uid, sStat.st_gid);
+#endif
 
       rc = unixLockSharedMemory(pDbFd, pShmNode);
       if( rc!=SQLITE_OK && rc!=SQLITE_READONLY_CANTINIT ) goto shm_open_err;
@@ -5535,9 +5542,13 @@ static int unixShmUnmap(
   assert( pShmNode->nRef>0 );
   pShmNode->nRef--;
   if( pShmNode->nRef==0 ){
+#ifdef UDDL_WAL_READER
+    UNUSED_PARAMETER(deleteFlag);
+#else
     if( deleteFlag && pShmNode->hShm>=0 ){
       osUnlink(pShmNode->zFilename);
     }
+#endif
     unixShmPurge(pDbFd);
   }
   unixLeaveMutex();
@@ -6568,9 +6579,14 @@ static int unixOpen(
 
 #ifdef SQLITE_ENABLE_UDDL_STEP2A
   /* UDDL-TODO: no physical VFS capability until storage roles are qualified. */
-  pFile->pMethods = 0;
-  if( pOutFlags ) *pOutFlags = 0;
-  return SQLITE_CANTOPEN;
+#if defined(UDDL_WAL_READER) || defined(UDDL_WAL_PROJECTOR)
+  if( !PILOT_MAIN(zPath,flags) && !PILOT_SIDECAR(zPath,flags) )
+#endif
+  {
+    pFile->pMethods = 0;
+    if( pOutFlags ) *pOutFlags = 0;
+    return SQLITE_CANTOPEN;
+  }
 #endif
   /* Check the following statements are true:
   **
@@ -6847,6 +6863,9 @@ static int unixDelete(
   int rc = SQLITE_OK;
 #ifdef SQLITE_ENABLE_UDDL_STEP2A
   /* UDDL-TODO: authorize lifecycle mutations before enabling deletion. */
+#ifdef UDDL_WAL_PROJECTOR
+  if( !PILOT_DELETE(zPath) )
+#endif
   return SQLITE_IOERR_DELETE;
 #endif
   UNUSED_PARAMETER(NotUsed);

@@ -18,7 +18,7 @@ internal sealed record ProjectionSqliteFailure(
 // for writing. The customized engine receives only an in-memory destination.
 [SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
-internal static class ProjectionStagingWriter
+internal static partial class ProjectionStagingWriter
 {
     internal sealed record Stage(string Path, Guid Generation, Guid Checkpoint,
         string ImageHash, string MapHash, string ProgressHash);
@@ -66,7 +66,12 @@ internal static class ProjectionStagingWriter
         return Write(stagingDirectory, cut, verified.Generation, stop, native);
     }
 
+#if UDDL_WAL_PILOT
+    internal static Stage Write(string stagingDirectory, ProjectionReplayPlan cut, Guid generation,
+        CancellationToken stop = default, ProjectionNativeImage? native = null, string? privateWal = null)
+#else
     internal static Stage Write(string stagingDirectory, ProjectionReplayPlan cut, Guid generation, CancellationToken stop = default, ProjectionNativeImage? native = null)
+#endif
     {
         stop.ThrowIfCancellationRequested();
         Errors.Require(generation != Guid.Empty, "PROJECTION_STAGE_INVALID", 4, "The staging generation is missing.");
@@ -89,10 +94,27 @@ internal static class ProjectionStagingWriter
         {
             using var empty = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
         }
+#if UDDL_WAL_PILOT
+        if (privateWal is not null)
+        {
+            if (!OperatingSystem.IsLinux() || native is null || cut.Target.DatabasePath != PilotWriter.Target ||
+                privateWal is not (PilotWriter.PrivateB or PilotWriter.PrivateRefresh))
+                throw new LedgerException("PROJECTION_STAGE_INVALID", 4, "Not the private WAL replay destination.");
+            RequireNoSidecars(privateWal);
+            using (var fresh = LinuxDurableFiles.CreateProjectionStage(privateWal)) fresh.Flush(true);
+            MutationPrivateStorage.ValidatePrivateFile(privateWal);
+        }
+        using (var db = new Database(native?.Api ?? ProjectionSqliteApi.Inbox,
+            privateWal ?? (native is null ? path : ":memory:"), create: native is not null && privateWal is null))
+        {
+            if (privateWal is not null) db.EnableWal();
+            else db.Execute(native is null ? "PRAGMA journal_mode=DELETE" : "PRAGMA journal_mode=MEMORY");
+#else
         using (var db = new Database(native?.Api ?? ProjectionSqliteApi.Inbox, native is null ? path : ":memory:",
             create: native is not null))
         {
             db.Execute(native is null ? "PRAGMA journal_mode=DELETE" : "PRAGMA journal_mode=MEMORY");
+#endif
             db.Execute("PRAGMA synchronous=FULL");
             db.Execute("BEGIN IMMEDIATE");
             var addresses = new List<ProjectionIdentityMap.TableAddress>();
@@ -143,12 +165,28 @@ internal static class ProjectionStagingWriter
                 value_conflicts = cut.EventIds.Where(incompatibleEvents.Contains),
                 fully_omitted = image.FullyOmitted.Where(id => !conflictedEvents.Contains(id) && !incompatibleEvents.Contains(id))
             });
+#if UDDL_WAL_PILOT
+            WritePilotMetadata(db, map, progress, append: false);
+#else
             db.Execute("INSERT INTO sqlite_uddl_identity (rowid,value) VALUES (1,?)", LedgerValue.Blob(map));
             db.Execute("INSERT INTO sqlite_uddl_projection (rowid,value) VALUES (1,?)", LedgerValue.Blob(progress));
+#endif
             stop.ThrowIfCancellationRequested();
             db.Execute("COMMIT");
+#if UDDL_WAL_PILOT
+            if (privateWal is not null) db.SealPrivateWal(map, progress);
+#endif
             if (native is not null) serialized = db.Serialize();
         }
+#if UDDL_WAL_PILOT
+        if (privateWal is not null)
+        {
+            RequireNoSidecars(privateWal);
+            Errors.Require(serialized is not null && Paths.ReadBounded(privateWal, MaxImageBytes).SequenceEqual(serialized),
+                "PROJECTION_STAGE_INVALID", 4, "B's closed main file differs from its checkpoint.");
+            PilotTrace.Phase("private-wal-checkpointed-closed");
+        }
+#endif
         RequireNoSidecars(path);
         string imageHash;
         using (var file = OperatingSystem.IsLinux() ? LinuxDurableFiles.CreateProjectionStage(path) :
@@ -313,7 +351,12 @@ internal static class ProjectionStagingWriter
                 "A closed image still has a SQLite sidecar.");
     }
 
+#if UDDL_WAL_PILOT
+    private static ProjectionIdentityMap.TableAddress WriteTable(Database db, ProjectionReplayImage.Table table,
+        CancellationToken stop, int retainedRows = 0)
+#else
     private static ProjectionIdentityMap.TableAddress WriteTable(Database db, ProjectionReplayImage.Table table, CancellationToken stop)
+#endif
     {
         var name = Identifier(table.Name);
         Errors.Require(table.Columns.Count != 0 && !table.Name.StartsWith("sqlite_", StringComparison.OrdinalIgnoreCase),
@@ -321,6 +364,9 @@ internal static class ProjectionStagingWriter
         var rowid = new[] { "rowid", "_rowid_", "oid" }.FirstOrDefault(candidate =>
             !table.Columns.Any(column => candidate.Equals(column.Name, StringComparison.OrdinalIgnoreCase)));
         if (rowid is null) throw new LedgerException("PROJECTION_SCHEMA_UNSUPPORTED", 4, "Table hides every physical row address.");
+#if UDDL_WAL_PILOT
+        if (retainedRows == 0)
+#endif
         db.Execute("CREATE TABLE " + name + " (" + string.Join(",", table.Columns.Select(Definition)) + ")");
         var rootPage = checked((uint)db.Integer("SELECT rootpage FROM sqlite_schema WHERE name=? AND type='table'",
             LedgerValue.Text(table.Name)));
@@ -333,16 +379,32 @@ internal static class ProjectionStagingWriter
         {
             stop.ThrowIfCancellationRequested();
             long address = addresses.Count + 1L;
+#if UDDL_WAL_PILOT
+            // An append may retain only a verified prefix. Read every retained
+            // value back through the same checks as rows written into fresh B.
+            if (address > retainedRows)
+#endif
             insert.Bind(1, LedgerValue.Integer(address));
             var values = table.Columns.Select(column => row.Value.GetValueOrDefault(column.Id) ?? LedgerValue.Null).ToArray();
             for (int i = 0; i < values.Length; i++)
             {
                 Errors.Require(values[i].Tag != 0 || table.Columns[i].Nullable, "PROJECTION_VALUE_INCOMPATIBLE", 4,
                     "Authenticated NULL is incompatible with the current table definition.");
+#if UDDL_WAL_PILOT
+                if (address > retainedRows)
+#endif
                 insert.Bind(i + 2, values[i]);
             }
+#if UDDL_WAL_PILOT
+            if (address > retainedRows)
+            {
+                insert.Complete();
+                insert.Reset();
+            }
+#else
             insert.Complete();
             insert.Reset();
+#endif
             stored.Bind(1, LedgerValue.Integer(address));
             Errors.Require(stored.Step() == 100, "PROJECTION_STAGE_INVALID", 4, "The staged row cannot be read back.");
             for (int i = 0; i < values.Length; i++)
@@ -383,7 +445,7 @@ internal static class ProjectionStagingWriter
         return text.Contains('.') || text.Contains('E') ? text : text + ".0";
     }
 
-    private sealed class Database : IDisposable
+    private sealed partial class Database : IDisposable
     {
         private readonly IntPtr handle;
         private readonly ProjectionSqliteApi api;
@@ -392,7 +454,14 @@ internal static class ProjectionStagingWriter
         {
             this.api = api;
             const int ReadWrite = 2, Create = 4, PrivateCache = 0x40000, ExtendedResultCodes = 0x02000000;
+#if UDDL_WAL_PILOT
+            var open = path is PilotWriter.Companion or PilotWriter.PrivateB or PilotWriter.PrivateRefresh
+                ? api.OpenWriter ?? throw new LedgerException("PROJECTOR_NOT_INSTALLED", 4, "Pilot writer missing.")
+                : api.OpenV2;
+            int result = open(path, out handle,
+#else
             int result = api.OpenV2(path, out handle,
+#endif
                 ReadWrite | PrivateCache | ExtendedResultCodes | (create ? Create : 0), IntPtr.Zero);
             if (result == 0) return;
             if (handle != IntPtr.Zero) _ = api.Close(handle);

@@ -16,6 +16,9 @@ internal sealed class ProjectionSession(MutationDatabaseTarget target) : IDispos
     private string? fenceId, imageId;
     private Guid? pendingGeneration;
     private bool started;
+#if UDDL_WAL_PILOT
+    internal PilotReceiver? Feed { get; set; }
+#endif
     internal bool Retired { get; private set; }
 
     internal async Task<MutationPipeReply> Open(MutationPipeClient pipe, Guid request, CancellationToken stop)
@@ -82,8 +85,15 @@ internal sealed class ProjectionSession(MutationDatabaseTarget target) : IDispos
     {
         try
         {
+#if UDDL_WAL_PILOT
+            // Native admission verifies the full pinned WAL view, including the
+            // checkpoint and map, against this authenticated snapshot digest.
+            return target.DatabasePath == ProjectionStagingWriter.PilotWriter.Target &&
+                fenceId == FenceIdentity() && imageId == ImageIdentity() && grant.ImageHash is not null;
+#else
             return fenceId == FenceIdentity() && imageId == ImageIdentity() &&
                 ProjectionImageInstaller.MatchesClosedImage(target.DatabasePath, grant.ImageHash!);
+#endif
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or LedgerException)
         { return false; }

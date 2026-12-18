@@ -6,6 +6,7 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <Deterministic>true</Deterministic>
     <DefineConstants Condition="'$(UddlReplayTest)' == 'true'">$(DefineConstants);UDDL_REPLAY_TEST</DefineConstants>
+    <DefineConstants Condition="'$(UddlWalPilot)' == 'true'">$(DefineConstants);UDDL_WAL_PILOT</DefineConstants>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
     <MSBuildEnableWorkloadResolver>false</MSBuildEnableWorkloadResolver>
   </PropertyGroup>

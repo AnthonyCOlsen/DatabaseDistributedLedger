@@ -1,0 +1,367 @@
+#if UDDL_WAL_PILOT
+using System.Buffers.Binary;
+using System.Threading.Channels;
+
+namespace UserDimensions.Ledger;
+
+internal static class PilotTrace
+{
+    private static readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+    private static int first;
+    internal static Action<string, Guid, ProjectionStagingWriter.Stage>? Boundary { get; set; }
+    internal static bool Restart { get; set; }
+    internal static void Phase(string phase)
+    {
+        try { Console.Error.WriteLine($"PILOT service_ms={clock.ElapsedMilliseconds} phase={phase}"); }
+        catch (IOException) { }
+    }
+
+    internal static void Failure(string phase, Exception error)
+    {
+        if (Interlocked.Exchange(ref first, 1) != 0) return;
+        var ledger = error as LedgerException;
+        var native = (ledger?.Details as ProjectionSqliteFailure)?.ExtendedCode;
+        Phase($"{phase} first_error={ledger?.Code ?? error.GetType().Name} sqlite_extended={native?.ToString() ?? "none"}");
+    }
+}
+
+// Private pilot only. The challenge-bound subscription request is the epoch.
+// Every notice stays on that session. No notice is a lease or a row.
+internal readonly record struct PilotPosition(Guid Generation, Guid Checkpoint)
+{
+    internal bool Ready => Generation != Guid.Empty;
+}
+
+internal static class PilotWire
+{
+    // A binary discriminator outside UTF-8 JSON keeps replies unambiguous.
+    internal const byte Tag = 0xf1;
+    internal static byte[] Frame(Guid target, Guid epoch, long sequence, PilotPosition position)
+    {
+        byte[] bytes = new byte[73];
+        bytes[0] = Tag;
+        target.TryWriteBytes(bytes.AsSpan(1));
+        epoch.TryWriteBytes(bytes.AsSpan(17));
+        BinaryPrimitives.WriteInt64LittleEndian(bytes.AsSpan(33), sequence);
+        position.Generation.TryWriteBytes(bytes.AsSpan(41));
+        position.Checkpoint.TryWriteBytes(bytes.AsSpan(57));
+        return bytes;
+    }
+}
+
+// Each projection coordinator owns exactly one board. Never wait on the wire
+// while holding the board, reconstruction or Ledger owner lock.
+internal sealed class PilotBoard
+{
+    private readonly object gate = new();
+    private readonly HashSet<PilotSender> listeners = new();
+    private PilotPosition position;
+
+    internal void Subscribe(PilotSender sender)
+    {
+        lock (gate)
+        {
+            listeners.Add(sender);
+            sender.Enqueue(position);
+        }
+    }
+
+    internal void Remove(PilotSender sender) { lock (gate) listeners.Remove(sender); }
+
+    internal void Change(PilotPosition next)
+    {
+        lock (gate)
+        {
+            if (position == next) return;
+            position = next;
+            foreach (var sender in listeners) sender.Enqueue(next);
+        }
+    }
+}
+
+internal sealed class PilotSender(Guid target, Guid epoch) : IDisposable
+{
+    private readonly Channel<PilotPosition> queue = Channel.CreateBounded<PilotPosition>(8);
+    private readonly object gate = new();
+    private PilotBoard? board;
+    private bool closed;
+    private int overflow;
+
+    internal void Attach(PilotBoard source)
+    {
+        lock (gate)
+        {
+            if (closed || board is not null) throw new IOException("Duplicate or closed subscription.");
+            board = source;
+            source.Subscribe(this);
+        }
+    }
+
+    internal void Enqueue(PilotPosition value)
+    {
+        if (!queue.Writer.TryWrite(value))
+        {
+            Volatile.Write(ref overflow, 1);
+            queue.Writer.TryComplete();
+        }
+    }
+
+    internal async Task Send(Stream pipe, SemaphoreSlim writes, CancellationToken stop)
+    {
+        long sequence = 0;
+        try
+        {
+            await foreach (var position in queue.Reader.ReadAllAsync(stop).ConfigureAwait(false))
+            {
+                if (Volatile.Read(ref overflow) != 0) throw new IOException("Pilot notice queue full.");
+                var frame = PilotWire.Frame(target, epoch, checked(++sequence), position);
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
+                deadline.CancelAfter(TimeSpan.FromSeconds(5));
+                await writes.WaitAsync(deadline.Token).ConfigureAwait(false);
+                try { await MutationPipeProtocol.Write(pipe, frame, deadline.Token).ConfigureAwait(false); }
+                finally { writes.Release(); }
+            }
+            if (Volatile.Read(ref overflow) != 0) throw new IOException("Pilot notice queue full.");
+        }
+        catch (Exception e) when (e is IOException or OperationCanceledException or ObjectDisposedException or ChannelClosedException)
+        {
+            pipe.Dispose(); // Never silently omit a transition.
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (gate)
+        {
+            closed = true;
+            board?.Remove(this);
+            queue.Writer.TryComplete();
+        }
+    }
+}
+
+internal sealed class PilotReceiver(Guid target, Guid epoch)
+{
+    private readonly object gate = new();
+    private readonly Channel<byte[]> replies = Channel.CreateBounded<byte[]>(1);
+    private TaskCompletionSource changed = NewSignal();
+    private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private long sequence;
+    private PilotPosition position;
+    private bool lost;
+    private int expected;
+    internal void Expect()
+    {
+        lock (gate)
+            if (lost || Interlocked.Exchange(ref expected, 1) != 0)
+                throw new IOException("Pilot reply not available.");
+    }
+    internal Guid Epoch => epoch;
+    internal long Sequence { get { lock (gate) return sequence; } }
+    internal PilotPosition Current { get { lock (gate) return position; } }
+
+    internal void Invalidate()
+    {
+        lock (gate)
+        {
+            lost = true;
+            position = default;
+            changed.TrySetResult();
+            replies.Writer.TryComplete();
+        }
+    }
+
+    internal void Accept(byte[] frame)
+    {
+        lock (gate)
+        {
+            if (lost || frame.Length != 73 || frame[0] != PilotWire.Tag ||
+                new Guid(frame.AsSpan(1,16)) != target || new Guid(frame.AsSpan(17,16)) != epoch ||
+                sequence == long.MaxValue || BinaryPrimitives.ReadInt64LittleEndian(frame.AsSpan(33)) != sequence + 1)
+                Reject();
+            var next = new PilotPosition(new Guid(frame.AsSpan(41,16)), new Guid(frame.AsSpan(57,16)));
+            if (next.Ready != (next.Checkpoint != Guid.Empty)) Reject();
+            sequence++;
+            position = next;
+            changed.TrySetResult();
+            changed = NewSignal();
+        }
+
+        void Reject()
+        {
+            Invalidate();
+            throw new IOException("Pilot subscription is stale or discontinuous.");
+        }
+    }
+
+    internal async Task<PilotPosition> After(long previous, CancellationToken stop)
+    {
+        Task signal;
+        lock (gate)
+        {
+            if (lost) throw new IOException("Pilot subscription ended.");
+            if (sequence > previous) return position;
+            signal = changed.Task;
+        }
+        await signal.WaitAsync(stop).ConfigureAwait(false);
+        lock (gate)
+        {
+            if (lost || sequence <= previous) throw new IOException("Pilot subscription ended.");
+            return position;
+        }
+    }
+
+    internal async Task Read(Stream pipe)
+    {
+        try
+        {
+            while (true)
+            {
+                var frame = await MutationPipeProtocol.Read(pipe, CancellationToken.None).ConfigureAwait(false);
+                if (frame[0] == PilotWire.Tag) Accept(frame);
+                else if (Interlocked.Exchange(ref expected, 0) != 1 || !replies.Writer.TryWrite(frame))
+                    throw new IOException("Unexpected pilot reply.");
+            }
+        }
+        catch (Exception e) when (e is IOException or LedgerException or ObjectDisposedException or OperationCanceledException or System.Net.Sockets.SocketException) { }
+        finally { Invalidate(); pipe.Dispose(); }
+    }
+
+    internal async Task<byte[]> Reply(CancellationToken stop)
+    {
+        try { return await replies.Reader.ReadAsync(stop).ConfigureAwait(false); }
+        catch (ChannelClosedException e) { throw new IOException("Pilot response stream closed.", e); }
+    }
+}
+
+// The pilot hosts one fixed target. This is an immutable join of an original
+// prepared obligation and its independent pending install, never an SQL lease.
+internal sealed class PilotCheckpoint
+{
+    internal readonly MutationDatabaseTarget Target;
+    internal readonly EventLogCustody.Ticket Ticket;
+    internal readonly ProjectionInstallEvidence Evidence;
+    private int settling;
+    private PilotCheckpoint(MutationDatabaseTarget target, EventLogCustody.Ticket ticket,
+        ProjectionInstallEvidence evidence) => (Target, Ticket, Evidence) = (target, ticket, evidence);
+
+    internal static void Require(bool valid)
+    {
+        if (!valid) throw new LedgerException("PROJECTION_RECOVERY_REQUIRED", 4,
+            "The interrupted checkpoint requires its original evidence.");
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("linux")]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    internal static PilotCheckpoint Bind(MutationDatabaseTarget target, Guid? location,
+        ProjectionReplayEntry? entry, ProjectionInstallReceipt.Recovery? state, EventLogCustody.Ticket[] debts)
+    {
+        Require(location is not null && location != Guid.Empty && debts.Length == 1 &&
+            entry is { State:"pending", Automatic:false } &&
+            state is { PendingWitness:true, CandidatePresent:true });
+        var e = state!.Evidence;
+        var t = debts[0];
+        Require(t is { Event:"PROJECTION_CHECKPOINT_COMMITTED", Sequence:0 } &&
+            t.Writer != Guid.Empty && t.Record != Guid.Empty &&
+            t.Correlation.DatabaseId == target.InstanceId && t.Correlation.LocationId == location &&
+            t.Correlation.RequestId is null && t.Correlation.ReplayId == e.ReplayId &&
+            t.Correlation.GenerationId == e.Generation && entry!.ReplayId == e.ReplayId &&
+            (entry.Generation is null || entry.Generation == e.Generation) &&
+            !e.PredecessorAbsent && e.StageLeaf is not null &&
+            t.Recovery is CheckpointLogRecovery proof &&
+            proof.TargetDigest == MutationCallBinding.TargetDigest(target) && proof.Matches(e));
+        t.Recovery!.Validate(t.Event, t.Correlation);
+        return new(target, t, e);
+    }
+
+    internal sealed record Permit(PilotCheckpoint Owner, MutationCallOperation Operation);
+    internal Permit Authorize(MutationAuthenticatedCall call, Guid? replay, Guid? generation)
+    {
+        var b = call.Binding;
+        Require(Volatile.Read(ref settling) == 0 && MutationCallBinding.SameTarget(Target,b.Target));
+        switch (b.Operation)
+        {
+            case MutationCallOperation.Identity:
+            case MutationCallOperation.WaitProjectionHint:
+            case MutationCallOperation.DiscoverProjectionWork:
+                break;
+            case MutationCallOperation.AcquireProjectionRead:
+                Require(b.Position == MutationCallBinding.SubscribePinned && generation is null);
+                break;
+            case MutationCallOperation.ClaimProjection:
+            case MutationCallOperation.ExecuteProjection:
+                Require(replay == Evidence.ReplayId);
+                break;
+            default: throw new LedgerException("PROJECTION_RECOVERY_REQUIRED",4,"Checkpoint recovery only.");
+        }
+        Require(b.Matches(MutationCallBinding.Create(Target,b.Operation,b.Request,position:b.Position,
+            replayId:replay,projectionGeneration:generation)));
+        return new(this,b.Operation);
+    }
+
+    internal bool Allows(Permit? permit, EventLogSchema.Correlation c, string name, bool probe)
+    {
+        if (permit?.Owner != this || c.DatabaseId != Target.InstanceId ||
+            c.LocationId != Ticket.Correlation.LocationId || c.RequestId is not null ||
+            (c.ReplayId is {} r && r != Evidence.ReplayId) ||
+            (c.GenerationId is {} g && g != Evidence.Generation)) return false;
+        if (probe) return name == "COMPONENT_READY" && Volatile.Read(ref settling) == 0;
+        return name switch {
+            "ELIGIBILITY_SCAN_STATE" => permit.Operation == MutationCallOperation.DiscoverProjectionWork,
+            "PROJECTOR_CONTEXT_CHANGED" => permit.Operation is MutationCallOperation.ClaimProjection
+                or MutationCallOperation.ExecuteProjection,
+            "REPLAY_PHASE_CHANGED" => permit.Operation is MutationCallOperation.ClaimProjection
+                or MutationCallOperation.ExecuteProjection && c.ReplayId == Evidence.ReplayId &&
+                c.GenerationId == Evidence.Generation,
+            "REQUEST_REJECTED" or "PROJECTION_FAILED" or "UNEXPECTED_EXCEPTION" or
+                "STORAGE_OPERATION_FAILED" or "CONFIG_LOAD_FAILED" => true,
+            _ => false
+        };
+    }
+
+    internal bool SettlementStarted => Volatile.Read(ref settling) == 1;
+
+    internal bool OnlyDebt(IReadOnlyList<EventLogSchema.Correlation> unresolved,
+        IReadOnlyDictionary<Guid,EventLogCustody.Ticket> historical) =>
+        unresolved.Count == 1 && unresolved[0] == Ticket.Correlation && historical.Count == 1 &&
+        historical.TryGetValue(Ticket.Record,out var original) && original == Ticket;
+
+    // A failed or uncertain settlement consumes this attempt. Only the existing
+    // writer can establish the retained ticket. Never emit a fresh checkpoint.
+    internal void BeginSettlement(Permit? permit, ProjectionInstallEvidence? confirmed)
+    {
+        Require(permit?.Owner == this && permit.Operation == MutationCallOperation.ExecuteProjection &&
+            confirmed == Evidence && Interlocked.CompareExchange(ref settling,1,0) == 0);
+    }
+}
+
+internal sealed partial class EventLogWriter
+{
+    internal volatile PilotCheckpoint? PilotPending;
+    internal Guid PilotDiagnostic(PilotCheckpoint.Permit p, string name, object? details,
+        EventDiagnosticContext context, EventLogSchema.Correlation correlation) =>
+        Submit(name, details, correlation, context.Root, context.Sink, context.FallbackRoot,
+            probe:details is null, deadline:context.LoggingDeadline,
+            cancellation:context.LoggingCancellation, pilot:p).Record;
+    // Only evaluated inside the existing serialized append. Never exempt a
+    // second obligation, a different prior writer or an actual write failure.
+    private bool PilotExact(PilotCheckpoint p) =>
+        component == "LEDGER_SERVICE" && p.OnlyDebt(unresolved,historical) &&
+        failedTargets.Count == 0 && !Flush.Failed;
+
+    private bool PilotAllows(Job job) =>
+        PilotPending is {} p && PilotExact(p) && job.Prepared is null && !job.ReserveOnly &&
+        p.Allows(job.Pilot,job.Correlation,job.Name,job.Probe);
+
+    internal void ArmPilot(PilotCheckpoint p)
+    {
+        if (!append.Wait(0)) throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
+        try
+        {
+            PilotCheckpoint.Require(PilotPending is null && PilotExact(p));
+            PilotPending = p;
+        }
+        finally { append.Release(); }
+    }
+}
+#endif

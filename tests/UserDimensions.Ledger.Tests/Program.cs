@@ -1,6 +1,26 @@
 using System.Security.Cryptography;
 using UserDimensions.Ledger;
 
+#if UDDL_WAL_PILOT
+if (args is ["--wal-pilot-restart", ..])
+{
+    if (!PackagedWal.IsRestart(args)) return 2;
+    Tests.InterruptAt = args[1];
+    Console.WriteLine($"BOOTSTRAP wal-restart phase={Tests.InterruptAt}");
+    if (!OperatingSystem.IsLinux())
+    {
+        Console.Error.WriteLine("Packaged WAL requires Linux.");
+        return 2;
+    }
+    await Tests.WalPilot(args[2], args[3], args[4], args[5], true);
+    return 0;
+}
+if (OperatingSystem.IsLinux() && args is ["--wal-pilot" or "--wal-pilot-replay", var pilotModule, var pilotDigest, var pilotReader, var readerDigest])
+{
+    await Tests.WalPilot(pilotModule,pilotDigest,pilotReader,readerDigest,args[0] == "--wal-pilot-replay");
+    return 0;
+}
+#endif
 if (OperatingSystem.IsWindows() && args is ["--projection-push-cost"])
 { Tests.PushCost().GetAwaiter().GetResult(); return 0; }
 if (OperatingSystem.IsWindows() && args is ["--projection-push-native"])

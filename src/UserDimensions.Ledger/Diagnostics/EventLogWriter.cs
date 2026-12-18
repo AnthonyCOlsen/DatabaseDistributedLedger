@@ -53,7 +53,11 @@ internal sealed partial class EventLogWriter : IDisposable
     private bool resumePending;
     private sealed record Job(string Name, JsonElement Details, EventLogSchema.Correlation Correlation,
         string Root, string Sink, string? FallbackRoot, long Timestamp, long Elapsed, long Deadline,
-        bool ReserveOnly = false, EventLogCustody.Ticket? Prepared = null, bool BindRequestOnly = false, bool ResolveUnusedOverride = false, bool Probe = false, ServiceRecoveryProof? Recovery=null, EventLogCustody.Ticket? Historical=null,bool ValidationCompletion=false);
+        bool ReserveOnly = false, EventLogCustody.Ticket? Prepared = null, bool BindRequestOnly = false, bool ResolveUnusedOverride = false, bool Probe = false, ServiceRecoveryProof? Recovery=null, EventLogCustody.Ticket? Historical=null,bool ValidationCompletion=false
+#if UDDL_WAL_PILOT
+        ,PilotCheckpoint.Permit? Pilot=null
+#endif
+        );
     internal Guid WriterId {get{lock(gate)return writer;}}
     private long RawElapsed
     {
@@ -91,7 +95,11 @@ internal sealed partial class EventLogWriter : IDisposable
         long? deadline=null,CancellationToken cancellation=default) =>
         Submit(ticket.Event,details,ticket.Correlation,root,sink,fallbackRoot,prepared:ticket,deadline:deadline,cancellation:cancellation);
     private EventLogCustody.Ticket Submit(string name,object? details,EventLogSchema.Correlation correlation,
-        string root,string sink,string? fallbackRoot,bool reserveOnly=false,EventLogCustody.Ticket? prepared=null,bool bindRequestOnly=false,bool resolveUnusedOverride=false,bool probe=false,long? deadline=null,CancellationToken cancellation=default,ServiceRecoveryProof? recovery=null,EventLogCustody.Ticket? historicalTicket=null,bool validationCompletion=false)
+        string root,string sink,string? fallbackRoot,bool reserveOnly=false,EventLogCustody.Ticket? prepared=null,bool bindRequestOnly=false,bool resolveUnusedOverride=false,bool probe=false,long? deadline=null,CancellationToken cancellation=default,ServiceRecoveryProof? recovery=null,EventLogCustody.Ticket? historicalTicket=null,bool validationCompletion=false
+#if UDDL_WAL_PILOT
+        ,PilotCheckpoint.Permit? pilot=null
+#endif
+        )
     {
         // Diagnostic-only startup never probes or creates an unqualified sink.
         if(unavailableAtStart || insideWriter || closed)throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
@@ -126,6 +134,9 @@ internal sealed partial class EventLogWriter : IDisposable
             var job=new Job(name,captured,correlation,root,sink,fallbackRoot,
                 utc().ToUnixTimeMilliseconds(),RawElapsed,expires,reserveOnly,prepared,
                 bindRequestOnly,resolveUnusedOverride,probe,recovery,historicalTicket,validationCompletion);
+#if UDDL_WAL_PILOT
+            if (pilot is not null) job=job with {Pilot=pilot};
+#endif
             var result=Execute(job,cancellation);
             succeeded=true;
             return result with {WaitedMilliseconds=checked(spent+
@@ -397,11 +408,20 @@ internal sealed partial class EventLogWriter : IDisposable
                 Probe=false,BindRequestOnly=false,ResolveUnusedOverride=false,Historical=null,Recovery=null});
         }
         if (Stopwatch.GetTimestamp() >= job.Deadline) throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
+#if UDDL_WAL_PILOT
+        if(job.Historical is {} retained && PilotPending is {} pendingPilot)
+            PilotCheckpoint.Require(retained == pendingPilot.Ticket && PilotExact(pendingPilot) &&
+                pendingPilot.SettlementStarted);
+#endif
         if(job.Historical is {} originalTicket)return RecoverEstablished(job,originalTicket);
         // Recovery has to authenticate the original block bytes. Its read-only
         // validation records still require full custody, deadlines and readability.
         // This exception grants no admission or publication capability.
-        if (unresolved.Any(c => SameTarget(c, job.Correlation)) && !IsValidationObservation(job))
+        if (unresolved.Any(c => SameTarget(c, job.Correlation)) && !IsValidationObservation(job)
+#if UDDL_WAL_PILOT
+            && !PilotAllows(job)
+#endif
+            )
             throw new EventLogFailure("EVENT_LOG_UNAVAILABLE") { HistoricalFence = true };
         if(job.ResolveUnusedOverride)
         {

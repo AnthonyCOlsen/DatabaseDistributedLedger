@@ -556,6 +556,9 @@ internal sealed class MutationHost : IDisposable
             }
             catch(Exception error)
             {
+#if UDDL_WAL_PILOT
+                PilotTrace.Failure("execute", error);
+#endif
                 call.Diagnostic?.ProjectionFailed(error, replayId);
                 if(error is not (LedgerException or IOException or UnauthorizedAccessException or OperationCanceledException))
                     EventDiagnostics.Emit("UNEXPECTED_EXCEPTION",new{error=new EventLogSchema.Error("UNEXPECTED_EXCEPTION"),possible_effect=(bool?)null});
@@ -590,6 +593,10 @@ internal sealed class MutationHost : IDisposable
             var result = challenges.Consume(Bind(supplied, operation, request, intent, position, consent, historyInput, configuration, replayId, projectionGeneration), proof);
             LastDiagnostic=result.Diagnostic=host.EventLog?.For(result.Binding);
             LastDiagnostic?.RequireHealthy();
+#if UDDL_WAL_PILOT
+            if (LastDiagnostic?.Writer.PilotPending is {} pending)
+                LastDiagnostic.Pilot = pending.Authorize(result,replayId,projectionGeneration);
+#endif
             if(LastDiagnostic is { Correlation.RequestId: not null } diagnostic)
             diagnostic.Emit("SERVICE_REQUEST_STATE", new {
                 phase="AUTHENTICATED_RECEIVED",outcome="PENDING",required_count=(string?)null,
@@ -633,6 +640,15 @@ internal sealed class MutationHost : IDisposable
                 service => service.ClaimProjection(call, correlation, replayId, projectionContext), 1024);
         }
 
+#if UDDL_WAL_PILOT
+        internal Task<MutationRoutedProjectionHint> StartPilotFeed(MutationDatabaseTarget supplied,
+            MutationDatabaseProof proof, Guid correlation, PilotSender sender)
+        {
+            var call = Authenticate(supplied, proof, MutationCallOperation.WaitProjectionHint, correlation);
+            return host.Submit(host.Resolve(call), call,
+                service => service.StartPilotFeed(call, correlation, sender), 1024);
+        }
+#else
         internal async Task<MutationRoutedProjectionHint> WaitProjectionHint(MutationDatabaseTarget supplied,
             MutationDatabaseProof proof, Guid correlation, CancellationToken stop)
         {
@@ -647,6 +663,7 @@ internal sealed class MutationHost : IDisposable
                 "The original advisory connection is no longer available.");
             return new(target, correlation, signaled);
         }
+#endif
 
         internal Task<MutationRoutedProjectionWork> DiscoverProjectionWork(MutationDatabaseTarget supplied,
             MutationDatabaseProof proof, Guid correlation)

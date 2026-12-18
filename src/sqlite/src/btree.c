@@ -2597,7 +2597,11 @@ int sqlite3BtreeOpen(
   /* UDDL-TODO: route supported mutations to the ledger. No file-backed
   ** B-tree, including ATTACH/VACUUM destinations or temporary databases,
   ** may reach pager recovery or a write transaction in the interim. */
-  if( !isMemdb && !sqlite3IsMemdb(pVfs) ) return SQLITE_CANTOPEN;
+  if( !isMemdb && !sqlite3IsMemdb(pVfs)
+#if defined(UDDL_WAL_READER) || defined(UDDL_WAL_PROJECTOR)
+      && !PILOT_MAIN(zFilename,vfsFlags)
+#endif
+  ) return SQLITE_CANTOPEN;
 #endif
 
   /* Only a BTREE_SINGLE database can be BTREE_UNORDERED */

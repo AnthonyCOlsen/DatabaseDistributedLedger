@@ -55,6 +55,14 @@ internal sealed partial class MutationService
             if (position == MutationCallBinding.SubscribePinned && generation is { } original)
                 reconstruction.RequireSameGeneration(original);
             var (progress, ready) = reconstruction.Observe();
+#if UDDL_WAL_PILOT
+            if (call.Diagnostic?.Pilot is {} recovery)
+            {
+                PilotCheckpoint.Require(!ready && recovery.Operation == MutationCallOperation.AcquireProjectionRead &&
+                    recovery.Owner == call.Diagnostic.Writer.PilotPending && generation is null &&
+                    position == MutationCallBinding.SubscribePinned);
+            }
+#endif
             (long Latest, long Until) horizon = default;
             if (ready && progress is not null)
             {
@@ -78,6 +86,11 @@ internal sealed partial class MutationService
                 {
                     var latest = new ProjectionReplayJournal(serviceRoot, databaseTarget, checkpoints, serviceFiles)
                         .ReadLatestForOwner(reconcile: false);
+#if UDDL_WAL_PILOT
+                    if (call.Diagnostic?.Pilot is {} denied)
+                        PilotCheckpoint.Require(latest is { State:"pending", Automatic:false } &&
+                            latest.ReplayId == denied.Owner.Evidence.ReplayId);
+#endif
                     var refusal = FreshProjectionRefusal(latest, ProjectionNativeImage.HasInstalledDescriptor(serviceRoot));
                     if (refusal is not null)
                         throw new LedgerException(refusal, 4, "A consistent projection is unavailable.",
@@ -92,7 +105,13 @@ internal sealed partial class MutationService
                 Errors.Require(subscription is not null && owner.Connected && ready && progress is not null,
                     "REPLAY_IN_PROGRESS", 4, "Projection subscription unavailable.");
                 var current = reconstruction.Subscribe(subscription!, horizon.Latest);
+#if UDDL_WAL_PILOT
+                if (pilotWriter is null || !pilotWriter.Matches(progress!) || current.ImageHash != progress!.ImageHash)
+                    throw new LedgerException("PROJECTION_RECOVERY_REQUIRED", 4, "Pilot snapshot not verified.");
+                return new(databaseTarget, leaseId, current.Generation, false, pilotWriter.Snapshot)
+#else
                 return new(databaseTarget, leaseId, current.Generation, false, current.ImageHash)
+#endif
                     { ValidBeforeUtcMs = horizon.Until };
             }
             var physicalFenceIdentity = generation is null && position != MutationCallBinding.FenceFirstOpen
@@ -138,7 +157,11 @@ internal sealed partial class MutationService
         var active = CaptureOwnedProjectionHistory();
         var required = ProjectionSchedule.Observe(active, progress, observedUtcMs, delaySeconds).Required;
         if (required != ProjectionSchedule.Work.Reconstruct &&
+#if UDDL_WAL_PILOT
+            pilotWriter is not null && pilotWriter.Matches(progress))
+#else
             ProjectionImageInstaller.MatchesClosedImage(databaseTarget.DatabasePath, progress.ImageHash))
+#endif
             return active;
         reconstruction.RequireReconciliation(revalidateReaders: true);
         projectionAdvisory.Signal();

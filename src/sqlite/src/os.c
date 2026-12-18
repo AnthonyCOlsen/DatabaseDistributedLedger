@@ -226,7 +226,16 @@ int sqlite3OsOpen(
   ** supplied by the caller. This also rejects journal/WAL/sorter spills
   ** before xOpen can create, recover, truncate or map a physical file. */
 #ifndef SQLITE_OMIT_DESERIALIZE
-  if( !sqlite3IsMemdb(pVfs) )
+#ifdef UDDL_WAL_READER
+  if( pilotOpening && (flags&SQLITE_OPEN_WAL) ){
+    flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_WAL | SQLITE_OPEN_NOFOLLOW;
+  }
+#endif
+  if( !sqlite3IsMemdb(pVfs)
+#if defined(UDDL_WAL_READER) || defined(UDDL_WAL_PROJECTOR)
+      && !PILOT_MAIN(zPath,flags) && !PILOT_SIDECAR(zPath,flags)
+#endif
+  )
 #endif
   {
     pFile->pMethods = 0;
@@ -247,6 +256,9 @@ int sqlite3OsOpen(
 int sqlite3OsDelete(sqlite3_vfs *pVfs, const char *zPath, int dirSync){
 #ifdef SQLITE_ENABLE_UDDL_STEP2A
   /* UDDL-TODO: qualify cleanup ownership; deletion is a mutation too. */
+#ifdef UDDL_WAL_PROJECTOR
+  if( !PILOT_DELETE(zPath) )
+#endif
   return SQLITE_IOERR_DELETE;
 #endif
   DO_OS_MALLOC_TEST(0);

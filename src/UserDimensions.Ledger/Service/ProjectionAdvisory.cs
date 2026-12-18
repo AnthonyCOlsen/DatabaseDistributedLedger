@@ -35,6 +35,16 @@ internal sealed record MutationRoutedProjectionHint(MutationDatabaseTarget Targe
 internal sealed partial class MutationService
 {
     private readonly ProjectionAdvisory projectionAdvisory = new();
+#if UDDL_WAL_PILOT
+    internal MutationRoutedProjectionHint StartPilotFeed(MutationAuthenticatedCall call, Guid correlation, PilotSender sender)
+    {
+        _ = ObserveProjectionPulse(call, correlation); // same per-call proof and database binding
+        Errors.Require(databaseTarget.DatabasePath == ProjectionStagingWriter.PilotWriter.Target,
+            "SERVICE_BINDING_MISMATCH", 4, "Unexpected pilot target.");
+        sender.Attach(reconstruction.Push);
+        return new(databaseTarget, correlation, true);
+    }
+#endif
 
     internal Task ObserveProjectionPulse(MutationAuthenticatedCall call, Guid correlation)
     {

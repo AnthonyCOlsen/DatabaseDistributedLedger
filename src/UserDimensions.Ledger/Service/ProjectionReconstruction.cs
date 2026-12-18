@@ -22,6 +22,27 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
     private readonly object sync = new();
     private readonly ProjectionGenerationGate admission = new();
     private readonly HashSet<ProjectionReadiness.Subscription> readers = new();
+#if UDDL_WAL_PILOT
+    internal readonly PilotBoard Push = new();
+
+    [SupportedOSPlatform("linux")]
+    [SupportedOSPlatform("windows")]
+    internal void PublishPilot(ProjectionApplicationContext writer, ProjectionStagingWriter.VerifiedProgress installed, bool seed)
+    {
+        lock (sync)
+        {
+            if (seed) writer.Lost.Register(() =>
+            {
+                lock (sync) if (installedOwner == writer) Push.Change(default);
+            });
+            var (progress, ready) = Observe();
+            if (!ready || installedOwner != writer || progress != installed)
+                Push.Change(default);
+            else
+                Push.Change(new(installed.Generation, installed.Checkpoint));
+        }
+    }
+#endif
     private bool draining;
     private long latestApplied = long.MinValue;
 
@@ -96,6 +117,9 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
     {
         lock (sync)
         {
+#if UDDL_WAL_PILOT
+            Push.Change(default);
+#endif
             foreach (var reader in readers) reader.Revoke(reason);
             readers.Clear();
             latestApplied = long.MinValue;
@@ -328,14 +352,22 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
     [SupportedOSPlatform("linux")]
     [SupportedOSPlatform("windows")]
     internal ProjectionStagingWriter.Stage BuildPrivateStage(Attempt attempt, ProjectionApplicationContext context, string stagingRoot,
+#if UDDL_WAL_PILOT
+        ProjectionReplayPlan cut, CancellationToken stop = default, ProjectionNativeImage? engine = null, string? privateWal = null)
+#else
         ProjectionReplayPlan cut, CancellationToken stop = default, ProjectionNativeImage? engine = null)
+#endif
     {
         Errors.Require(MutationCallBinding.SameTarget(target, cut.Target), "SERVICE_BINDING_MISMATCH", 4,
             "The projection cut differs from its original destination.");
         using var writer = EnterWriter(attempt, context, mayTouchOfficial: false);
         EventDiagnostics.Phase("REBUILDING",attempt.ReplayId,attempt.Generation,cut.HistoryDigest,0,cut.EventIds.Count);
         EventDiagnostics.RequireHealthy();
+#if UDDL_WAL_PILOT
+        return ProjectionStagingWriter.Write(stagingRoot, cut, attempt.Generation, stop, engine, privateWal);
+#else
         return ProjectionStagingWriter.Write(stagingRoot, cut, attempt.Generation, stop, engine);
+#endif
     }
 
     // Run only inside the original owner's validated writer boundary. The
@@ -345,7 +377,12 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
     [SupportedOSPlatform("windows")]
     internal ProjectionStagingWriter.VerifiedProgress InstallTrusted(Attempt attempt,
         ProjectionApplicationContext context, ProjectionReplayPlan cut, ProjectionStagingWriter.Stage stage, ProjectionNativeImage engine,
+#if UDDL_WAL_PILOT
+        ProjectionInstallReceipt receipts, ProjectionReplayJournal replay, DurableFiles files, Action beginReservation, CancellationToken stop,
+        ProjectionStagingWriter.PilotWriter? retiring = null, Action<ProjectionStagingWriter.VerifiedProgress>? reopen = null)
+#else
         ProjectionInstallReceipt receipts, ProjectionReplayJournal replay, DurableFiles files, Action beginReservation, CancellationToken stop)
+#endif
     {
         Errors.Require(MutationCallBinding.SameTarget(target, cut.Target), "SERVICE_BINDING_MISMATCH", 4,
             "The projection cut differs from its original destination.");
@@ -361,6 +398,11 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
                 checkedStage.CutoffUtcMs == cut.CutoffUtcMs &&
                 checkedStage.Applied.SequenceEqual(cut.EventIds.Zip(cut.SignedHashes, KeyValuePair.Create)),
                 "PROJECTION_STAGE_INVALID", 4, "The staged transaction differs from its claimed finite projection cut.");
+#if UDDL_WAL_PILOT
+            Errors.Require((retiring is null) == (reopen is null), "PROJECTION_STAGE_INVALID", 4,
+                "Incomplete WAL rotation boundary.");
+            retiring?.ValidateReplacement(cut, stage, checkedStage, stop);
+#endif
             stop.ThrowIfCancellationRequested();
             using var physicalFence = PrepareFencedInstall(files, attempt.ReplayId, attempt.Generation,
                 stage, out bool predecessorAbsent, out var checkpoint);
@@ -372,8 +414,23 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
             writer.BeginOfficialEffects();
             // After reservation, cancellation cannot make a possibly installed
             // generation disappear. Either produce evidence or remain gated.
+#if UDDL_WAL_PILOT
+            retiring?.Retire();
+            if (retiring is not null && PilotTrace.Boundary is {} boundary)
+            {
+                PilotCheckpoint.Require(checkpoint is not null);
+                PilotTrace.Phase($"reserved record={checkpoint!.RecordId:D} writer={EventDiagnostics.Current!.Writer.WriterId:D} checkpoint={stage.Checkpoint:D}");
+                boundary("before", attempt.ReplayId, stage);
+            }
+#endif
             ProjectionImageInstaller.Publish(target, stage, prior, files, predecessorAbsent);
+#if UDDL_WAL_PILOT
+            if (retiring is not null) PilotTrace.Boundary?.Invoke("after", attempt.ReplayId, stage);
+#endif
             verified = receipts.ConfirmReserved(attempt.ReplayId);
+#if UDDL_WAL_PILOT
+            reopen?.Invoke(verified);
+#endif
             EventDiagnostics.Current?.ObserveCheckpoint(verified.Checkpoint, verified.Generation);
             checkpoint?.Complete(EventDiagnostics.CheckpointDetails(verified));
             EventDiagnostics.Phase("ACTIVATING",attempt.ReplayId,attempt.Generation,cut.HistoryDigest,cut.EventIds.Count,cut.EventIds.Count);

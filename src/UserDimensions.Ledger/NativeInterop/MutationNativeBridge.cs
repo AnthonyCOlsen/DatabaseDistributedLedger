@@ -618,6 +618,12 @@ public static class MutationNativeBridge
 
     [SupportedOSPlatform("windows")]
     [SupportedOSPlatform("linux")]
+#if UDDL_WAL_PILOT
+    // A private in-process fixture supplies the provisioned endpoint. The normal
+    // installed-client setup, Unix peer checks and every per-call proof remain.
+    internal static (MutationDatabaseTarget Target, MutationClientRoute Route)? PilotBinding;
+    internal static PilotReceiver? PilotLastReader { get; private set; }
+#endif
     private static int Open(byte[] bytes, byte[] result)
     {
         Errors.Require(bytes.Length > Header && bytes.Length - Header <= 128000, "NATIVE_CALL_INVALID", 2,
@@ -634,7 +640,15 @@ public static class MutationNativeBridge
         try
         {
             var target = MutationInstalledClient.Target(path);
+#if UDDL_WAL_PILOT
+            if (PilotBinding is not { } binding || target.DatabasePath != ProjectionStagingWriter.PilotWriter.Target ||
+                !MutationCallBinding.SameTarget(target, binding.Target) || binding.Route.Unix is null)
+                throw new LedgerException("SERVICE_BINDING_MISMATCH", 4, "No matching pilot endpoint.");
+            var route = binding.Route;
+            MutationClientSetup.RequireOriginalRoute(target, route);
+#else
             var route = MutationInstalledClient.Resolve(target);
+#endif
             client = MutationInstalledClient.Open(target, route);
             using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             var reply = client.Identity(Guid.NewGuid(), stop.Token).GetAwaiter().GetResult();
@@ -643,7 +657,11 @@ public static class MutationNativeBridge
                 Code(result, reply.Code);
                 return CantOpen;
             }
+#if UDDL_WAL_PILOT
+            PilotLastReader = client.Feed;
+#else
             ProjectionApplicationWorker.EnsureStarted(target, MutationInstalledClient.SpoolRoot(target), route);
+#endif
             // Only a successful authenticated identity reply establishes the fork's sink.
             NativeEventLog.Context(target, EventCallCorrelation.Current)?.Check();
             opened = new(client);
