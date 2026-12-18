@@ -53,7 +53,30 @@ public static class LedgerServiceManagement
                 "Use ledgerctl service run|dispatch|dispatch-provision --registry ABS.");
             if (OperatingSystem.IsLinux() && args[1] == "run")
             {
+#if UDDL_WAL_PILOT
+                // This test package can only host the disposable container target.
+                // Keep the ordinary CLI, signal handler, IPC and registry checks.
+                var cut = Environment.GetEnvironmentVariable("UDDL_TEST_CUT");
+                Errors.Require(args[3] == "/work/case/host-state/registry.json" &&
+                    cut is "before" or "after" or "recover" && LinuxServicePaths.EffectiveUid() != 0,
+                    "SERVICE_CONFIGURATION_UNAVAILABLE", 4, "Private package scope mismatch.");
+                PilotTrace.Restart = cut == "recover";
+                if (!PilotTrace.Restart)
+                    PilotTrace.Boundary = (phase, replay, stage) =>
+                    {
+                        if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException();
+                        if (phase != cut) return;
+                        stdout.WriteLine($"HELD {Environment.ProcessId} {phase} {replay:D} {stage.Generation:D} {stage.Checkpoint:D}");
+                        stdout.Flush();
+                        using var hold = new ManualResetEventSlim();
+                        hold.Wait(TimeSpan.FromSeconds(15), stop);
+                        throw new IOException("Interruption controller did not stop the held worker.");
+                    };
+                RunLinux(args[3], new LinuxMutationEndpoint("/work/case/s", LinuxServicePaths.EffectiveUid(),
+                    "/work/case/owner.lock"), stdout, stderr, stop);
+#else
                 RunLinux(args[3], LinuxMutationEndpoint.Installed(), stdout, stderr, stop);
+#endif
                 return 0;
             }
             if (!OperatingSystem.IsWindows())

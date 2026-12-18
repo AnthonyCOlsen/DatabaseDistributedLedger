@@ -15,6 +15,11 @@ internal sealed class ProjectionSqliteApi
 
     internal ProjectionSqliteApi(IntPtr library)
     {
+#if UDDL_WAL_PILOT
+        FileControl = Export<ControlCall>(library, "sqlite3_file_control");
+        if (NativeLibrary.TryGetExport(library, "openPilotWriter", out var pilotOpen))
+            OpenWriter = Marshal.GetDelegateForFunctionPointer<OpenV2Call>(pilotOpen);
+#endif
         OpenV2 = Export<OpenV2Call>(library, "sqlite3_open_v2");
         Close = Export<CloseCall>(library, "sqlite3_close");
         PrepareV2 = Export<PrepareV2Call>(library, "sqlite3_prepare_v2");
@@ -42,6 +47,12 @@ internal sealed class ProjectionSqliteApi
     private static T Export<T>(IntPtr library, string name) where T : Delegate
         => Marshal.GetDelegateForFunctionPointer<T>(NativeLibrary.GetExport(library, name));
 
+#if UDDL_WAL_PILOT
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate int ControlCall(IntPtr db, IntPtr name, int op, ref int moved);
+    internal ControlCall FileControl { get; }
+    internal OpenV2Call? OpenWriter { get; }
+#endif
     internal OpenV2Call OpenV2 { get; }
     internal CloseCall Close { get; }
     internal PrepareV2Call PrepareV2 { get; }

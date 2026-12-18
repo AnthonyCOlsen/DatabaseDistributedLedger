@@ -47,8 +47,31 @@ internal sealed class ProjectionExecutionWork(ProjectionReconstruction reconstru
         reconstruction.HoldPreparedAttempt(hook, Attempt, Owner, stop);
 #endif
 
+#if UDDL_WAL_PILOT
+    internal ProjectionStagingWriter.VerifiedProgress? WalBase { get; init; }
+
+    internal Built BuildReplacement(OwnedProjectionHistory active, long now, CancellationToken stop, bool refresh = false)
+    {
+        var baseline = WalBase!;
+        var cutoff = checked(now - config.ProjectionDelaySeconds * 1000);
+        Errors.Require(cutoff >= baseline.CutoffUtcMs, "PROJECTION_CUT_CHANGED", 4,
+            "The WAL eligibility horizon moved backwards.");
+        // Preserve exactly the prior event and time cut for the equivalence case.
+        if (ProjectionReplayPlan.HistoryFingerprint(active.Blocks) == baseline.HistoryDigest)
+            cutoff = baseline.CutoffUtcMs;
+        var cut = ProjectionReplayPlan.FromOwnedHistory(target, active, cutoff, stop, prior, null);
+        var root = Path.GetDirectoryName(target.DatabasePath)!;
+        return new(cut, reconstruction.BuildPrivateStage(Attempt!, Owner, root, cut, stop, Engine,
+            refresh ? ProjectionStagingWriter.PilotWriter.PrivateRefresh : ProjectionStagingWriter.PilotWriter.PrivateB));
+    }
+#endif
+
     internal Built Build(CancellationToken stop)
     {
+#if UDDL_WAL_PILOT
+        if (WalBase is not null)
+            return BuildReplacement(history, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), stop);
+#endif
         var cutoff = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - config.ProjectionDelaySeconds * 1000;
         var plan = ProjectionReplayPlan.FromOwnedHistory(target, history, cutoff, stop,
             prior, AppendProgress?.Applied);
@@ -88,6 +111,34 @@ internal sealed partial class MutationService
                 "PROJECTION_CUT_CHANGED", 4, "The original projection work is no longer selected.");
             using var engine = ProjectionNativeImage.OpenInstalled(serviceRoot);
             var receipts = new ProjectionInstallReceipt(serviceRoot, databaseTarget, checkpoints, serviceFiles, engine);
+#if UDDL_WAL_PILOT
+            if (pilotWriter is { } pilot)
+            {
+                if (latest!.State == "pending")
+                {
+                    Errors.Require(!latest.Automatic && pilot.CanReplace &&
+                        receipts.ReadConfirmedEvidence()?.Generation == pilot.Current.Generation &&
+                        receipts.ReadRecovery(replayId) is null &&
+                        reconstruction.Observe().LastProgress?.Checkpoint == pilot.Current.Checkpoint,
+                        "PROJECTION_RECOVERY_REQUIRED", 4, "An uncertain pilot installation must remain fenced.");
+                    return null;
+                }
+                // A consumed pilot never restores the old closed seed as current.
+                var (pinned, admitted) = reconstruction.Observe();
+                var proof = receipts.ReadConfirmedEvidence();
+                Errors.Require(latest!.State == "complete" && admitted && pinned is not null &&
+                    proof?.Checkpoint == pinned.Checkpoint && proof.ReplayId == replayId &&
+                    reconstruction.OwnsCheckpoint(owner) && pilot.Matches(pinned),
+                    "PROJECTION_RECOVERY_REQUIRED", 4, "Pilot cannot recover or reuse a consumed checkpoint.");
+                return null;
+            }
+#endif
+#if UDDL_WAL_PILOT
+            if (PilotTrace.Restart)
+                Errors.Require(latest is { State: "pending", Automatic: false } &&
+                    receipts.ReadRecovery(replayId) is { PendingWitness: true, CandidatePresent: true },
+                    "PROJECTION_RECOVERY_REQUIRED", 4, "Expected one witnessed interrupted replacement.");
+#endif
             if (receipts.ReadRecovery(replayId) is not { } recovery)
             {
                 reconstruction.ReconcileUnreserved(replayId, () =>
@@ -135,8 +186,49 @@ internal sealed partial class MutationService
             using (ProjectionReadFence.AcquireWriter(databaseTarget, serviceFiles))
             {
                 EventDiagnostics.Phase("RECONCILING",replayId,recovery.Evidence.Generation);
+#if UDDL_WAL_PILOT
+                PilotCheckpoint? pending = null;
+                if (PilotTrace.Restart)
+                {
+                    EventDiagnostics.RequireHealthy();
+                    pending = call.Diagnostic?.Writer.PilotPending;
+                    PilotCheckpoint.Require(pending is not null && pending == call.Diagnostic?.Pilot?.Owner &&
+                        pending.Evidence == recovery.Evidence && recovery.PendingWitness && recovery.CandidatePresent &&
+                        owner.Connected && !reconstruction.Observe().Ready);
+                }
+                var stoppedCut = PilotTrace.Restart
+                    ? ProjectionStagingWriter.PilotWriter.CheckInterrupted(databaseTarget, serviceRoot,
+                        recovery.Evidence, engine, history, nowCutoff) : null;
+#endif
                 progress = receipts.Reconcile(recovery,
                     candidate => nowCutoff >= candidate.CutoffUtcMs && RemainsCanonical(candidate));
+#if UDDL_WAL_PILOT
+                if (stoppedCut is not null)
+                {
+                    Errors.Require(progress is not null && RemainsCanonical(progress) &&
+                        ExactPilotCut(CaptureOwnedProjectionHistory(), stoppedCut),
+                        "PROJECTION_RECOVERY_REQUIRED", 4, "The recovered cut changed.");
+                    var recoveryLog = call.Diagnostic!;
+                    recoveryLog.RequireHealthy();
+                    var confirmed = receipts.ReadConfirmedEvidence();
+                    var detail = ((CheckpointLogRecovery)pending!.Ticket.Recovery!).VerifiedDetail(confirmed,progress);
+                    PilotCheckpoint.Require(detail is not null && owner.Connected);
+                    pending.BeginSettlement(recoveryLog.Pilot,confirmed);
+                    var replacement = ProjectionStagingWriter.PilotWriter.RestoreStopped(databaseTarget,
+                        serviceRoot, serviceFiles, progress!, recovery.Evidence, stoppedCut);
+                    try
+                    {
+                        recoveryLog.RequireHealthy();
+                        recoveryLog.Writer.Establish(pending.Ticket,detail!,recoveryLog.Root);
+                        recoveryLog.RequireHealthy();
+                        PilotCheckpoint.Require(recoveryLog.Writer.Outstanding(databaseTarget).Length == 0 && owner.Connected);
+                        recoveryLog.ObserveCheckpoint(progress!.Checkpoint,progress.Generation);
+                        PilotTrace.Phase($"settled record={pending.Ticket.Record:D} writer={pending.Ticket.Writer:D} checkpoint={progress.Checkpoint:D}");
+                        pilotWriter = replacement;
+                    }
+                    catch { replacement.Dispose(); throw; }
+                }
+#endif
                 if (progress is null)
                 {
                     // Reconcile returned only after verifying the predecessor and
@@ -144,13 +236,32 @@ internal sealed partial class MutationService
                     writer.ConfirmAbandonedInstall();
                     return null;
                 }
+#if UDDL_WAL_PILOT
+                if (pending is null)
+                    EventDiagnostics.Checkpoint(progress,replayId);
+#else
                 EventDiagnostics.Checkpoint(progress,replayId);
+#endif
                 _ = journal.End(replayId, progress.Generation, progress.Applied.Count);
+#if UDDL_WAL_PILOT
+                if (pending is not null)
+                {
+                    EventDiagnostics.RequireHealthy();
+                    PilotCheckpoint.Require(owner.Connected && RemainsCanonical(progress));
+                }
+#endif
             }
             if (RemainsCanonical(progress))
             {
                 RefreshProjectionStat(history, progress);
                 reconstruction.CompleteVerified(attempt, owner, progress.Generation, progress.ImageHash, progress);
+#if UDDL_WAL_PILOT
+                if (PilotTrace.Restart)
+                {
+                    reconstruction.PublishPilot(owner, progress, seed: true);
+                    call.Diagnostic!.Writer.PilotPending = null;
+                }
+#endif
             }
             else
                 reconstruction.KeepReconciledClosed(attempt, progress);
@@ -210,6 +321,17 @@ internal sealed partial class MutationService
                     EventDiagnostics.RequireHealthy();
                     attempt.StatPrepared = true;
                 }
+#if UDDL_WAL_PILOT
+                if (pilotWriter is { } retiring)
+                {
+                    Errors.Require(retiring.CanReplace && progress?.Generation == retiring.Current.Generation &&
+                        reconstruction.Observe().LastProgress?.Checkpoint == retiring.Current.Checkpoint,
+                        "PROJECTION_RECOVERY_REQUIRED", 4, "The original WAL witness is unavailable.");
+                    return new(reconstruction, replayId, attempt, owner, databaseTarget, history, config,
+                        retiring.Current.Applied.Values.ToHashSet(StringComparer.Ordinal), engine)
+                        { WalBase = retiring.Current };
+                }
+#endif
                 return new(reconstruction, replayId, attempt, owner, databaseTarget, history, config,
                     progress?.Applied.Values.ToHashSet(StringComparer.Ordinal), engine);
             }
@@ -222,6 +344,9 @@ internal sealed partial class MutationService
         ProjectionExecutionWork work, ProjectionExecutionWork.Built built, CancellationToken stop)
     {
         Enter();
+#if UDDL_WAL_PILOT
+        ProjectionExecutionWork.Built? refreshed = null;
+#endif
         try
         {
             var replayId = work.ReplayId;
@@ -229,6 +354,25 @@ internal sealed partial class MutationService
             _ = DatabaseBinding();
             var config = ledger.RefreshOwnedInstanceConfiguration();
             var history = CaptureOwnedProjectionHistory();
+#if UDDL_WAL_PILOT
+            if (work.WalBase is { } prior)
+            {
+                Errors.Require(pilotWriter is { CanReplace: true } current && current.Current == prior &&
+                    work.Attempt is not null && work.AppendEvidence is null, "PROJECTION_CUT_CHANGED", 4,
+                    "The WAL generation changed before replacement.");
+                // No signed submission or publication is repeated. Rebuild private B
+                // once inside the serialized owner turn if a suffix arrived during staging.
+                if (ProjectionReplayPlan.HistoryFingerprint(history) != built.Plan.HistoryDigest)
+                {
+                    refreshed = work.BuildReplacement(new(databaseTarget, history),
+                        DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), stop, refresh: true);
+                    built = refreshed;
+                    history = CaptureOwnedProjectionHistory();
+                }
+                Errors.Require(ExactPilotCut(history, built.Plan), "PROJECTION_CUT_CHANGED", 4,
+                    "The rebuilt WAL image does not cover the entire eligible inventory.");
+            }
+#endif
             Errors.Require(work.StillCurrent(history, config, built.Plan, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
                 "PROJECTION_CUT_CHANGED", 4,
                 "Canonical history or configuration changed before installation; retain the original replay.");
@@ -242,22 +386,75 @@ internal sealed partial class MutationService
                     "PROJECTION_CUT_CHANGED", 4, "A new replay supersedes the ordinary checkpoint.");
                 stop.ThrowIfCancellationRequested();
                 projectionReads.ReapExited();
+#if UDDL_WAL_PILOT
+                // A single-target pilot owns a separate WAL; it never swaps the closed image.
+                var writer = pilotWriter ?? throw new LedgerException("PROJECTION_RECOVERY_REQUIRED", 4, "Missing pilot writer.");
+                Errors.Require(work.AppendProgress!.Checkpoint == writer.Current.Checkpoint &&
+                    writer.Matches(work.AppendProgress), "PROJECTION_CUT_CHANGED", 4, "Pilot predecessor changed.");
+                installed = reconstruction.AdvanceVerified(work.Owner, work.AppendProgress,
+                    () => writer.Advance(built, stop), CheckpointLogRecovery.For(databaseTarget,replayId,built.Stage));
+#else
                 using var drain = reconstruction.BeginDrain();
                 using var fence = ProjectionReadFence.AcquireWriter(databaseTarget, serviceFiles);
                 installed = reconstruction.AdvanceVerified(work.Owner, work.AppendProgress!,
                     () => receipts.PublishAppend(baseline, built.Plan, built.Stage, built.BeginReservation),
                     CheckpointLogRecovery.For(databaseTarget,replayId,built.Stage));
+#endif
             }
+#if UDDL_WAL_PILOT
+            else if (work.WalBase is not null)
+            {
+                var retiring = pilotWriter!;
+                installed = reconstruction.InstallTrusted(work.Attempt!, work.Owner, built.Plan, built.Stage,
+                    work.Engine, receipts, replay, serviceFiles, built.BeginReservation, stop,
+                    retiring, verified => pilotWriter = retiring.OpenReplacement(serviceRoot, verified));
+            }
+#endif
             else installed = reconstruction.InstallTrusted(work.Attempt!, work.Owner, built.Plan, built.Stage,
                 work.Engine, receipts, replay, serviceFiles, built.BeginReservation, stop);
             var original = replay.Observe(replayId).Selected;
             Errors.Require(original?.Generation == installed.Generation && original.State == "complete",
                 "PROJECTION_RECOVERY_REQUIRED", 4, "The final replay receipt differs from the exact installed generation.");
+#if UDDL_WAL_PILOT
+            if (work.AppendEvidence is null && work.WalBase is null)
+            {
+                Errors.Require(pilotWriter is null, "PROJECTION_RECOVERY_REQUIRED", 4, "Bootstrap cannot overwrite a pilot generation.");
+                pilotWriter = new ProjectionStagingWriter.PilotWriter(databaseTarget, serviceRoot, serviceFiles, installed);
+            }
+            if (work.WalBase is not null)
+            {
+                history = CaptureOwnedProjectionHistory();
+                Errors.Require(ExactPilotCut(history, built.Plan) && pilotWriter is { } activeWriter &&
+                    activeWriter.Matches(installed) && work.StillCurrent(history,
+                        ledger.RefreshOwnedInstanceConfiguration(), built.Plan, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
+                    "PROJECTION_RECOVERY_REQUIRED", 4, "Post-install eligibility or WAL identity changed.");
+            }
+#endif
             RefreshProjectionStat(history, installed);
+#if UDDL_WAL_PILOT
+            reconstruction.PublishPilot(work.Owner, installed, work.AppendEvidence is null);
+#endif
             return new(databaseTarget, correlation, replayId, installed.Generation, installed.Checkpoint);
         }
+#if UDDL_WAL_PILOT
+        catch
+        {
+            reconstruction.Push.Change(default);
+            if (work.WalBase is not null) reconstruction.RequireReconciliation();
+            throw;
+        }
+        finally { entered = false; refreshed?.DiscardUnreserved(); }
+#else
         finally { entered = false; }
+#endif
     }
+
+#if UDDL_WAL_PILOT
+    internal static bool ExactPilotCut(IReadOnlyList<SignedBlock> history, ProjectionReplayPlan plan) =>
+        plan.PendingByAge == 0 && ProjectionReplayPlan.HistoryFingerprint(history) == plan.HistoryDigest &&
+        history.Where(block => block.Event is { Kind: < 0x20 }).Select(block => (block.Id, block.Hash))
+            .SequenceEqual(plan.OrderedOriginals());
+#endif
 
     internal bool FailUninstalledProjection(MutationAuthenticatedCall call, Guid correlation,
         ProjectionExecutionWork work, LedgerException failure)

@@ -1,9 +1,27 @@
 using System.Security.Cryptography;
 using UserDimensions.Ledger;
 
+#if UDDL_WAL_PILOT
+internal static class PackagedWal
+{
+    // Match the launcher's argument vector even if the CLR initializes
+    // Tests before Main. No working-directory or environment override.
+    internal static bool IsRestart(ReadOnlySpan<string> arguments) =>
+        arguments is ["--wal-pilot-restart", "before" or "after", "/package/PROJECTOR.so", _,
+            "/package/READER.so", _];
+}
+#endif
+
 internal static partial class Tests
 {
+#if UDDL_WAL_PILOT
+    private static readonly string? checkoutScratch = PackagedWal.IsRestart(Environment.GetCommandLineArgs().AsSpan(1))
+        ? null : Path.Combine(Repository(), "local", "qa", "developer-tests-" + Guid.NewGuid().ToString("N"));
+    internal static string Scratch => checkoutScratch ??
+        throw new InvalidOperationException("Packaged WAL must not use checkout scratch.");
+#else
     internal static string Scratch = Path.Combine(Repository(), "local", "qa", "developer-tests-" + Guid.NewGuid().ToString("N"));
+#endif
     private static string Repository()
     { for (var d=new DirectoryInfo(AppContext.BaseDirectory);d!=null;d=d.Parent) if(File.Exists(Path.Combine(d.FullName,"UserDimensions.Ledger.slnx"))) return d.FullName; throw new Exception("Run tests inside this checkout."); }
     public static void RunIdentity()

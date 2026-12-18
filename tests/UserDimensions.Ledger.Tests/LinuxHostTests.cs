@@ -53,6 +53,16 @@ internal static partial class Tests
         var provisioned = MutationServiceAdministration.Run(provision, adminOut, adminError, CancellationToken.None,
             linuxEndpoint: endpoint);
         if (provisioned != 0) throw new IOException("Offline Linux service provisioning failed: " + adminError);
+#if UDDL_WAL_PILOT
+        if (root == PilotRoot && projector is not null)
+        {
+            files.Publish(Path.Combine(service,"libsqlite3.projector.so"),projector);
+            files.Publish(Path.Combine(service,"projection-engine.v1.json"),StrictJson.Write(new {
+                format="UDDL-PROJECTION-ENGINE",version=1,
+                sqlite_sha256=Binary.Hex(System.Security.Cryptography.SHA256.HashData(projector))
+            }));
+        }
+#endif
         var publishedRegistry = Path.Combine(hostState, "published.json");
         var publish = new[] { "service", "registry-publish", "--input", registryPath, "--output", publishedRegistry };
         Assert(MutationServiceAdministration.Run(publish, adminOut, adminError, CancellationToken.None,
@@ -72,6 +82,21 @@ internal static partial class Tests
         {
             Environment.SetEnvironmentVariable("XDG_DATA_HOME", clientDirectory);
             Assert(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData) == clientDirectory);
+#if UDDL_WAL_PILOT
+            if (root == PilotRoot)
+            {
+                terminateBySignal = false;
+                await WithHost(() => ExerciseWal(target, endpoint, signer, stop));
+                if (InterruptAt is not null)
+                {
+                    Assert(stoppedReplay is not null);
+                    await WithHost(() => VerifyRestart(target, endpoint, stop));
+                    CheckRecoveredEvent(target,stoppedReplay!.Expected);
+                }
+                Console.WriteLine("PASS authenticated WAL and clean worker shutdown");
+                return;
+            }
+#endif
             await CheckHostLifetimes();
         }
         finally { Environment.SetEnvironmentVariable("XDG_DATA_HOME", previousData); }
@@ -460,6 +485,18 @@ internal static partial class Tests
             var start = new ProcessStartInfo("dotnet") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardInput = true };
             foreach (var arg in new[] { typeof(Tests).Assembly.Location, "--linux-service-worker", registryPath, address, ownerFile })
                 start.ArgumentList.Add(arg);
+#if UDDL_WAL_PILOT
+            bool interrupt = root == PilotRoot && InterruptAt is not null && stoppedReplay is null;
+            if (root == PilotRoot && InterruptAt is not null)
+            {
+                start.ArgumentList.Clear();
+                foreach (var value in new[] { "/package/cli/ledgerctl.dll", "service", "run", "--registry", registryPath })
+                    start.ArgumentList.Add(value);
+                start.Environment["UDDL_TEST_CUT"] = interrupt ? InterruptAt : "recover";
+                terminateBySignal = true;
+                Console.WriteLine("FOREGROUND ledgerctl service run " + start.Environment["UDDL_TEST_CUT"]);
+            }
+#endif
             using var worker = Process.Start(start) ?? throw new IOException("Unable to start disposable service worker");
             try
             {
@@ -467,6 +504,37 @@ internal static partial class Tests
                 using var receipt = JsonDocument.Parse(line);
                 Assert(receipt.RootElement.GetProperty("operation").GetString() == "service.host_created" &&
                     !receipt.RootElement.GetProperty("degraded").GetBoolean());
+#if UDDL_WAL_PILOT
+                if (interrupt)
+                {
+                    var socket = LinuxServicePaths.Inspect(address);
+                    Assert(socket.Owner == LinuxServicePaths.EffectiveUid() && (socket.Mode & 0xf000) == 0xc000);
+                    interruptWorker = async (id, generation) =>
+                    {
+                        var held = await worker.StandardOutput.ReadLineAsync(stop);
+                        var next = ReadInstall(target, pending:true);
+                        Assert(next.ReplayId == id && next.Generation == generation &&
+                            held == $"HELD {worker.Id} {InterruptAt} {id:D} {generation:D} {next.Checkpoint:D}" &&
+                            !worker.HasExited);
+                        worker.Kill();
+                        await worker.WaitForExitAsync(stop);
+                        Assert(worker.ExitCode == 137);
+                        Console.WriteLine($"STOPPED phase={InterruptAt} replay={id:D} generation={generation:D} checkpoint={next.Checkpoint:D} exit=137");
+                        // The original child has exited. Preserve only its exact
+                        // orphaned socket under the same private ownership lock.
+                        using var ownership = endpoint.AcquireOwnership();
+                        var dead = LinuxServicePaths.Inspect(address);
+                        Assert(dead.MountId == socket.MountId && dead.Inode == socket.Inode &&
+                            dead.Owner == socket.Owner && dead.Mode == socket.Mode);
+                        File.Move(address,address+".stopped",overwrite:false);
+                        return next;
+                    };
+                    try { await action(); }
+                    finally { interruptWorker = null; }
+                    Assert(worker.HasExited && stoppedReplay is not null);
+                    return;
+                }
+#endif
                 await action();
                 if (terminateBySignal) Assert(SignalHost(worker.Id, 15) == 0);
                 else await worker.StandardInput.WriteLineAsync("stop");

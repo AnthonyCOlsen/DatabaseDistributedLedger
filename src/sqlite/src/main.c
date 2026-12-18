@@ -3837,6 +3837,12 @@ static int openDatabase(
       flags |= SQLITE_OPEN_MEMORY|SQLITE_OPEN_PRIVATECACHE;
       db->temp_store = 2;
       db->publicationManaged = 2; /* Configuring, before the handle is returned. */
+#if defined(UDDL_WAL_PROJECTOR) && defined(__linux__)
+    }else if( pilotOpening && PILOT_PATH(zOpen) &&
+              strcmp(zFilename,zOpen)==0 && !zVfs && (flags&7)==SQLITE_OPEN_READWRITE ){
+      /* Separate test projector binary. Only the fixed, already provisioned test files. */
+      flags |= SQLITE_OPEN_PRIVATECACHE|SQLITE_OPEN_NOFOLLOW;
+#endif
     }else if( strcmp(zOpen,":memory:")!=0 && !(flags&SQLITE_OPEN_MEMORY) ){
       /* UDDL-TODO: replace this temporary block with trusted role routing.
       ** A filename suffix cannot authorize ordinary file-backed access. */
@@ -6662,6 +6668,73 @@ static int uddlVerifyImageHash(const u8 *bytes,size_t n,const u8 expected[64]){
   return memcmp(actual,expected,sizeof(actual)) ? SQLITE_CORRUPT : SQLITE_OK;
 }
 
+#ifdef UDDL_WAL_READER
+/* The transaction on the actual managed B-tree owns this snapshot. Reject
+** page errors, a replaced inode, a changed grant or a transaction end. */
+static int uddlPilotDigest(Btree *bt, const u8 expected[64]){
+  Pager *pager = sqlite3BtreePager(bt);
+  sqlite3_file *file = sqlite3PagerFile(pager);
+  Pgno i, pages;
+  int rc, moved = 1, bytes;
+  i64 size;
+  u8 *copy;
+  if( sqlite3BtreeTxnState(bt)!=SQLITE_TXN_READ || !sqlite3BtreeIsReadonly(bt) )
+    return SQLITE_ABORT;
+  rc = sqlite3OsFileControl(file,SQLITE_FCNTL_HAS_MOVED,&moved);
+  if( rc!=SQLITE_OK || moved ) return SQLITE_IOERR;
+  bytes = sqlite3BtreeGetPageSize(bt);
+  pages = sqlite3BtreeLastPage(bt);
+  size = (i64)bytes * pages;
+  if( size<100 || size>67108864 ) return SQLITE_TOOBIG;
+  copy = sqlite3_malloc64(size);
+  if( !copy ) return SQLITE_NOMEM;
+  for(i=1; i<=pages; i++){
+    DbPage *page = 0;
+    rc = sqlite3PagerGet(pager,i,&page,0);
+    if( rc!=SQLITE_OK ) break;
+    memcpy(copy+(i-1)*bytes,sqlite3PagerGetData(page),bytes);
+    sqlite3PagerUnref(page);
+  }
+  if( rc==SQLITE_OK ){
+    rc = copy[18]==2 && copy[19]==2
+       ? uddlVerifyImageHash(copy,(size_t)size,expected) : SQLITE_NOTADB;
+  }
+  sqlite3_free(copy);
+  return rc;
+}
+
+static int uddlPilotOpen(sqlite3 *db,const char *path,const u8 expected[64]){
+  Btree *bt = 0;
+  Schema *schema;
+  int rc;
+  const char *name = "/work/case/db.DLDB.pilot";
+  sqlite3_filename filename;
+  if( strcmp(path,"/work/case/db.DLDB") || !(db->openFlags&SQLITE_OPEN_READONLY) )
+    return SQLITE_CANTOPEN;
+  filename = sqlite3_create_filename(name,"","",0,0);
+  if( !filename ) return SQLITE_NOMEM;
+  rc = sqlite3BtreeOpen(db->pVfs,filename,db,&bt,0,SQLITE_OPEN_READONLY |
+          SQLITE_OPEN_MAIN_DB | SQLITE_OPEN_PRIVATECACHE | SQLITE_OPEN_NOFOLLOW);
+  sqlite3_free_filename(filename);
+  if( rc!=SQLITE_OK ) return rc;
+  sqlite3BtreeEnter(bt);
+  schema = sqlite3SchemaGet(db,bt);
+  rc = schema ? sqlite3BtreeBeginTrans(bt,0,0) : SQLITE_NOMEM;
+  if( rc==SQLITE_OK ) rc = uddlPilotDigest(bt,expected);
+  sqlite3BtreeLeave(bt);
+  if( rc!=SQLITE_OK ){
+    sqlite3BtreeClose(bt);
+    return rc;
+  }
+  sqlite3BtreeClose(db->aDb[0].pBt);
+  db->aDb[0].pBt = bt;
+  db->aDb[0].pSchema = schema;
+  sqlite3VtabEponymousTableClearAll(db);
+  db->autoCommit = 0; /* The read transaction lives until this handle closes. */
+  return SQLITE_OK;
+}
+#endif
+
 static int uddlOpenProjectionFence(sqlite3 *db){
   u8 identity[152];
   struct stat st;
@@ -6788,7 +6861,10 @@ static int uddlNativeLoad(sqlite3 *db, const char *path){
   u8 *call, result[280], identityCall[32];
   u8 lease[32] = {0}, imageHash[64];
   i64 connection=0;
-  int bytes, rc, releaseRc, fenceRc;
+  int bytes, rc, fenceRc;
+#ifndef UDDL_WAL_READER
+  int releaseRc;
+#endif
   char code[80];
   assert( sqlite3_mutex_held(db->mutex) );
   assert( db->publicationManaged==2 && db->uddlConnection==0 );
@@ -6861,8 +6937,22 @@ static int uddlNativeLoad(sqlite3 *db, const char *path){
 #if defined(__linux__)
   if( rc==SQLITE_OK && !uddlLinuxFenceStillNamed(db) ) rc=SQLITE_CANTOPEN;
 #endif
+#ifdef UDDL_WAL_READER
+  if( rc==SQLITE_OK ){
+    pilotOpening = 1;
+    rc = uddlPilotOpen(db,path,imageHash);
+    pilotOpening = 0;
+  }
+#else
   if( rc==SQLITE_OK ) rc=uddlProjectionImage(db,path,imageHash,0);
+#endif
   if( rc==SQLITE_OK ) rc=uddlCaptureProjection(db,lease+16);
+#ifdef UDDL_WAL_READER
+  /* The managed WAL transaction now outlives open. Keep its original
+  ** physical pin and bridge lease through actual B-tree destruction. */
+  memcpy(db->uddlProjectionLease,lease,32);
+  db->uddlProjectionLeaseActive=1;
+#else
   fenceRc=uddlCloseProjectionFence(db);
   releaseRc=fenceRc==SQLITE_OK ? uddlProjectionLeaseUnlocked(db,UDDL_RELEASE_PROJECTION,lease,0,0) : fenceRc;
   if( releaseRc!=SQLITE_OK ){
@@ -6870,6 +6960,7 @@ static int uddlNativeLoad(sqlite3 *db, const char *path){
     db->uddlProjectionLeaseActive=1;
   }
   if( rc==SQLITE_OK ) rc=releaseRc;
+#endif
   if( rc==SQLITE_OK ){
     memcpy(db->uddlProjectionGeneration,lease+16,16);
     memcpy(db->uddlProjectionHash,imageHash,64);
@@ -6934,7 +7025,9 @@ void sqlite3UddlOperationLeave(sqlite3 *db){
   assert( sqlite3_mutex_held(db->mutex) );
   if( db->publicationManaged!=3 ) return;
   assert( db->uddlUsers>0 );
-#ifdef UDDL_PROJECTION_NATIVE
+#if defined(UDDL_PROJECTION_NATIVE) && !defined(UDDL_WAL_READER)
+  /* The pilot pins its original file through B-tree destruction even
+  ** if an interrupted read restores autoCommit before sqlite3_close. */
   if( db->uddlUsers==1 && db->uddlProjectionLeaseActive
    && !db->uddlBusy && !db->nVdbeActive && !db->nVdbeExec
    && db->autoCommit ){
@@ -7000,6 +7093,23 @@ static int uddlRetireUnsubmitted(sqlite3 *db){
    || (sqlite3UddlRequestFlags(db)&SQLITE_UDDL_POSSIBLE_SUBMISSION)!=0 ){
     return SQLITE_OK;
   }
+#ifdef UDDL_WAL_READER
+  /* This transaction pins a read-only file until B-tree destruction. It
+  ** has no provisional writes to settle. Leave the caller's SQLITE_ABORT,
+  ** retirement flag, transaction, lease and physical fence intact. */
+  if( db->publicationManaged==3 && db->uddlProjectionLeaseActive
+   && db->pUddlProjectionFence && db->uddlIdentityKnown
+   && (db->openFlags&7)==SQLITE_OPEN_READONLY && db->nDb==2
+   && sqlite3BtreeTxnState(db->aDb[1].pBt)==SQLITE_TXN_NONE ){
+    Btree *bt = db->aDb[0].pBt;
+    if( bt && !sqlite3BtreeSharable(bt) && sqlite3BtreeIsReadonly(bt)
+     && sqlite3BtreeTxnState(bt)==SQLITE_TXN_READ
+     && !sqlite3PagerIsMemdb(sqlite3BtreePager(bt))
+     && PILOT_PATH(sqlite3BtreeGetFilename(bt)) ){
+      return SQLITE_OK;
+    }
+  }
+#endif
   return uddlRollbackPrivateScratch(db);
 }
 
@@ -7065,6 +7175,18 @@ int sqlite3UddlReadBarrier(sqlite3 *db){
         }
         rc=SQLITE_ABORT;
         sqlite3_snprintf(sizeof(code),code,"REPLAY_CONNECTION_RETIRED");
+#ifdef UDDL_WAL_READER
+      }else if( db->autoCommit || memcmp(imageHash,db->uddlProjectionHash,64)!=0 ){
+        rc=SQLITE_ABORT;
+        sqlite3_snprintf(sizeof(code),code,"REPLAY_REOPEN_REQUIRED");
+      }else{
+        Btree *bt = db->aDb[0].pBt;
+        sqlite3BtreeEnter(bt);
+        rc=uddlPilotDigest(bt,imageHash);
+        sqlite3BtreeLeave(bt);
+        if( rc!=SQLITE_OK ) sqlite3_snprintf(sizeof(code),code,"PROJECTION_UNAVAILABLE");
+      }
+#else
       }else if( memcmp(imageHash,db->uddlProjectionHash,64)!=0 ){
         if( db->pVdbe || db->uddlProjectionLeaseActive || !db->autoCommit ){
           rc=SQLITE_BUSY;
@@ -7091,6 +7213,7 @@ int sqlite3UddlReadBarrier(sqlite3 *db){
           }
         }
       }
+#endif
       if( db->uddlProjectionLeaseActive || rc!=SQLITE_OK ){
         if( uddlProjectionLeaseUnlocked(db,UDDL_RELEASE_PROJECTION,lease,0,0)!=SQLITE_OK ){
           memcpy(db->uddlProjectionProbe,lease,32);

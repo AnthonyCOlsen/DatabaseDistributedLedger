@@ -43,6 +43,34 @@ internal sealed class MutationPipeClient : IDisposable
         ? ProjectionReadiness.Observe(Volatile.Read(ref transport)) : ProjectionReadiness.State.Unknown;
     private readonly SemaphoreSlim calls = new(1);
     private int disposed, connected;
+#if UDDL_WAL_PILOT
+    private PilotReceiver? feed;
+    internal PilotReceiver? Feed => Volatile.Read(ref disposed) == 0 ? Volatile.Read(ref feed) : null;
+    internal static int PilotFrames, PilotCalls, PilotWatches, PilotDiscoveries;
+
+    internal async Task StartFeed(CancellationToken stop)
+    {
+        if (Feed is not null) return;
+        try
+        {
+            var epoch = Guid.NewGuid();
+            var ack = await WaitProjectionHint(epoch, stop).ConfigureAwait(false);
+            if (!ack.Retrieved || ack.LoggingFailure || ack.ProjectionHint is not { Changed:true } ||
+                transport is not { } stream)
+                throw new IOException("Pilot subscription was not acknowledged.");
+            var receiver = new PilotReceiver(target.InstanceId, epoch);
+            Volatile.Write(ref feed, receiver);
+            if (Volatile.Read(ref disposed) != 0)
+            {
+                receiver.Invalidate();
+                throw new IOException("Pilot connection already ended.");
+            }
+            _ = receiver.Read(stream);
+            _ = await receiver.After(0, stop).ConfigureAwait(false);
+        }
+        catch { Dispose(); throw; }
+    }
+#endif
 
     [SupportedOSPlatform("windows")]
     internal MutationPipeClient(MutationDatabaseTarget target, MutationDatabaseProofSigner signer, string trustedServiceSid,
@@ -247,9 +275,22 @@ internal sealed class MutationPipeClient : IDisposable
                 Volatile.Write(ref connected, 1);
             }
             var pipe = transport ?? throw new ObjectDisposedException(nameof(MutationPipeClient));
+#if UDDL_WAL_PILOT
+            var receiver = Feed;
+            Task<byte[]> ReadFrame() => receiver is not null
+                ? receiver.Reply(deadline.Token) : MutationPipeProtocol.Read(pipe, deadline.Token);
+#endif
             var challengeBytes = MutationPipeProtocol.EncodeCall(call, intent, null, consentRequest?.Input, historyInput, configuration, replayId, projectionGeneration);
+#if UDDL_WAL_PILOT
+            receiver?.Expect();
+            Interlocked.Increment(ref PilotFrames);
+#endif
             await MutationPipeProtocol.Write(pipe, challengeBytes, deadline.Token).ConfigureAwait(false);
+#if UDDL_WAL_PILOT
+            var challengeReply = MutationPipeProtocol.DecodeReply(await ReadFrame().ConfigureAwait(false),
+#else
             var challengeReply = MutationPipeProtocol.DecodeReply(await MutationPipeProtocol.Read(pipe, deadline.Token).ConfigureAwait(false),
+#endif
                 call, challenge: true);
             EventLogBoundary.Observe(call,challengeReply);
             if (!challengeReply.Retrieved)
@@ -271,8 +312,19 @@ internal sealed class MutationPipeClient : IDisposable
             consentRequest?.BeforeTransmission(call);
             deadline.Token.ThrowIfCancellationRequested();
             invoked = true; // Set before the first possible write, not after its reply.
+#if UDDL_WAL_PILOT
+            receiver?.Expect();
+            Interlocked.Increment(ref PilotFrames);
+#endif
             await MutationPipeProtocol.Write(pipe, invocation, deadline.Token).ConfigureAwait(false);
+#if UDDL_WAL_PILOT
+            Interlocked.Increment(ref PilotCalls);
+            if (call.Operation == MutationCallOperation.WaitProjectionHint) Interlocked.Increment(ref PilotWatches);
+            if (call.Operation == MutationCallOperation.DiscoverProjectionWork) Interlocked.Increment(ref PilotDiscoveries);
+            var result = DecodeReply(await ReadFrame().ConfigureAwait(false),
+#else
             var result = DecodeReply(await MutationPipeProtocol.Read(pipe, deadline.Token).ConfigureAwait(false),
+#endif
                 call, challenge: false, projectionGeneration: projectionGeneration);
             if (call.Operation == MutationCallOperation.AcquireProjectionRead &&
                 call.Position == MutationCallBinding.SubscribePinned && projectionGeneration.HasValue)
@@ -386,6 +438,9 @@ internal sealed class MutationPipeClient : IDisposable
 
     public void Dispose()
     {
+#if UDDL_WAL_PILOT
+        Feed?.Invalidate();
+#endif
         if (Interlocked.Exchange(ref disposed, 1) == 0) Interlocked.Exchange(ref transport, null)?.Dispose();
         // Do not dispose the semaphore while a canceled exchange owns it. Closing
         // the pipe never rolls back a service request or removes client evidence.

@@ -32,10 +32,19 @@ internal sealed record EventDiagnosticContext(EventLogWriter Writer,string Root,
     private readonly FaultState fault=new();
     private sealed class FaultState { internal EventLogFailure? Failure; }
     internal EventLogFailure? Failure=>fault.Failure;
+#if UDDL_WAL_PILOT
+    internal PilotCheckpoint.Permit? Pilot { get; set; }
+#endif
     internal void Check()
     {
         RequireHealthy();
-        try{Writer.Check(Correlation,Root,Sink,FallbackRoot);}
+        try{
+#if UDDL_WAL_PILOT
+            if (Pilot is {} p) Writer.PilotDiagnostic(p,"COMPONENT_READY",null,this,Correlation);
+            else
+#endif
+            Writer.Check(Correlation,Root,Sink,FallbackRoot);
+        }
         catch(Exception error){Failed(error);throw;}
     }
     internal void RequireHealthy()
@@ -56,7 +65,12 @@ internal sealed record EventDiagnosticContext(EventLogWriter Writer,string Root,
             RequestId=request??Correlation.RequestId,ReplayId=replay??Correlation.ReplayId,
             GenerationId=generation??Correlation.GenerationId
         };
-        try { return Writer.Emit(name,details,c,Root,Sink,FallbackRoot,LoggingDeadline,LoggingCancellation); }
+        try {
+#if UDDL_WAL_PILOT
+            if (Pilot is {} p) return Writer.PilotDiagnostic(p,name,details,this,c);
+#endif
+            return Writer.Emit(name,details,c,Root,Sink,FallbackRoot,LoggingDeadline,LoggingCancellation);
+        }
         catch(Exception error) { Failed(error); return null; }
     }
     internal EventDiagnosticObligation Prepare(string name,Guid? request=null,Guid? replay=null,Guid? generation=null,ServiceRecoveryProof? recovery=null,bool validationCompletion=false)

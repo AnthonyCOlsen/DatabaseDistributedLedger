@@ -13,11 +13,27 @@ internal static class MutationStreamServer
     {
         MutationHost.Session? session = null;
         ProjectionReadiness.Subscription? subscription = null;
+#if UDDL_WAL_PILOT
+        using var writes = new SemaphoreSlim(1, 1);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        PilotSender? sender = null;
+        Task? sending = null;
+        bool identified = false;
+#endif
         try
         {
             while (!stop.IsCancellationRequested)
             {
                 using var readDeadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
+#if UDDL_WAL_PILOT
+                // A subscribed session can be idle. Keep the existing per-frame
+                // bound once the first byte arrives. No keepalive requests.
+                if (sending is not null && pipe is System.Net.Sockets.NetworkStream network)
+                {
+                    if (await network.Socket.ReceiveAsync(new byte[1].AsMemory(),
+                        System.Net.Sockets.SocketFlags.Peek, stop).ConfigureAwait(false) == 0) return;
+                }
+#endif
                 readDeadline.CancelAfter(TimeSpan.FromSeconds(30));
                 var bytes = await MutationPipeProtocol.Read(pipe, readDeadline.Token).ConfigureAwait(false);
                 MutationPipeProtocol.Call? call = null;
@@ -60,8 +76,14 @@ internal static class MutationStreamServer
                             MutationCallOperation.ClaimProjection =>
                                 await session.ClaimProjection(call.Target, call.Proof!, call.Request, call.ReplayId!.Value).ConfigureAwait(false),
                             MutationCallOperation.ExecuteProjection => await ExecuteProjection().ConfigureAwait(false),
+#if UDDL_WAL_PILOT
+                            MutationCallOperation.WaitProjectionHint when identified && sender is null =>
+                                await session.StartPilotFeed(call.Target, call.Proof!, call.Request,
+                                    sender = new(call.Target.InstanceId, call.Request)).ConfigureAwait(false),
+#else
                             MutationCallOperation.WaitProjectionHint =>
                                 await session.WaitProjectionHint(call.Target, call.Proof!, call.Request, stop).ConfigureAwait(false),
+#endif
                             MutationCallOperation.DiscoverProjectionWork =>
                                 await session.DiscoverProjectionWork(call.Target, call.Proof!, call.Request).ConfigureAwait(false),
                             MutationCallOperation.AcquireProjectionRead or MutationCallOperation.ReleaseProjectionRead =>
@@ -93,6 +115,9 @@ internal static class MutationStreamServer
                         if (call.Operation is MutationCallOperation.AcquireProjectionRead or MutationCallOperation.ReleaseProjectionRead)
                             mayHaveBeenSubmitted = true;
                     }
+#if UDDL_WAL_PILOT
+                    if (!call.Challenge && data is MutationRoutedRegistration) identified = true;
+#endif
                     subscribed = subscription is not null && data is MutationRoutedProjectionRead;
                     if(!call.Challenge && data is MutationRoutedObservation observation)
                     {
@@ -112,6 +137,11 @@ internal static class MutationStreamServer
                     });
                     async Task<object> Reopen()
                     {
+#if UDDL_WAL_PILOT
+                        Errors.Require(sender is null, "SERVICE_BINDING_MISMATCH", 4,
+                            "Reconnect before changing a subscribed session.");
+                        identified = false;
+#endif
                         var replacement = await session.Reopen(call.Target, call.Proof!, call.Request).ConfigureAwait(false);
                         session.Dispose();
                         session = replacement;
@@ -211,6 +241,10 @@ internal static class MutationStreamServer
                 }
                 using var responseLifetime=responseOperation;
                 bool handedOff=false;
+#if UDDL_WAL_PILOT
+                // Serialize the complete length-prefixed reply with notifications.
+                await writes.WaitAsync(writeDeadline.Token).ConfigureAwait(false);
+#endif
                 try {
                     if(terminal is not null)
                         await exchange!.Write(pipe,reply,writeDeadline.Token,terminal,responseId!.Value,
@@ -233,6 +267,14 @@ internal static class MutationStreamServer
                             try{observation.ResolveNotOccurred();}catch(EventLogFailure){break;}
                     throw;
                 }
+#if UDDL_WAL_PILOT
+                finally { writes.Release(); }
+                if (sender is not null && sending is null)
+                {
+                    if (loggingResponse) return;
+                    sending = sender.Send(pipe, writes, lifetime.Token);
+                }
+#endif
                 if (subscription is not null)
                 {
                     // An ordinary refusal never dedicated the stream. Let the
@@ -248,10 +290,18 @@ internal static class MutationStreamServer
                 }
             }
         }
+#if UDDL_WAL_PILOT
+        catch (Exception e) when (sender is not null && e is ObjectDisposedException or System.Net.Sockets.SocketException) { }
+#endif
         catch (Exception e) when (e is IOException or OperationCanceledException or LedgerException ||
             subscription?.Closed == true && e is InvalidOperationException) { }
         finally
         {
+#if UDDL_WAL_PILOT
+            lifetime.Cancel();
+            sender?.Dispose();
+            if (sending is not null) await sending.ConfigureAwait(false);
+#endif
             try { subscription?.Dispose(); }
             finally { session?.Dispose(); }
         }

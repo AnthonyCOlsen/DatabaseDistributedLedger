@@ -45,6 +45,9 @@ internal sealed partial class MutationService : IDisposable
     private readonly MutationDatabaseTarget databaseTarget;
     private readonly ProjectionReconstruction reconstruction;
     private readonly ProjectionReadLeases projectionReads;
+#if UDDL_WAL_PILOT
+    private ProjectionStagingWriter.PilotWriter? pilotWriter;
+#endif
     private readonly IdentityLease serviceLease;
     private readonly MutationCredential credential;
     private readonly MutationJournal journal;
@@ -70,6 +73,10 @@ internal sealed partial class MutationService : IDisposable
         MutationRetainedGenerations retainedGenerations)
     {
         this.databaseTarget = databaseTarget;
+#if UDDL_WAL_PILOT
+        if (PilotTrace.Restart) ProjectionStagingWriter.PilotWriter.RequireStopped(databaseTarget, serviceRoot);
+        else ProjectionStagingWriter.PilotWriter.RequireFresh(databaseTarget, serviceRoot);
+#endif
         reconstruction = new(databaseTarget);
         projectionReads = new(reconstruction);
         this.retainedGenerations = retainedGenerations;
@@ -811,6 +818,26 @@ internal sealed partial class MutationService : IDisposable
 
     internal void ReconcileServiceLog(EventDiagnosticContext? context)
     {
+#if UDDL_WAL_PILOT
+        if (PilotTrace.Restart)
+        {
+            PilotCheckpoint.Require(context is not null && !reconstruction.Observe().Ready);
+            _ = DatabaseBinding();
+            using var engine = ProjectionNativeImage.OpenInstalled(serviceRoot);
+            using var fence = ProjectionReadFence.AcquireWriter(databaseTarget,serviceFiles,requireExisting:true);
+            ProjectionStagingWriter.PilotWriter.RequireStopped(databaseTarget,serviceRoot);
+            var entry = new ProjectionReplayJournal(serviceRoot,databaseTarget,checkpoints,serviceFiles)
+                .ReadLatestForOwner(reconcile:false);
+            var receipts = new ProjectionInstallReceipt(serviceRoot,databaseTarget,checkpoints,serviceFiles,engine);
+            PilotCheckpoint.Require(entry is { State:"pending", Automatic:false });
+            var writer = context!.Writer;
+            var pending = PilotCheckpoint.Bind(databaseTarget,context.Correlation.LocationId,entry,
+                receipts.ReadRecovery(entry!.ReplayId),writer.Outstanding(databaseTarget));
+            writer.ArmPilot(pending);
+            PilotTrace.Phase($"retained record={pending.Ticket.Record:D} writer={pending.Ticket.Writer:D} checkpoint={pending.Evidence.Checkpoint:D}");
+            return;
+        }
+#endif
         if(context is null)return;
         var outstanding = context.Writer.Outstanding(databaseTarget)
             .Where(ticket => ticket.Correlation.LocationId == context.Correlation.LocationId).ToArray();
@@ -1375,7 +1402,13 @@ internal sealed partial class MutationService : IDisposable
         currentPublicationReceipts.Clear();
         try
         {
-            try { statCleanup.GetAwaiter().GetResult(); }
+            try
+            {
+#if UDDL_WAL_PILOT
+                pilotWriter?.Dispose();
+#endif
+                statCleanup.GetAwaiter().GetResult();
+            }
             finally
             {
                 stopStatCleanup.Dispose();

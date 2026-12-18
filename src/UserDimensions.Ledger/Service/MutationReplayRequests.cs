@@ -25,6 +25,12 @@ internal sealed partial class MutationService
             projectionEventLog.Begin(config.ProjectionDelaySeconds,context);
             var journal = new ProjectionReplayJournal(serviceRoot, databaseTarget, checkpoints, serviceFiles);
             var latest = journal.ReadLatestForOwner();
+#if UDDL_WAL_PILOT
+            if (PilotTrace.Restart && pilotWriter is null)
+                Errors.Require(latest is { State: "pending", Automatic: false } &&
+                    ProjectionInstallReceipt.Unfinished(serviceRoot, databaseTarget, checkpoints),
+                    "PROJECTION_RECOVERY_REQUIRED", 4, "Missing interrupted manual replay.");
+#endif
             if (latest?.State == "pending")
             {
                 projectionEventLog.Blocked(new LedgerException("REPLAY_IN_PROGRESS",4,"Replay has priority over a new eligibility cut."));
@@ -161,6 +167,20 @@ internal sealed partial class MutationService
     private (ProjectionReplayEntry Entry, bool Existing) AdmitAndFenceReplay(ProjectionReplayJournal journal,
         Guid replayId, bool automatic, string? reason = null, Action<ProjectionReplayEntry?>? requireNewAdmission = null)
     {
+#if UDDL_WAL_PILOT
+        // One bootstrap, then a manual rebuild of the confirmed WAL cut only.
+        var latestPilot = journal.ReadLatestForOwner();
+        bool bootstrap = automatic && reason == "missing_database" && pilotWriter is null && latestPilot is null;
+        bool replace = !automatic && pilotWriter is { CanReplace: true } activePilot &&
+            latestPilot?.State == "complete" && latestPilot.Generation == activePilot.Current.Generation &&
+            reconstruction.Observe() is { Ready: true, LastProgress: { } installed } &&
+            installed.Checkpoint == activePilot.Current.Checkpoint;
+        if (!bootstrap && !replace)
+        {
+            reconstruction.RequireReconciliation(revalidateReaders: true);
+            throw new LedgerException("PROJECTION_RECOVERY_REQUIRED", 4, "No verified pilot predecessor for replay.");
+        }
+#endif
         (ProjectionReplayEntry Entry, bool Existing) admitted;
         EventDiagnosticObligation? requested=null,awaiting=null;
         try { admitted = journal.Admit(replayId, automatic, reason, requireNewAdmission, selected=>{
