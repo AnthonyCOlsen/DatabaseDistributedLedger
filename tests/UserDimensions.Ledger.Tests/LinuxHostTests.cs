@@ -110,7 +110,7 @@ internal static partial class Tests
 
         async Task CheckHostLifetimes()
         {
-            var route = new MutationClientRoute(MutationServiceStorage.ServicePrincipal(), Unix: endpoint);
+            var route = new MutationClientRoute(Unix: endpoint);
             var clientRequest = Guid.NewGuid();
             var manualReplay = Guid.NewGuid();
             string? clientEventHash = null;

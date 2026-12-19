@@ -52,7 +52,7 @@ internal static class ProjectionApplicationWorker
     internal static void RequireOriginalRoute(MutationClientRoute original, MutationClientRoute requested)
         => Errors.Require(original == requested ||
             (OperatingSystem.IsLinux() && original.Unix is { } left && requested.Unix is { } right && original.Disposable is null &&
-             requested.Disposable is null && original.Principal == requested.Principal && left.SameRoute(right)), "SERVICE_CONFIGURATION_UNAVAILABLE", 4,
+             requested.Disposable is null && left.SameRoute(right)), "SERVICE_CONFIGURATION_UNAVAILABLE", 4,
             "The active application projector is bound to a different service route.");
 
     internal static bool IsRetryableLocalIo(IOException error)

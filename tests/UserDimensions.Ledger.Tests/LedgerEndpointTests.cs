@@ -7,6 +7,25 @@ using UserDimensions.Ledger;
 internal static partial class Tests
 {
     [SupportedOSPlatform("windows")]
+    [SupportedOSPlatform("linux")]
+    private static void CheckLocalRequests(string database, string support,
+        Func<MutationDatabaseTarget, MutationDatabaseProofSigner, MutationPipeClient> connect, CancellationToken stop)
+    {
+        using var key = SigningIdentity.Create();
+        var target = new MutationDatabaseTarget(database, support, key.InstanceId,
+            Binary.Hex(key.PublicKey), new string('b', 64), new string('c', 128));
+        for (int i = 0; i < 2; ++i)
+        {
+            using var client = connect(target, new(key, target));
+            var route = client.Locate(Guid.NewGuid(), stop).GetAwaiter().GetResult();
+            Assert(route.Retrieved && route.Location is { Registered: false }, route.Code);
+            var reply = client.LookupRetained(Guid.NewGuid(), stop).GetAwaiter().GetResult();
+            Assert(!reply.Retrieved && !reply.PossibleSubmission &&
+                reply.Code == "SERVICE_BINDING_MISMATCH", reply.Code);
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
     internal static void RunLedgerEndpoint(string fixtureRoot, bool livePeer)
     {
         fixtureRoot = Paths.Absolute(fixtureRoot);
@@ -69,7 +88,12 @@ internal static partial class Tests
                 service_principal = fixtureSid, root = disposableRoot
             }));
             var intended = Path.Combine(Directory.CreateDirectory(Path.Combine(disposableRoot, "database")).FullName, "new.DLDB");
-            profile.RequireBelow(intended, "database");
+            using var current = System.Security.Principal.WindowsIdentity.GetCurrent();
+            var sameAccount = profile with { Principal = current.User!.Value };
+            var target = MutationInstalledClient.Target(database);
+            sameAccount.RequireClient(target with { DatabasePath = intended,
+                InstanceRoot = Path.ChangeExtension(intended, null) });
+            Throws("SERVICE_BINDING_MISMATCH", () => sameAccount.RequireClient(target));
             profile.RequireOutside(sharedRoot);
             Throws("SERVICE_BINDING_MISMATCH", () => profile.RequireBelow(database, "database"));
             Throws("SERVICE_BINDING_MISMATCH", () => profile.RequireOutside(intended));
@@ -105,23 +129,19 @@ internal static partial class Tests
         });
 
         if (livePeer)
-            Check("local transport refuses a peer with another Windows identity before sending proof", () =>
+            Check("local connection and reconnect permit proof but do not grant database access", () =>
             {
                 using var host = new MutationHost([]);
-                using var listener = new MutationPipeServer(host, pipeName).Bind();
-                using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-                var accepting = listener.WaitForConnectionAsync(cancel.Token);
-                using var key = new SigningIdentity(Guid.NewGuid(), new byte[32]);
-                var target = new MutationDatabaseTarget(database, support, key.InstanceId,
-                    Binary.Hex(key.PublicKey), new string('b', 64), new string('c', 128));
-                var proof = new MutationDatabaseProofSigner(key, target);
-                using var client = new MutationPipeClient(target, proof, fixtureSid, pipeName);
-                var reply = client.Identity(Guid.NewGuid(), cancel.Token).GetAwaiter().GetResult();
-                Assert(!reply.Retrieved && !reply.PossibleSubmission && reply.Code == "SERVICE_PEER_UNTRUSTED",
-                    "Unexpected transport result: " + reply.Code);
-                accepting.GetAwaiter().GetResult();
-                Assert(listener.ReadAsync(new byte[1], cancel.Token).AsTask().GetAwaiter().GetResult() == 0,
-                    "An untrusted peer received client bytes.");
+                var server = new MutationPipeServer(host, pipeName);
+                using var listener = server.Bind();
+                using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                var serving = server.Run(listener, cancel.Token);
+                try
+                {
+                    CheckLocalRequests(database, support, (target, proof) =>
+                        new MutationPipeClient(target, proof, pipeName), cancel.Token);
+                }
+                finally { cancel.Cancel(); serving.GetAwaiter().GetResult(); }
             });
 
         // Exercise the managed bridge ABI directly with synthetic inputs.
