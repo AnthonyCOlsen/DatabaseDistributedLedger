@@ -22,8 +22,42 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
     private readonly object sync = new();
     private readonly ProjectionGenerationGate admission = new();
     private readonly HashSet<ProjectionReadiness.Subscription> readers = new();
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
     internal readonly PilotBoard Push = new();
+#endif
+#if UDDL_WAL_TARGET_READER
+    private ProjectionApplicationContext? watched;
+    private CancellationTokenRegistration disconnect;
+
+    // Only the owner publishes, after checking the admitted cut and settling
+    // its mandatory evidence. An observer cannot turn a notice into a lease.
+    [SupportedOSPlatform("linux")]
+    [SupportedOSPlatform("windows")]
+    internal void PublishWalPosition()
+    {
+        lock (sync)
+        {
+            var (progress, ready) = Observe();
+            if (!ready || active is not null || installedOwner is not { } owner ||
+                progress?.WalSnapshot?.Matches(target, progress) != true)
+            {
+                Push.Change(default);
+                return;
+            }
+            if (watched != owner)
+            {
+                disconnect.Unregister();
+                watched = owner;
+                disconnect = owner.Lost.Register(() =>
+                {
+                    lock (sync) if (installedOwner == owner) Push.Change(default);
+                });
+            }
+            Push.Change(owner.Connected ? new(progress.Generation, progress.Checkpoint) : default);
+        }
+    }
+#endif
+#if UDDL_WAL_PILOT
 
     [SupportedOSPlatform("linux")]
     [SupportedOSPlatform("windows")]
@@ -58,7 +92,16 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
                 active is null && lastProgress?.Generation == current.Generation &&
                 lastProgress.ImageHash == current.ImageHash, "REPLAY_IN_PROGRESS", 4,
                 "No verified projection can be subscribed.");
+#if UDDL_WAL_TARGET_READER
+            Errors.Require(OperatingSystem.IsLinux() && lastProgress?.WalSnapshot?.Matches(target, lastProgress) == true,
+                "PROJECTION_RECOVERY_REQUIRED", 4, "No registered WAL transaction has been confirmed.");
+            // Hold the logical grant until this exact subscription ends. A
+            // disconnect still cannot prove physical release for replacement.
+            admission.BindWalSnapshot(reader, current.Generation, current.ImageHash!,
+                () => { lock (sync) readers.Remove(reader); }, installedOwner!.Lost);
+#else
             reader.Bind(() => { lock (sync) readers.Remove(reader); }, installedOwner!.Lost);
+#endif
             readers.Add(reader);
             latestApplied = Math.Max(latestApplied, newestApplied);
             return (current.Generation, current.ImageHash!);
@@ -117,7 +160,7 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
     {
         lock (sync)
         {
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
             Push.Change(default);
 #endif
             foreach (var reader in readers) reader.Revoke(reason);
@@ -265,6 +308,9 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
     }
 
     internal bool AppendReadersDrained => admission.Drained;
+#if UDDL_WAL_TARGET_READER
+    internal bool WalAppendAvailable => admission.CanAdvanceWal;
+#endif
 
     internal bool CanRestoreAppend(ProjectionApplicationContext context)
     {
@@ -328,17 +374,34 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
                     "PROJECTION_CUT_CHANGED",4,"Projection ownership changed before its installation boundary.");
                 reconciliationRequired=true;
             }
+#if UDDL_WAL_TARGET_READER
+            Errors.Require(checkpoint is not null && prior.WalSnapshot?.Matches(target, prior) == true,
+                "PROJECTION_RECOVERY_REQUIRED", 4, "Missing registered checkpoint custody.");
+            admission.AdvanceWal(prior.Generation, prior.ImageHash, () =>
+#else
             admission.Advance(prior.Generation, prior.ImageHash, () =>
+#endif
             {
                 successor = install();
                 Errors.Require(successor.Generation == prior.Generation && successor.Checkpoint != prior.Checkpoint,
                     "PROJECTION_RECOVERY_REQUIRED", 4, "The ordinary installation does not advance the original generation.");
+#if UDDL_WAL_TARGET_READER
+                Errors.Require(successor.WalSnapshot?.Matches(target, successor) == true,
+                    "PROJECTION_RECOVERY_REQUIRED", 4, "The new transaction has no registered snapshot.");
+                // The logical gate is still withdrawn. Settle the original
+                // obligation before its new digest can be admitted.
+                EventDiagnostics.Current!.ObserveCheckpoint(successor.Checkpoint, successor.Generation);
+                checkpoint!.Complete(EventDiagnostics.CheckpointDetails(successor));
+                EventDiagnostics.RequireHealthy();
+#endif
                 return successor.ImageHash;
             });
             lock(sync)lastProgress=successor;
+#if !UDDL_WAL_TARGET_READER
             EventDiagnostics.Current?.ObserveCheckpoint(successor!.Checkpoint, successor.Generation);
             checkpoint?.Complete(EventDiagnostics.CheckpointDetails(successor!));
             EventDiagnostics.RequireHealthy();
+#endif
             lock(sync)
             {
                 reconciliationRequired=reconciliationEpoch!=epoch;
@@ -365,6 +428,10 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
         EventDiagnostics.RequireHealthy();
 #if UDDL_WAL_PILOT
         return ProjectionStagingWriter.Write(stagingRoot, cut, attempt.Generation, stop, engine, privateWal);
+#elif UDDL_WAL_TARGET_READER
+        if (!OperatingSystem.IsLinux() || engine is null)
+            throw new LedgerException("PROJECTOR_NOT_INSTALLED", 4, "Linux Ledger WAL projector required.");
+        return ProjectionStagingWriter.BuildWalStage(stagingRoot, cut, attempt.Generation, stop, engine);
 #else
         return ProjectionStagingWriter.Write(stagingRoot, cut, attempt.Generation, stop, engine);
 #endif
@@ -380,6 +447,9 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
 #if UDDL_WAL_PILOT
         ProjectionInstallReceipt receipts, ProjectionReplayJournal replay, DurableFiles files, Action beginReservation, CancellationToken stop,
         ProjectionStagingWriter.PilotWriter? retiring = null, Action<ProjectionStagingWriter.VerifiedProgress>? reopen = null)
+#elif UDDL_WAL_TARGET_READER
+        ProjectionInstallReceipt receipts, ProjectionReplayJournal replay, DurableFiles files, Action beginReservation, CancellationToken stop,
+        Action<ProjectionInstallEvidence?> retire, Func<ProjectionStagingWriter.VerifiedProgress> reopen)
 #else
         ProjectionInstallReceipt receipts, ProjectionReplayJournal replay, DurableFiles files, Action beginReservation, CancellationToken stop)
 #endif
@@ -405,10 +475,18 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
 #endif
             stop.ThrowIfCancellationRequested();
             using var physicalFence = PrepareFencedInstall(files, attempt.ReplayId, attempt.Generation,
-                stage, out bool predecessorAbsent, out var checkpoint);
+                stage, out bool predecessorAbsent, out var checkpoint
+#if UDDL_WAL_TARGET_READER
+                , () => retire(prior)
+#endif
+                );
             beginReservation();
             receipts.Reserve(new(attempt.ReplayId, stage.Generation, stage.Checkpoint,
-                stage.ImageHash, stage.MapHash, stage.ProgressHash, Path.GetFileName(stage.Path), predecessorAbsent));
+                stage.ImageHash, stage.MapHash, stage.ProgressHash, Path.GetFileName(stage.Path), predecessorAbsent)
+#if UDDL_WAL_TARGET_READER
+                { WalReplacement = true }
+#endif
+                );
             // Reservation failures reconcile from durable receipt state. Only
             // a reserved writer may start changing the official image.
             writer.BeginOfficialEffects();
@@ -430,6 +508,13 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
             verified = receipts.ConfirmReserved(attempt.ReplayId);
 #if UDDL_WAL_PILOT
             reopen?.Invoke(verified);
+#elif UDDL_WAL_TARGET_READER
+            var live = reopen();
+            Errors.Require(live.WalSnapshot?.Matches(target, live) == true &&
+                live.Checkpoint == verified.Checkpoint && live.ImageHash == verified.ImageHash &&
+                live.Generation == verified.Generation, "PROJECTION_RECOVERY_REQUIRED", 4,
+                "The registered WAL snapshot differs from the published replay.");
+            verified = live;
 #endif
             EventDiagnostics.Current?.ObserveCheckpoint(verified.Checkpoint, verified.Generation);
             checkpoint?.Complete(EventDiagnostics.CheckpointDetails(verified));
@@ -444,16 +529,27 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
     [SupportedOSPlatform("linux")]
     [SupportedOSPlatform("windows")]
     internal FileStream PrepareFencedInstall(DurableFiles files, Guid replayId, Guid generation,
-        ProjectionStagingWriter.Stage stage, out bool predecessorAbsent, out EventDiagnosticObligation? checkpoint)
+        ProjectionStagingWriter.Stage stage, out bool predecessorAbsent, out EventDiagnosticObligation? checkpoint
+#if UDDL_WAL_TARGET_READER
+        , Action? retire = null
+#endif
+        )
     {
         var fence = ProjectionReadFence.AcquireWriter(target, files);
         try
         {
+#if UDDL_WAL_TARGET_READER
+            retire?.Invoke();
+#endif
             ProjectionStagingWriter.RequireNoSidecars(target.DatabasePath);
             predecessorAbsent = MutationLocation.ProjectionMissing(target.DatabasePath);
             // No installation effect is possible until the physical fence and preconditions hold.
             checkpoint = EventDiagnostics.Current?.Prepare("PROJECTION_CHECKPOINT_COMMITTED",
                 replay: replayId, generation: generation, recovery: CheckpointLogRecovery.For(target, replayId, stage));
+#if UDDL_WAL_TARGET_READER
+            Errors.Require(retire is null || checkpoint is not null, "EVENT_LOG_PERSISTENCE_FAILED", 4,
+                "WAL replacement requires the original checkpoint obligation.");
+#endif
             return fence;
         }
         catch { fence.Dispose(); throw; }

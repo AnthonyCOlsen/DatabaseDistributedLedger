@@ -53,6 +53,18 @@ internal sealed partial class MutationService
             var active = CaptureOwnedProjectionHistory();
             var (previous, ready) = reconstruction.Observe();
             projectionEventLog.Evaluated(active,previous,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),config.ProjectionDelaySeconds);
+#if UDDL_WAL_TARGET_READER
+            var evaluatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            long delay = config.ProjectionDelaySeconds * 1000L;
+            foreach (var block in active)
+            {
+                if (block.Event is not { Kind: < 0x20 } || block.Timestamp <= evaluatedAt - delay ||
+                    previous?.Applied.GetValueOrDefault(block.Id) == block.Hash) continue;
+                if (block.Timestamp <= long.MaxValue - delay)
+                    projectionAdvisory.Schedule(block.Timestamp + delay);
+                break; // authenticated, canonical order
+            }
+#endif
             string? reason;
             if (MutationLocation.ObserveRequiredProjectionMissing(databaseTarget.DatabasePath))
             {
@@ -78,18 +90,41 @@ internal sealed partial class MutationService
                     "PROJECTION_RECOVERY_REQUIRED", 4,
                     "The existing image lacks the exact original terminal replay and independently confirmed installation receipt.");
                 using var originalReaders = ProjectionReadFence.AcquireWriter(databaseTarget, serviceFiles);
+#if UDDL_WAL_TARGET_READER
+                var recovered = sqlEngine.OpenPredecessor(evidence!, receipts, installed, out bool migration);
+                if (!migration) ConfirmWalCheckpoint(receipts, recovered, context);
+#else
                 var recovered = receipts.VerifyCommitted()!;
+#endif
                 var required = ProjectionSchedule.Observe(active, recovered, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                     config.ProjectionDelaySeconds).Required;
-                if (required != ProjectionSchedule.Work.Reconstruct)
+                if (required != ProjectionSchedule.Work.Reconstruct
+#if UDDL_WAL_TARGET_READER
+                    && !migration
+#endif
+                    )
                 {
                     RefreshProjectionStat(active, recovered);
                     reconstruction.RestoreVerified(context, recovered);
+#if UDDL_WAL_TARGET_READER
+                    reconstruction.PublishWalPosition();
+                    if (required == ProjectionSchedule.Work.Append) projectionAdvisory.Signal();
+#endif
                     return new(databaseTarget, correlation, null);
                 }
+#if UDDL_WAL_TARGET_READER
+                reason = migration ? "recovery" : "history_change";
+#else
                 reason = "history_change";
+#endif
             }
-            if (reason is null) return new(databaseTarget, correlation, null);
+            if (reason is null)
+            {
+#if UDDL_WAL_TARGET_READER
+                reconstruction.PublishWalPosition();
+#endif
+                return new(databaseTarget, correlation, null);
+            }
             var (entry, _) = AdmitAndFenceReplay(journal, Guid.NewGuid(), automatic: true, reason);
             projectionReads.ReapExited();
             _ = reconstruction.Acquire(context, entry.ReplayId);
@@ -115,16 +150,29 @@ internal sealed partial class MutationService
             Errors.Require(latest?.ReplayId == replayId, "PROJECTION_CUT_CHANGED", 4,
                 "New authenticated work superseded the previously discovered checkpoint.");
             projectionReads.ReapDetachedReaders(databaseTarget, serviceFiles);
+            MutationRoutedProjectionClaim Claim(Guid generation, bool drained)
+            {
+#if UDDL_WAL_TARGET_READER
+                // Revisit an outstanding drain on the Ledger maintenance turn.
+                // Elapsed time is never evidence of actual handle closure.
+                if (!drained) projectionAdvisory.Schedule(0);
+#endif
+                return new(databaseTarget, correlation, replayId, generation, drained);
+            }
             if (latest?.ReplayId == replayId && latest.State == "complete")
             {
                 if (reconstruction.ObserveAttempt()?.ReplayId == replayId)
                 {
                     var retained = reconstruction.Acquire(context, replayId, latest.Generation);
-                    return new(databaseTarget, correlation, replayId, retained.Generation, retained.WhenDrained.IsCompletedSuccessfully);
+                    return Claim(retained.Generation, retained.WhenDrained.IsCompletedSuccessfully);
                 }
                 var (_, ready) = reconstruction.Observe();
-                return new(databaseTarget, correlation, replayId, latest.Generation!.Value,
+                return Claim(latest.Generation!.Value,
+#if UDDL_WAL_TARGET_READER
+                    (ready ? reconstruction.WalAppendAvailable : reconstruction.AppendReadersDrained) &&
+#else
                     reconstruction.AppendReadersDrained &&
+#endif
                     (ready ? reconstruction.OwnsCheckpoint(context) : reconstruction.CanRestoreAppend(context)));
             }
             journal.RequirePending(replayId);
@@ -132,7 +180,7 @@ internal sealed partial class MutationService
             var attempt = reconstruction.Acquire(context, replayId, receipts.ReadRecovery(replayId)?.Evidence.Generation);
             // This is a reservation and drain observation. A separate verified
             // writer boundary is still required before any official effect.
-            return new(databaseTarget, correlation, replayId, attempt.Generation, attempt.WhenDrained.IsCompletedSuccessfully);
+            return Claim(attempt.Generation, attempt.WhenDrained.IsCompletedSuccessfully);
         }
         finally { entered = false; }
     }

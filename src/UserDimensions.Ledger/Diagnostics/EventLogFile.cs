@@ -1,3 +1,8 @@
+#if UDDL_WAL_TARGET_READER
+using SinkStorage = UserDimensions.Ledger.WalReaderLog;
+#else
+using SinkStorage = UserDimensions.Ledger.MutationPrivateStorage;
+#endif
 using System.Runtime.InteropServices;
 
 namespace UserDimensions.Ledger;
@@ -30,8 +35,8 @@ internal static class EventLogFile
     internal static void Publish(string path, byte[] bytes, bool replace)
     {
         string parent=Path.GetDirectoryName(path)!;
-        MutationPrivateStorage.ValidatePrivateRoot(parent);
-        if (replace) MutationPrivateStorage.ValidatePrivateFile(path);
+        SinkStorage.ValidatePrivateRoot(parent);
+        if (replace) SinkStorage.ValidatePrivateFile(path);
         string temporary=Path.Combine(parent,".uddl-"+Guid.NewGuid().ToString("N")+".tmp");
         var options=new FileStreamOptions { Mode=FileMode.CreateNew, Access=FileAccess.Write,
             Share=FileShare.None, BufferSize=1 };
@@ -44,8 +49,8 @@ internal static class EventLogFile
             throw;
         }
         Close(stream);
-        MutationPrivateStorage.ValidatePrivateFile(temporary);
+        SinkStorage.ValidatePrivateFile(temporary);
         File.Move(temporary,path,overwrite:replace);
-        MutationPrivateStorage.ValidatePrivateFile(path);
+        SinkStorage.ValidatePrivateFile(path);
     }
 }

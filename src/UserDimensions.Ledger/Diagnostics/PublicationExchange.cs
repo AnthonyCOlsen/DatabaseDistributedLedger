@@ -32,7 +32,8 @@ internal sealed record PublicationExchange(Guid Id,string Call)
     // Only a completed local write and flush establishes WRITTEN. A logging failure
     // must not turn a completed transport into a fictitious failed send.
     internal async Task Write(Stream stream,byte[] reply,CancellationToken token,
-        EventDiagnosticObligation terminal,Guid response,Guid? operation,Guid? ack,OperationDeadline? deadline=null)
+        EventDiagnosticObligation terminal,Guid response,Guid? operation,Guid? ack,OperationDeadline? deadline=null,
+        SemaphoreSlim? writes=null)
     {
         void Finish(string result,Exception? error)
         {
@@ -42,7 +43,7 @@ internal sealed record PublicationExchange(Guid Id,string Call)
                 error=error is null ? new EventLogSchema.Error(null) : EventDiagnostics.Error(error)
             });
         }
-        try { await MutationPipeProtocol.Write(stream,reply,token).ConfigureAwait(false); }
+        try { await MutationPipeProtocol.WriteSerialized(stream,reply,token,writes).ConfigureAwait(false); }
         catch(Exception error)
         {
             WriteEnded=Stopwatch.GetTimestamp();

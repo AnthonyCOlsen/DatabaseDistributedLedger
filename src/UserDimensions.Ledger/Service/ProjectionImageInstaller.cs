@@ -8,8 +8,8 @@ namespace UserDimensions.Ledger;
 internal static class ProjectionImageInstaller
 {
     // Requires the caller's writer fence and independently reserved receipt.
-    // Stage and destination share the registered parent and volume; ordinary
-    // SQLite has no access to this namespace operation.
+    // Stage and destination share the registered volume and trust boundary;
+    // ordinary SQLite has no access to this namespace operation.
     internal static void Publish(MutationDatabaseTarget target, ProjectionStagingWriter.Stage stage,
         ProjectionInstallEvidence? prior, DurableFiles files, bool predecessorAbsent = false)
     {
@@ -17,10 +17,14 @@ internal static class ProjectionImageInstaller
         var source = Paths.Absolute(stage.Path);
         var leaf = Path.GetFileName(source);
         var parent = Path.GetDirectoryName(destination)!;
-        Errors.Require(Path.GetDirectoryName(source)!.Equals(parent, Paths.Comparison) &&
+        var stageParent = parent;
+#if UDDL_WAL_TARGET_READER
+        stageParent = ProjectionStagingWriter.WalStageRoot(parent);
+#endif
+        Errors.Require(Path.GetDirectoryName(source)!.Equals(stageParent, Paths.Comparison) &&
             ProjectionInstallEvidence.IsStageLeaf(leaf) &&
             source != destination,
-            "PROJECTION_STAGE_INVALID", 4, "The stage must be a private reserved sibling of the registered database.");
+            "PROJECTION_STAGE_INVALID", 4, "The stage must be a private reserved stage of the registered database.");
         var physicalParent = ProjectionPhysicalStorage.PhysicalPath(parent);
         RequirePhysicalSibling(source);
         RequirePhysicalSibling(destination);
@@ -48,7 +52,7 @@ internal static class ProjectionImageInstaller
         void RequirePhysicalSibling(string path)
         {
             Errors.Require(ProjectionPhysicalStorage.PhysicalPath(path).Equals(
-                Path.Combine(physicalParent, Path.GetFileName(path)), Paths.Comparison),
+                Path.Combine(path == source ? stageParent : physicalParent, Path.GetFileName(path)), Paths.Comparison),
                 "SERVICE_BINDING_MISMATCH", 4, "The projection image does not resolve to the registered physical sibling.");
         }
     }

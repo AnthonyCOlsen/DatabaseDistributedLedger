@@ -72,12 +72,21 @@ internal sealed partial class MutationService : IDisposable
         string serviceRoot, string checkpointRoot, DurableFiles files, MutationDatabaseTarget databaseTarget,
         MutationRetainedGenerations retainedGenerations)
     {
+#if !UDDL_WAL_TARGET_READER && !UDDL_WAL_PILOT
+        // A portable legacy binary copied to Linux must never publish a closed-image append.
+        Errors.Require(!OperatingSystem.IsLinux(), "PROJECTOR_NOT_INSTALLED", 4,
+            "The registered Linux WAL package is required.");
+#endif
         this.databaseTarget = databaseTarget;
 #if UDDL_WAL_PILOT
         if (PilotTrace.Restart) ProjectionStagingWriter.PilotWriter.RequireStopped(databaseTarget, serviceRoot);
         else ProjectionStagingWriter.PilotWriter.RequireFresh(databaseTarget, serviceRoot);
 #endif
         reconstruction = new(databaseTarget);
+#if UDDL_WAL_TARGET_READER
+        sqlEngine = new RegisteredSqlEngine(databaseTarget, serviceRoot, files, reconstruction);
+        projectionAdvisory = new() { Notify = reconstruction.Push.WakeWorkers };
+#endif
         projectionReads = new(reconstruction);
         this.retainedGenerations = retainedGenerations;
         serviceFiles = files;
@@ -902,6 +911,11 @@ internal sealed partial class MutationService : IDisposable
             var receipts=new ProjectionInstallReceipt(serviceRoot,databaseTarget,checkpoints,serviceFiles,engine);
             confirmed=receipts.ReadConfirmedEvidence();
             if (!checkpointsToVerify.Any(t=>((CheckpointLogRecovery)t.Recovery!).Matches(confirmed))) return;
+#if UDDL_WAL_TARGET_READER
+            // A closed-file verifier must never open/close an inode used by
+            // this process's writer. Unconfirmed debt remains closed.
+            if (sqlEngine.HasWriter) return;
+#endif
             verified=receipts.VerifyCommitted();
         }
         catch(Exception error) when(error is LedgerException or IOException or UnauthorizedAccessException)
@@ -1406,6 +1420,8 @@ internal sealed partial class MutationService : IDisposable
             {
 #if UDDL_WAL_PILOT
                 pilotWriter?.Dispose();
+#elif UDDL_WAL_TARGET_READER
+                sqlEngine.Dispose();
 #endif
                 statCleanup.GetAwaiter().GetResult();
             }

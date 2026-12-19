@@ -1,3 +1,8 @@
+#if UDDL_WAL_TARGET_READER
+using SinkStorage = UserDimensions.Ledger.WalReaderLog;
+#else
+using SinkStorage = UserDimensions.Ledger.MutationPrivateStorage;
+#endif
 using System.Security.Cryptography;
 using System.Text.Json;
 
@@ -89,7 +94,7 @@ internal sealed class EventLogCustody : IDisposable
     private string StatePath => Path.Combine(directory, "state.v3.json");
     private string Payload(Guid record) => Path.Combine(directory, record.ToString("D") + ".record");
     private State Load()=>ReadState(StatePath,writer);
-    private static State ReadState(string StatePath,Guid writer)
+    private static State ReadState(string StatePath,Guid writer,bool accountingOnly=false)
     {
         MutationPrivateStorage.ValidatePrivateFile(StatePath);
         using var doc = StrictJson.Parse(Paths.ReadBounded(StatePath, 8 * 1024 * 1024), 8 * 1024 * 1024);
@@ -130,19 +135,30 @@ internal sealed class EventLogCustody : IDisposable
             StrictJson.Fields(property.Value.GetProperty("Correlation"),"DatabaseId","LocationId","ConnectionId",
                 "StatementId","AttemptId","RequestId","ReplayId","GenerationId");
         }
-        if(result.HealthRoot is {} healthRoot)
+        // A private pre-authentication inventory can parse recorded path names,
+        // but must not stat a public sink. Paths.Absolute performs filesystem I/O.
+        // Loading a writer for use, recovery or pruning always validates the sink.
+        void ValidateRoute(string path, bool segment)
         {
-            _=Paths.Absolute(healthRoot);
-            MutationPrivateStorage.ValidatePrivateRoot(healthRoot);
+            if (accountingOnly)
+            {
+                if (!Path.IsPathFullyQualified(path) || path.Length >= 32000 ||
+                    Path.GetFullPath(path) != path || Path.GetFileName(path).Length == 0)
+                    throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
+                return;
+            }
+            _ = Paths.Absolute(path);
+            SinkStorage.ValidatePrivateRoot(segment ? Path.GetDirectoryName(path)! : path);
         }
+        if(result.HealthRoot is {} healthRoot)
+            ValidateRoute(healthRoot, false);
         if(result.Retained.Any(p=>p.Value<1||p.Value>result.Allocated) ||
             result.Deleting.Any(p=>!result.Retained.ContainsKey(p)) ||
             result.OldestRetained!=(result.Retained.Count==0?null:result.Retained.Values.Min()))
             throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
         foreach(string segment in result.Retained.Keys)
         {
-            _=Paths.Absolute(segment);
-            MutationPrivateStorage.ValidatePrivateRoot(Path.GetDirectoryName(segment)!);
+            ValidateRoute(segment, true);
             if(!System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(segment),
                 @"^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{3}\.jsonl$"))
                 throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
@@ -203,7 +219,7 @@ internal sealed class EventLogCustody : IDisposable
         MutationPrivateStorage.ValidatePrivateFile(path);
         return new(path,FileMode.Open,FileAccess.ReadWrite,FileShare.None);
     }
-    private void CheckBudget()
+    private void CheckBudget(bool unboundFork=false)
     {
         long bytes=0,slots=0;
         foreach(string path in System.IO.Directory.GetDirectories(Path.Combine(root,"custody.v3")))
@@ -211,7 +227,7 @@ internal sealed class EventLogCustody : IDisposable
             MutationPrivateStorage.ValidatePrivateRoot(path);
             string index=Path.Combine(path,"state.v3.json");
             MutationPrivateStorage.ValidatePrivateFile(index);
-            var value=ReadState(index,Guid.ParseExact(Path.GetFileName(path),"D"));
+            var value=ReadState(index,Guid.ParseExact(Path.GetFileName(path),"D"),unboundFork);
             slots=checked(slots+(value.Pending.Count+value.Prepared.Count));
             // Include retained/orphan payloads and conservative reserved capacity.
             long physical=0;
@@ -226,9 +242,21 @@ internal sealed class EventLogCustody : IDisposable
             throw new EventLogFailure("EVENT_LOG_CAPACITY");
     }
     internal Ticket Reserve(string name, EventLogSchema.Correlation correlation, ServiceRecoveryProof? recovery=null, string? destination=null,int recordVersion=2,bool durableReservation=false)
+        => ReserveCore(name,correlation,recovery,destination,recordVersion,durableReservation,false);
+
+#if UDDL_WAL_TARGET_READER
+    // Only the fork's private outbox before a target is known. No destination
+    // is accepted here. Bound work and all recovery use the full validator.
+    internal Ticket ReserveUnboundFork(string name, EventLogSchema.Correlation correlation,
+        ServiceRecoveryProof? recovery, bool durableReservation)
+        => ReserveCore(name,correlation,recovery,null,EventLogSchema.CurrentVersion,durableReservation,OperatingSystem.IsLinux());
+#endif
+
+    private Ticket ReserveCore(string name, EventLogSchema.Correlation correlation, ServiceRecoveryProof? recovery,
+        string? destination, int recordVersion, bool durableReservation, bool unboundFork)
     {
         using var budget=BudgetLock();
-        CheckBudget();
+        CheckBudget(unboundFork);
         using var held=StateLock();state=Load();
         return ReserveHeld(name,correlation,recovery,destination,recordVersion,durableReservation,true);
     }
@@ -512,13 +540,13 @@ internal sealed class EventLogCustody : IDisposable
     {
         string directory=Path.Combine(sinkRoot,"health");
         if(!Paths.ExistsOrRefuse(directory))return;
-        MutationPrivateStorage.ValidatePrivateRoot(directory);
+        SinkStorage.ValidatePrivateRoot(directory);
         string path=Path.Combine(directory,state.Writer.ToString("D")+".json");
         // A crash can leave a newer public observation than its staging
         // index. Never overwrite newer, foreign, or unsupported evidence.
         if (Paths.ExistsOrRefuse(path))
         {
-            MutationPrivateStorage.ValidatePrivateFile(path);
+            SinkStorage.ValidatePrivateFile(path);
             var prior=EventLogSchema.ReadDetachedHealth(Paths.ReadBounded(path,8192));
             if (prior.Status!=EventLogSchema.ReadStatus.ShapeOnly || prior.Version!=(state.Version==4 ? 2 : 1))
                 throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
@@ -535,7 +563,7 @@ internal sealed class EventLogCustody : IDisposable
     {
         var healthRoot = Path.Combine(sinkRoot, "health");
         durable.Directory(healthRoot);
-        MutationPrivateStorage.ValidatePrivateRoot(healthRoot);
+        SinkStorage.ValidatePrivateRoot(healthRoot);
         string path = Path.Combine(healthRoot, state.Writer.ToString("D") + ".json");
         bool replace=Paths.ExistsOrRefuse(path);
         if (state.Version==4) EventLogFile.Publish(path,HealthBytes(state,unknown),replace);
@@ -570,8 +598,8 @@ internal sealed class EventLogCustody : IDisposable
         string directory = Path.Combine(state.HealthRoot, "health");
         string path = Path.Combine(directory, writer.ToString("D") + ".json");
         if (!Paths.ExistsOrRefuse(path)) return false;
-        MutationPrivateStorage.ValidatePrivateRoot(directory);
-        MutationPrivateStorage.ValidatePrivateFile(path);
+        SinkStorage.ValidatePrivateRoot(directory);
+        SinkStorage.ValidatePrivateFile(path);
         var receipt=EventLogSchema.ReadDetachedHealth(Paths.ReadBounded(path,8192));
         if (receipt.Status != EventLogSchema.ReadStatus.ShapeOnly ||
             receipt.Version != (state.Version==4 ? 2 : 1))

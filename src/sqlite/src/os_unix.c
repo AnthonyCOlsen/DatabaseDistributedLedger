@@ -5030,7 +5030,7 @@ static int unixOpenSharedMemory(unixFile *pDbFd){
 
     if( pInode->bProcessLock==0 ){
       if( 0==sqlite3_uri_boolean(pDbFd->zPath, "readonly_shm", 0) ){
-#ifdef UDDL_WAL_READER
+#if defined(UDDL_WAL_READER) || defined(UDDL_WAL_TARGET_READER)
         /* Only Ledger initializes SHM. Keep the reader's mapping read-only. */
         pShmNode->hShm = -1;
 #else
@@ -5039,8 +5039,16 @@ static int unixOpenSharedMemory(unixFile *pDbFd){
 #endif
       }
       if( pShmNode->hShm<0 ){
+#ifdef UDDL_WAL_TARGET_READER
+        if( !uddlWalName(zShm,"-shm") ){
+          rc = SQLITE_CANTOPEN;
+          goto shm_open_err;
+        }
+        pShmNode->hShm = robust_open(zShm, O_RDONLY|O_NOFOLLOW|O_NONBLOCK, 0);
+#else
         pShmNode->hShm = robust_open(zShm, O_RDONLY|O_NOFOLLOW,
                                      (sStat.st_mode&0777));
+#endif
         if( pShmNode->hShm<0 ){
           rc = unixLogError(SQLITE_CANTOPEN_BKPT, "open", zShm);
           goto shm_open_err;
@@ -5052,7 +5060,7 @@ static int unixOpenSharedMemory(unixFile *pDbFd){
       ** is owned by the same user that owns the original database.  Otherwise,
       ** the original owner will not be able to connect.
       */
-#ifndef UDDL_WAL_READER
+#if !defined(UDDL_WAL_READER) && !defined(UDDL_WAL_TARGET_READER)
       robustFchown(pShmNode->hShm, sStat.st_uid, sStat.st_gid);
 #endif
 
@@ -5163,6 +5171,12 @@ static int unixShmMap(
         goto shmpage_out;
       }
 
+#ifdef UDDL_WAL_TARGET_READER
+      if( bExtend && sStat.st_size<nByte ){
+        rc = SQLITE_READONLY_CANTINIT;
+        goto shmpage_out;
+      }
+#endif
       if( sStat.st_size<nByte ){
         /* The requested memory region does not exist. If bExtend is set to
         ** false, exit early. *pp will be set to NULL and SQLITE_OK returned.
@@ -5542,7 +5556,7 @@ static int unixShmUnmap(
   assert( pShmNode->nRef>0 );
   pShmNode->nRef--;
   if( pShmNode->nRef==0 ){
-#ifdef UDDL_WAL_READER
+#if defined(UDDL_WAL_READER) || defined(UDDL_WAL_TARGET_READER)
     UNUSED_PARAMETER(deleteFlag);
 #else
     if( deleteFlag && pShmNode->hShm>=0 ){
@@ -6581,6 +6595,10 @@ static int unixOpen(
   /* UDDL-TODO: no physical VFS capability until storage roles are qualified. */
 #if defined(UDDL_WAL_READER) || defined(UDDL_WAL_PROJECTOR)
   if( !PILOT_MAIN(zPath,flags) && !PILOT_SIDECAR(zPath,flags) )
+#elif defined(UDDL_WAL_TARGET_WRITER)
+  if( !uddlWriterAllowed(pVfs,zPath,flags) )
+#elif defined(UDDL_WAL_TARGET_READER)
+  if( !uddlWalAllowed(pVfs,zPath,flags) )
 #endif
   {
     pFile->pMethods = 0;
@@ -6703,6 +6721,11 @@ static int unixOpen(
       assert( eType==SQLITE_OPEN_WAL || eType==SQLITE_OPEN_MAIN_JOURNAL );
       return rc;
     }
+#ifdef UDDL_WAL_TARGET_READER
+    /* Never pass creation permissions to robust_open for protected files. */
+    openMode = 0;
+    openFlags |= O_NONBLOCK;
+#endif
     fd = robust_open(zName, openFlags, openMode);
     OSTRACE(("OPENX   %-3d %s 0%o\n", fd, zName, openFlags));
     assert( !isExclusive || (openFlags & O_CREAT)!=0 );
@@ -6865,6 +6888,8 @@ static int unixDelete(
   /* UDDL-TODO: authorize lifecycle mutations before enabling deletion. */
 #ifdef UDDL_WAL_PROJECTOR
   if( !PILOT_DELETE(zPath) )
+#elif defined(UDDL_WAL_TARGET_WRITER)
+  if( !uddlWriterDelete(zPath) )
 #endif
   return SQLITE_IOERR_DELETE;
 #endif
@@ -8562,6 +8587,11 @@ int sqlite3_os_init(void){
   ** correctly.  See ticket [bb3a86e890c8e96ab] */
   assert( ArraySize(aSyscall)==29 );
 
+#ifdef UDDL_WAL_TARGET_READER
+  uddlWalUnix = &aVfs[0];
+#elif defined(UDDL_WAL_TARGET_WRITER)
+  uddlWriterUnix = &aVfs[0];
+#endif
   /* Register all VFSes defined in the aVfs[] array */
   for(i=0; i<(sizeof(aVfs)/sizeof(sqlite3_vfs)); i++){
 #ifdef SQLITE_DEFAULT_UNIX_VFS

@@ -7,6 +7,11 @@
     <Deterministic>true</Deterministic>
     <DefineConstants Condition="'$(UddlReplayTest)' == 'true'">$(DefineConstants);UDDL_REPLAY_TEST</DefineConstants>
     <DefineConstants Condition="'$(UddlWalPilot)' == 'true'">$(DefineConstants);UDDL_WAL_PILOT</DefineConstants>
+    <!-- Linux packages explicitly pin this setting as well. A Windows build
+         without a Linux RID keeps its existing deployment path. -->
+    <UddlLinuxWal Condition="'$(RuntimeIdentifier)' == 'linux-x64' Or ('$(RuntimeIdentifier)' == '' And $([MSBuild]::IsOSPlatform('Linux')))">true</UddlLinuxWal>
+    <UddlWalTargetReader Condition="'$(UddlLinuxWal)' == 'true' And '$(UddlWalPilot)' != 'true' And '$(UddlWalTargetReader)' == ''">true</UddlWalTargetReader>
+    <DefineConstants Condition="'$(UddlWalTargetReader)' == 'true'">$(DefineConstants);UDDL_WAL_TARGET_READER</DefineConstants>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
     <MSBuildEnableWorkloadResolver>false</MSBuildEnableWorkloadResolver>
   </PropertyGroup>
@@ -14,4 +19,10 @@
     <None Include="$(MSBuildThisFileDirectory)LICENSE" Link="LICENSE" CopyToOutputDirectory="PreserveNewest" />
     <None Include="$(MSBuildThisFileDirectory)THIRD_PARTY_NOTICES.txt" Link="THIRD_PARTY_NOTICES.txt" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+  <Target Name="RequireRegisteredLinuxWal" BeforeTargets="CoreCompile">
+    <Error Condition="'$(UddlLinuxWal)' == 'true' And '$(UddlWalPilot)' != 'true' And '$(UddlWalTargetReader)' != 'true'"
+           Text="Linux requires the registered WAL writer and reader." />
+    <Error Condition="'$(UddlWalPilot)' == 'true' And '$(UddlWalTargetReader)' == 'true'"
+           Text="The companion pilot cannot be combined with registered WAL." />
+  </Target>
 </Project>

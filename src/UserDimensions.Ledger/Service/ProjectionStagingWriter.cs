@@ -29,6 +29,11 @@ internal static partial class ProjectionStagingWriter
         IReadOnlySet<Guid>? Deferred = null, IReadOnlySet<Guid>? SchemaConflicts = null,
         IReadOnlySet<Guid>? ValueConflicts = null, IReadOnlySet<Guid>? FullyOmitted = null)
     {
+#if UDDL_WAL_TARGET_READER
+        // Only the registered writer may provide this witness. Closed stages,
+        // companion images and old installation receipts never carry it.
+        internal RegisteredWalSnapshot? WalSnapshot { get; init; }
+#endif
         // Applied is the evaluated ordered cut in legacy v1 images. Version 2
         // records skipped dependencies separately from evaluated omissions.
         internal int MaterializedCount => Applied.Count - (Deferred?.Count ?? 0) -
@@ -76,8 +81,6 @@ internal static partial class ProjectionStagingWriter
         stop.ThrowIfCancellationRequested();
         Errors.Require(generation != Guid.Empty, "PROJECTION_STAGE_INVALID", 4, "The staging generation is missing.");
         var image = ProjectionReplayImage.Build(cut, stop);
-        var conflictedTables = image.ConflictedTables();
-        var deferred = image.Deferred.ToHashSet();
         var root = Paths.Absolute(stagingDirectory);
         Errors.Require(Directory.Exists(root), "PROJECTION_STAGE_INVALID", 4, "The private staging directory is unavailable.");
         var path = Path.Combine(root, ".uddl-projection-" + Guid.NewGuid().ToString("N") + ".stage");
@@ -117,60 +120,7 @@ internal static partial class ProjectionStagingWriter
 #endif
             db.Execute("PRAGMA synchronous=FULL");
             db.Execute("BEGIN IMMEDIATE");
-            var addresses = new List<ProjectionIdentityMap.TableAddress>();
-            var incompatibleTables = new HashSet<Guid>();
-            foreach (var table in image.Tables.Where(table => !conflictedTables.Contains(table.Id)))
-            {
-                stop.ThrowIfCancellationRequested();
-                db.Execute("SAVEPOINT projection_table");
-                try { addresses.Add(WriteTable(db, table, stop)); }
-                catch (LedgerException e) when (e.Code == "PROJECTION_VALUE_INCOMPATIBLE")
-                {
-                    db.Execute("ROLLBACK TO projection_table");
-                    incompatibleTables.Add(table.Id);
-                }
-                db.Execute("RELEASE projection_table");
-            }
-            var conflictedEvents = new HashSet<Guid>();
-            var incompatibleEvents = new HashSet<Guid>();
-            if (conflictedTables.Count != 0 || incompatibleTables.Count != 0)
-            {
-                for (int i = 0; i < cut.EventIds.Count; i++)
-                {
-                    stop.ThrowIfCancellationRequested();
-                    var entry = cut.ReadEvent(i);
-                    if (deferred.Contains(entry.Id)) continue;
-                    if (conflictedTables.Contains(entry.Event.TableId)) conflictedEvents.Add(entry.Id);
-                    if (incompatibleTables.Contains(entry.Event.TableId)) incompatibleEvents.Add(entry.Id);
-                }
-            }
-
-            // Enable reserved-name creation for these fixed, internal schemas only.
-            db.Execute("PRAGMA writable_schema=ON");
-            db.Execute("CREATE TABLE sqlite_uddl_identity (value BLOB NOT NULL)");
-            db.Execute("CREATE TABLE sqlite_uddl_projection (value BLOB NOT NULL)");
-            db.Execute("PRAGMA writable_schema=OFF");
-            map = ProjectionIdentityMap.Encode(cut.Target, generation,
-                checked((uint)db.Integer("PRAGMA schema_version")), addresses);
-            progress = StrictJson.Write(new {
-                format = "UDDL-PROJECTION-PROGRESS", version = 5,
-                target = MutationCallBinding.TargetDigest(cut.Target),
-                generation, checkpoint,
-                history_sha256 = cut.HistoryDigest, cutoff_utc_ms = cut.CutoffUtcMs.ToString(CultureInfo.InvariantCulture),
-                evaluated = cut.EventIds.Select((id, index) => new { id, signed_sha512 = cut.SignedHashes[index] }),
-                pending_by_age = cut.PendingByAge,
-                omissions = image.Omissions.Where(item => !conflictedEvents.Contains(item.EventId) &&
-                    !incompatibleEvents.Contains(item.EventId)),
-                deferred = image.Deferred, schema_conflicts = cut.EventIds.Where(conflictedEvents.Contains),
-                value_conflicts = cut.EventIds.Where(incompatibleEvents.Contains),
-                fully_omitted = image.FullyOmitted.Where(id => !conflictedEvents.Contains(id) && !incompatibleEvents.Contains(id))
-            });
-#if UDDL_WAL_PILOT
-            WritePilotMetadata(db, map, progress, append: false);
-#else
-            db.Execute("INSERT INTO sqlite_uddl_identity (rowid,value) VALUES (1,?)", LedgerValue.Blob(map));
-            db.Execute("INSERT INTO sqlite_uddl_projection (rowid,value) VALUES (1,?)", LedgerValue.Blob(progress));
-#endif
+            (map, progress) = ApplyCut(db, cut, image, generation, checkpoint, stop);
             stop.ThrowIfCancellationRequested();
             db.Execute("COMMIT");
 #if UDDL_WAL_PILOT
@@ -219,12 +169,27 @@ internal static partial class ProjectionStagingWriter
     internal static VerifiedProgress VerifyImage(string path, Stage expected, MutationDatabaseTarget target, ProjectionNativeImage? native = null)
     {
         path = Paths.Absolute(path);
+#if UDDL_WAL_TARGET_READER
+        RequireNoSidecars(path);
+#endif
         using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         RequireNoSidecars(path);
         Errors.Require(file.Length is >= 100 and <= MaxImageBytes, "PROJECTION_STAGE_INVALID", 4,
             "Invalid closed projection image size.");
         var bytes = new byte[(int)file.Length];
         file.ReadExactly(bytes);
+#if UDDL_WAL_TARGET_READER
+        // Only the verified private copy for SQLite's in-memory inspector is
+        // normalized. Never change the live file, stage or its witness.
+        if (bytes[18] == 2 && bytes[19] == 2)
+        {
+            Errors.Require(bytes.AsSpan(0, 16).SequenceEqual("UDDL database 1\0"u8) &&
+                Binary.Sha512(bytes) == expected.ImageHash, "PROJECTION_STAGE_INVALID", 4,
+                "The drained WAL file differs from the confirmed projection.");
+            bytes[18] = bytes[19] = 1;
+        }
+        else
+#endif
         Errors.Require(bytes.AsSpan(0, 16).SequenceEqual("UDDL database 1\0"u8) &&
             bytes[18] == 1 && bytes[19] == 1 && Binary.Sha512(bytes) == expected.ImageHash,
             "PROJECTION_STAGE_INVALID", 4, "Closed image differs from its expected byte evidence.");
@@ -249,10 +214,11 @@ internal static partial class ProjectionStagingWriter
         writer.Write(checked((uint)db.Integer("PRAGMA schema_version")));
         Errors.Require(map.AsSpan().StartsWith(prefix.GetBuffer().AsSpan(0, (int)prefix.Length)),
             "PROJECTION_STAGE_INVALID", 4, "The native map differs from its target, generation or schema.");
-        return DecodeProgress(progress, expected, target);
+        return DecodeProgress(progress, expected.Generation, expected.Checkpoint, expected.ImageHash, target);
     }
 
-    private static VerifiedProgress DecodeProgress(byte[] bytes, Stage expected, MutationDatabaseTarget target)
+    private static VerifiedProgress DecodeProgress(byte[] bytes, Guid generation, Guid checkpoint, string imageHash,
+        MutationDatabaseTarget target)
     {
         using var doc = StrictJson.Parse(bytes, MaxImageBytes);
         var root = doc.RootElement;
@@ -279,8 +245,8 @@ internal static partial class ProjectionStagingWriter
         var omissions = root.GetProperty("omissions");
         Errors.Require(StrictJson.Text(root, "format") == "UDDL-PROJECTION-PROGRESS" &&
             version is >= 1 and <= 5 && StrictJson.Text(root, "target") == MutationCallBinding.TargetDigest(target) &&
-            StrictJson.Uuid(StrictJson.Text(root, "generation")) == expected.Generation &&
-            StrictJson.Uuid(StrictJson.Text(root, "checkpoint")) == expected.Checkpoint &&
+            StrictJson.Uuid(StrictJson.Text(root, "generation")) == generation &&
+            StrictJson.Uuid(StrictJson.Text(root, "checkpoint")) == checkpoint &&
             age <= int.MaxValue && applied.ValueKind == JsonValueKind.Array && omissions.ValueKind == JsonValueKind.Array &&
             long.TryParse(cutoffText, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out _) &&
             long.Parse(cutoffText, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture) == cutoffText,
@@ -337,7 +303,7 @@ internal static partial class ProjectionStagingWriter
         }
         Errors.Require(fullyOmitted is null || fullyOmitted.All(omissionCounts.ContainsKey),
             "PROJECTION_STAGE_INVALID", 4, "A fully omitted event lacks authenticated deletion details.");
-        return new(expected.Generation, expected.Checkpoint, expected.ImageHash, history, long.Parse(cutoffText, CultureInfo.InvariantCulture),
+        return new(generation, checkpoint, imageHash, history, long.Parse(cutoffText, CultureInfo.InvariantCulture),
             new System.Collections.ObjectModel.ReadOnlyDictionary<Guid, string>(ids), (int)age,
             new System.Collections.ObjectModel.ReadOnlyDictionary<Guid, int>(omissionCounts),
             omissionDetails.ToDictionary(item => item.Key, item => (IReadOnlyList<ProjectionReplayImage.Omission>)item.Value.AsReadOnly()),
@@ -351,23 +317,184 @@ internal static partial class ProjectionStagingWriter
                 "A closed image still has a SQLite sidecar.");
     }
 
-#if UDDL_WAL_PILOT
-    private static ProjectionIdentityMap.TableAddress WriteTable(Database db, ProjectionReplayImage.Table table,
-        CancellationToken stop, int retainedRows = 0)
+    // The caller owns BEGIN IMMEDIATE, the authenticated cut, the reservation
+    // and the final COMMIT. Never infer success or retry after a COMMIT error.
+    // For a fresh replay no existing schema or checkpoint may be reused.
+    private static (byte[] Map, byte[] Progress) ApplyCut(Database db, ProjectionReplayPlan cut,
+        ProjectionReplayImage image, Guid generation, Guid checkpoint, CancellationToken stop,
+        WalPredecessor? prior = null)
+    {
+        var conflictedTables = image.ConflictedTables();
+        var deferred = image.Deferred.ToHashSet();
+        var retained = prior is null ? null :
+            PrepareWalTables(db, cut, image, generation, checkpoint, prior, conflictedTables, stop);
+        var addresses = new List<ProjectionIdentityMap.TableAddress>();
+        var incompatibleTables = new HashSet<Guid>();
+        foreach (var table in image.Tables.Where(table => !conflictedTables.Contains(table.Id)))
+        {
+            stop.ThrowIfCancellationRequested();
+            db.Execute("SAVEPOINT projection_table");
+            bool exists = retained?.ContainsKey(table.Id) == true;
+            try { addresses.Add(WriteTable(db, table, stop, exists ? retained![table.Id] : null)); }
+            catch (LedgerException e) when (e.Code == "PROJECTION_VALUE_INCOMPATIBLE")
+            {
+                db.Execute("ROLLBACK TO projection_table");
+                // A conflicted successor must not expose the old retained prefix.
+                if (exists) db.Execute("DROP TABLE " + Identifier(table.Name));
+                incompatibleTables.Add(table.Id);
+            }
+            db.Execute("RELEASE projection_table");
+        }
+        var conflictedEvents = new HashSet<Guid>();
+        var incompatibleEvents = new HashSet<Guid>();
+        if (conflictedTables.Count != 0 || incompatibleTables.Count != 0)
+        {
+            for (int i = 0; i < cut.EventIds.Count; i++)
+            {
+                stop.ThrowIfCancellationRequested();
+                var entry = cut.ReadEvent(i);
+                if (deferred.Contains(entry.Id)) continue;
+                if (conflictedTables.Contains(entry.Event.TableId)) conflictedEvents.Add(entry.Id);
+                if (incompatibleTables.Contains(entry.Event.TableId)) incompatibleEvents.Add(entry.Id);
+            }
+        }
+        if (prior is null)
+        {
+            // Enable reserved-name creation for these fixed, internal schemas only.
+            db.Execute("PRAGMA writable_schema=ON");
+            db.Execute("CREATE TABLE sqlite_uddl_identity (value BLOB NOT NULL)");
+            db.Execute("CREATE TABLE sqlite_uddl_projection (value BLOB NOT NULL)");
+            db.Execute("PRAGMA writable_schema=OFF");
+        }
+        var map = ProjectionIdentityMap.Encode(cut.Target, generation,
+            checked((uint)db.Integer("PRAGMA schema_version")), addresses);
+        var progress = StrictJson.Write(new {
+            format = "UDDL-PROJECTION-PROGRESS", version = 5,
+            target = MutationCallBinding.TargetDigest(cut.Target),
+            generation, checkpoint,
+            history_sha256 = cut.HistoryDigest, cutoff_utc_ms = cut.CutoffUtcMs.ToString(CultureInfo.InvariantCulture),
+            evaluated = cut.EventIds.Select((id, index) => new { id, signed_sha512 = cut.SignedHashes[index] }),
+            pending_by_age = cut.PendingByAge,
+            omissions = image.Omissions.Where(item => !conflictedEvents.Contains(item.EventId) &&
+                !incompatibleEvents.Contains(item.EventId)),
+            deferred = image.Deferred, schema_conflicts = cut.EventIds.Where(conflictedEvents.Contains),
+            value_conflicts = cut.EventIds.Where(incompatibleEvents.Contains),
+            fully_omitted = image.FullyOmitted.Where(id => !conflictedEvents.Contains(id) && !incompatibleEvents.Contains(id))
+        });
+        WriteCheckpoint(db, map, progress, append: prior is not null);
+        return (map, progress);
+    }
+
+    private sealed record WalPredecessor(VerifiedProgress Progress, string Snapshot);
+
+    // Verify the previously witnessed snapshot *inside* the write transaction
+    // before any changes. A raw read of the main file would miss WAL pages.
+    private static Dictionary<Guid, int> PrepareWalTables(Database db, ProjectionReplayPlan cut,
+        ProjectionReplayImage image, Guid generation, Guid checkpoint, WalPredecessor prior,
+        IReadOnlySet<Guid> conflicts, CancellationToken stop)
+    {
+        var verified = prior.Progress;
+        Errors.Require(generation == verified.Generation && checkpoint != Guid.Empty &&
+            checkpoint != verified.Checkpoint && verified.ValueConflicts is not null &&
+            verified.FullyOmitted is not null, "PROJECTION_CUT_CHANGED", 4,
+            "The WAL writer requires a current, witnessed predecessor.");
+        using (var mode = db.Prepare("PRAGMA journal_mode"))
+            Errors.Require(mode.Step() == 100 && mode.Text() == "wal" && mode.Step() == 101 &&
+                db.Integer("PRAGMA synchronous") == 2, "PROJECTION_RECOVERY_REQUIRED", 4,
+                "The projection writer requires synchronous FULL and WAL.");
+#if UDDL_WAL_TARGET_READER
+        var bytes = db.Pages(false);
 #else
-    private static ProjectionIdentityMap.TableAddress WriteTable(Database db, ProjectionReplayImage.Table table, CancellationToken stop)
+        var bytes = db.Serialize();
 #endif
+        Errors.Require(bytes[18] == 2 && bytes[19] == 2 && Binary.Sha512(bytes) == prior.Snapshot,
+            "PROJECTION_RECOVERY_REQUIRED", 4, "The SQLite snapshot changed before application.");
+
+        var originalProgress = DecodeProgress(db.ReadBlob("SELECT value FROM sqlite_uddl_projection"),
+            generation, verified.Checkpoint, prior.Snapshot, cut.Target);
+        Errors.Require(originalProgress.HistoryDigest == verified.HistoryDigest &&
+            originalProgress.CutoffUtcMs == verified.CutoffUtcMs && originalProgress.Applied.SequenceEqual(verified.Applied) &&
+            originalProgress.ValueConflicts?.SetEquals(verified.ValueConflicts!) == true,
+            "PROJECTION_RECOVERY_REQUIRED", 4, "The pinned progress no longer matches the predecessor.");
+
+        var old = ProjectionReplayImage.Predecessor(cut, verified.Applied, stop);
+        var excluded = old.ConflictedTables().ToHashSet();
+        for (int i = 0; i < verified.Applied.Count; i++)
+            if (verified.ValueConflicts!.Contains(cut.EventIds[i]))
+                excluded.Add(cut.ReadEvent(i).Event.TableId);
+        var tables = old.Tables.Where(t => !excluded.Contains(t.Id)).ToArray();
+        var previous = new List<ProjectionIdentityMap.TableAddress>();
+        foreach (var table in tables)
+        {
+            stop.ThrowIfCancellationRequested();
+            using (var rows = db.Prepare("SELECT " + PhysicalRowId(table) + " FROM " + Identifier(table.Name) +
+                " ORDER BY " + PhysicalRowId(table)))
+            {
+                for (int i = 0; i < table.Rows.Count; i++)
+                {
+                    stop.ThrowIfCancellationRequested();
+                    Errors.Require(rows.Step() == 100 && rows.Integer() == i + 1L, "PROJECTION_RECOVERY_REQUIRED", 4,
+                        "A predecessor row address is missing or out of order.");
+                }
+                Errors.Require(rows.Step() == 101, "PROJECTION_RECOVERY_REQUIRED", 4,
+                    "The predecessor contains unaccounted rows.");
+            }
+            var root = checked((uint)db.Integer("SELECT rootpage FROM sqlite_schema WHERE name=? AND type='table'",
+                LedgerValue.Text(table.Name)));
+            previous.Add(new(root, table.Id, table.Columns.Select(c => c.Id).ToArray(),
+                table.Rows.Keys.Select((id, index) => ((long)index + 1, id)).ToArray()));
+        }
+        var cookie = checked((uint)db.Integer("PRAGMA schema_version"));
+        var original = ProjectionIdentityMap.Encode(cut.Target, generation, cookie, previous);
+        Errors.Require(db.ReadBlob("SELECT value FROM sqlite_uddl_identity").SequenceEqual(original),
+            "PROJECTION_RECOVERY_REQUIRED", 4, "The preceding physical identity map differs from its signed cut.");
+
+        // Remove old definitions before creating any replacements so renames
+        // cannot collide. This changes only the open transaction, never the file identity.
+        var next = image.Tables.ToDictionary(t => t.Id);
+        var retained = new Dictionary<Guid, int>();
+        foreach (var table in tables)
+        {
+            stop.ThrowIfCancellationRequested();
+            if (conflicts.Contains(table.Id) || !next.TryGetValue(table.Id, out var successor) ||
+                ProjectionTableDelta.Retain(table, successor, stop) is not int count)
+            {
+                db.Execute("DROP TABLE " + Identifier(table.Name));
+                continue;
+            }
+            if (count < table.Rows.Count)
+                db.Execute("DELETE FROM " + Identifier(table.Name) + " WHERE " + PhysicalRowId(table) + ">?",
+                    LedgerValue.Integer(count));
+            retained.Add(table.Id, count);
+        }
+        return retained;
+    }
+
+    private static void WriteCheckpoint(Database db, byte[] map, byte[] progress, bool append)
+    {
+        db.Execute(append ? "UPDATE sqlite_uddl_identity SET value=? WHERE rowid=1" :
+            "INSERT INTO sqlite_uddl_identity (rowid,value) VALUES (1,?)", LedgerValue.Blob(map));
+        db.Execute(append ? "UPDATE sqlite_uddl_projection SET value=? WHERE rowid=1" :
+            "INSERT INTO sqlite_uddl_projection (rowid,value) VALUES (1,?)", LedgerValue.Blob(progress));
+        Errors.Require(db.ReadBlob("SELECT value FROM sqlite_uddl_identity").SequenceEqual(map) &&
+            db.ReadBlob("SELECT value FROM sqlite_uddl_projection").SequenceEqual(progress),
+            "PROJECTION_STAGE_INVALID", 4, "The mapping and checkpoint must match before commit.");
+    }
+
+    private static string PhysicalRowId(ProjectionReplayImage.Table table)
+        => new[] { "rowid", "_rowid_", "oid" }.FirstOrDefault(candidate =>
+            !table.Columns.Any(column => candidate.Equals(column.Name, StringComparison.OrdinalIgnoreCase)))
+            ?? throw new LedgerException("PROJECTION_SCHEMA_UNSUPPORTED", 4, "Table hides every physical row address.");
+
+    private static ProjectionIdentityMap.TableAddress WriteTable(Database db, ProjectionReplayImage.Table table,
+        CancellationToken stop, int? retainedRows)
     {
         var name = Identifier(table.Name);
         Errors.Require(table.Columns.Count != 0 && !table.Name.StartsWith("sqlite_", StringComparison.OrdinalIgnoreCase),
             "PROJECTION_SCHEMA_UNSUPPORTED", 4, "Table shape conflicts with SQLite projection metadata.");
-        var rowid = new[] { "rowid", "_rowid_", "oid" }.FirstOrDefault(candidate =>
-            !table.Columns.Any(column => candidate.Equals(column.Name, StringComparison.OrdinalIgnoreCase)));
-        if (rowid is null) throw new LedgerException("PROJECTION_SCHEMA_UNSUPPORTED", 4, "Table hides every physical row address.");
-#if UDDL_WAL_PILOT
-        if (retainedRows == 0)
-#endif
-        db.Execute("CREATE TABLE " + name + " (" + string.Join(",", table.Columns.Select(Definition)) + ")");
+        var rowid = PhysicalRowId(table);
+        if (retainedRows is null)
+            db.Execute("CREATE TABLE " + name + " (" + string.Join(",", table.Columns.Select(Definition)) + ")");
         var rootPage = checked((uint)db.Integer("SELECT rootpage FROM sqlite_schema WHERE name=? AND type='table'",
             LedgerValue.Text(table.Name)));
         var columns = string.Join(",", table.Columns.Select(column => Identifier(column.Name)));
@@ -379,32 +506,20 @@ internal static partial class ProjectionStagingWriter
         {
             stop.ThrowIfCancellationRequested();
             long address = addresses.Count + 1L;
-#if UDDL_WAL_PILOT
-            // An append may retain only a verified prefix. Read every retained
-            // value back through the same checks as rows written into fresh B.
-            if (address > retainedRows)
-#endif
-            insert.Bind(1, LedgerValue.Integer(address));
+            bool write = address > retainedRows.GetValueOrDefault();
+            if (write) insert.Bind(1, LedgerValue.Integer(address));
             var values = table.Columns.Select(column => row.Value.GetValueOrDefault(column.Id) ?? LedgerValue.Null).ToArray();
             for (int i = 0; i < values.Length; i++)
             {
                 Errors.Require(values[i].Tag != 0 || table.Columns[i].Nullable, "PROJECTION_VALUE_INCOMPATIBLE", 4,
                     "Authenticated NULL is incompatible with the current table definition.");
-#if UDDL_WAL_PILOT
-                if (address > retainedRows)
-#endif
-                insert.Bind(i + 2, values[i]);
+                if (write) insert.Bind(i + 2, values[i]);
             }
-#if UDDL_WAL_PILOT
-            if (address > retainedRows)
+            if (write)
             {
                 insert.Complete();
                 insert.Reset();
             }
-#else
-            insert.Complete();
-            insert.Reset();
-#endif
             stored.Bind(1, LedgerValue.Integer(address));
             Errors.Require(stored.Step() == 100, "PROJECTION_STAGE_INVALID", 4, "The staged row cannot be read back.");
             for (int i = 0; i < values.Length; i++)
@@ -526,7 +641,17 @@ internal static partial class ProjectionStagingWriter
             return bytes;
         }
 
-        public void Dispose() => Verify(api.Close(handle));
+        public void Dispose()
+        {
+#if UDDL_WAL_TARGET_READER
+            if (ledgerFile)
+            {
+                Verify(api.CloseLedger(handle, drained ? 1 : 0));
+                return;
+            }
+#endif
+            Verify(api.Close(handle));
+        }
     }
 
     private sealed class Statement(ProjectionSqliteApi api, IntPtr handle) : IDisposable
@@ -538,6 +663,9 @@ internal static partial class ProjectionStagingWriter
             return result;
         }
         internal long Integer() => api.ColumnInt64(handle, 0);
+#if UDDL_WAL_TARGET_READER
+        internal long IntegerAt(int column) => api.ColumnInt64(handle, column);
+#endif
         internal string? Text() => Marshal.PtrToStringUTF8(api.ColumnText(handle, 0));
 
         internal bool MatchesValue(int index, LedgerValue expected)

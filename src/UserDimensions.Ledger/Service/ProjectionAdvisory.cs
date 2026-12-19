@@ -9,7 +9,26 @@ internal sealed class ProjectionAdvisory
     private TaskCompletionSource pulse = NewPulse();
     private static TaskCompletionSource NewPulse() => new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal Task ObserveNext() => Volatile.Read(ref pulse).Task;
-    internal void Signal() => Interlocked.Exchange(ref pulse, NewPulse()).TrySetResult();
+#if UDDL_WAL_TARGET_READER
+    internal Action? Notify { get; init; }
+    // Owned by the Ledger scheduler. A deadline can only wake a fresh
+    // authenticated evaluation, never make an event eligible by itself.
+    private long due = long.MaxValue;
+    internal void Schedule(long utcMs) => due = Math.Min(due, utcMs);
+    internal void Tick(long utcMs)
+    {
+        if (due == long.MaxValue || utcMs < due) return;
+        due = long.MaxValue;
+        Notify?.Invoke();
+    }
+#endif
+    internal void Signal()
+    {
+        Interlocked.Exchange(ref pulse, NewPulse()).TrySetResult();
+#if UDDL_WAL_TARGET_READER
+        Notify?.Invoke();
+#endif
+    }
 
     internal static async Task<bool> WaitForPulse(Task pulse, TimeSpan maximum, CancellationToken stop)
     {
@@ -35,12 +54,14 @@ internal sealed record MutationRoutedProjectionHint(MutationDatabaseTarget Targe
 internal sealed partial class MutationService
 {
     private readonly ProjectionAdvisory projectionAdvisory = new();
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
     internal MutationRoutedProjectionHint StartPilotFeed(MutationAuthenticatedCall call, Guid correlation, PilotSender sender)
     {
         _ = ObserveProjectionPulse(call, correlation); // same per-call proof and database binding
+#if UDDL_WAL_PILOT
         Errors.Require(databaseTarget.DatabasePath == ProjectionStagingWriter.PilotWriter.Target,
             "SERVICE_BINDING_MISMATCH", 4, "Unexpected pilot target.");
+#endif
         sender.Attach(reconstruction.Push);
         return new(databaseTarget, correlation, true);
     }

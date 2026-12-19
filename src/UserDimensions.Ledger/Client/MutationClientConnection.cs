@@ -242,8 +242,15 @@ internal sealed class MutationClientConnection : IDisposable
         finally { End(); }
     }
 
+#if UDDL_WAL_TARGET_READER
     internal Task<MutationPipeReply> Identity(Guid correlation, CancellationToken stop)
-#if UDDL_WAL_PILOT
+        => Call(c => c.Identity(correlation, stop));
+
+    internal Task<MutationPipeReply> SubscribeIdentity(Guid correlation, CancellationToken stop)
+#else
+    internal Task<MutationPipeReply> Identity(Guid correlation, CancellationToken stop)
+#endif
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
         => Call(async c =>
         {
             var result = await c.Identity(correlation, stop).ConfigureAwait(false);
@@ -266,17 +273,17 @@ internal sealed class MutationClientConnection : IDisposable
             VerifyOriginal();
             Errors.Require(binding is not null, "CLIENT_BINDING_UNAVAILABLE", 4,
                 "A projection requires the authenticated original identity.");
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
             // A notice only closes admission. The normal fence-first proof and
             // fresh snapshot lease are still required, even after a ready push.
             var feed = Feed;
-            Errors.Require(feed is not null, "PROJECTION_RECOVERY_REQUIRED", 4, "Missing pilot subscription.");
+            Errors.Require(feed is not null, "PROJECTION_RECOVERY_REQUIRED", 4, "Missing projection subscription.");
             session.Feed = feed;
             var reply = await session.Open(route.Connect(target, proof), request, stop).ConfigureAwait(false);
             if (reply.ProjectionRead is { } grant && feed!.Current.Generation != grant.Generation)
             {
                 session.Dispose();
-                throw new LedgerException("PROJECTION_RECOVERY_REQUIRED", 4, "Pilot generation unavailable.");
+                throw new LedgerException("PROJECTION_RECOVERY_REQUIRED", 4, "Projection generation unavailable.");
             }
             return reply;
 #else
@@ -289,7 +296,7 @@ internal sealed class MutationClientConnection : IDisposable
     internal MutationRoutedProjectionRead? LocalRead(ProjectionSession session, Guid request, Guid generation, CancellationToken stop)
     {
         _ = Begin();
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
         try
         {
             var read = session.Acquire(request, generation, VerifyOriginal, () => route.Connect(target, proof), stop);
@@ -304,9 +311,9 @@ internal sealed class MutationClientConnection : IDisposable
 
     internal Task<MutationPipeReply> ProjectionRead(Guid leaseId, Guid? generation, bool release, int position, CancellationToken stop)
         => Call(c => c.ProjectionRead(leaseId, generation, release, position, stop));
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
     internal Task<MutationRoutedProjectionHint> WaitProjectionHint(CancellationToken stop)
-        => throw new InvalidOperationException("Periodic readiness requests disabled in the pilot.");
+        => throw new InvalidOperationException("Use the authenticated projection subscription.");
 #else
     internal async Task<MutationRoutedProjectionHint> WaitProjectionHint(CancellationToken stop)
     {

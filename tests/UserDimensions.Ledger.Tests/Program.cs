@@ -21,6 +21,92 @@ if (OperatingSystem.IsLinux() && args is ["--wal-pilot" or "--wal-pilot-replay",
     return 0;
 }
 #endif
+if (args is ["--linux-host-lifetime", ..])
+{
+    if (args.Length != 1) return 2;
+    LinuxHostLifetimeTests.Run();
+    return 0;
+}
+if (args is ["--wal-legacy-compare", ..])
+{
+#if UDDL_WAL_TARGET_READER
+    if (args.Length != 1 || (!OperatingSystem.IsLinux() && !OperatingSystem.IsWindows())) return 2;
+    try { WalMaintenanceTests.LegacyChecks(); return 0; }
+    catch (Exception error) { Console.Error.WriteLine("FAIL legacy comparison " + error.GetType().Name); return 1; }
+#else
+    return 2;
+#endif
+}
+if (args is ["--wal-borrowed-guards", ..])
+{
+#if UDDL_WAL_TARGET_READER
+    if (args.Length != 1 || (!OperatingSystem.IsLinux() && !OperatingSystem.IsWindows())) return 2;
+    try { WalMaintenanceTests.BorrowChecks(); return 0; }
+    catch (Exception error) { Console.Error.WriteLine("FAIL borrowed guards " + error.GetType().Name); return 1; }
+#else
+    return 2;
+#endif
+}
+if (args is ["--wal-offline-preflight", ..])
+{
+#if UDDL_WAL_TARGET_READER
+    if (args.Length != 1 || (!OperatingSystem.IsLinux() && !OperatingSystem.IsWindows())) return 2;
+    try { WalMaintenanceTests.OfflineChecks(); return 0; }
+    catch (Exception error) { Console.Error.WriteLine(error); return 1; }
+#else
+    return 2;
+#endif
+}
+if (args is ["--wal-maintenance", ..])
+{
+#if UDDL_WAL_TARGET_READER
+    if (args.Length != 1 || (!OperatingSystem.IsLinux() && !OperatingSystem.IsWindows())) return 2;
+    WalMaintenanceTests.Run();
+    return 0;
+#else
+    return 2;
+#endif
+}
+if (args is ["--wal-capture", ..])
+{
+#if UDDL_WAL_TARGET_READER
+    if (!OperatingSystem.IsLinux() && !OperatingSystem.IsWindows()) return 2;
+    if (args.Length != 2) return 2;
+    WalCaptureTests.Run(args[1]);
+    return 0;
+#else
+    return 2;
+#endif
+}
+#if !UDDL_WAL_TARGET_READER
+if (args is ["--wal-installed-push" or "--wal-compatibility"])
+{
+    Console.Error.WriteLine("This check requires the registered Linux WAL build.");
+    return 2;
+}
+#else
+if (args is ["--wal-compatibility"])
+{
+    if (!OperatingSystem.IsLinux() && !OperatingSystem.IsWindows()) return 2;
+    WalCompatibilityTests.Run();
+    return 0;
+}
+if (args is ["--wal-installed-push"]) { await WalSubscriptionTests.Run(); return 0; }
+if (args is ["--wal-reader-log"]) { WalReaderLogTests.Run(); return 0; }
+if (args is ["--wal-reader-restart-child", var nonce])
+{
+    if (!OperatingSystem.IsLinux() || !Guid.TryParseExact(nonce, "N", out var id)) return 2;
+    WalReaderLogTests.RestartChild(id);
+    return 0;
+}
+if (args is ["--wal-writer-component", ..])
+{
+    if (!OperatingSystem.IsLinux() || args.Length != 5) return 2;
+    WalWriterComponent.Run(args[1], args[2], args[3], args[4]);
+    return 0;
+}
+#endif
+if (args is ["--wal-admission"]) { WalAdmissionTests.Run(); return 0; }
 if (OperatingSystem.IsWindows() && args is ["--projection-push-cost"])
 { Tests.PushCost().GetAwaiter().GetResult(); return 0; }
 if (OperatingSystem.IsWindows() && args is ["--projection-push-native"])

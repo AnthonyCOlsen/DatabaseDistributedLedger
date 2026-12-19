@@ -8,9 +8,17 @@ internal sealed class ProjectionGenerationGate
     private Guid current;
     private string? imageHash;
     private int users;
+    private int pinnedSnapshots;
     private Rebuild? pending;
     private bool failed;
     private bool advancing;
+
+#if UDDL_WAL_TARGET_READER
+    internal bool CanAdvanceWal
+    {
+        get { lock (gate) return !advancing && pending is null && current != Guid.Empty && users == pinnedSnapshots; }
+    }
+#endif
 
     internal bool Drained
     {
@@ -31,13 +39,22 @@ internal sealed class ProjectionGenerationGate
     }
 
     internal void Advance(Guid generation, string expectedImage, Func<string> install)
+        => AdvanceCore(generation, expectedImage, install, wal: false);
+
+    // Only an in-place SQLite WAL commit may overlap verified, pinned read
+    // transactions. File replacement and legacy admissions always drain.
+    internal void AdvanceWal(Guid generation, string expectedImage, Func<string> commit)
+        => AdvanceCore(generation, expectedImage, commit, wal: true);
+
+    private void AdvanceCore(Guid generation, string expectedImage, Func<string> install, bool wal)
     {
         lock (gate)
         {
             Errors.Require(!advancing && pending is null && generation != Guid.Empty && current == generation &&
                 imageHash == expectedImage, "PROJECTION_CUT_CHANGED", 4,
                 "Ordinary projection no longer owns the expected generation and checkpoint image.");
-            Errors.Require(users == 0, "REPLAY_IN_PROGRESS", 4, "The prior projection checkpoint still has active readers.");
+            Errors.Require(users == 0 || (wal && users == pinnedSnapshots),
+                "REPLAY_IN_PROGRESS", 4, "The prior projection checkpoint still has active readers.");
             imageHash = null;current = Guid.Empty;advancing=true;
         }
         try
@@ -52,6 +69,38 @@ internal sealed class ProjectionGenerationGate
     }
 
     internal Admission Enter(Guid? openedGeneration = null)
+        => EnterCore(openedGeneration, null);
+
+#if UDDL_WAL_TARGET_READER
+    internal void BindWalSnapshot(ProjectionReadiness.Subscription subscription, Guid generation,
+        string digest, Action unregister, CancellationToken owner)
+    {
+        var grant = EnterWalSnapshot(generation, digest);
+        try
+        {
+            subscription.Bind(() =>
+            {
+                try { unregister(); }
+                finally { grant.Dispose(); }
+            }, owner);
+            // Register can run the cancellation callback synchronously.
+            Errors.Require(!subscription.Closed, "REPLAY_IN_PROGRESS", 4, "The projector withdrew during registration.");
+        }
+        catch { grant.Dispose(); throw; }
+    }
+#endif
+
+    // Reserve the exact view under the writer gate. The receiver still
+    // needs the physical fence and must prove its SQLite snapshot matches.
+    internal Admission EnterWalSnapshot(Guid generation, string verifiedDigest)
+    {
+        Errors.Require(!string.IsNullOrEmpty(verifiedDigest), "PROJECTION_GENERATION_UNCONFIRMED", 4,
+            "The read transaction has no verified projection digest.");
+        _ = StrictJson.Hex(verifiedDigest, 64);
+        return EnterCore(generation, verifiedDigest);
+    }
+
+    private Admission EnterCore(Guid? openedGeneration, string? verifiedDigest)
     {
         lock (gate)
         {
@@ -60,8 +109,12 @@ internal sealed class ProjectionGenerationGate
             if (current == Guid.Empty)
                 throw new LedgerException(failed ? "REPLAY_FAILED" : "REPLAY_IN_PROGRESS", 4,
                     "A consistent projection is unavailable.");
-            var admission = new Admission(this, current, imageHash);
+            if (verifiedDigest is not null)
+                Errors.Require(verifiedDigest == imageHash, "PROJECTION_CUT_CHANGED", 4,
+                    "The projection changed before the read transaction was pinned.");
+            var admission = new Admission(this, current, imageHash, verifiedDigest is not null);
             users = checked(users + 1);
+            if (verifiedDigest is not null) pinnedSnapshots++;
             return admission;
         }
     }
@@ -109,10 +162,11 @@ internal sealed class ProjectionGenerationGate
         }
     }
 
-    private void Leave()
+    private void Leave(bool pinned)
     {
         lock (gate)
         {
+            if (pinned) pinnedSnapshots--;
             if (--users == 0) pending?.Drained.TrySetResult();
         }
     }
@@ -124,11 +178,11 @@ internal sealed class ProjectionGenerationGate
         internal Task WhenDrained => Drained.Task;
     }
 
-    internal sealed class Admission(ProjectionGenerationGate owner, Guid generation, string? imageHash) : IDisposable
+    internal sealed class Admission(ProjectionGenerationGate owner, Guid generation, string? imageHash, bool pinned) : IDisposable
     {
         private ProjectionGenerationGate? gate = owner;
         internal Guid Generation { get; } = generation;
         internal string? ImageHash { get; } = imageHash;
-        public void Dispose() => Interlocked.Exchange(ref gate, null)?.Leave();
+        public void Dispose() => Interlocked.Exchange(ref gate, null)?.Leave(pinned);
     }
 }

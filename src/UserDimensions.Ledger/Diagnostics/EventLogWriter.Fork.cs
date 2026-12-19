@@ -24,6 +24,9 @@ internal sealed partial class EventLogWriter
             else
             {
                 if (targetBindings.Count >= 64) throw new EventLogFailure("EVENT_LOG_CAPACITY");
+#if UDDL_WAL_TARGET_READER
+                if (OperatingSystem.IsLinux()) WalReaderLog.Bind(target,root,binding);
+#endif
                 targetBindings.Add(root, (binding, target.InstanceId));
             }
             if (connection is {} id)
@@ -84,7 +87,11 @@ internal sealed partial class EventLogWriter
         if (job.Probe || job.Historical is not null || job.ResolveUnusedOverride || job.BindRequestOnly ||
             job.Name == "COMPONENT_STOPPED")
             throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
+#if UDDL_WAL_TARGET_READER
+        var ticket = job.Prepared ?? store.ReserveUnboundFork(job.Name, job.Correlation, job.Recovery, job.ReserveOnly);
+#else
         var ticket = job.Prepared ?? store.Reserve(job.Name, job.Correlation, job.Recovery,recordVersion:EventLogSchema.CurrentVersion,durableReservation:job.ReserveOnly);
+#endif
         if (store.Destination(ticket) is not null) throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
         stagedUnbound = true;
         if (job.ReserveOnly) return ticket;

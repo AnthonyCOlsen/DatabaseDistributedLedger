@@ -125,6 +125,9 @@ internal sealed partial class MutationService
 
     internal void MaintainProjectionReaderLeases()
     {
+#if UDDL_WAL_TARGET_READER
+        projectionAdvisory.Tick(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+#endif
         try
         {
             if (projectionReads.ReapDetachedReaders(databaseTarget, serviceFiles))
@@ -156,11 +159,19 @@ internal sealed partial class MutationService
     {
         var active = CaptureOwnedProjectionHistory();
         var required = ProjectionSchedule.Observe(active, progress, observedUtcMs, delaySeconds).Required;
+#if UDDL_WAL_TARGET_READER
+        // A closed-stage receipt cannot authorize the live image. In particular,
+        // do not schedule a legacy reconstruction to resolve a format mismatch.
+        Errors.Require(OperatingSystem.IsLinux() && progress.WalSnapshot?.Matches(databaseTarget, progress) == true,
+            "PROJECTION_RECOVERY_REQUIRED", 4, "A registered WAL transaction is required.");
+        if (required != ProjectionSchedule.Work.Reconstruct)
+#else
         if (required != ProjectionSchedule.Work.Reconstruct &&
 #if UDDL_WAL_PILOT
             pilotWriter is not null && pilotWriter.Matches(progress))
 #else
             ProjectionImageInstaller.MatchesClosedImage(databaseTarget.DatabasePath, progress.ImageHash))
+#endif
 #endif
             return active;
         reconstruction.RequireReconciliation(revalidateReaders: true);

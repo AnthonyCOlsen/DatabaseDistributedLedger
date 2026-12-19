@@ -13,19 +13,21 @@ internal static class MutationStreamServer
     {
         MutationHost.Session? session = null;
         ProjectionReadiness.Subscription? subscription = null;
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
         using var writes = new SemaphoreSlim(1, 1);
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stop);
         PilotSender? sender = null;
         Task? sending = null;
         bool identified = false;
+#else
+        const SemaphoreSlim? writes = null;
 #endif
         try
         {
             while (!stop.IsCancellationRequested)
             {
                 using var readDeadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
                 // A subscribed session can be idle. Keep the existing per-frame
                 // bound once the first byte arrives. No keepalive requests.
                 if (sending is not null && pipe is System.Net.Sockets.NetworkStream network)
@@ -57,6 +59,14 @@ internal static class MutationStreamServer
                         // Conservative transport knowledge is distinct from
                         // the eventual service publication outcome.
                         mayHaveBeenSubmitted = call.Operation is MutationCallOperation.Prepare or MutationCallOperation.PreparePublication or MutationCallOperation.Resume or MutationCallOperation.CreateConsent or MutationCallOperation.RecoverConsent or MutationCallOperation.HistoricalPublication or MutationCallOperation.ImportHistory or MutationCallOperation.Configure or MutationCallOperation.RecoverGenesis or MutationCallOperation.RequestReplay or MutationCallOperation.DiscoverProjectionWork;
+#if UDDL_WAL_TARGET_READER
+                        if (call.Operation == MutationCallOperation.DiscoverProjectionWork)
+                            sender?.BeforeDiscovery();
+                        // Never mix the terminal, byte-level fence with the duplex feed.
+                        Errors.Require(sender is null || call.Operation != MutationCallOperation.AcquireProjectionRead ||
+                            call.Position != MutationCallBinding.SubscribePinned, "SERVICE_BINDING_MISMATCH", 4,
+                            "A pinned read requires its dedicated connection.");
+#endif
                         data = call.Operation switch {
                             MutationCallOperation.CreateConsent or MutationCallOperation.RecoverConsent =>
                                 await session.CountersignConsent(call.Target, call.Proof!, call.Request, call.Consent!,
@@ -76,7 +86,7 @@ internal static class MutationStreamServer
                             MutationCallOperation.ClaimProjection =>
                                 await session.ClaimProjection(call.Target, call.Proof!, call.Request, call.ReplayId!.Value).ConfigureAwait(false),
                             MutationCallOperation.ExecuteProjection => await ExecuteProjection().ConfigureAwait(false),
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
                             MutationCallOperation.WaitProjectionHint when identified && sender is null =>
                                 await session.StartPilotFeed(call.Target, call.Proof!, call.Request,
                                     sender = new(call.Target.InstanceId, call.Request)).ConfigureAwait(false),
@@ -115,7 +125,7 @@ internal static class MutationStreamServer
                         if (call.Operation is MutationCallOperation.AcquireProjectionRead or MutationCallOperation.ReleaseProjectionRead)
                             mayHaveBeenSubmitted = true;
                     }
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
                     if (!call.Challenge && data is MutationRoutedRegistration) identified = true;
 #endif
                     subscribed = subscription is not null && data is MutationRoutedProjectionRead;
@@ -137,7 +147,7 @@ internal static class MutationStreamServer
                     });
                     async Task<object> Reopen()
                     {
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
                         Errors.Require(sender is null, "SERVICE_BINDING_MISMATCH", 4,
                             "Reconnect before changing a subscribed session.");
                         identified = false;
@@ -241,15 +251,13 @@ internal static class MutationStreamServer
                 }
                 using var responseLifetime=responseOperation;
                 bool handedOff=false;
-#if UDDL_WAL_PILOT
-                // Serialize the complete length-prefixed reply with notifications.
-                await writes.WaitAsync(writeDeadline.Token).ConfigureAwait(false);
-#endif
+                // Include queueing behind a notice in the original response
+                // deadline and in the existing terminal observation.
                 try {
                     if(terminal is not null)
                         await exchange!.Write(pipe,reply,writeDeadline.Token,terminal,responseId!.Value,
-                            publicationAck is null ? null : responseOperation?.Id,publicationAck?.AckId,writeDeadline).ConfigureAwait(false);
-                    else await MutationPipeProtocol.Write(pipe, reply, writeDeadline.Token).ConfigureAwait(false);
+                            publicationAck is null ? null : responseOperation?.Id,publicationAck?.AckId,writeDeadline,writes).ConfigureAwait(false);
+                    else await MutationPipeProtocol.WriteSerialized(pipe, reply, writeDeadline.Token, writes).ConfigureAwait(false);
                     handedOff=true;
                     responseOperation?.Finish(true,observedEnd:exchange?.WriteEnded);
                     publicationAck?.CompleteSend(sentObservations,session?.LastDiagnostic);
@@ -267,11 +275,10 @@ internal static class MutationStreamServer
                             try{observation.ResolveNotOccurred();}catch(EventLogFailure){break;}
                     throw;
                 }
-#if UDDL_WAL_PILOT
-                finally { writes.Release(); }
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
                 if (sender is not null && sending is null)
                 {
-                    if (loggingResponse) return;
+                    if (loggingResponse || !sender.Attached) return;
                     sending = sender.Send(pipe, writes, lifetime.Token);
                 }
 #endif
@@ -290,14 +297,14 @@ internal static class MutationStreamServer
                 }
             }
         }
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
         catch (Exception e) when (sender is not null && e is ObjectDisposedException or System.Net.Sockets.SocketException) { }
 #endif
         catch (Exception e) when (e is IOException or OperationCanceledException or LedgerException ||
             subscription?.Closed == true && e is InvalidOperationException) { }
         finally
         {
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
             lifetime.Cancel();
             sender?.Dispose();
             if (sending is not null) await sending.ConfigureAwait(false);

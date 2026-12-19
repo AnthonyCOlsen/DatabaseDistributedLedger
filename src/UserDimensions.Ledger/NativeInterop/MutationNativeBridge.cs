@@ -425,7 +425,11 @@ public static class MutationNativeBridge
                 connection.Client.Reconnect();
                 // Bind the refreshed transport through a normal per-call proof;
                 // it does not change request epochs or service lifecycle fences.
+#if UDDL_WAL_TARGET_READER
+                var identity = connection.Client.SubscribeIdentity(Guid.NewGuid(), deadline.Token).GetAwaiter().GetResult();
+#else
                 var identity = connection.Client.Identity(Guid.NewGuid(), deadline.Token).GetAwaiter().GetResult();
+#endif
                 Code(result, identity.Code);
                 return identity.Retrieved && identity.Registration is not null ? Ok : CantOpen;
             }
@@ -589,7 +593,11 @@ public static class MutationNativeBridge
         lease.TryWriteBytes(result.AsSpan(ResultSize, 16), true, out _);
         observed.Generation.TryWriteBytes(result.AsSpan(ResultSize + 16, 16), true, out _);
         if (observed.ImageHash is { } hash) Convert.FromHexString(hash).CopyTo(result, ResultSize + ProjectionLeasePayloadSize);
+#if UDDL_WAL_TARGET_READER
+        Code(result, release ? "PROJECTION_LEASE_RELEASED" : "WAL_SNAPSHOT_ACQUIRED");
+#else
         Code(result, release ? "PROJECTION_LEASE_RELEASED" : "PROJECTION_LEASE_ACQUIRED");
+#endif
         return Ok;
     }
 
@@ -651,7 +659,11 @@ public static class MutationNativeBridge
 #endif
             client = MutationInstalledClient.Open(target, route);
             using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+#if UDDL_WAL_TARGET_READER
+            var reply = client.SubscribeIdentity(Guid.NewGuid(), stop.Token).GetAwaiter().GetResult();
+#else
             var reply = client.Identity(Guid.NewGuid(), stop.Token).GetAwaiter().GetResult();
+#endif
             if (!reply.Retrieved || reply.Registration is null)
             {
                 Code(result, reply.Code);
