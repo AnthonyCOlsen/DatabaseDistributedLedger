@@ -97,9 +97,24 @@ internal sealed class ProjectionReplayImage
     }
 
     internal static ProjectionReplayImage Build(ProjectionReplayPlan cut, CancellationToken stop = default)
+        => Materialize(cut, cut.EventIds.Count, stop);
+
+    // Rebuild only from a prefix of the currently authorized cut. A previous
+    // checkpoint is evidence of progress, never a source of event authority.
+    internal static ProjectionReplayImage Predecessor(ProjectionReplayPlan cut,
+        IReadOnlyDictionary<Guid, string> applied, CancellationToken stop)
+    {
+        Errors.Require(cut.EventIds.Count > applied.Count &&
+            cut.EventIds.Count - applied.Count <= ProjectionReplayPlan.MaxOrdinaryAppendEvents &&
+            cut.OrderedOriginals().Take(applied.Count).SequenceEqual(applied.Select(e => (e.Key, e.Value))),
+            "PROJECTION_CUT_CHANGED", 4, "The current cut does not extend the exact signed predecessor.");
+        return Materialize(cut, applied.Count, stop);
+    }
+
+    private static ProjectionReplayImage Materialize(ProjectionReplayPlan cut, int count, CancellationToken stop)
     {
         var image = new ProjectionReplayImage();
-        for (int i = 0; i < cut.EventIds.Count; i++)
+        for (int i = 0; i < count; i++)
         {
             stop.ThrowIfCancellationRequested();
             var entry = cut.ReadEvent(i);

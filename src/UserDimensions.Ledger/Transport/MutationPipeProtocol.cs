@@ -170,6 +170,26 @@ internal static class MutationPipeProtocol
         return body;
     }
 
+    internal static Task WriteSerialized(Stream stream, byte[] body, CancellationToken cancellation,
+        SemaphoreSlim? writes)
+    {
+        if (writes is null) return Write(stream, body, cancellation);
+        return WithLock();
+
+        async Task WithLock()
+        {
+            await writes.WaitAsync(cancellation).ConfigureAwait(false);
+            try { await Write(stream, body, cancellation).ConfigureAwait(false); }
+            catch
+            {
+                // A partial frame cannot be followed by another writer.
+                try { stream.Dispose(); } catch (IOException) { }
+                throw;
+            }
+            finally { writes.Release(); }
+        }
+    }
+
     internal static async Task Write(Stream stream, byte[] body, CancellationToken cancellation)
     {
         Errors.Require(body.Length>0,"RESOURCE_LIMIT",5,"Local reply exceeds its bound.");

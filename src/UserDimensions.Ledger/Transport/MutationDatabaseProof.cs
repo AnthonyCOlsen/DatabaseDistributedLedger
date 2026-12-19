@@ -15,7 +15,15 @@ internal sealed record MutationCallBinding(MutationDatabaseTarget Target, Mutati
     public EventCallCorrelation? Diagnostic { get; init; }
     // This distinct authenticated position prevents a legacy peer from
     // returning an ordinary lease that would be mistaken for a subscription.
+#if UDDL_WAL_TARGET_READER
+#if UDDL_WAL_PILOT
+#error Companion and registered WAL reader builds are mutually exclusive.
+#endif
+    // A closed-image grant or pilot reply must never authorize a live WAL read.
+    internal const int SubscribePinned = 3;
+#else
     internal const int SubscribePinned = 2;
+#endif
     internal const int FenceFirstOpen = 0;
     internal const int UnpinnedOpenDiagnostic = 1;
 

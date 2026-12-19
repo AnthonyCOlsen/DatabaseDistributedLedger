@@ -79,20 +79,46 @@ internal static class ProjectionApplicationWorker
                     }
                     if (reauthenticate)
                     {
+#if UDDL_WAL_TARGET_READER
+                        var identity = await connection.SubscribeIdentity(Guid.NewGuid(), CancellationToken.None).ConfigureAwait(false);
+#else
                         var identity = await connection.Identity(Guid.NewGuid(), CancellationToken.None).ConfigureAwait(false);
+#endif
                         if (!identity.Retrieved || identity.Registration is null)
                             throw new LedgerException(identity.Retrieved ? "PROJECTOR_CONTEXT_UNAVAILABLE" : identity.Code, 4,
                                 "The original application connection could not establish its database identity.");
                         reauthenticate = false;
                     }
+#if UDDL_WAL_TARGET_READER
+                    // Take the cursor before discovery. A concurrent notice
+                    // must wake us even if it preceded the invocation reply.
+                    var feed = connection.Feed ?? throw new LedgerException("SERVICE_RESPONSE_UNAVAILABLE", 4,
+                        "The authenticated projection stream ended.");
+                    long before = feed.Sequence;
+#endif
                     var pending = await connection.DiscoverProjectionWork(CancellationToken.None).ConfigureAwait(false);
                     if (pending is { } replayId)
                     {
                         var claim = await connection.ClaimProjection(replayId, CancellationToken.None).ConfigureAwait(false);
                         if (claim.Drained)
+                        {
                             _ = await connection.ExecuteProjection(replayId, CancellationToken.None).ConfigureAwait(false);
+#if UDDL_WAL_TARGET_READER
+                            // Reconcile any suffix and re-arm the service's age deadline.
+                            lastFailure = null;
+                            continue;
+#endif
+                        }
                     }
+#if UDDL_WAL_TARGET_READER
+                    try { _ = await feed.After(before, CancellationToken.None).ConfigureAwait(false); }
+                    catch (IOException)
+                    {
+                        throw new LedgerException("SERVICE_RESPONSE_UNAVAILABLE", 4, "Projection subscription ended.");
+                    }
+#else
                     _ = await connection.WaitProjectionHint(CancellationToken.None).ConfigureAwait(false);
+#endif
                     lastFailure = null;
                 }
                 catch (LedgerException e) when (AfterFailure(e.Code) != Retry.Stop)

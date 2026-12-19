@@ -20,6 +20,11 @@ internal sealed class ProjectionSqliteApi
         if (NativeLibrary.TryGetExport(library, "openPilotWriter", out var pilotOpen))
             OpenWriter = Marshal.GetDelegateForFunctionPointer<OpenV2Call>(pilotOpen);
 #endif
+#if UDDL_WAL_TARGET_READER
+        OpenLedger = Export<LedgerOpenCall>(library, "uddlLedgerWalOpen");
+        CloseLedger = Export<LedgerCloseCall>(library, "uddlLedgerWalClose");
+        LedgerPages = Export<LedgerPagesCall>(library, "uddlLedgerWalPages");
+#endif
         OpenV2 = Export<OpenV2Call>(library, "sqlite3_open_v2");
         Close = Export<CloseCall>(library, "sqlite3_close");
         PrepareV2 = Export<PrepareV2Call>(library, "sqlite3_prepare_v2");
@@ -52,6 +57,17 @@ internal sealed class ProjectionSqliteApi
     internal delegate int ControlCall(IntPtr db, IntPtr name, int op, ref int moved);
     internal ControlCall FileControl { get; }
     internal OpenV2Call? OpenWriter { get; }
+#endif
+#if UDDL_WAL_TARGET_READER
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate int LedgerOpenCall([MarshalAs(UnmanagedType.LPUTF8Str)] string path, out IntPtr db, int seed);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate int LedgerCloseCall(IntPtr db, int drained);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate int LedgerPagesCall(IntPtr db, int preview, out IntPtr data, out long length);
+    internal LedgerOpenCall OpenLedger { get; }
+    internal LedgerCloseCall CloseLedger { get; }
+    internal LedgerPagesCall LedgerPages { get; }
 #endif
     internal OpenV2Call OpenV2 { get; }
     internal CloseCall Close { get; }

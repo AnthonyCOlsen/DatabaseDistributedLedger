@@ -34,15 +34,22 @@ internal sealed class MutationPipeClient : IDisposable
     private readonly MutationDatabaseTarget target;
     private readonly MutationDatabaseProofSigner signer;
     private readonly LinuxMutationEndpoint? unix;
+#if UDDL_WAL_TARGET_READER
+    [System.Runtime.Versioning.SupportedOSPlatform("linux")]
+    internal uint WalServiceUid => unix?.ServiceUid ??
+        throw new LedgerException("PROJECTION_UNAVAILABLE", 4, "A verified Linux service route is required.");
+#endif
     private Stream? transport;
     internal ProjectionReadiness.State ProjectionState => Volatile.Read(ref disposed) == 0
         ? ProjectionReadiness.Observe(Volatile.Read(ref transport)) : ProjectionReadiness.State.Unknown;
     private readonly SemaphoreSlim calls = new(1);
     private int disposed, connected;
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
     private PilotReceiver? feed;
     internal PilotReceiver? Feed => Volatile.Read(ref disposed) == 0 ? Volatile.Read(ref feed) : null;
+#if UDDL_WAL_PILOT
     internal static int PilotFrames, PilotCalls, PilotWatches, PilotDiscoveries;
+#endif
 
     internal async Task StartFeed(CancellationToken stop)
     {
@@ -51,18 +58,27 @@ internal sealed class MutationPipeClient : IDisposable
         {
             var epoch = Guid.NewGuid();
             var ack = await WaitProjectionHint(epoch, stop).ConfigureAwait(false);
-            if (!ack.Retrieved || ack.LoggingFailure || ack.ProjectionHint is not { Changed:true } ||
+            if (ack.LoggingFailure) throw new EventLogFailure("EVENT_LOG_PERSISTENCE_FAILED");
+            if (!ack.Retrieved) throw new LedgerException(ack.Code, 4, "Projection subscription refused.");
+            if (ack.ProjectionHint is not { Changed:true } ||
                 transport is not { } stream)
-                throw new IOException("Pilot subscription was not acknowledged.");
+                throw new IOException("Projection subscription was not acknowledged.");
             var receiver = new PilotReceiver(target.InstanceId, epoch);
             Volatile.Write(ref feed, receiver);
             if (Volatile.Read(ref disposed) != 0)
             {
                 receiver.Invalidate();
-                throw new IOException("Pilot connection already ended.");
+                throw new IOException("Projection connection already ended.");
             }
             _ = receiver.Read(stream);
-            _ = await receiver.After(0, stop).ConfigureAwait(false);
+            using var initial = CancellationTokenSource.CreateLinkedTokenSource(stop);
+            initial.CancelAfter(TimeSpan.FromSeconds(30));
+            _ = await receiver.After(0, initial.Token).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is IOException or OperationCanceledException)
+        {
+            Dispose();
+            throw new LedgerException("SERVICE_RESPONSE_UNAVAILABLE", 4, "Projection subscription unavailable.");
         }
         catch { Dispose(); throw; }
     }
@@ -246,18 +262,20 @@ internal sealed class MutationPipeClient : IDisposable
                 Volatile.Write(ref connected, 1);
             }
             var pipe = transport ?? throw new ObjectDisposedException(nameof(MutationPipeClient));
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
             var receiver = Feed;
             Task<byte[]> ReadFrame() => receiver is not null
                 ? receiver.Reply(deadline.Token) : MutationPipeProtocol.Read(pipe, deadline.Token);
 #endif
             var challengeBytes = MutationPipeProtocol.EncodeCall(call, intent, null, consentRequest?.Input, historyInput, configuration, replayId, projectionGeneration);
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
             receiver?.Expect();
+#if UDDL_WAL_PILOT
             Interlocked.Increment(ref PilotFrames);
 #endif
+#endif
             await MutationPipeProtocol.Write(pipe, challengeBytes, deadline.Token).ConfigureAwait(false);
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
             var challengeReply = MutationPipeProtocol.DecodeReply(await ReadFrame().ConfigureAwait(false),
 #else
             var challengeReply = MutationPipeProtocol.DecodeReply(await MutationPipeProtocol.Read(pipe, deadline.Token).ConfigureAwait(false),
@@ -283,15 +301,19 @@ internal sealed class MutationPipeClient : IDisposable
             consentRequest?.BeforeTransmission(call);
             deadline.Token.ThrowIfCancellationRequested();
             invoked = true; // Set before the first possible write, not after its reply.
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
             receiver?.Expect();
+#if UDDL_WAL_PILOT
             Interlocked.Increment(ref PilotFrames);
 #endif
+#endif
             await MutationPipeProtocol.Write(pipe, invocation, deadline.Token).ConfigureAwait(false);
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
 #if UDDL_WAL_PILOT
             Interlocked.Increment(ref PilotCalls);
             if (call.Operation == MutationCallOperation.WaitProjectionHint) Interlocked.Increment(ref PilotWatches);
             if (call.Operation == MutationCallOperation.DiscoverProjectionWork) Interlocked.Increment(ref PilotDiscoveries);
+#endif
             var result = DecodeReply(await ReadFrame().ConfigureAwait(false),
 #else
             var result = DecodeReply(await MutationPipeProtocol.Read(pipe, deadline.Token).ConfigureAwait(false),
@@ -409,7 +431,7 @@ internal sealed class MutationPipeClient : IDisposable
 
     public void Dispose()
     {
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
         Feed?.Invalidate();
 #endif
         if (Interlocked.Exchange(ref disposed, 1) == 0) Interlocked.Exchange(ref transport, null)?.Dispose();

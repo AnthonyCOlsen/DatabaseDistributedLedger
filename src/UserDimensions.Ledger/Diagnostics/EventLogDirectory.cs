@@ -1,3 +1,8 @@
+#if UDDL_WAL_TARGET_READER
+using SinkStorage = UserDimensions.Ledger.WalReaderLog;
+#else
+using SinkStorage = UserDimensions.Ledger.MutationPrivateStorage;
+#endif
 using System.Globalization;
 using System.Text.Json;
 
@@ -94,6 +99,10 @@ internal sealed class EventLogDirectory : IDisposable
     {
         // The caller must supply a previously verified role root, not an
         // unvalidated requested database. Validate again before opening it.
+#if UDDL_WAL_TARGET_READER
+        // The installed reader may not create a sink, lock or rotation state.
+        if (WalReaderLog.IsSink(root)) return;
+#endif
         string parent=Path.GetDirectoryName(root)!;
         MutationPrivateStorage.ValidatePrivateRoot(parent);
         if(!Paths.ExistsOrRefuse(root))
@@ -101,7 +110,7 @@ internal sealed class EventLogDirectory : IDisposable
             try { durable.PublishEmptyDirectory(root,Path.Combine(parent,".eventlog-init-"+Guid.NewGuid().ToString("N"))); fresh=true; }
             catch(IOException) when(Directory.Exists(root)) { }
         }
-        MutationPrivateStorage.ValidatePrivateRoot(root);
+        SinkStorage.ValidatePrivateRoot(root);
         string lockPath=Path.Combine(root,"allocation.lock");
         if(!Paths.ExistsOrRefuse(lockPath))
         {
@@ -112,7 +121,7 @@ internal sealed class EventLogDirectory : IDisposable
             }
             catch(IOException) when(File.Exists(lockPath)) { }
         }
-        MutationPrivateStorage.ValidatePrivateFile(lockPath);
+        SinkStorage.ValidatePrivateFile(lockPath);
     }
     private static FileStream Create(string path,FileShare share)
     {
@@ -125,11 +134,11 @@ internal sealed class EventLogDirectory : IDisposable
     {
         Prepare();
         string path=Path.Combine(root,"allocation.lock");
-        MutationPrivateStorage.ValidatePrivateFile(path);
+        SinkStorage.ValidatePrivateFile(path);
         // .NET uses a kernel flock on Linux and share-denial on Windows.
         // Contention is a bounded logging failure, never permission to drop evidence.
         var held=new FileStream(path,FileMode.Open,FileAccess.ReadWrite,FileShare.None);
-        try { MutationPrivateStorage.ValidatePrivateFile(path);return held; }
+        try { SinkStorage.ValidatePrivateFile(path);return held; }
         catch{held.Dispose();throw;}
     }
     private static string Date(long timestamp)=>DateTimeOffset.FromUnixTimeMilliseconds(timestamp).UtcDateTime.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture);
@@ -146,7 +155,7 @@ internal sealed class EventLogDirectory : IDisposable
             Require(fresh && names.All(n=>n=="allocation.lock"));
             var initial=new Allocation();Save(initial,false);fresh=false;return initial;
         }
-        MutationPrivateStorage.ValidatePrivateFile(path);
+        SinkStorage.ValidatePrivateFile(path);
         var bytes=Paths.ReadBounded(path,2*1024*1024);
         using var doc=StrictJson.Parse(bytes,2*1024*1024);
         if(doc.RootElement.TryGetProperty("Owners",out _))
@@ -167,12 +176,12 @@ internal sealed class EventLogDirectory : IDisposable
             if(n=="allocation.lock"||n=="rotation.v1.json")continue;
             if(n is "health" or "custody.v3")
             {
-                MutationPrivateStorage.ValidatePrivateRoot(Path.Combine(root,n));
+                SinkStorage.ValidatePrivateRoot(Path.Combine(root,n));
                 continue;
             }
             // Unconfirmed metadata or unclassified possible segment is preserved.
             Require(n is not null && ValidName(n)&&value.Reserved.ContainsKey(n));
-            MutationPrivateStorage.ValidatePrivateFile(Path.Combine(root,n!));
+            SinkStorage.ValidatePrivateFile(Path.Combine(root,n!));
             Require(new FileInfo(Path.Combine(root,n!)).Length<=value.Reserved[n!]);
         }
         return value;
@@ -194,13 +203,13 @@ internal sealed class EventLogDirectory : IDisposable
             else if(OperatingSystem.IsLinux())LinuxDurableFiles.ConfirmLoggingDeletion(path);
             return true;
         }
-        MutationPrivateStorage.ValidatePrivateFile(path);
+        SinkStorage.ValidatePrivateFile(path);
         try
         {
             // Closed means exclusive ownership can be established, not a PID
             // guess or a stale timestamp. Never delete an active/unknown writer.
             using var closed=new FileStream(path,FileMode.Open,FileAccess.ReadWrite,FileShare.None);
-            MutationPrivateStorage.ValidatePrivateFile(path);
+            SinkStorage.ValidatePrivateFile(path);
             if(closed.Length!=0)
             {
                 closed.Position=closed.Length-1;
@@ -294,7 +303,7 @@ internal sealed class EventLogDirectory : IDisposable
             {
                 Require(state.Reserved.TryGetValue(name!,out prior) && length==expectedLength &&
                         segment!.Position==length && prior>=length);
-                MutationPrivateStorage.ValidatePrivateFile(Path.Combine(root,name!));
+                SinkStorage.ValidatePrivateFile(Path.Combine(root,name!));
                 Require(new FileInfo(Path.Combine(root,name!)).Length==length);
             }
             // Persist capacity *before* growth. Unused bytes remain charged
@@ -327,7 +336,7 @@ internal sealed class EventLogDirectory : IDisposable
                 // A crash may leave an empty reserved segment, never reuse its name.
                 durable.Publish(Path.Combine(root,name),Array.Empty<byte>());
                 segment=new FileStream(Path.Combine(root,name),FileMode.Open,FileAccess.ReadWrite,FileShare.Read,bufferSize:1);
-                MutationPrivateStorage.ValidatePrivateFile(Path.Combine(root,name));
+                SinkStorage.ValidatePrivateFile(Path.Combine(root,name));
             }
             else
             {

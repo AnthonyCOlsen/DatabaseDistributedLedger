@@ -640,7 +640,7 @@ internal sealed class MutationHost : IDisposable
                 service => service.ClaimProjection(call, correlation, replayId, projectionContext), 1024);
         }
 
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
         internal Task<MutationRoutedProjectionHint> StartPilotFeed(MutationDatabaseTarget supplied,
             MutationDatabaseProof proof, Guid correlation, PilotSender sender)
         {

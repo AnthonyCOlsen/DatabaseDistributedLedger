@@ -1693,6 +1693,80 @@ typedef int (*sqlite3_xauth)(void*,int,const char*,const char*,const char*,
 */
 #define SQLITE_MAX_DB (SQLITE_MAX_ATTACHED+2)
 
+/* A normal Linux UDDL-native build is the protected reader. Only the
+** separately built Ledger wrapper or explicit companion tests own a
+** different role. Plain upstream SQLite builds are unaffected. */
+#if defined(__linux__) && defined(SQLITE_ENABLE_UDDL_NATIVE) \
+ && !defined(UDDL_WAL_TARGET_WRITER) && !defined(UDDL_WAL_TARGET_READER) \
+ && !defined(UDDL_WAL_READER) && !defined(UDDL_WAL_PROJECTOR)
+# define UDDL_WAL_TARGET_READER 1
+#endif
+
+#ifdef UDDL_WAL_TARGET_WRITER
+# if !defined(__linux__) || !defined(__x86_64__) || !defined(SQLITE_AMALGAMATION) \
+  || !defined(SQLITE_ENABLE_UDDL_NATIVE) || !defined(SQLITE_ENABLE_UDDL_STEP2A) \
+  || defined(SQLITE_OMIT_WAL) || defined(SQLITE_OMIT_DESERIALIZE) || !SQLITE_THREADSAFE \
+  || defined(UDDL_WAL_TARGET_READER) || defined(UDDL_WAL_READER) || defined(UDDL_WAL_PROJECTOR)
+#  error "Separate Linux x64 Ledger projector required"
+# endif
+/* The service-only wrapper scopes a single physical name while opening or
+** closing. Ordinary sqlite3_open_v2 never sets this authority. */
+static _Thread_local const char *uddlWriterPath;
+static _Thread_local int uddlWriterSeed;
+static sqlite3_vfs *uddlWriterUnix;
+static int uddlWriterName(const char *name, const char *suffix){
+  size_t n;
+  if( !name || !uddlWriterPath ) return 0;
+  n = strlen(uddlWriterPath);
+  return !strncmp(name,uddlWriterPath,n) && !strcmp(name+n,suffix);
+}
+static int uddlWriterAllowed(sqlite3_vfs *vfs, const char *path, int f){
+  if( !vfs || vfs!=uddlWriterUnix || (f & (SQLITE_OPEN_READONLY |
+      SQLITE_OPEN_DELETEONCLOSE | SQLITE_OPEN_URI | SQLITE_OPEN_MEMORY)) ||
+      !(f & SQLITE_OPEN_READWRITE) ) return 0;
+  switch( f & (SQLITE_OPEN_MAIN_DB | SQLITE_OPEN_TEMP_DB | SQLITE_OPEN_TRANSIENT_DB |
+               SQLITE_OPEN_MAIN_JOURNAL | SQLITE_OPEN_TEMP_JOURNAL | SQLITE_OPEN_SUBJOURNAL |
+               SQLITE_OPEN_SUPER_JOURNAL | SQLITE_OPEN_WAL) ){
+    case SQLITE_OPEN_MAIN_DB:
+      return !(f & SQLITE_OPEN_CREATE) && uddlWriterName(path,"");
+    case SQLITE_OPEN_WAL: return uddlWriterName(path,"-wal");
+    case SQLITE_OPEN_MAIN_JOURNAL: return uddlWriterSeed && uddlWriterName(path,"-journal");
+  }
+  return 0;
+}
+static int uddlWriterDelete(const char *path){
+  return uddlWriterName(path,"-wal") || (uddlWriterSeed && uddlWriterName(path,"-journal"));
+}
+#endif
+
+#ifdef UDDL_WAL_TARGET_READER
+# if !defined(__linux__) || !defined(__x86_64__) || !defined(SQLITE_AMALGAMATION) \
+  || !defined(SQLITE_ENABLE_UDDL_NATIVE) || !defined(SQLITE_ENABLE_UDDL_STEP2A) \
+  || defined(SQLITE_OMIT_WAL) || defined(SQLITE_OMIT_DESERIALIZE) \
+  || defined(UDDL_WAL_READER) || defined(UDDL_WAL_PROJECTOR) || !SQLITE_THREADSAFE
+#  error "The registered WAL reader requires a separate Linux x64 native UDDL amalgamation"
+# endif
+/* Only the synchronous authenticated B-tree open scopes physical VFS access.
+** Do not store this authority on a reusable VFS or inherit it on a new thread. */
+static _Thread_local const char *uddlWalOpening;
+static sqlite3_vfs *uddlWalUnix;
+static int uddlWalName(const char *name, const char *suffix){
+  size_t n;
+  if( !uddlWalOpening || !name ) return 0;
+  n = strlen(uddlWalOpening);
+  return strncmp(name,uddlWalOpening,n)==0 && strcmp(name+n,suffix)==0;
+}
+static int uddlWalAllowed(sqlite3_vfs *vfs, const char *name, int flags){
+  int kind = flags & (SQLITE_OPEN_MAIN_DB | SQLITE_OPEN_WAL);
+  int permitted = kind | SQLITE_OPEN_READONLY | SQLITE_OPEN_PRIVATECACHE | SQLITE_OPEN_NOFOLLOW;
+  if( !vfs || vfs!=uddlWalUnix || !(flags & SQLITE_OPEN_READONLY) || (flags & ~permitted) ){
+    return 0;
+  }
+  return (kind==SQLITE_OPEN_MAIN_DB && uddlWalName(name,""))
+      || (kind==SQLITE_OPEN_WAL && uddlWalName(name,"-wal"));
+}
+#endif
+
 #ifdef SQLITE_ENABLE_UDDL_NATIVE
 /* Private installed-component ABI. Call outside connection-held I/O waits;
 ** caller retains its native statement/connection lifetime and exact request. */

@@ -129,15 +129,16 @@ public static class LedgerServiceManagement
             System.Runtime.InteropServices.PosixSignal.SIGTERM, signal => { signal.Cancel = true; shutdown.Cancel(); });
         stop = shutdown.Token;
         stop.ThrowIfCancellationRequested();
+        using var owner = new LinuxMutationEndpoint.ServiceOwner(endpoint);
         MutationRegistry registry;
         try{registry=MutationRegistry.Load(registryPath);}
         catch{try{stderr.WriteLine("EVENT_LOG_UNAVAILABLE");}catch{}throw;}
-        using var eventLog = ServiceEventLog.TryOpen(registry,registryPath,stderr);
+        using var eventLog = ServiceEventLog.TryOpen(registry,registryPath,stderr,owner.Logs);
         try
         {
-        // Bind verifies the provisioned UID and holds the independent host lock
-        // for activation, dispatch, client drain and release of all contexts.
-        using (var listener = endpoint.Bind())
+        // Listener retirement precedes terminal logging. The same host
+        // description stays locked through both writers' actual cleanup.
+        using (var listener = owner.Bind())
         using (var host = registry.CreateHost())
         {
 #if UDDL_REPLAY_TEST

@@ -3,17 +3,6 @@ namespace UserDimensions.Ledger;
 
 internal static partial class ProjectionStagingWriter
 {
-    private static void WritePilotMetadata(Database db, byte[] map, byte[] progress, bool append)
-    {
-        db.Execute(append ? "UPDATE sqlite_uddl_identity SET value=? WHERE rowid=1" :
-            "INSERT INTO sqlite_uddl_identity (rowid,value) VALUES (1,?)", LedgerValue.Blob(map));
-        db.Execute(append ? "UPDATE sqlite_uddl_projection SET value=? WHERE rowid=1" :
-            "INSERT INTO sqlite_uddl_projection (rowid,value) VALUES (1,?)", LedgerValue.Blob(progress));
-        Errors.Require(db.ReadBlob("SELECT value FROM sqlite_uddl_identity").SequenceEqual(map) &&
-            db.ReadBlob("SELECT value FROM sqlite_uddl_projection").SequenceEqual(progress),
-            "PROJECTION_STAGE_INVALID", 4, "The mapping and checkpoint must match before commit.");
-    }
-
     // The fixture supports signed INTEGER values only. Reject a numerically
     // equal REAL/TEXT before relying on sqlite3_column_int64 conversion.
     internal static bool MatchesPilotInteger(int storageClass, long value, LedgerValue signed) =>
@@ -278,7 +267,7 @@ internal static partial class ProjectionStagingWriter
             Check(Matches(Current) && witness == Target && plan.EventIds.Count == 3 &&
                 plan.OrderedOriginals().Take(2).SequenceEqual(Current.Applied.Select(kv => (kv.Key,kv.Value))) &&
                 plan.ReadEvent(2).Event.Kind == 1 && stage.Generation == Current.Generation);
-            var canonical = CanonicalTable(plan, stop);
+            _ = CanonicalTable(plan, stop);
             var signedCut = ExpectedCut.Decode(plan);
             var next = VerifyImage(stage.Path, stage, target, engine);
             Check(next.MaterializedCount == 3 && next.PendingByAge == 0 &&
@@ -309,15 +298,11 @@ internal static partial class ProjectionStagingWriter
                 Check(db.Integer("PRAGMA schema_version") == expected.Integer("PRAGMA schema_version") &&
                     db.Integer("SELECT rootpage FROM sqlite_schema WHERE name='pilot'") ==
                     expected.Integer("SELECT rootpage FROM sqlite_schema WHERE name='pilot'"));
-                // Materialize the signed suffix through the same native SQL,
-                // binding, row identity and readback path as the full rebuild.
-                var addresses = WriteTable(db, canonical, stop, retainedRows: 1);
-                var cookie = checked((uint)db.Integer("PRAGMA schema_version"));
-                var priorMap = ProjectionIdentityMap.Encode(target, Current.Generation, cookie,
-                    [addresses with { Rows = addresses.Rows.Take(1).ToArray() }]);
-                Check(db.ReadBlob(Map).SequenceEqual(priorMap) &&
-                    ProjectionIdentityMap.Encode(target, next.Generation, cookie, [addresses]).SequenceEqual(identity));
-                WritePilotMetadata(db, identity, checkpoint, append: true);
+                // Use the shared transaction routine but keep the independent
+                // fixture expectations and signed stage comparison.
+                var result = ApplyCut(db, plan, ProjectionReplayImage.Build(plan, stop),
+                    stage.Generation, stage.Checkpoint, stop, new(Current, Snapshot));
+                Check(result.Map.SequenceEqual(identity) && result.Progress.SequenceEqual(checkpoint));
                 CheckRows(db, 2);
                 Check(db.ReadBlob(map).SequenceEqual(identity) && db.ReadBlob(progress).SequenceEqual(checkpoint));
                 stop.ThrowIfCancellationRequested();
@@ -404,7 +389,7 @@ internal static partial class ProjectionStagingWriter
             Check(map.SequenceEqual(ProjectionIdentityMap.Encode(target, position.Generation,
                 checked((uint)image.Integer("PRAGMA schema_version")), [addresses])) &&
                 Binary.Sha512(map) == stage.MapHash && Binary.Sha512(progress) == stage.ProgressHash);
-            var stored = DecodeProgress(progress, stage, target);
+            var stored = DecodeProgress(progress, stage.Generation, stage.Checkpoint, stage.ImageHash, target);
             Check(stored.Applied.Select(item => (item.Key, item.Value)).SequenceEqual(expected.Originals) &&
                 stored.HistoryDigest == expected.Digest && stored.CutoffUtcMs == expected.Cutoff &&
                 stored.Applied.SequenceEqual(position.Applied) && stored.HistoryDigest == position.HistoryDigest &&

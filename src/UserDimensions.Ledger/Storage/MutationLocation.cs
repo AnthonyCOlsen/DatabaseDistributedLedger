@@ -19,6 +19,15 @@ internal static class MutationLocation
         try
         {
             Paths.Safe(databasePath);
+#if UDDL_WAL_TARGET_READER
+            // A second open/close of the main inode can drop this process's
+            // SQLite locks. Use statx only for presence, never as admission.
+            if (OperatingSystem.IsLinux())
+            {
+                LinuxDurableFiles.ObserveWalFile(databasePath);
+                return false;
+            }
+#endif
             using var file = new FileStream(databasePath, FileMode.Open, FileAccess.Read,
                 FileShare.ReadWrite | FileShare.Delete);
             _ = file.Length;

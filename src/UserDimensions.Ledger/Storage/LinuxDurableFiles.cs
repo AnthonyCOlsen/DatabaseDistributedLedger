@@ -7,7 +7,7 @@ namespace UserDimensions.Ledger;
 // This slice supports x64 Linux with statx mount IDs and local ext4. The
 // application still needs its existing exclusive-writer and recovery protocol.
 [SupportedOSPlatform("linux")]
-internal static class LinuxDurableFiles
+internal static partial class LinuxDurableFiles
 {
     private const int AtCurrentDirectory = -100, AtEmptyPath = 0x1000, AtNoFollow = 0x100;
     private const int WriteOnly = 1, Create = 0x40, Exclusive = 0x80, NonBlocking = 0x800;
@@ -24,6 +24,13 @@ internal static class LinuxDurableFiles
         [FieldOffset(16)] public uint Links;
         [FieldOffset(20)] public uint Owner;
         [FieldOffset(28)] public ushort Mode;
+#if UDDL_WAL_TARGET_READER
+        [FieldOffset(40)] public ulong Size;
+        [FieldOffset(96)] public long ChangeSeconds;
+        [FieldOffset(104)] public uint ChangeNanoseconds;
+        [FieldOffset(112)] public long ModifiedSeconds;
+        [FieldOffset(120)] public uint ModifiedNanoseconds;
+#endif
         [FieldOffset(80)] public long BirthSeconds;
         [FieldOffset(88)] public uint BirthNanoseconds;
         [FieldOffset(136)] public uint DeviceMajor;
@@ -274,8 +281,13 @@ internal static class LinuxDurableFiles
     internal static void ConfirmLoggingDeletion(string path)
     {
         path=Paths.Absolute(path);
-        LinuxServicePaths.RequirePrivateRoot(Parent(path));
-        LinuxServicePaths.RequireParents(path,LinuxServicePaths.EffectiveUid());
+#if UDDL_WAL_TARGET_READER
+        if (!WalReaderLog.IsSink(Parent(path)))
+#endif
+        {
+            LinuxServicePaths.RequirePrivateRoot(Parent(path));
+            LinuxServicePaths.RequireParents(path,LinuxServicePaths.EffectiveUid());
+        }
         using var parent=OpenParent(path,out _);
         RequireAbsent();
         Flush(parent,path);
@@ -435,6 +447,28 @@ internal static class LinuxDurableFiles
         }
     }
 
+#if UDDL_WAL_TARGET_READER
+    internal static void ObserveWalFile(string path)
+    {
+        using var parent = OpenParent(path, out var root);
+        if (StatAt(parent, Leaf(path), AtNoFollow, StatFields, out var node) != 0)
+        {
+            var error = Marshal.GetLastPInvokeError();
+            if (error == 2) throw new FileNotFoundException("Missing projection.", path);
+            throw Io("observe registered projection", path, error);
+        }
+        if ((node.Mask & StatFields) != StatFields || node.Type != RegularFile || node.MountId != root.MountId)
+            throw Uncertain("The registered projection is not a regular file on its original mount.", path);
+    }
+
+    internal static void ConfirmWalParent(string path)
+    {
+        using var parent = OpenParent(path, out _);
+        Flush(parent, path);
+    }
+
+    internal static void RequireWalMount(ulong id, string path) => RequireLocalMount(id, path);
+#endif
     private static void RequireLocalMount(ulong id, string path)
     {
         try

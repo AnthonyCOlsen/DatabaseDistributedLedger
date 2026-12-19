@@ -13,10 +13,15 @@ internal sealed class ProjectionSession(MutationDatabaseTarget target) : IDispos
     private readonly int process = Environment.ProcessId;
     private MutationPipeClient? channel;
     private MutationRoutedProjectionRead? ready;
-    private string? fenceId, imageId;
+    private string? fenceId;
+#if UDDL_WAL_TARGET_READER
+    private WalReaderFiles? imageId;
+#else
+    private string? imageId;
+#endif
     private Guid? pendingGeneration;
     private bool started;
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
     internal PilotReceiver? Feed { get; set; }
 #endif
     internal bool Retired { get; private set; }
@@ -65,7 +70,15 @@ internal sealed class ProjectionSession(MutationDatabaseTarget target) : IDispos
                 }
                 // The opening shared fence still pins the named image. Detect a
                 // byte-identical replacement even if revocation was missed.
+#if UDDL_WAL_TARGET_READER
+                // Revalidation may not silently exchange a held SQLite file set.
+                var observed = ImageIdentity();
+                Errors.Require(imageId is null || imageId == observed, "REPLAY_REOPEN_REQUIRED", 4,
+                    "The pinned WAL file set changed.");
+                imageId = observed;
+#else
                 imageId = ImageIdentity();
+#endif
                 ready = selected;
             }
             else if (reply.Retrieved)
@@ -75,17 +88,29 @@ internal sealed class ProjectionSession(MutationDatabaseTarget target) : IDispos
         finally { if (ready is null) Dispose(); }
     }
 
+#if UDDL_WAL_TARGET_READER
+    private string FenceIdentity() => OperatingSystem.IsLinux() && channel is { } pipe
+        ? WalReaderFiles.Fence(Path.Combine(target.InstanceRoot, ProjectionReadFence.Leaf), pipe.WalServiceUid)
+        : throw new LedgerException("PROJECTION_FENCE_UNAVAILABLE", 4, "Linux WAL reader required.");
+
+    private WalReaderFiles ImageIdentity() => OperatingSystem.IsLinux() && channel is { } pipe
+        ? WalReaderFiles.Observe(target.DatabasePath, pipe.WalServiceUid)
+        : throw new LedgerException("PROJECTION_UNAVAILABLE", 4, "Linux WAL reader required.");
+#else
     private string FenceIdentity() =>
         ProjectionPhysicalStorage.PhysicalFileIdentity(Path.Combine(target.InstanceRoot, ProjectionReadFence.Leaf));
 
     private string ImageIdentity() =>
         ProjectionPhysicalStorage.PhysicalFileIdentity(target.DatabasePath);
+#endif
 
     private bool StillInstalled(MutationRoutedProjectionRead grant)
     {
         try
         {
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_TARGET_READER
+            return fenceId == FenceIdentity() && imageId == ImageIdentity() && grant.ImageHash is not null;
+#elif UDDL_WAL_PILOT
             // Native admission verifies the full pinned WAL view, including the
             // checkpoint and map, against this authenticated snapshot digest.
             return target.DatabasePath == ProjectionStagingWriter.PilotWriter.Target &&

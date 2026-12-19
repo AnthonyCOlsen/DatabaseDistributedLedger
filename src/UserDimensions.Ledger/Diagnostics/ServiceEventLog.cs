@@ -10,20 +10,23 @@ namespace UserDimensions.Ledger;
 internal sealed class ServiceEventLog : IDisposable
 {
     private readonly EventLogWriter writer;
+    private readonly ServiceLogLifetime? lifetime;
     private readonly string root;
     private readonly Dictionary<string,Guid> locations;
     internal bool StartupAvailable {get;} = true;
-    private ServiceEventLog(Action<string> fallback)
+    private ServiceEventLog(Action<string> fallback, ServiceLogLifetime? lifetime)
     {
+        this.lifetime = lifetime;
         StartupAvailable=false;root="";locations=new(StringComparer.Ordinal);
         writer=new("LEDGER_SERVICE",null,fallback,unavailableAtStart:true);
     }
-    private ServiceEventLog(string root,Dictionary<string,Guid> locations,Action<string> fallback,bool start)
+    private ServiceEventLog(string root,Dictionary<string,Guid> locations,Action<string> fallback,bool start, ServiceLogLifetime? lifetime)
     {
+        this.lifetime = lifetime;
         this.root=root;this.locations=locations;
         writer=new("LEDGER_SERVICE",null,fallback);
         try {if(start)Emit("COMPONENT_STARTED",new{reason="PROCESS_START"});}
-        catch {writer.Complete();throw;}
+        catch {Dispose();throw;}
     }
     private static string Marker(string registry)=>Path.Combine(Path.GetDirectoryName(registry)!,"eventlog-host.v1.json");
     internal static void Provision(MutationRegistry registry,string registryPath,Action<string> fallback)
@@ -65,7 +68,8 @@ internal sealed class ServiceEventLog : IDisposable
            b.StartsWith(a+Path.DirectorySeparatorChar,Paths.Comparison))
             throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
     }
-    internal static ServiceEventLog Read(MutationRegistry registry,string registryPath,Action<string> fallback,bool start=true)
+    internal static ServiceEventLog Read(MutationRegistry registry,string registryPath,Action<string> fallback,bool start=true,
+        ServiceLogLifetime? lifetime=null)
     {
         string parent=Path.GetDirectoryName(Paths.Absolute(registryPath))!;
         MutationServiceStorage.ValidatePrivateRoot(parent,requireProtected:true);
@@ -91,18 +95,19 @@ internal sealed class ServiceEventLog : IDisposable
                 RequireSeparate(parent,p);
         if(registry.AutomaticLocations is {} auto)
         { RequireSeparate(parent,auto.ServiceParent);RequireSeparate(parent,auto.CheckpointParent); }
-        return new(Path.Combine(parent,"eventlog"),map,fallback,start);
+        return new(Path.Combine(parent,"eventlog"),map,fallback,start,lifetime);
     }
-    internal static ServiceEventLog TryOpen(MutationRegistry registry,string path,TextWriter stderr)
+    internal static ServiceEventLog TryOpen(MutationRegistry registry,string path,TextWriter stderr,
+        ServiceLogLifetime? lifetime=null)
     {
-        try{return Read(registry,path,token=>stderr.WriteLine(token));}
+        try{return Read(registry,path,token=>stderr.WriteLine(token),lifetime:lifetime);}
         catch
         {
             try{stderr.WriteLine("EVENT_LOG_PERSISTENCE_FAILED");}catch{}
             // Registry and OS endpoint qualification are still mandatory. The
             // host may answer authenticated errors, but never activate a target
             // or claim readiness with unqualified diagnostic custody.
-            return new(token=>stderr.WriteLine(token));
+            return new(token=>stderr.WriteLine(token),lifetime);
         }
     }
     internal EventDiagnosticContext ForTarget(MutationDatabaseTarget target)
@@ -131,5 +136,9 @@ internal sealed class ServiceEventLog : IDisposable
     }
     internal void Emit(string name,object details)
     { writer.Emit(name,details,new(),root,"SERVICE"); }
-    public void Dispose()=>writer.Dispose();
+    public void Dispose()
+    {
+        if (lifetime is null) writer.Dispose();
+        else lifetime.Complete(writer);
+    }
 }

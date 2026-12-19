@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 umask 022
+[[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || { echo "Linux x86-64 required" >&2; exit 2; }
 src=$(pwd -P)
 test -f "$src/UserDimensions.Ledger.slnx"
 test ! -e "$src/package"
@@ -18,6 +19,7 @@ elif [[ $# != 0 ]]; then
     echo "Usage: package-linux.sh [--isolated-step3] [-p:UddlReplayTest=true]" >&2
     exit 2
 fi
+variant+=(-p:UddlWalTargetReader=true -p:UddlWalPilot=false)
 test ! -e "$src/$package_name"
 export SOURCE_DATE_EPOCH=0 LC_ALL=C TZ=UTC
 export HOME=/app/eventlog/home DOTNET_CLI_HOME=/app/eventlog/home NUGET_PACKAGES=/app/eventlog/packages DOTNET_NOLOGO=1 DOTNET_CLI_TELEMETRY_OPTOUT=1
@@ -49,10 +51,22 @@ chmod 0644 "$managed/LICENSE" "$managed/THIRD_PARTY_NOTICES.txt"
 cp uddl-projector-setup.json "$P/"
 cd artifacts/native-eventlog
 make -f ../../src/sqlite/Makefile.linux-generic -j2 sqlite3.c sqlite3.h shell.c B.cc=gcc-13 T.cc=gcc-13 B.tclsh=/usr/bin/tclsh8.6 TCLSH_CMD=/usr/bin/tclsh8.6
-gcc-13 -D_GNU_SOURCE -include dlfcn.h -O2 -fPIC -shared -DSQLITE_THREADSAFE=1 -DSQLITE_ENABLE_UDDL_STEP2A=1 -DSQLITE_ENABLE_UDDL_NATIVE=1 -DSQLITE_OMIT_LOAD_EXTENSION=1 sqlite3.c -o "$managed/libsqlite3-uddl.so" -ldl -lm -pthread
+common=(-D_GNU_SOURCE -include dlfcn.h -O2 -fPIC -DSQLITE_THREADSAFE=1 -DSQLITE_ENABLE_UDDL_STEP2A=1 -DSQLITE_ENABLE_UDDL_NATIVE=1 -DSQLITE_OMIT_LOAD_EXTENSION=1)
+link=(-Wl,-z,defs -ldl -lm -pthread)
+reader="$managed/libsqlite3-uddl.so"
+writer="$P/projector/libsqlite3.projector.so"
+gcc-13 "${common[@]}" -DUDDL_WAL_TARGET_READER=1 -shared sqlite3.c -o "$reader" "${link[@]}"
+gcc-13 "${common[@]}" -Wl,-Bsymbolic -I. -shared "$src/src/UserDimensions.Ledger/NativeInterop/RegisteredWalProjector.c" -o "$writer" "${link[@]}"
 gcc-13 -D_GNU_SOURCE -include dlfcn.h -O2 -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION=1 -I. shell.c -L"$managed" -Wl,-rpath,'$ORIGIN' -l:libsqlite3-uddl.so -o "$managed/uddl-sqlite3" -ldl -lm -pthread
 cp /usr/share/dotnet/packs/Microsoft.NETCore.App.Host.linux-x64/10.0.14/runtimes/linux-x64/native/libnethost.so sqlite3.h "$managed/"
-cp "$managed/libsqlite3-uddl.so" "$P/projector/libsqlite3.projector.so"
+nm -D --defined-only "$writer" > "$P/receipts/projector-exports.txt"
+nm -D --defined-only "$reader" > "$P/receipts/reader-exports.txt"
+grep -aFq WAL_SNAPSHOT_ACQUIRED "$reader"
+grep -Eq ' T sqlite3_extended_errcode$' "$P/receipts/reader-exports.txt"
+if grep -Fq uddlLedgerWal "$P/receipts/reader-exports.txt"; then exit 5; fi
+for symbol in uddlLedgerWalOpen uddlLedgerWalClose uddlLedgerWalPages; do
+    grep -Eq " T $symbol$" "$P/receipts/projector-exports.txt"
+done
 digest=$(sha256sum "$P/projector/libsqlite3.projector.so" |cut -d' ' -f1)
 printf '{"format":"UDDL-PROJECTION-ENGINE","version":1,"sqlite_sha256":"%s"}\n' "$digest" > "$P/projector/projection-engine.v1.json"
 readelf -h "$managed/libsqlite3-uddl.so" > "$P/receipts/native-elf.txt"
@@ -71,7 +85,7 @@ fi
 find "$P" -type d -exec chmod 0755 {} +
 find "$P" -type f -exec chmod 0644 {} +
 chmod 0755 "$managed/uddl-sqlite3" "$managed/ledgerctl" "$P/installation/install-linux.py"
-if (( ${#variant[@]} )); then
+if [[ "$package_name" == package-replay-test-linux-x64.tar.gz ]]; then
     install -m 0755 "$src/build/installation/launch-replay-test.py" "$P/installation/"
 fi
 cd /usr/share/dotnet

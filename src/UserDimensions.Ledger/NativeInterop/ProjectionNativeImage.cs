@@ -31,6 +31,10 @@ internal sealed class ProjectionNativeImage : IDisposable
             "This registered location has no protected customized projector package.");
         MutationPrivateStorage.ValidatePrivateFile(manifest);
         var module = Path.Combine(serviceRoot, OperatingSystem.IsLinux() ? "libsqlite3.projector.so" : ModuleLeaf);
+#if UDDL_WAL_TARGET_READER
+        Errors.Require(OperatingSystem.IsLinux() && Paths.ExistsOrRefuse(module), "PROJECTOR_NOT_INSTALLED", 4,
+            "The protected Linux WAL projector is required.");
+#endif
         MutationPrivateStorage.ValidatePrivateFile(module);
         var hash = ReadInstalledPin(Paths.ReadBounded(manifest, 4096, "PROJECTION_ENGINE_MISMATCH"));
         return new(module, hash);
@@ -52,6 +56,10 @@ internal sealed class ProjectionNativeImage : IDisposable
     internal ProjectionNativeImage(string dllPath, string expectedSha256)
     {
         dllPath = Paths.Absolute(dllPath);
+#if UDDL_WAL_TARGET_READER
+        PrivateRoot = Path.GetDirectoryName(dllPath)!;
+        ModuleHash = expectedSha256;
+#endif
         _ = StrictJson.Hex(expectedSha256, 32);
         pinnedModule = new FileStream(dllPath, FileMode.Open, FileAccess.Read, FileShare.Read);
         try
@@ -72,6 +80,12 @@ internal sealed class ProjectionNativeImage : IDisposable
         }
     }
 
+#if UDDL_WAL_TARGET_READER
+    internal string PrivateRoot { get; }
+    internal string ModuleHash { get; }
+    internal (IntPtr Open, IntPtr SourceId) WriterSymbols =>
+        (NativeLibrary.GetExport(library, "uddlLedgerWalOpen"), NativeLibrary.GetExport(library, "sqlite3_sourceid"));
+#endif
     internal ProjectionSqliteApi Api { get; }
 
     public void Dispose()

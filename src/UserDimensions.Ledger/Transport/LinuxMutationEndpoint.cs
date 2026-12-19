@@ -53,7 +53,7 @@ internal sealed class LinuxMutationEndpoint
         public override System.Net.EndPoint Create(System.Net.SocketAddress value) => address.Create(value);
     }
 
-    internal sealed class Listener(Socket socket, FileStream hostLock, string path, LinuxServicePaths.Node bound) : IDisposable
+    internal sealed class Listener(Socket socket, FileStream? hostLock, string path, LinuxServicePaths.Node bound) : IDisposable
     {
         private int disposed;
         internal Task<NetworkStream> Accept(CancellationToken stop) => AcceptPeer(socket, stop);
@@ -69,7 +69,7 @@ internal sealed class LinuxMutationEndpoint
                     current.MountId == bound.MountId && current.Inode == bound.Inode);
                 File.Delete(path);
             }
-            finally { hostLock.Dispose(); }
+            finally { hostLock?.Dispose(); }
         }
     }
 
@@ -125,15 +125,46 @@ internal sealed class LinuxMutationEndpoint
         return LinuxServicePaths.AcquireHostLock(hostLockPath);
     }
 
-    internal Listener Bind()
+    // The service owns exclusion independently of its shorter socket lifetime.
+    internal sealed class ServiceOwner : IDisposable
     {
-        LinuxServicePaths.RequireParents(path, serviceUid);
-        // Protected, pre-existing stable inode: changing the socket path does
-        // not select another normal host. Never unlink or regenerate this file.
-        var hostLock = AcquireOwnership();
+        private readonly LinuxMutationEndpoint endpoint;
+        private readonly FileStream file;
+        private bool bound, disposed;
+        internal ServiceLogLifetime Logs { get; }
+
+        internal ServiceOwner(LinuxMutationEndpoint endpoint)
+        {
+            this.endpoint = endpoint;
+            file = endpoint.AcquireOwnership();
+            Logs = new(file);
+        }
+
+        internal Listener Bind()
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            if (bound) throw new InvalidOperationException();
+            bound = true;
+            LinuxServicePaths.RequireHostIdentity(endpoint.hostLockPath, file);
+            return endpoint.BindCore(null);
+        }
+
+        public void Dispose()
+        {
+            disposed = true;
+            Logs.Dispose();
+        }
+    }
+
+    // Standalone listeners still transfer their lock to the listener.
+    internal Listener Bind() => BindCore(AcquireOwnership());
+
+    private Listener BindCore(FileStream? hostLock)
+    {
         Socket? listener = null;
         try
         {
+            LinuxServicePaths.RequireParents(path, serviceUid);
             listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
             listener.Bind(new BoundAddress(path));
             var bound = RequireSocket();
@@ -144,7 +175,7 @@ internal sealed class LinuxMutationEndpoint
             listener.Listen(32);
             return new Listener(listener, hostLock, path, bound);
         }
-        catch { listener?.Dispose(); hostLock.Dispose(); throw; }
+        catch { listener?.Dispose(); hostLock?.Dispose(); throw; }
     }
 
     internal async Task<NetworkStream> Connect(CancellationToken stop)

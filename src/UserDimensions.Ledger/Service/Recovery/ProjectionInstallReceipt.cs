@@ -6,10 +6,20 @@ namespace UserDimensions.Ledger;
 internal sealed record ProjectionInstallEvidence(Guid ReplayId, Guid Generation, Guid Checkpoint,
     string ImageHash, string MapHash, string ProgressHash, string? StageLeaf = null, bool PredecessorAbsent = false)
 {
+#if UDDL_WAL_TARGET_READER
+    // A v4 receipt binds an in-place commit, never a staged replacement.
+    internal bool WalCommit { get; init; }
+    // v5/v6 reserve a service-only subdirectory, never a legacy sibling.
+    internal bool WalReplacement { get; init; }
+#endif
     // Version 3 has the version 2 fields and witnesses an absent destination
     // at reconstruction reservation under the physical writer fence.
     internal byte[] Encode(MutationDatabaseTarget target) => StrictJson.Write(new {
-        format = "UDDL-PROJECTION-INSTALL", version = PredecessorAbsent ? 3 : 2, target = MutationCallBinding.TargetDigest(target),
+        format = "UDDL-PROJECTION-INSTALL", version =
+#if UDDL_WAL_TARGET_READER
+            WalCommit ? 4 : WalReplacement ? (PredecessorAbsent ? 6 : 5) :
+#endif
+            PredecessorAbsent ? 3 : 2, target = MutationCallBinding.TargetDigest(target),
         replay_id = ReplayId, generation = Generation, checkpoint = Checkpoint,
         image_sha512 = ImageHash, map_sha512 = MapHash, progress_sha512 = ProgressHash, stage_leaf = StageLeaf
     });
@@ -19,14 +29,22 @@ internal sealed record ProjectionInstallEvidence(Guid ReplayId, Guid Generation,
         using var doc = StrictJson.Parse(bytes);
         var value = doc.RootElement;
         var version = StrictJson.Integer(value, "version");
-        if (version is 2 or 3)
+        if (version is 2 or 3
+#if UDDL_WAL_TARGET_READER
+            or 4 or 5 or 6
+#endif
+            )
             StrictJson.Fields(value, "format", "version", "target", "replay_id", "generation", "checkpoint",
                 "image_sha512", "map_sha512", "progress_sha512", "stage_leaf");
         else
             StrictJson.Fields(value, "format", "version", "target", "replay_id", "generation", "checkpoint",
                 "image_sha512", "map_sha512", "progress_sha512");
         Errors.Require(StrictJson.Text(value, "format") == "UDDL-PROJECTION-INSTALL" &&
-            version is 1 or 2 or 3 &&
+            version is 1 or 2 or 3
+#if UDDL_WAL_TARGET_READER
+                or 4 or 5 or 6
+#endif
+            &&
             StrictJson.Text(value, "target") == MutationCallBinding.TargetDigest(target),
             "PROJECTION_RECOVERY_REQUIRED", 4, "The installation receipt differs from the registered target.");
         var evidence = new ProjectionInstallEvidence(StrictJson.Uuid(StrictJson.Text(value, "replay_id")),
@@ -35,6 +53,20 @@ internal sealed record ProjectionInstallEvidence(Guid ReplayId, Guid Generation,
             StrictJson.Text(value, "progress_sha512"),
             version >= 2 && value.GetProperty("stage_leaf").ValueKind != System.Text.Json.JsonValueKind.Null
                 ? StrictJson.Text(value, "stage_leaf") : null, PredecessorAbsent: version == 3);
+#if UDDL_WAL_TARGET_READER
+        if (version is 5 or 6)
+        {
+            Errors.Require(evidence.StageLeaf is not null, "PROJECTION_RECOVERY_REQUIRED", 4,
+                "A WAL replacement requires its original private stage.");
+            evidence = evidence with { WalReplacement = true, PredecessorAbsent = version == 6 };
+        }
+        if (version == 4)
+        {
+            Errors.Require(evidence.StageLeaf is null, "PROJECTION_RECOVERY_REQUIRED", 4,
+                "A WAL checkpoint cannot refer to an installation stage.");
+            evidence = evidence with { WalCommit = true };
+        }
+#endif
         _ = StrictJson.Hex(evidence.ImageHash, 64);
         _ = StrictJson.Hex(evidence.MapHash, 64);
         _ = StrictJson.Hex(evidence.ProgressHash, 64);
@@ -86,7 +118,11 @@ internal sealed class ProjectionInstallReceipt(string serviceRoot, MutationDatab
         checkpoints.StageProjectionInstall(target.InstanceId, next);
     }
 
-    internal ProjectionStagingWriter.VerifiedProgress ConfirmReserved(Guid replayId)
+    internal ProjectionStagingWriter.VerifiedProgress ConfirmReserved(Guid replayId
+#if UDDL_WAL_TARGET_READER
+        , ProjectionStagingWriter.VerifiedProgress? live = null
+#endif
+        )
     {
         var witness = checkpoints.ReadProjectionInstall(target.InstanceId);
         var pending = witness.Pending ?? throw new LedgerException("PROJECTION_RECOVERY_REQUIRED", 4,
@@ -97,7 +133,14 @@ internal sealed class ProjectionInstallReceipt(string serviceRoot, MutationDatab
         var evidence = ProjectionInstallEvidence.Decode(bytes, target);
         Errors.Require(evidence.ReplayId == replayId, "PROJECTION_RECOVERY_REQUIRED", 4,
             "The installation receipt belongs to a different retained replay.");
+#if UDDL_WAL_TARGET_READER
+        Errors.Require(evidence.WalCommit == (live is not null) &&
+            (live is null || live.WalSnapshot?.Confirms(target, live, evidence) == true),
+            "PROJECTION_RECOVERY_REQUIRED", 4, "An exact independent WAL transaction witness is required.");
+        var progress = live ?? VerifyImage(evidence);
+#else
         var progress = VerifyImage(evidence);
+#endif
         if (awaitingReplacement)
         {
             RequireCurrent(witness);
@@ -134,6 +177,10 @@ internal sealed class ProjectionInstallReceipt(string serviceRoot, MutationDatab
         Func<ProjectionStagingWriter.VerifiedProgress, bool> stillCurrent)
     {
         var evidence = recovery.Evidence;
+#if UDDL_WAL_TARGET_READER
+        Errors.Require(evidence.WalReplacement && !evidence.WalCommit, "PROJECTION_RECOVERY_REQUIRED", 4,
+            "Only an original WAL replacement may enter replacement recovery.");
+#endif
         if (!recovery.PendingWitness && !recovery.CandidatePresent) return VerifyImage(evidence);
         var stagedAbandonment = checkpoints.ReadStagedProjectionAbandonment(target.InstanceId);
         if (stagedAbandonment is null && ProjectionImageInstaller.MatchesClosedImage(target.DatabasePath, evidence.ImageHash))
@@ -162,7 +209,11 @@ internal sealed class ProjectionInstallReceipt(string serviceRoot, MutationDatab
             Abandon();
             return null;
         }
-        var path = Path.Combine(Path.GetDirectoryName(target.DatabasePath)!, evidence.StageLeaf!);
+        var parent = Path.GetDirectoryName(target.DatabasePath)!;
+#if UDDL_WAL_TARGET_READER
+        parent = ProjectionStagingWriter.WalStageRoot(parent);
+#endif
+        var path = Path.Combine(parent, evidence.StageLeaf!);
         ProjectionStagingWriter.RequireNoSidecars(path);
         if (MutationLocation.ProjectionMissing(path))
         {
@@ -218,6 +269,8 @@ internal sealed class ProjectionInstallReceipt(string serviceRoot, MutationDatab
     internal ProjectionStagingWriter.VerifiedProgress PublishAppend(ProjectionInstallEvidence prior,
         ProjectionReplayPlan cut, ProjectionStagingWriter.Stage stage, Action beginReservation)
     {
+        Errors.Require(OperatingSystem.IsWindows(), "PROJECTION_RECOVERY_REQUIRED", 4,
+            "Ordinary closed-image installation is Windows-only.");
         Errors.Require(ReadConfirmedEvidence() == prior && stage.Generation == prior.Generation &&
             stage.Checkpoint != prior.Checkpoint, "PROJECTION_CUT_CHANGED", 4,
             "The ordinary installation no longer extends the independently witnessed checkpoint.");

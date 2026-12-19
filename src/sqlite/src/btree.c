@@ -2600,6 +2600,10 @@ int sqlite3BtreeOpen(
   if( !isMemdb && !sqlite3IsMemdb(pVfs)
 #if defined(UDDL_WAL_READER) || defined(UDDL_WAL_PROJECTOR)
       && !PILOT_MAIN(zFilename,vfsFlags)
+#elif defined(UDDL_WAL_TARGET_WRITER)
+      && !uddlWriterAllowed(pVfs,zFilename,vfsFlags)
+#elif defined(UDDL_WAL_TARGET_READER)
+      && !(uddlWalAllowed(pVfs,zFilename,vfsFlags) && (vfsFlags & SQLITE_OPEN_MAIN_DB))
 #endif
   ) return SQLITE_CANTOPEN;
 #endif
@@ -3370,6 +3374,20 @@ static int lockBtree(BtShared *pBt){
     /* EVIDENCE-OF: R-43737-39999 Every valid SQLite database file begins
     ** with the following 16 bytes (in hex): 53 51 4c 69 74 65 20 66 6f 72 6d
     ** 61 74 20 33 00. */
+#ifdef UDDL_WAL_TARGET_WRITER
+    if( !sqlite3PagerIsMemdb(pBt->pPager) ){
+      if( memcmp(page1,"UDDL database 1",16) ||
+          (!uddlWriterSeed && (page1[18]!=2 || page1[19]!=2)) ){
+        goto page1_init_failed;
+      }
+    }else
+#elif defined(UDDL_WAL_TARGET_READER)
+    if( !sqlite3PagerIsMemdb(pBt->pPager) ){
+      if( memcmp(page1,"UDDL database 1",16) || page1[18]!=2 || page1[19]!=2 ){
+        goto page1_init_failed;
+      }
+    }else
+#endif
     if( memcmp(page1, zMagicHeader, 16)!=0 ){
       goto page1_init_failed;
     }
@@ -3580,6 +3598,12 @@ static int newDatabase(BtShared *pBt){
   data = pP1->aData;
   rc = sqlite3PagerWrite(pP1->pDbPage);
   if( rc ) return rc;
+#ifdef UDDL_WAL_TARGET_WRITER
+  if( !sqlite3PagerIsMemdb(pBt->pPager) ){
+    if( !uddlWriterSeed ) return SQLITE_CANTOPEN;
+    memcpy(data,"UDDL database 1",16);
+  }else
+#endif
   memcpy(data, zMagicHeader, sizeof(zMagicHeader));
   assert( sizeof(zMagicHeader)==16 );
   data[16] = (u8)((pBt->pageSize>>8)&0xff);

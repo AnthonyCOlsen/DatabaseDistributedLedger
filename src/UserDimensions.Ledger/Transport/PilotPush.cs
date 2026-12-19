@@ -1,9 +1,10 @@
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
 using System.Buffers.Binary;
 using System.Threading.Channels;
 
 namespace UserDimensions.Ledger;
 
+#if UDDL_WAL_PILOT
 internal static class PilotTrace
 {
     private static readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
@@ -25,7 +26,9 @@ internal static class PilotTrace
     }
 }
 
-// Private pilot only. The challenge-bound subscription request is the epoch.
+#endif
+
+// The authenticated subscription request is the epoch.
 // Every notice stays on that session. No notice is a lease or a row.
 internal readonly record struct PilotPosition(Guid Generation, Guid Checkpoint)
 {
@@ -57,6 +60,17 @@ internal sealed class PilotBoard
     private readonly HashSet<PilotSender> listeners = new();
     private PilotPosition position;
 
+#if UDDL_WAL_TARGET_READER
+    // Only an application projector asks for work. Coalesce hints until
+    // its next discovery. SQL sessions see position transitions only.
+    internal void WakeWorkers()
+    {
+        lock (gate)
+            foreach (var sender in listeners)
+                if (sender.TakeInterest()) sender.Enqueue(position);
+    }
+#endif
+
     internal void Subscribe(PilotSender sender)
     {
         lock (gate)
@@ -84,8 +98,15 @@ internal sealed class PilotSender(Guid target, Guid epoch) : IDisposable
     private readonly Channel<PilotPosition> queue = Channel.CreateBounded<PilotPosition>(8);
     private readonly object gate = new();
     private PilotBoard? board;
+    internal bool Attached { get { lock (gate) return board is not null && !closed; } }
     private bool closed;
     private int overflow;
+
+#if UDDL_WAL_TARGET_READER
+    private int waiting;
+    internal void BeforeDiscovery() => Interlocked.Exchange(ref waiting, 1);
+    internal bool TakeInterest() => Interlocked.Exchange(ref waiting, 0) == 1;
+#endif
 
     internal void Attach(PilotBoard source)
     {
@@ -117,9 +138,7 @@ internal sealed class PilotSender(Guid target, Guid epoch) : IDisposable
                 var frame = PilotWire.Frame(target, epoch, checked(++sequence), position);
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
                 deadline.CancelAfter(TimeSpan.FromSeconds(5));
-                await writes.WaitAsync(deadline.Token).ConfigureAwait(false);
-                try { await MutationPipeProtocol.Write(pipe, frame, deadline.Token).ConfigureAwait(false); }
-                finally { writes.Release(); }
+                await MutationPipeProtocol.WriteSerialized(pipe, frame, deadline.Token, writes).ConfigureAwait(false);
             }
             if (Volatile.Read(ref overflow) != 0) throw new IOException("Pilot notice queue full.");
         }
@@ -234,6 +253,7 @@ internal sealed class PilotReceiver(Guid target, Guid epoch)
     }
 }
 
+#if UDDL_WAL_PILOT
 // The pilot hosts one fixed target. This is an immutable join of an original
 // prepared obligation and its independent pending install, never an SQL lease.
 internal sealed class PilotCheckpoint
@@ -364,4 +384,6 @@ internal sealed partial class EventLogWriter
         finally { append.Release(); }
     }
 }
+#endif
+
 #endif
