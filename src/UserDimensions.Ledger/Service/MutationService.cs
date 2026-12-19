@@ -30,7 +30,7 @@ internal sealed record MutationRequestObservation(Guid Request, bool PreparedObs
 }
 
 // This is the owned managed core, not a public transport or a native COMMIT adapter.
-// The eventual host must establish OS peer facts and intact service-state freshness
+// The host must establish local-only transport and intact service-state freshness
 // before activation. It must never expose these internal administration operations
 // as an application permission. Only confirmed active event bytes may leave the
 // guarded event egress method. Separately checkpointed management consent is not

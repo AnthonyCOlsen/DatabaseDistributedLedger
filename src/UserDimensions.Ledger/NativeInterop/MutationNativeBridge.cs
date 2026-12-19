@@ -628,7 +628,7 @@ public static class MutationNativeBridge
     [SupportedOSPlatform("linux")]
 #if UDDL_WAL_PILOT
     // A private in-process fixture supplies the provisioned endpoint. The normal
-    // installed-client setup, Unix peer checks and every per-call proof remain.
+    // installed-client setup, local socket routing and every per-call proof remain.
     internal static (MutationDatabaseTarget Target, MutationClientRoute Route)? PilotBinding;
     internal static PilotReceiver? PilotLastReader { get; private set; }
 #endif

@@ -14,7 +14,7 @@ internal static class MutationClientPlatform
 
 [SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
-internal sealed record MutationClientRoute(string Principal, MutationDisposableHost? Disposable = null, LinuxMutationEndpoint? Unix = null)
+internal sealed record MutationClientRoute(MutationDisposableHost? Disposable = null, LinuxMutationEndpoint? Unix = null)
 {
     internal MutationPipeClient Connect(MutationDatabaseTarget target, MutationDatabaseProofSigner signer)
     {
@@ -31,7 +31,7 @@ internal sealed record MutationClientRoute(string Principal, MutationDisposableH
                 "The original disposable host trust has changed.");
             disposable.RequireClient(target);
         }
-        return new(target, signer, Principal, Disposable?.PipeName ?? MutationPipeEndpoint.Default);
+        return new(target, signer, Disposable?.PipeName ?? MutationPipeEndpoint.Default);
     }
 }
 
@@ -82,7 +82,7 @@ internal static class MutationInstalledClient
         {
             if (!LinuxMutationEndpoint.ProfileDirectoryPresent()) return null;
             var endpoint = LinuxMutationEndpoint.Installed();
-            var route = new MutationClientRoute("uid:" + endpoint.ServiceUid.ToString(System.Globalization.CultureInfo.InvariantCulture), Unix: endpoint);
+            var route = new MutationClientRoute(Unix: endpoint);
             MutationClientSetup.RequireOriginalRoute(target, route);
             return route;
         }
@@ -92,15 +92,17 @@ internal static class MutationInstalledClient
         {
             var disposable = MutationDisposableHost.Require(selection);
             disposable.RequireClient(target);
-            MutationClientSetup.RequireOriginalRoute(target, new(disposable.Principal, disposable));
-            return new(disposable.Principal, disposable);
+            MutationClientSetup.RequireOriginalRoute(target, new(disposable));
+            return new(disposable);
         }
         MutationClientSetup.RequireOriginalRoute(target, null);
         var reserved = MutationDisposableHost.Read();
         reserved?.RequireOutside(target.DatabasePath);
         reserved?.RequireOutside(target.InstanceRoot);
-        var principal = selection is null ? ServicePrincipalIfInstalled() : ServicePrincipal();
-        return principal is null ? null : new(principal);
+        // Validate the installed route, without resolving an expected pipe peer.
+        if (InstalledAccount() is not null) return new();
+        if (selection is not null) throw Error("The Ledger Service is not installed.");
+        return null;
     }
 
     // Explicit read-only service inquiry. It verifies retained client routing
@@ -135,6 +137,25 @@ internal static class MutationInstalledClient
     [SupportedOSPlatform("windows")]
     internal static string? ServicePrincipalIfInstalled()
     {
+        var account = InstalledAccount();
+        if (account is null) return null;
+        try
+        {
+            if (account.Equals("LocalSystem", StringComparison.OrdinalIgnoreCase)) return "S-1-5-18";
+            // LocalService, NetworkService, virtual service accounts and explicitly
+            // configured accounts resolve to their actual Windows SID.
+            var sid = (SecurityIdentifier)new NTAccount(account).Translate(typeof(SecurityIdentifier));
+            return sid.Value;
+        }
+        catch (IdentityNotMappedException)
+        {
+            throw new LedgerException("SERVICE_CONFIGURATION_UNAVAILABLE", 4, "Installed service account cannot be resolved.");
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static string? InstalledAccount()
+    {
         using var manager = OpenSCManagerW(null, null, ScManagerConnect);
         if (manager.IsInvalid) throw Error("Cannot read installed service configuration.");
         using var service = OpenServiceW(manager, WindowsLedgerService.ServiceName, ServiceQueryConfig);
@@ -163,16 +184,7 @@ internal static class MutationInstalledClient
             while (count < maximum && Marshal.ReadInt16(config.StartName, count * 2) != 0) count++;
             Errors.Require(count is > 0 and <= 256 && count < maximum,
                 "SERVICE_CONFIGURATION_UNAVAILABLE", 4, "Unbounded service account field.");
-            var account = Marshal.PtrToStringUni(config.StartName, count)!;
-            if (account.Equals("LocalSystem", StringComparison.OrdinalIgnoreCase)) return "S-1-5-18";
-            // LocalService, NetworkService, virtual service accounts and explicitly
-            // configured accounts resolve to their actual Windows SID.
-            var sid = (SecurityIdentifier)new NTAccount(account).Translate(typeof(SecurityIdentifier));
-            return sid.Value;
-        }
-        catch (IdentityNotMappedException)
-        {
-            throw new LedgerException("SERVICE_CONFIGURATION_UNAVAILABLE", 4, "Installed service account cannot be resolved.");
+            return Marshal.PtrToStringUni(config.StartName, count)!;
         }
         finally { Marshal.FreeHGlobal(buffer); }
     }

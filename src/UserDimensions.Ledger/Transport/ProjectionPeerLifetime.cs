@@ -4,8 +4,9 @@ using Microsoft.Win32.SafeHandles;
 
 namespace UserDimensions.Ledger;
 
-// Pin only a waitable process handle obtained from the kernel pipe peer. A
-// reused numeric PID or an application-supplied claim never proves exit.
+// Optional projection cleanup evidence only. No process handle is required
+// for a connection or authenticates a call. Without a reliable pin, process
+// exit cannot be inferred from disconnect.
 internal sealed class ProjectionPeerLifetime
 {
     private readonly SafeWaitHandle? windows;
@@ -13,11 +14,12 @@ internal sealed class ProjectionPeerLifetime
     private ProjectionPeerLifetime(SafeWaitHandle handle) => windows = handle;
     private ProjectionPeerLifetime(SafeFileHandle handle) => linux = handle;
     [SupportedOSPlatform("windows")]
-    internal static ProjectionPeerLifetime? Capture(uint process)
+    internal static ProjectionPeerLifetime? Capture(SafePipeHandle pipe, Func<bool> connected)
     {
+        if (!GetNamedPipeClientProcessId(pipe, out uint process) || process == 0) return null;
         const uint Synchronize = 0x00100000;
         var handle = OpenProcess(Synchronize, false, process);
-        if (!handle.IsInvalid && WaitForSingleObject(handle, 0) == 0x00000102)
+        if (!handle.IsInvalid && WaitForSingleObject(handle, 0) == 0x00000102 && connected())
             return new(handle);
         handle.Dispose();
         return null;
@@ -26,7 +28,7 @@ internal sealed class ProjectionPeerLifetime
     [SupportedOSPlatform("linux")]
     internal static ProjectionPeerLifetime? Capture(System.Net.Sockets.Socket socket)
     {
-        // SO_PEERPIDFD atomically pins the process authenticated by this socket.
+        // SO_PEERPIDFD atomically pins the process associated with this socket.
         // Older kernels can still use the original session and physical fence.
         uint length = sizeof(int);
         if (PeerPidFd(socket.SafeHandle, 1, 77, out int fd, ref length) != 0) return null;
@@ -55,6 +57,9 @@ internal sealed class ProjectionPeerLifetime
     [DllImport("libc", EntryPoint = "poll", SetLastError = true)]
     private static extern int Poll(ref PollDescriptor descriptor, nuint count, int timeout);
 
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint process);
     [DllImport("kernel32.dll", ExactSpelling = true)]
     private static extern SafeWaitHandle OpenProcess(uint access, [MarshalAs(UnmanagedType.Bool)] bool inherit, uint process);
     [DllImport("kernel32.dll", ExactSpelling = true)]

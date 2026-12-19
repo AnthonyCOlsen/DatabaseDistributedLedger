@@ -7,6 +7,35 @@ using UserDimensions.Ledger;
 
 internal static partial class Tests
 {
+    // Run the two roles in disposable working directories with only the socket
+    // directory shared. The client needs no host lock, credentials or registry.
+    [SupportedOSPlatform("linux")]
+    internal static async Task LinuxEndpointPair(string role)
+    {
+        var uid = LinuxServicePaths.EffectiveUid();
+        var endpoint = new LinuxMutationEndpoint(Path.GetFullPath("socket/test.sock"),
+            uid, Path.GetFullPath("private/host.lock"));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        if (role == "client")
+        {
+            CheckLocalRequests(Path.GetFullPath("sample.DLDB"), Path.GetFullPath("sample"),
+                (target, proof) => new MutationPipeClient(target, proof, endpoint), deadline.Token);
+            Console.WriteLine($"PASS uid={uid} authenticated routes=2 unregistered refusals=2");
+            return;
+        }
+        Assert(role == "host" && !Directory.Exists("private"));
+        new DurableFiles().Publish(Path.GetFullPath("private/host.lock"), []);
+        using var host = new MutationHost([]);
+        using var listener = endpoint.Bind();
+        var serving = LinuxMutationEndpoint.Run(listener, host, deadline.Token);
+        try
+        {
+            Console.WriteLine($"READY uid={uid}");
+            Assert(await Console.In.ReadLineAsync(deadline.Token) == "stop");
+        }
+        finally { deadline.Cancel(); await serving; }
+    }
+
     internal static void RunJournalCredential()
     {
         Check("portable journal packet binds an independent random key to the pinned original", () =>
@@ -107,7 +136,7 @@ internal static partial class Tests
         Check("Linux service refuses publication ordered before its signed genesis",
             () => RunLinuxHostCheck(Path.Combine(root, "host-future"), futureGenesis: true).GetAwaiter().GetResult());
 
-        Check("Linux Unix socket authenticates the peer, per-call proof and reopened registration checkpoint",
+        Check("Linux local socket requires per-call database proof independently of the provisioned UID",
             () => RunSocketCheck(root).GetAwaiter().GetResult());
     }
 
@@ -195,7 +224,8 @@ internal static partial class Tests
         var socketPath = FreshSocketPath();
         var hostLock = Path.Combine(root, "service-private", "host.lock");
         new DurableFiles().Publish(hostLock, []);
-        var endpoint = new LinuxMutationEndpoint(socketPath, uid, hostLock);
+        // Deliberately different provisioning metadata, with the same local address.
+        var endpoint = new LinuxMutationEndpoint(socketPath, uid == 1 ? 2u : 1u, hostLock);
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var stop = deadline.Token;
         var database = Path.Combine(root, "db.DLDB");
@@ -219,8 +249,6 @@ internal static partial class Tests
                 throw new Exception("A renamed endpoint unexpectedly acquired the same host scope");
             }
             catch (IOException) { }
-            Throws("SERVICE_CONFIGURATION_UNAVAILABLE", () =>
-                new LinuxMutationEndpoint(socketPath, uid == 1 ? 2u : 1u, hostLock).Connect(stop).GetAwaiter().GetResult());
             var reply = await endpoint.Identity(target, new(identity, target), request, stop);
             await worker.WaitForExitAsync(stop);
             Assert(worker.ExitCode == 0 && reply.Retrieved && reply.Request == request && reply.Registration?.Target == target &&

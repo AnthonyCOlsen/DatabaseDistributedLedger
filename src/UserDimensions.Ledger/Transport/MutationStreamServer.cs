@@ -2,7 +2,7 @@ using System.Text.Json;
 
 namespace UserDimensions.Ledger;
 
-// Transport-specific code authenticates the OS peer before entering this loop.
+// The OS controls access to the local endpoint. Connection alone grants no database rights.
 // Session proof, submission uncertainty and bounded replies are common on both OSes.
 [System.Runtime.Versioning.SupportedOSPlatform("linux")]
 [System.Runtime.Versioning.SupportedOSPlatform("windows")]

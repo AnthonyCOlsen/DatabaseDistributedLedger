@@ -14,8 +14,7 @@ namespace UserDimensions.Ledger;
 [SupportedOSPlatform("windows")]
 internal sealed class MutationPipeServer(MutationHost host, string pipeName = MutationPipeEndpoint.Default)
 {
-    // Shared exact client mask: data/attribute access and security-descriptor
-    // readback, never CreateNewInstance, ChangePermissions or TakeOwnership.
+    // Local clients never request CreateNewInstance, ChangePermissions or TakeOwnership.
     internal const PipeAccessRights ClientAccess = PipeAccessRights.ReadWrite;
     private const int MaxClients = 32, BufferBytes = 16384;
     private readonly string endpoint = MutationPipeEndpoint.Validate(pipeName);
@@ -111,11 +110,6 @@ internal sealed class MutationPipeServer(MutationHost host, string pipeName = Mu
     {
         using (pipe)
         {
-            if (!GetNamedPipeClientProcessId(pipe.SafePipeHandle, out uint process) || process == 0)
-                throw new IOException("Local kernel peer identity is unavailable.");
-            var peer = ProjectionPeerLifetime.Capture(process);
-            if (!GetNamedPipeClientProcessId(pipe.SafePipeHandle, out uint currentPeer) || currentPeer != process)
-                throw new IOException("The original kernel pipe peer changed before it could be pinned.");
             var originalHandle = pipe.SafePipeHandle;
             bool PipeAlive()
             {
@@ -123,9 +117,12 @@ internal sealed class MutationPipeServer(MutationHost host, string pipeName = Mu
                 try { return PeekNamedPipe(originalHandle, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero); }
                 catch (ObjectDisposedException) { return false; }
             }
+            // This instance is never rebound. Discard a lifetime sample if
+            // the stream disconnected during capture, without gating dispatch.
+            var lifetime = ProjectionPeerLifetime.Capture(originalHandle, PipeAlive);
             // Identification only; never impersonate a caller to open arbitrary
             // paths. PIPE_REJECT_REMOTE_CLIENTS and the ACL establish locality.
-            await MutationStreamServer.Serve(host, pipe, stop, peer, PipeAlive).ConfigureAwait(false);
+            await MutationStreamServer.Serve(host, pipe, stop, lifetime, PipeAlive).ConfigureAwait(false);
         }
     }
 
@@ -134,9 +131,6 @@ internal sealed class MutationPipeServer(MutationHost host, string pipeName = Mu
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern SafePipeHandle CreateNamedPipeW(string name, uint openMode, uint mode,
         uint instances, uint outBuffer, uint inBuffer, uint timeout, ref SecurityAttributes attributes);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint process);
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool PeekNamedPipe(SafePipeHandle pipe, IntPtr buffer, uint size, IntPtr read, IntPtr available, IntPtr remaining);
