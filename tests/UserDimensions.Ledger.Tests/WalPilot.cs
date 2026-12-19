@@ -43,7 +43,7 @@ internal static partial class Tests
         var elapsed = System.Diagnostics.Stopwatch.StartNew();
         void Phase(string name) => Console.WriteLine($"PHASE {name} elapsed_ms={elapsed.ElapsedMilliseconds}");
         Phase("authenticated-startup");
-        var route = new MutationClientRoute(MutationServiceStorage.ServicePrincipal(), Unix:endpoint);
+        var route = new MutationClientRoute(Unix:endpoint);
         MutationClientSetup.Ensure(target,route,requireNew:true);
         using var config = new MutationPipeClient(target,signer,endpoint);
         Assert((await config.Configuration(new("projection_delay_seconds",0),stop)).Retrieved);
@@ -448,7 +448,7 @@ internal static partial class Tests
         var next = saved.Expected;
         var api = new ProjectionSqliteApi(readerModule);
         var pin = Marshal.GetDelegateForFunctionPointer<ReaderState>(NativeLibrary.GetExport(readerModule,"pilotPinned"));
-        var route = new MutationClientRoute(MutationServiceStorage.ServicePrincipal(), Unix:endpoint);
+        var route = new MutationClientRoute(Unix:endpoint);
         using var fresh = MutationInstalledClient.Open(target,route);
         int frames = Volatile.Read(ref MutationPipeClient.PilotFrames);
         int calls = Volatile.Read(ref MutationPipeClient.PilotCalls);

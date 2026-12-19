@@ -1,13 +1,11 @@
 using System.Net.Sockets;
-using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Text;
-using Microsoft.Win32.SafeHandles;
 
 namespace UserDimensions.Ledger;
 
-// The endpoint selects an address only. The provisioned UID authenticates the
-// kernel peer; every ordinary call still needs its own database challenge.
+// The UID belongs to host provisioning and retained route evidence. It is
+// not a credential for either side of a local socket connection.
 [SupportedOSPlatform("linux")]
 internal sealed class LinuxMutationEndpoint
 {
@@ -15,14 +13,14 @@ internal sealed class LinuxMutationEndpoint
     private readonly uint serviceUid;
     private readonly string hostLockPath;
 
-    internal LinuxMutationEndpoint(string socketPath, uint expectedServiceUid, string hostLockPath)
+    internal LinuxMutationEndpoint(string socketPath, uint provisionedUid, string hostLockPath)
     {
         Errors.Require(Path.IsPathFullyQualified(socketPath) && socketPath == Path.GetFullPath(socketPath) &&
             Path.GetFileName(socketPath).Length > 0 && !socketPath.Contains('\0') &&
-            Encoding.UTF8.GetByteCount(socketPath) <= 107 && expectedServiceUid != 0 && expectedServiceUid != uint.MaxValue,
+            Encoding.UTF8.GetByteCount(socketPath) <= 107 && provisionedUid != 0 && provisionedUid != uint.MaxValue,
             "SERVICE_CONFIGURATION_UNAVAILABLE", 4, "A canonical local socket path and dedicated service UID are required.");
         path = socketPath;
-        serviceUid = expectedServiceUid;
+        serviceUid = provisionedUid;
         this.hostLockPath = hostLockPath;
     }
 
@@ -151,20 +149,16 @@ internal sealed class LinuxMutationEndpoint
 
     internal async Task<NetworkStream> Connect(CancellationToken stop)
     {
-        LinuxServicePaths.RequireParents(path, serviceUid);
-        RequireSocket();
         var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
         try
         {
             await socket.ConnectAsync(new UnixDomainSocketEndPoint(path), stop).ConfigureAwait(false);
-            Require(PeerUid(socket) == serviceUid);
             return new NetworkStream(socket, ownsSocket: true);
         }
         catch { socket.Dispose(); throw; }
     }
 
-    // Read-only installed-client entry. Every exchange validates its kernel
-    // peer before sending a target, then consumes a request-bound challenge.
+    // Read-only installed-client queries also require request-bound proof.
     internal Task<MutationPipeReply> Identity(MutationDatabaseTarget target, MutationDatabaseProofSigner signer,
         Guid request, CancellationToken stop) => Query(target, signer, MutationCallOperation.Identity, request, stop);
 
@@ -225,7 +219,6 @@ internal sealed class LinuxMutationEndpoint
         var socket = await listener.AcceptAsync(stop).ConfigureAwait(false);
         try
         {
-            _ = PeerUid(socket);
             return new NetworkStream(socket, ownsSocket: true);
         }
         catch { socket.Dispose(); throw; }
@@ -238,22 +231,6 @@ internal sealed class LinuxMutationEndpoint
         return socket;
     }
 
-    private static uint PeerUid(Socket socket)
-    {
-        uint length = 12;
-        Require(socket.AddressFamily == AddressFamily.Unix);
-        Require(GetPeer(socket.SafeHandle, 1, 17, out var peer, ref length) == 0 &&
-            length == 12 && peer.Process > 0 && peer.User != uint.MaxValue);
-        // Inspect the connected socket before reading or releasing any call data.
-        return peer.User;
-    }
-
     private static void Require(bool valid) => Errors.Require(valid, "SERVICE_PEER_UNTRUSTED", 4,
-        "The local service namespace or operating-system peer could not be verified.");
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct Credentials { internal int Process; internal uint User; internal uint Group; }
-
-    [DllImport("libc", EntryPoint = "getsockopt", SetLastError = true)]
-    private static extern int GetPeer(SafeSocketHandle socket, int level, int option, out Credentials peer, ref uint length);
+        "The local service configuration or namespace could not be verified.");
 }

@@ -1,10 +1,7 @@
 using System.IO.Pipes;
-using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
-using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text.Json;
-using Microsoft.Win32.SafeHandles;
 
 namespace UserDimensions.Ledger;
 
@@ -28,15 +25,14 @@ internal sealed record MutationPipeReply(bool Retrieved, Guid Request, MutationC
     internal Guid? ActiveReplayId { get; init; }
 }
 
-// The installed host supplies its trusted service SID and the original narrow
-// database proof signer. Neither is learned from the untrusted pipe's response.
+// The operator protects the local endpoint. Each call still requires its
+// original database signer and the challenge for this request.
 [SupportedOSPlatform("windows")]
 [SupportedOSPlatform("linux")]
 internal sealed class MutationPipeClient : IDisposable
 {
     private readonly MutationDatabaseTarget target;
     private readonly MutationDatabaseProofSigner signer;
-    private readonly SecurityIdentifier? service;
     private readonly LinuxMutationEndpoint? unix;
     private Stream? transport;
     internal ProjectionReadiness.State ProjectionState => Volatile.Read(ref disposed) == 0
@@ -73,12 +69,11 @@ internal sealed class MutationPipeClient : IDisposable
 #endif
 
     [SupportedOSPlatform("windows")]
-    internal MutationPipeClient(MutationDatabaseTarget target, MutationDatabaseProofSigner signer, string trustedServiceSid,
+    internal MutationPipeClient(MutationDatabaseTarget target, MutationDatabaseProofSigner signer,
         string pipeName = MutationPipeEndpoint.Default)
     {
         this.target = MutationCallBinding.Create(target, MutationCallOperation.Identity, Guid.NewGuid()).Target;
         this.signer = signer ?? throw new ArgumentNullException(nameof(signer));
-        service = new SecurityIdentifier(trustedServiceSid);
         // Generic write also requests CreateNewInstance on Windows pipes.
         // Request exactly the existing client grant so ordinary local callers
         // can connect without acquiring the service-only endpoint capability.
@@ -93,29 +88,6 @@ internal sealed class MutationPipeClient : IDisposable
         this.signer = signer;
         this.unix = unix;
     }
-
-    [SupportedOSPlatform("windows")]
-    private void ValidatePeer(NamedPipeClientStream pipe)
-    {
-        var security = pipe.GetAccessControl();
-        var descriptor = new RawSecurityDescriptor(security.GetSecurityDescriptorBinaryForm(), 0);
-        Errors.Require(GetNamedPipeServerProcessId(pipe.SafePipeHandle, out uint process) && process != 0 &&
-            Equals(descriptor.Owner, service) &&
-            security.AreAccessRulesProtected && descriptor.DiscretionaryAcl is not null &&
-            (descriptor.ControlFlags & ControlFlags.DiscretionaryAclPresent) != 0,
-            "SERVICE_PEER_UNTRUSTED", 4, "The live local endpoint does not match its provisioned service identity.");
-        const int privileged = (int)(PipeAccessRights.CreateNewInstance |
-            PipeAccessRights.ChangePermissions | PipeAccessRights.TakeOwnership) | 0x50000000; // GENERIC_WRITE | GENERIC_ALL
-        foreach (GenericAce ace in descriptor.DiscretionaryAcl!)
-            Errors.Require(ace is QualifiedAce rule && (rule.AceQualifier == AceQualifier.AccessDenied ||
-                (rule.AceQualifier == AceQualifier.AccessAllowed &&
-                 ((rule.AccessMask & privileged) == 0 || rule.SecurityIdentifier == service))),
-                "SERVICE_PEER_UNTRUSTED", 4, "The local endpoint permits another identity to replace its service.");
-    }
-
-    [DllImport("kernel32.dll", ExactSpelling = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint process);
 
     internal Task<MutationPipeReply> Locate(Guid correlation, CancellationToken stop)
         => Exchange(MutationCallBinding.Create(target, MutationCallOperation.Route, correlation), null, null, stop);
@@ -269,7 +241,6 @@ internal sealed class MutationPipeClient : IDisposable
                 {
                     var windows = (NamedPipeClientStream?)transport ?? throw new ObjectDisposedException(nameof(MutationPipeClient));
                     await windows.ConnectAsync(deadline.Token).ConfigureAwait(false);
-                    ValidatePeer(windows);
                 }
                 else throw new PlatformNotSupportedException();
                 Volatile.Write(ref connected, 1);

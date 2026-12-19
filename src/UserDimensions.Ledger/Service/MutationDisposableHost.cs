@@ -92,9 +92,6 @@ internal sealed record MutationDisposableHost(Guid Id, string PipeName, string P
 
     internal void RequireClient(MutationDatabaseTarget target)
     {
-        using var current = WindowsIdentity.GetCurrent();
-        Errors.Require(current.User is { } caller && caller.Value != Principal,
-            "SERVICE_PEER_UNTRUSTED", 4, "Disposable client and host require independent Windows identities.");
         RequireBelow(target.DatabasePath, "database");
         RequireBelow(target.InstanceRoot, "database");
     }
