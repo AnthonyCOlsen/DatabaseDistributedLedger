@@ -1,0 +1,78 @@
+# UDDL read-only MCP proof
+
+Private Linux x64 stdio adapter for an already provisioned, healthy, authenticated
+UDDL projection. It does not provision a database, expose a network listener or
+change clients' settings. Run only as the ordinary authorized application user
+with a trusted package and a trusted local MCP client. A query can read all
+accessible main tables. Do not send results to an external model without approval.
+
+## Build and run
+
+From this directory in the pinned checkout, set WORK to a fresh private build
+directory and PACKAGE to the trusted installed UDDL package directory. Use .NET
+10 and GCC 13. Verify package provenance and the native digest independently.
+
+```sh
+export DOTNET_CLI_HOME="$WORK/home" NUGET_PACKAGES="$WORK/packages"
+export NUGET_HTTP_CACHE_PATH="$WORK/http" DOTNET_CLI_TELEMETRY_OPTOUT=1
+dotnet restore --locked-mode --artifacts-path "$WORK/out" --source https://api.nuget.org/v3/index.json
+dotnet publish -c Release --artifacts-path "$WORK/out" --no-restore -o "$WORK/server"
+gcc-13 -Wall -Wextra -Werror -I"$PACKAGE" read.c -ldl -o "$WORK/server/uddl-read"
+```
+
+Use the example JSON as a template only. Fill the three environment variables
+from trusted operator configuration. Supply absolute canonical paths with no
+symlinks. Keep the package, its parents, the database location, the adapter and
+the process environment protected against substitution for the whole session.
+The SHA-256 pin is for the installed libsqlite3-uddl.so, never a stock SQLite.
+The adapter rechecks the file digest for each request. The fork performs its
+normal managed admission. A native helper per call lets the fork own .NET
+hosting and closes its handle before returning results. Audit logging and
+normal service housekeeping may still write files.
+
+## Demo
+
+Start the configured stdio server, initialize MCP and list tools. Call
+`uddl_query` with the following arguments on the synthetic samples fixture.
+
+```json
+{"sql":"SELECT i,t,v FROM samples WHERE i>=? ORDER BY i","parameters":[{"type":"INTEGER","value":"1"}]}
+```
+
+The text result is JSON with ordered `columns` (name and nullable declaredType),
+positional `rows`, and `truncated`. Duplicate aliases remain distinct.
+Cells use the same representation as parameters. SQL NULL is JSON null.
+INTEGER is canonical signed 64-bit decimal text. REAL is a finite JSON number.
+TEXT is UTF-8. BLOB is standard padded base64. Empty text and empty blobs
+remain distinct. Embedded NUL is refused in SQL and text parameters.
+
+One SELECT with anonymous ? slots only. No leading comments, CTE prefix,
+named bindings, trailing non-whitespace after a terminator or virtual tables.
+Native preparation denies all authorizer actions except SELECT, direct reads
+of non-sqlite_ main tables and count, length, typeof, min, max. Read-only
+OPEN, main and prepared-statement checks are mandatory. No fallback.
+
+One in-flight query. Each line is limited to 65,536 bytes excluding LF
+(oversize ends the transport). SQL and each value are limited to 8,192 bytes
+(base64 characters for blobs), 32 parameters, 32,768 encoded request bytes,
+32 columns, SQLite length 65,536, expression depth 50, four compound terms,
+20,000 compiled opcodes, approximately two million VM instructions and a
+15-second child execution deadline including admission. Deadline cancellation
+may terminate the helper. Normal disposal remains the preferred close.
+Up to 100 rows, with a 101st row indicating truncation. Native output over
+131,072 bytes or result JSON over 262,144 bytes fails without partial results.
+Errors use fixed codes such as INVALID_REQUEST, REFUSED, BUSY, LIMIT,
+UNAVAILABLE, INTERRUPTED or QUERY_FAILED. No native diagnostics are forwarded.
+LIMIT covers local budgets and oversized values. Native interruption without
+a local progress cutoff is INTERRUPTED. A denied authorizer action is REFUSED.
+Other native errors can return BUSY, UNAVAILABLE or QUERY_FAILED.
+
+## Checks
+
+`python3 -Iu tests/stdio.py offline "$WORK/server/Uddl.Mcp.dll"` exercises
+MCP without a database. The separately reviewed Linux test runs the same
+client in fixture mode only against synthetic installed data, with DOTNET_ROOT
+set. It compares the typed rows with the native probe's expected rows and
+checks positional values, refusals and limits. The outer fixture must verify
+the same checkpoint and signed originals across both clients, publication
+and final cleanup. The offline test alone does not establish adapter parity.
