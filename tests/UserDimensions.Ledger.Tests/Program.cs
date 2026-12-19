@@ -68,6 +68,17 @@ if (OperatingSystem.IsLinux() && args is ["--linux-service-worker", var serviceR
     return 0;
 }
 
+if (args is ["--linux-endpoint-pair", ..])
+{
+    if (!OperatingSystem.IsLinux() || args.Length != 2 || args[1] is not ("host" or "client"))
+    {
+        Console.Error.WriteLine("Usage: --linux-endpoint-pair host|client (Linux only)");
+        return 2;
+    }
+    await Tests.LinuxEndpointPair(args[1]);
+    return 0;
+}
+
 if (OperatingSystem.IsLinux() && args is ["--linux-proof-worker", var proofRoot, var socketPath, var request])
 {
     Tests.RunProofWorker(proofRoot, socketPath, Guid.Parse(request)).GetAwaiter().GetResult();

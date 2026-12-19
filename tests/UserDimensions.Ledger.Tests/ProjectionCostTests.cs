@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.Versioning;
 using System.Security.Cryptography;
-using System.Security.Principal;
 using System.Text.Json;
 using UserDimensions.Ledger;
 
@@ -27,7 +26,6 @@ internal static partial class Tests
             using var pin=new FileStream(Path.Combine(target.InstanceRoot,ProjectionReadFence.Leaf),
                 FileMode.Open,FileAccess.Read,FileShare.Read);
             using var key=new SigningIdentity(fixture,new byte[32]);
-            using var user=WindowsIdentity.GetCurrent();
             using var host=new MutationHost([]);
             using var stop=new CancellationTokenSource(TimeSpan.FromSeconds(30));
             var owner=new ProjectionApplicationContext();
@@ -37,7 +35,7 @@ internal static partial class Tests
             var leases=new ProjectionReadLeases(coordinator);
             string name="uddl-test-"+fixture.ToString("N");
             using var server=new MutationPipeServer(host,name).Bind();
-            using var original=new MutationPipeClient(target,new(key,target),user.User!.Value,name);
+            using var original=new MutationPipeClient(target,new(key,target),name);
             using var dedicated=new MutationPipeServer(host,name+"-new").Bind();
             using var sub=new ProjectionReadiness.Subscription(dedicated);
             using var session=new ProjectionSession(target);
@@ -78,7 +76,7 @@ internal static partial class Tests
             const int rounds=11;
             var serving=Respond(server,rounds*2,false);
             var registration=Respond(dedicated,1,true);
-            Assert((await session.Open(new(target,new(key,target),user.User.Value,name+"-new"),Guid.NewGuid(),stop.Token)).Retrieved);
+            Assert((await session.Open(new(target,new(key,target),name+"-new"),Guid.NewGuid(),stop.Token)).Retrieved);
             await registration;
             sub.Published();
             var local=new List<double>();var remote=new List<double>();var scan=new List<double>();

@@ -3,7 +3,6 @@ using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.Versioning;
 using System.Security.Cryptography;
-using System.Security.Principal;
 using System.Text.Json;
 using UserDimensions.Ledger;
 
@@ -45,12 +44,11 @@ internal static partial class Tests
         var target = PushTarget(fixture);
         string name = "uddl-test-" + fixture.ToString("N");
         using var key = new SigningIdentity(fixture, new byte[32]);
-        using var me = WindowsIdentity.GetCurrent();
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         using var session = new ProjectionSession(target);
         using var pin = new FileStream(Path.Combine(target.InstanceRoot, ProjectionReadFence.Leaf),
             FileMode.Open, FileAccess.Read, FileShare.Read);
-        var pipe = new MutationPipeClient(target, new(key,target), me.User!.Value, name);
+        var pipe = new MutationPipeClient(target, new(key,target), name);
         MutationPipeReply reply;
         try { reply = session.Open(pipe, Guid.NewGuid(), deadline.Token).GetAwaiter().GetResult(); }
         catch(LedgerException error)
@@ -83,7 +81,7 @@ internal static partial class Tests
                     byte[] id = new byte[16];
                     Marshal.Copy(pointer,id,0,16);
                     var read = session.Acquire(Guid.NewGuid(),new Guid(id,true),()=>{},
-                        () => new MutationPipeClient(target, new(key,target), me.User!.Value, name+"-refresh"), deadline.Token);
+                        () => new MutationPipeClient(target, new(key,target), name+"-refresh"), deadline.Token);
                     if (read is null)
                     {
                         byte[] result = new byte[136];
@@ -108,7 +106,7 @@ internal static partial class Tests
         {
             int calls=0;
             MutationRoutedProjectionRead? Again() => session.Acquire(Guid.NewGuid(),generation,()=>{},
-                () => new MutationPipeClient(target,new(key,target),me.User!.Value,name+"-"+(++calls)),deadline.Token);
+                () => new MutationPipeClient(target,new(key,target),name+"-"+(++calls)),deadline.Token);
             Assert(Again() is null && calls==1);
             bool retired=command=="accept-replay";
             Assert(session.Retired==retired);
@@ -127,7 +125,7 @@ internal static partial class Tests
         {
             int calls=0;
             MutationRoutedProjectionRead? CheckAgain() => session.Acquire(Guid.NewGuid(),generation,()=>{},
-                () => new MutationPipeClient(target,new(key,target),me.User!.Value,name+"-"+(++calls)),deadline.Token);
+                () => new MutationPipeClient(target,new(key,target),name+"-"+(++calls)),deadline.Token);
             if(command!="config")
             {
                 Assert(CheckAgain() is null && !session.Retired && calls==1);
