@@ -5,6 +5,7 @@ import lzma
 import os
 from pathlib import Path
 import pwd
+import runpy
 import select
 import socket
 import subprocess as sp
@@ -21,9 +22,13 @@ ROOT = Path("/data/db/Sample")
 DB = ROOT.with_suffix(".DLDB")
 ACCOUNT = pwd.getpwnam("app")
 UID = ACCOUNT.pw_uid
+READER = pwd.getpwnam("ubuntu")
 APP = dict(user=UID, group=ACCOUNT.pw_gid, extra_groups=[], cwd="/",
            env=dict(HOME=ACCOUNT.pw_dir, DOTNET_ROOT=str(DOTNET.parent),
                     DOTNET_CLI_TELEMETRY_OPTOUT="1", PATH="/usr/bin:/bin"))
+
+CLIENT = dict(APP, user=READER.pw_uid, group=READER.pw_gid,
+              env=dict(APP["env"], HOME=READER.pw_dir))
 
 
 def check(condition, message):
@@ -52,6 +57,7 @@ def manage(*args, timeout=60):
 def provision(replay):
     # This scenario is never an installer for the developer's own system.
     check(Path("/.dockerenv").exists() and os.getuid() == 0 and UID != 0, "container only")
+    check(READER.pw_uid not in (0, UID) and READER.pw_gid > 0, "distinct non-root reader required")
     os.umask(0o077)
     sp.run(["install", "-d", "-o", "app", "-g", "app", "-m", "0755", "/run/uddl"], check=True)
     for directory in ("/data/db", "/data/service", "/data/checkpoints", "/data/state",
@@ -64,6 +70,14 @@ def provision(replay):
     genesis = manage("ledger", "init")
     check(identity["durable"] and genesis["binding_durable"] and genesis["durable"] and
           identity["public_key_hex"] == genesis["ledger_id_hex"], "local master binding")
+    # Only this disposable installation. Use the packaged verifier's exact
+    # named-reader ACL encoding, never a group grant or a copied signing key.
+    acl = runpy.run_path(str(INSTALL / "install-linux.py"))["wal_acl"]
+    for path in (ROOT.parent, ROOT):
+        os.setxattr(path, "system.posix_acl_access", acl(READER.pw_uid, 5, 7), follow_symlinks=False)
+        os.setxattr(path, "system.posix_acl_default", acl(READER.pw_uid, 4, 7), follow_symlinks=False)
+    for name in ("instance.identity.json", "signing-key.v1.json"):
+        os.setxattr(ROOT / name, "system.posix_acl_access", acl(READER.pw_uid, 4, 6), follow_symlinks=False)
     target = dict(instance_root=str(ROOT), database_path=str(DB), instance_guid=identity["instance_guid"],
                   public_key_hex=identity["public_key_hex"], ledger_id_hex=genesis["ledger_id_hex"],
                   genesis_sha512=genesis["genesis_sha512"])
@@ -88,7 +102,8 @@ def provision(replay):
 
     installer = [sys.executable, "-IB", INSTALL / "install-linux.py"]
     flags = ["--deployment", "/data/deployment", "--state", "/data/state",
-             "--uid", str(UID), "--collector-gid", "0", "--registry", "/data/state/registry.json",
+             "--uid", str(UID), "--reader-uid", str(READER.pw_uid),
+             "--collector-gid", "0", "--registry", "/data/state/registry.json",
              "--dotnet", DOTNET, "--cli", CLI, "--package", PKG,
              "--inventory-sha256", digest(PKG / "SHA256SUMS"), "--cli-sha256", digest(CLI),
              "--sqlite-sha256", digest(PKG / "libsqlite3-uddl.so"), "--dotnet-sha256", digest(DOTNET)]
@@ -277,6 +292,9 @@ def replay_test(client, channel, target):
     ack = manage("instance", "replay", "--replay-id", rid, timeout=remaining(hold))
     check(ack["target"] == target and ack["request_durable"] and ack["replay_id"] == rid,
           "manual replay not acknowledged")
+    # The durable request closes admission. A dormant reader must observe
+    # retirement before the service can finish draining and signal HELD.
+    exchange(client, "retire", "retired", hold)
     frame("HELD")
     p, item = status(target, hold, rid)
     check(item["state"] == "running" and p["generation"] is None and
@@ -402,11 +420,14 @@ def publication_test(target, service, effects):
 
 def exercise(target, channel, mode):
     print("SETUP authenticated client")
-    run_json([DOTNET, CLI, "service", "client-provision", "--database", DB], **APP)
+    receipt = run_json([DOTNET, CLI, "service", "client-provision", "--database", DB], **CLIENT)
+    check(receipt["operation"] == "service.client-provision" and
+          receipt["outcome"] == "provisioned_and_read_back" and receipt["submission"] == "not_started",
+          "reader provisioning")
     print("STARTUP DATABASE")
     end = time.monotonic() + 300
-    client = sp.Popen(["/data/src/client", DB, mode],
-                      stdin=sp.PIPE, stdout=sp.PIPE, bufsize=0, **APP)
+    client = sp.Popen(["/data/client", DB, mode],
+                      stdin=sp.PIPE, stdout=sp.PIPE, bufsize=0, **CLIENT)
     try:
         opened = line(client.stdout, end)
         if opened == "reconstruct":

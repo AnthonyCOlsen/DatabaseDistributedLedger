@@ -42,13 +42,15 @@ static void sql(sqlite3 *db, const char *text) {
 static const char *labels[] = {"red", "green", "blue"};
 static const unsigned char values[][3] = {{0, 1, 255}, {2, 0, 3}, {4, 5, 0}};
 
+static _Thread_local int base_value;
+
 static void populate(sqlite3 *db) {
     sql(db, "BEGIN");
     for (int i = 0; i < 3; ++i) {
         sqlite3_stmt *write = NULL;
         CHECK(sqlite3_prepare_v2(db, "INSERT INTO samples(i,t,v) VALUES(?,?,?)",
                                  -1, &write, NULL) == SQLITE_OK);
-        CHECK(sqlite3_bind_int(write, 1, i + 1) == SQLITE_OK);
+        CHECK(sqlite3_bind_int(write, 1, base_value + i + 1) == SQLITE_OK);
         CHECK(sqlite3_bind_text(write, 2, labels[i], -1, SQLITE_STATIC) == SQLITE_OK);
         CHECK(sqlite3_bind_blob(write, 3, values[i], 3, SQLITE_STATIC) == SQLITE_OK);
         CHECK(sqlite3_step(write) == SQLITE_DONE);
@@ -69,7 +71,7 @@ static void read_rows(sqlite3 *db) {
     sqlite3_stmt *s = prepare(db);
     for (int i = 0; i < 3; ++i) {
         CHECK(sqlite3_step(s) == SQLITE_ROW);
-        CHECK(sqlite3_column_type(s, 0) == SQLITE_INTEGER && sqlite3_column_int64(s, 0) == i + 1);
+        CHECK(sqlite3_column_type(s, 0) == SQLITE_INTEGER && sqlite3_column_int64(s, 0) == base_value + i + 1);
         CHECK(sqlite3_column_type(s, 1) == SQLITE_TEXT);
         CHECK(sqlite3_column_bytes(s, 1) == (int)strlen(labels[i]));
         CHECK(memcmp(sqlite3_column_text(s, 1), labels[i], strlen(labels[i])) == 0);
@@ -99,6 +101,14 @@ static void replay(const char *path, sqlite3 *reader) {
     read_rows(reader);
     sqlite3_stmt *old = prepare(reader); /* Deliberately never stepped before replay. */
     puts("prepared");
+    /* Observe retirement on this connection so the WAL subscription can
+     * drain. Keep the original statement unstepped through replacement. */
+    expect("retire\n");
+    sqlite3_stmt *rejected = NULL;
+    int refused = sqlite3_prepare_v2(reader, "SELECT i FROM samples", -1, &rejected, NULL);
+    result(reader, refused, SQLITE_ABORT, "REPLAY_CONNECTION_RETIRED");
+    CHECK(rejected == NULL);
+    puts("retired");
     expect("probe\n");
     CHECK(open_db(path, 1) == NULL);
     puts("busy");

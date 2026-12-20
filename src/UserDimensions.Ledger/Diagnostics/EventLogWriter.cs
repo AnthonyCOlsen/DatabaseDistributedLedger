@@ -517,6 +517,10 @@ internal sealed partial class EventLogWriter : IDisposable
         }
         catch(Exception error)
         {
+            // A refused stop before capture created no new obligation. Custody can still
+            // count the original debt under its state lock. Preserve any earlier uncertainty.
+            bool knownDebt = job.Name == "COMPONENT_STOPPED" && error is EventLogFailure { KnownUndrained: true }
+                && !Flush.Failed && failedTargets.Count == 0 && unclassifiedFailures.Count == 0 && unresolved.Count == 0;
             var target=(job.Correlation.DatabaseId,job.Correlation.LocationId);
             if(!job.Probe || !failedTargets.Contains(target))
             {
@@ -531,12 +535,13 @@ internal sealed partial class EventLogWriter : IDisposable
             }
             failedTargets.Add(target);
             Report();
-            Unavailable(job.Root==NativeEventLog.UserSink ? ConnectionRoot(job.Correlation.ConnectionId) : job.Root);
+            Unavailable(job.Root==NativeEventLog.UserSink ? ConnectionRoot(job.Correlation.ConnectionId) : job.Root,
+                unknown: !knownDebt);
             throw EventLogFailure.Storage(error,true);
         }
     }
 
-    private void Unavailable(string? root,bool owned=false)
+    private void Unavailable(string? root,bool owned=false,bool unknown=true)
     {
         try
         {
@@ -544,7 +549,7 @@ internal sealed partial class EventLogWriter : IDisposable
             if(component=="SQLITE_FORK") _=ForkBinding(root);
             else if(!Paths.Comparer.Equals(custody.Root,root))return;
             if(owned || sinks.ContainsKey(root) || Paths.Comparer.Equals(selectedRoot,root))
-                custody.PublishHealth(root,"UNAVAILABLE",unknown:true);
+                custody.PublishHealth(root,"UNAVAILABLE",unknown);
         }
         catch { } // The synchronous failure remains authoritative.
     }

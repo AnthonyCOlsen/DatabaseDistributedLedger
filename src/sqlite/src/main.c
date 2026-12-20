@@ -3960,7 +3960,13 @@ static int openDatabase(
     if( db->uddlConnection ) db->publicationManaged=3;
     if( rc!=SQLITE_OK ){
       if( uddlGetLittle(db->uddlLast+8,4)==(u32)rc && db->uddlLast[56] ){
-        sqlite3ErrorWithMsg(db,rc,"UDDL: %s",(const char*)db->uddlLast+56);
+        const char *zCode = (const char*)db->uddlLast + 56;
+        if( rc==SQLITE_CANTOPEN && strcmp(zCode,"PROJECTOR_UNAVAILABLE")==0 ){
+          sqlite3ErrorWithMsg(db,rc,"UDDL: %s. Close the failed handle and "
+              "open a fresh connection when the projection is ready.",zCode);
+        }else{
+          sqlite3ErrorWithMsg(db,rc,"UDDL: %s",zCode);
+        }
       }else{
         sqlite3ErrorWithMsg(db,rc,"UDDL: native target unavailable");
       }

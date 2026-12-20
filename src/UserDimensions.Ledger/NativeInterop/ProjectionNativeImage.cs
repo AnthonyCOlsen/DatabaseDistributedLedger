@@ -40,6 +40,35 @@ internal sealed class ProjectionNativeImage : IDisposable
         return new(module, hash);
     }
 
+#if UDDL_WAL_TARGET_READER
+    [SupportedOSPlatform("linux")]
+    internal static void InstallAutomatic(string root, string pin, DurableFiles files)
+    {
+        const string module = "libsqlite3.projector.so";
+        var package = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory))!;
+        byte[] FromPackage(string leaf, int limit)
+        {
+            string path = Path.Combine(package, "projector", leaf);
+            LinuxServicePaths.RequireParents(path, 0);
+            var node = LinuxServicePaths.Inspect(path);
+            Errors.Require(node is { Owner: 0, Links: 1, Mode: 0x81a4 },
+                "PROJECTION_ENGINE_MISMATCH", 4, "Unprotected installed projector.");
+            var bytes = Paths.ReadBounded(path, limit);
+            var after = LinuxServicePaths.Inspect(path);
+            Errors.Require(node.MountId == after.MountId && node.Inode == after.Inode &&
+                node.Owner == after.Owner && node.Mode == after.Mode && after.Links == 1,
+                "PROJECTION_ENGINE_MISMATCH", 4, "Installed projector changed.");
+            return bytes;
+        }
+        var bytes = FromPackage(module, 64 * 1024 * 1024);
+        var descriptor = FromPackage(ManifestLeaf, 4096);
+        Errors.Require(ReadInstalledPin(descriptor) == pin && Binary.Hex(SHA256.HashData(bytes)) == pin,
+            "PROJECTION_ENGINE_MISMATCH", 4, "Automatic projector differs from package.");
+        files.Publish(Path.Combine(root, module), bytes);
+        files.Publish(Path.Combine(root, ManifestLeaf), descriptor);
+    }
+#endif
+
     internal static string ReadInstalledPin(byte[] bytes)
     {
         using var doc = StrictJson.Parse(bytes);

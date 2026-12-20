@@ -117,7 +117,7 @@ internal sealed partial class MutationService : IDisposable
 
     internal static MutationService Open(string instanceRoot, string serviceRoot, string checkpointRoot, DurableFiles? files = null,
         MutationDatabaseTarget? expectedTarget = null, MutationIdentityOwnership? identityOwnership = null,
-        bool firstSetupAuthorized = false, MutationDatabaseRegistration? registration = null)
+        bool firstSetupAuthorized = false, MutationDatabaseRegistration? registration = null, string? projector = null)
     {
         ArgumentNullException.ThrowIfNull(expectedTarget);
         serviceRoot = Paths.Absolute(serviceRoot);
@@ -144,7 +144,15 @@ internal sealed partial class MutationService : IDisposable
             _ = MutationLocation.ProjectionMissing(expectedTarget.DatabasePath);
             lease = new IdentityLease("mutation-service:" + Paths.LeaseName(serviceRoot));
             if (firstSetupAuthorized)
-                MutationServiceStorage.ProvisionOnValidatedCall(ledger, expectedTarget, serviceRoot, checkpointRoot, files);
+                MutationServiceStorage.ProvisionOnValidatedCall(ledger, expectedTarget, serviceRoot, checkpointRoot, files, projector);
+#if UDDL_WAL_TARGET_READER
+            if (OperatingSystem.IsLinux() && projector is not null)
+            {
+                using var installed = ProjectionNativeImage.OpenInstalled(serviceRoot);
+                Errors.Require(installed.ModuleHash == projector, "PROJECTION_ENGINE_MISMATCH", 4,
+                    "Automatic projector does not match the installed package.");
+            }
+#endif
             MutationServiceStorage.ValidateBinding(ledger, serviceRoot, checkpointRoot, expectedTarget);
             credential = MutationCredential.Open(serviceRoot, ledger.Manifest);
             retained = new(resolved, files);

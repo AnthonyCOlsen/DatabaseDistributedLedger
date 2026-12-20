@@ -53,6 +53,23 @@ internal static partial class Tests
             Assert(retained.Record == pending.Record && retained.Sequence == 0 &&
                 retained.Event == pending.Event && retained.Correlation == pending.Correlation);
         });
+        foreach (bool uncertain in new[] { false, true })
+        Check(uncertain ? "stop preserves prior unknown coverage" : "undrained stop counts both known reservations", () =>
+        {
+            string sink = LogRoot();
+            using var log = new EventLogWriter("LEDGER_SERVICE", "control", _ => { });
+            log.Emit("COMPONENT_STARTED", new { reason = "PROCESS_START" }, new(), sink, "SERVICE");
+            for (int i = 0; i < 2; i++)
+                log.Prepare("CONFIG_CHANGED", new(AttemptId: Guid.NewGuid()), sink, "SERVICE");
+            if (uncertain)
+                LogRefuses(() => log.Emit("COMPONENT_READY", new { ready_scope = "HOST" }, new(), LogRoot(), "SERVICE"));
+            LogRefuses(() => log.Emit("COMPONENT_STOPPED", new { reason = "CLEAN_SHUTDOWN" }, new(), sink, "SERVICE"));
+            var health = CheckpointStopHealth(sink, log.WriterId);
+            Assert(health.GetProperty("state").GetString() == "UNAVAILABLE");
+            var pending = health.GetProperty("pending_count");
+            Assert(uncertain ? pending.ValueKind == JsonValueKind.Null : pending.GetString() == "2");
+            Assert(TriggerRows(sink, "COMPONENT_STOPPED").Length == 0);
+        });
     }
 
     private static JsonElement CheckpointStopHealth(string sink, Guid writer)

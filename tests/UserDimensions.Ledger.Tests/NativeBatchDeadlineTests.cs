@@ -9,7 +9,7 @@ using UserDimensions.Ledger;
 
 // Synthetic adapter controls, not signed publication or live SQL qualification.
 // Inject only the owned request into the private connection table; invoke the
-// real unmanaged ABI. No production hook, credentials, service or storage.
+// real unmanaged ABI. Use a disposable local identity and spool, with no live service.
 [SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
 internal static class NativeBatchDeadlineTests
@@ -25,7 +25,23 @@ internal static class NativeBatchDeadlineTests
         var bridge = typeof(MutationNativeBridge);
         const BindingFlags fields = BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Public;
         var type = bridge.GetNestedType("Connection", BindingFlags.NonPublic)!;
-        var connection = Activator.CreateInstance(type, fields, null, new object?[] { null }, null)!;
+        // Connection owns a projection session bound to the client's actual diagnostic target.
+        var files = new DurableFiles();
+        var root = Tests.Scratch;
+        Directory.CreateDirectory(root);
+        var support = Path.Combine(root, "db");
+        LedgerInstance.Initialize(support);
+        using (var ledger = LedgerInstance.Open(support)) ledger.InitializeLedger();
+        var target = MutationOriginalIdentity.Target(support + ".DLDB");
+        var spool = Path.Combine(root, "spool");
+        files.Directory(spool);
+        var route = OperatingSystem.IsLinux()
+            ? new MutationClientRoute(Unix: new LinuxMutationEndpoint(Path.Combine(root, "s"),
+                LinuxServicePaths.EffectiveUid(), Path.Combine(root, "owner.lock")))
+            : new MutationClientRoute();
+        MutationClientSpool.ProvisionEmpty(spool, target, files, route);
+        using var client = MutationClientConnection.Open(target, spool, route);
+        var connection = Activator.CreateInstance(type, fields, null, new object?[] { client }, null)!;
         var requests = (IDictionary)type.GetField("Requests", fields)!.GetValue(connection)!;
         var stop = (CancellationTokenSource)type.GetField("Stop", fields)!.GetValue(connection)!;
         var connections = (IDictionary)bridge.GetField("connections", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
@@ -51,7 +67,7 @@ internal static class NativeBatchDeadlineTests
         {
             connections.Remove(connectionId);
             requests.Remove(requestId);
-            stop.Dispose();
+            type.GetMethod("Dispose", fields)!.Invoke(connection, null);
             request.Dispose();
         }
         string code = Encoding.ASCII.GetString(output, 56, 80).TrimEnd('\0');

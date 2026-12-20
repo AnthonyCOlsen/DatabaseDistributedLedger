@@ -582,8 +582,11 @@ public static class MutationNativeBridge
             if (!reply.Retrieved || reply.ProjectionRead is null)
             {
                 if (!diagnostic) connection.ProjectionReads.Remove(lease);
-                Code(result, reply.PossibleSubmission ? "PROJECTION_LEASE_UNRESOLVED" : reply.Code);
-                return ProjectionRefusal(reply.Code, generation.HasValue, reply.PossibleSubmission, reply.ReplayNativeExtendedCode);
+                int rc = ProjectionRefusal(reply.Code, generation.HasValue, reply.PossibleSubmission, reply.ReplayNativeExtendedCode);
+                // Management API §12.1.4 names the public OPEN error separately from the service context reason.
+                Code(result, reply.PossibleSubmission ? "PROJECTION_LEASE_UNRESOLVED" :
+                    rc == CantOpen && reply.Code == "PROJECTOR_CONTEXT_UNAVAILABLE" ? "PROJECTOR_UNAVAILABLE" : reply.Code);
+                return rc;
             }
             observed = reply.ProjectionRead;
         }

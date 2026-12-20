@@ -115,7 +115,7 @@ WAL_PROFILE = "wal-reader-log.v1.json"
 
 
 def wal_binding(reg, service, reader):
-    # The root-owned reader profile currently names exactly one location.
+    # Construct one strictly bound reader entry at a time.
     require(type(reader) is int and 0 < reader < 4294967295 and reader != service,
             "a distinct --reader-uid is required")
     require(reg["service_principal"] == "uid:" + str(service) and len(reg["databases"]) == 1
@@ -134,6 +134,35 @@ def wal_binding(reg, service, reader):
     return dict(version=1, service_uid=service, reader_uid=reader, database=db, support=support,
                 instance=identifier(target["instance_id"]), signer=target["signer"],
                 ledger=target["ledger_id"], genesis=target["genesis_hash"])
+
+
+def wal_bindings(reg, service, reader):
+    require(type(service) is int and 0 < service < 4294967295 and
+            type(reader) is int and 0 < reader < 4294967295 and service != reader and
+            reg["service_principal"] == "uid:" + str(service), "WAL role mismatch")
+    rows = reg["databases"]
+    automatic = reg.get("version") == 3 and "automatic_locations" in reg
+    require(isinstance(rows, list) and len(rows) <= 64 and (rows or automatic), "missing WAL locations")
+    if automatic:
+        roots = reg["automatic_locations"]
+        require(set(roots) == {"service_parent", "checkpoint_parent"}, "unexpected catalog roots")
+        paths = [canonical(roots[key]) for key in ("service_parent", "checkpoint_parent")]
+        require(os.path.commonpath(paths) not in paths, "overlapping catalog locations")
+    else:
+        require("automatic_locations" not in reg, "unqualified catalog")
+        paths = []
+    explicit = dict(reg)
+    explicit.pop("automatic_locations", None)
+    stamps = [wal_binding(dict(explicit, databases=[row]), service, reader) for row in rows]
+    # No row may share or contain another target's state. The data parent
+    # (including its protected stage directory) may be shared.
+    for stamp, row in zip(stamps, rows):
+        for path in (stamp["database"], stamp["support"], canonical(row["service_root"]),
+                     canonical(row["checkpoint_root"])):
+            require(all(os.path.commonpath([path, old]) not in (path, old) for old in paths),
+                    "overlapping WAL target paths")
+            paths.append(path)
+    return stamps
 
 
 def wal_acl(uid, access, owner):
@@ -202,24 +231,21 @@ def wal_modules(args, reg):
         manifest = read_at(engine, desc, 0, {0o644}, 4096)
     hashes = wal_role_hashes(reader, writer, manifest)
     if args.action not in ("create", "isolated-create"):
-        service_root = canonical(reg["databases"][0]["service_root"])
-        with protected_dir(service_root, {0, args.uid}, args.uid, {0o700}) as installed:
-            require(read_at(installed, desc, args.uid, {0o600}, 4096) == manifest and
-                    read_at(installed, lib, args.uid, {0o600}, len(writer)) == writer,
-                    "registered WAL projector differs from package")
+        for row in reg["databases"]:
+            service_root = canonical(row["service_root"])
+            with protected_dir(service_root, {0, args.uid}, args.uid, {0o700}) as installed:
+                require(read_at(installed, desc, args.uid, {0o600}, 4096) == manifest and
+                        read_at(installed, lib, args.uid, {0o600}, len(writer)) == writer,
+                        "registered WAL projector differs from package")
     return hashes
 
 
-def wal_resources(args, reg):
+def wal_target(args, stamp, *, new_location=False):
     service, reader = args.uid, args.reader_uid
-    stamp = wal_binding(reg, service, reader)
-    require(pwd.getpwuid(reader).pw_gid > 0, "dedicated reader account required")
-    modules = wal_modules(args, reg)
     support = stamp["support"]
     parent = os.path.dirname(support)
-    fresh = args.action in ("create", "isolated-create")
-    with protected_dir(os.path.dirname(PROFILE), {0}, 0) as config, \
-            protected_dir(parent, {0, service}, service, {0o750}) as data, \
+    fresh = new_location or args.action in ("create", "isolated-create")
+    with protected_dir(parent, {0, service}, service, {0o750}) as data, \
             protected_dir(support, {0, service}, service, {0o750}) as root:
         mount = local_ext4(data)
         require(local_ext4(root) == mount, "adjacent WAL support must share the data mount")
@@ -237,7 +263,7 @@ def wal_resources(args, reg):
                 os.close(fd)
         stages = ".uddl-wal-stages"
         if fresh:
-            require(WAL_PROFILE not in os.listdir(config) and "eventlog" not in os.listdir(root),
+            require("eventlog" not in os.listdir(root),
                     "prior reader evidence exists")
             if stages not in os.listdir(data):
                 wal_new_directory(data, stages, service)
@@ -268,17 +294,85 @@ def wal_resources(args, reg):
                          lock_inode=str(lock.st_ino), health_inode=str(health.st_ino))
         finally:
             os.close(leaf)
-        raw = encode(stamp)
-        require(len(raw) <= 8192, "oversized WAL binding")
+        require(len(encode(stamp)) <= 8192, "oversized WAL binding")
+        return stage_id
+
+
+def publish_profile(config, name, raw):
+    tmp = ".wal-reader-" + uuid.uuid4().hex
+    wal_new_file(config, tmp, raw, 0, 0o444)
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renameat2(config, os.fsencode(tmp), config, os.fsencode(name), 1) != 0:
+        raise OSError(ctypes.get_errno(), "exclusive WAL binding publication failed")
+    os.fsync(config)
+
+
+def prepare_reader(args, settings):
+    # Operator part of provisioning a new physical location. No catalog write,
+    # database access grant, registry edit or service restart. An authenticated
+    # Identity call is independently required to register the prepared location.
+    require(args.input and "catalog_id" in settings["wal"], "automatic catalog not configured")
+    path = canonical(args.input)
+    with protected_dir(os.path.dirname(path), {0}) as fd:
+        target = decode(read_at(fd, os.path.basename(path), 0, {0o600}, 8192))
+    require(set(target) == {"database_path", "instance_root", "instance_id", "signer", "ledger_id", "genesis_hash"},
+            "unexpected location fields")
+    stamp = wal_binding(dict(service_principal="uid:" + str(args.uid), databases=[dict(target=target)]),
+                        args.uid, args.reader_uid)
+    with protected_dir(args.state, {0, args.uid}, args.uid, {0o700}) as state:
+        registry = decode(read_at(state, os.path.basename(args.registry), args.uid, {0o600}, 2 * 1024 * 1024))
+        require(hashlib.sha256(encode(registry)).hexdigest() == settings["wal"]["registry_sha256"],
+                "protected registry changed")
+    excluded = [args.state, args.deployment, *registry["automatic_locations"].values()]
+    for row in registry["databases"]:
+        excluded.extend([row["target"]["database_path"], row["target"]["instance_root"],
+                         row["service_root"], row["checkpoint_root"]])
+    require(len(registry["databases"]) < 64 and all(os.path.commonpath([path, old]) not in (path, old)
+            for path in (stamp["database"], stamp["support"]) for old in excluded), "reserved location")
+    key = hashlib.sha256(stamp["support"].encode("utf-8")).hexdigest()
+    leaf = "wal-location-" + key + ".json"
+    with protected_dir(os.path.dirname(PROFILE), {0}, 0) as config:
+        require(leaf not in os.listdir(config), "location already provisioned")
+        profile = decode(read_at(config, WAL_PROFILE, 0, {0o444}, 540672))
+        require(all(row["support"] != stamp["support"] for row in profile["targets"]), "existing binding")
+        stage = wal_target(args, stamp, new_location=True)
+        raw = encode(dict(version=1, registry_id=settings["registry_id"], location_id=str(uuid.uuid4()),
+                          stage_inode=str(stage), target=stamp))
+        require(len(raw) <= 16384, "oversized location")
+        publish_profile(config, leaf, raw)
+        require(read_at(config, leaf, 0, {0o444}, 16384) == raw, "location readback failed")
+
+
+def wal_resources(args, reg):
+    stamps = wal_bindings(reg, args.uid, args.reader_uid)
+    require(pwd.getpwuid(args.reader_uid).pw_gid > 0, "dedicated reader account required")
+    modules = wal_modules(args, reg)
+    fresh = args.action in ("create", "isolated-create")
+    catalog = "automatic_locations" in reg
+    with protected_dir(os.path.dirname(PROFILE), {0}, 0) as config:
         if fresh:
-            tmp = ".wal-reader-" + uuid.uuid4().hex
-            wal_new_file(config, tmp, raw, 0, 0o444)
-            libc = ctypes.CDLL(None, use_errno=True)
-            if libc.renameat2(config, os.fsencode(tmp), config, os.fsencode(WAL_PROFILE), 1) != 0:
-                raise OSError(ctypes.get_errno(), "exclusive WAL binding publication failed")
-            os.fsync(config)
-        require(read_at(config, WAL_PROFILE, 0, {0o444}, 8192) == raw, "WAL reader binding mismatch")
-        return {"modules": modules, "reader_profile_sha256": hashlib.sha256(raw).hexdigest(), "stage_inode": stage_id}
+            require(WAL_PROFILE not in os.listdir(config), "prior reader evidence exists")
+        stages = [wal_target(args, stamp) for stamp in stamps]
+        # Keep singleton bytes and launch evidence identical. Publish the entire
+        # ordered set in one exclusive operation, never a partial reader grant.
+        single = len(stamps) == 1 and not catalog
+        payload = stamps[0] if single else dict(version=2, registry_id=identifier(reg["registry_id"]),
+                service_uid=args.uid, reader_uid=args.reader_uid, automatic=catalog,
+                projector=modules["projector"], targets=stamps)
+        raw = encode(payload)
+        limit = 8192 if single else 540672
+        require(len(raw) <= limit, "oversized WAL profile")
+        if fresh:
+            publish_profile(config, WAL_PROFILE, raw)
+        require(read_at(config, WAL_PROFILE, 0, {0o444}, limit) == raw, "WAL reader binding mismatch")
+        evidence = {"modules": modules, "reader_profile_sha256": hashlib.sha256(raw).hexdigest()}
+        if single:
+            evidence["stage_inode"] = stages[0]
+        else:
+            evidence["stage_inodes"] = stages
+        if catalog:
+            evidence.update(catalog_id=reg["registry_id"], registry_sha256=hashlib.sha256(encode(reg)).hexdigest())
+        return evidence
 
 
 def effective(args, isolated=False):
@@ -511,6 +605,8 @@ def configure(args):
                 require(prior["launch"] == settings and
                         oldraw == make(directory, args.state, {"kind": "POSIX_UID", "value": str(args.uid)},
                                        installation, str(rev)), "effective launch differs from receipt")
+                if args.action == "prepare-reader":
+                    prepare_reader(args, settings)
                 if args.action == "launch":
                     launch(settings)
                 return old["configuration_id"], settings
@@ -549,7 +645,7 @@ def launch(settings):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["create", "update", "verify", "launch",
+    parser.add_argument("action", choices=["create", "update", "verify", "launch", "prepare-reader",
                                          "isolated-create", "isolated-verify", "isolated-launch"])
     for name in ("deployment", "state", "registry", "dotnet", "cli"):
         parser.add_argument("--" + name, required=True)
@@ -559,7 +655,7 @@ if __name__ == "__main__":
     parser.add_argument("--expect", help="configuration ID from the retained trusted provisioning association")
     for name in ("package", "inventory-sha256", "cli-sha256", "sqlite-sha256", "dotnet-sha256"):
         parser.add_argument("--" + name)
-    parser.add_argument("--input", help="protected registry input for isolated-create")
+    parser.add_argument("--input", help="protected registry input for isolated-create or root-owned target for prepare-reader")
     parser.add_argument("--expect-launch-sha256", help="retained isolated launch digest")
     args = parser.parse_args()
     if args.action == "isolated-create" and not args.input:

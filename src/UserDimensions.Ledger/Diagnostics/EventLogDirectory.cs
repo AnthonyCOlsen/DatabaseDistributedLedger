@@ -42,6 +42,7 @@ internal sealed class EventLogFailure(string token,bool possibleWrite=false,int 
     internal static EventLogFailure Storage(Exception error,bool possible)=>
         error as EventLogFailure ?? new EventLogFailure("EVENT_LOG_UNAVAILABLE",possible,StorageCode(error));
     internal bool HistoricalFence {get;init;}
+    internal bool KnownUndrained {get;init;}
     internal bool PossibleWrite { get; }=possibleWrite;
     internal EventLogSchema.Correlation? Correlation { get; set; }
     internal Guid? CapturedRecord { get; set; }

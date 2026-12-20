@@ -72,7 +72,11 @@ internal sealed partial class EventLogWriter
         if (OperatingSystem.IsLinux()) LinuxServicePaths.RequireParents(parent, LinuxServicePaths.EffectiveUid());
         else MutationPrivateStorage.ValidatePrivateRoot(local);
         var files = new DurableFiles();
-        files.Directory(parent);
+#if UDDL_WAL_TARGET_READER
+        if (OperatingSystem.IsLinux()) MutationClientSetup.EnsureFreshLogParent(local, files);
+        else
+#endif
+            files.Directory(parent);
         MutationPrivateStorage.ValidatePrivateRoot(parent);
         // Retain earlier outboxes in place. This location is never opened as a public sink.
         var root = Path.Combine(parent, "eventlog");

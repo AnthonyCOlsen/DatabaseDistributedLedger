@@ -13,6 +13,37 @@ internal sealed class ServiceEventLog : IDisposable
     private readonly ServiceLogLifetime? lifetime;
     private readonly string root;
     private readonly Dictionary<string,Guid> locations;
+#if UDDL_WAL_TARGET_READER
+    private Guid? catalog;
+    private readonly HashSet<string> configured = new(StringComparer.Ordinal);
+
+    // The operator's protected route supplies diagnostic custody only.
+    // Callers still need a proved Identity, a validated target, a catalog
+    // slot and a first-setup reservation. Never choose a root from an RPC.
+    internal string? AutomaticProjector(MutationDatabaseTarget target)
+    {
+        if (!OperatingSystem.IsLinux() || catalog is not Guid id) return null;
+        var digest = MutationCallBinding.TargetDigest(target);
+        if (configured.Contains(digest)) return null;
+        var route = WalReaderLog.Select(target, LinuxServicePaths.EffectiveUid(), id, out _);
+        if (route.Location is not Guid location || route.Projector is null)
+            throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
+        lock (locations)
+        {
+            if (locations.TryGetValue(digest, out var existing) ? existing != location :
+                locations.Count >= 64 || locations.ContainsValue(location))
+                throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
+            locations[digest] = location;
+        }
+        return route.Projector;
+    }
+#endif
+    private Guid? Location(MutationDatabaseTarget target)
+    {
+        var digest = MutationCallBinding.TargetDigest(target);
+        lock (locations) return locations.TryGetValue(digest, out var id) ? id : null;
+    }
+
     internal bool StartupAvailable {get;} = true;
     private ServiceEventLog(Action<string> fallback, ServiceLogLifetime? lifetime)
     {
@@ -95,6 +126,18 @@ internal sealed class ServiceEventLog : IDisposable
                 RequireSeparate(parent,p);
         if(registry.AutomaticLocations is {} auto)
         { RequireSeparate(parent,auto.ServiceParent);RequireSeparate(parent,auto.CheckpointParent); }
+#if UDDL_WAL_TARGET_READER
+        if (OperatingSystem.IsLinux() && registry.AutomaticLocations is not null)
+        {
+            var configured = registry.Databases.Select(r => MutationCallBinding.TargetDigest(r.Target)).ToArray();
+            if (map.Count != configured.Length || !configured.All(map.ContainsKey))
+                throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
+            var log = new ServiceEventLog(Path.Combine(parent,"eventlog"),map,fallback,start,lifetime);
+            log.catalog = registry.Id;
+            log.configured.UnionWith(configured);
+            return log;
+        }
+#endif
         return new(Path.Combine(parent,"eventlog"),map,fallback,start,lifetime);
     }
     internal static ServiceEventLog TryOpen(MutationRegistry registry,string path,TextWriter stderr,
@@ -112,16 +155,16 @@ internal sealed class ServiceEventLog : IDisposable
     }
     internal EventDiagnosticContext ForTarget(MutationDatabaseTarget target)
     {
-        var digest=MutationCallBinding.TargetDigest(target);
-        return Context(new(DatabaseId:target.InstanceId,
-            LocationId:locations.TryGetValue(digest,out var id)?id:null));
+        return Context(new(DatabaseId:target.InstanceId, LocationId:Location(target)));
     }
     internal EventDiagnosticContext For(MutationCallBinding call)
     {
-        var digest=MutationCallBinding.TargetDigest(call.Target);
+#if UDDL_WAL_TARGET_READER
+        if (call.Operation == MutationCallOperation.Identity) AutomaticProjector(call.Target);
+#endif
         var exchange=PublicationExchange.For(call.Operation);
         return Context(new(DatabaseId:call.Target.InstanceId,
-            LocationId:locations.TryGetValue(digest,out var id)?id:null,
+            LocationId:Location(call.Target),
             AttemptId:call.Diagnostic?.Attempt ?? (exchange is not null || call.Operation==MutationCallOperation.Configure ? Guid.NewGuid() : null),
             StatementId:call.Diagnostic?.Statement,
             RequestId:call.Operation is MutationCallOperation.Prepare or MutationCallOperation.PreparePublication or

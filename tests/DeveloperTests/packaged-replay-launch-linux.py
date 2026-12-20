@@ -23,6 +23,7 @@ def fixture(package, mode, extra):
     settings = {"env": env, "argv": [sys.executable, "-I", "-c", probe, extra],
                 "uid": os.getuid(), "gid": os.getgid()}
     def configure(args):
+        assert args.reader_uid == 1001
         assert args.action == ("isolated-verify" if mode == "isolated" else "verify")
         return "verified-receipt", settings
 
@@ -32,7 +33,7 @@ def fixture(package, mode, extra):
         if mode == "default":
             install["launch"](settings)
         launcher = runpy.run_path(str(package / "launch-replay-test.py"))
-        sys.argv = ["launcher", "--uid", "1000", "--collector-gid", "1000"]
+        sys.argv = ["launcher", "--uid", "1000", "--reader-uid", "1001", "--collector-gid", "1000"]
         for key in ("deployment", "state", "registry", "dotnet", "cli", "expect"):
             sys.argv.extend(["--" + key, "fixture"])
         if mode == "isolated":
