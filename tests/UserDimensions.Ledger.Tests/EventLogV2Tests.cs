@@ -298,10 +298,34 @@ internal static partial class Tests
             var target=new MutationDatabaseTarget("/unused/projection.DLDB","/unused/instance",
                 Guid.NewGuid(),new string('a',64),new string('b',64),new string('c',128));
             var coordinator=new ProjectionReconstruction(target);var owner=new ProjectionApplicationContext();
+#if UDDL_WAL_TARGET_READER
+            // Exercise the registered checkpoint path with two independently verified cuts.
+            var generation = Guid.NewGuid();
+            var replay = Guid.NewGuid();
+            ProjectionStagingWriter.VerifiedProgress Cut(byte schema)
+            {
+                var checkpoint = Guid.NewGuid();
+                var header = new byte[4096];
+                "UDDL database 1\0"u8.CopyTo(header);
+                header[18] = header[19] = 2;
+                header[43] = schema;
+                var map = ProjectionIdentityMap.Encode(target, generation, schema, []);
+                var progress = StrictJson.Write(new { format = "UDDL-PROJECTION-PROGRESS", version = 1,
+                    target = MutationCallBinding.TargetDigest(target), generation, checkpoint,
+                    history_sha256 = new string('1', 64), cutoff_utc_ms = "0", applied = Array.Empty<object>(),
+                    pending_by_age = 0, omissions = Array.Empty<object>() });
+                var evidence = new ProjectionInstallEvidence(replay, generation, checkpoint,
+                    Binary.Sha512(header), Binary.Sha512(map), Binary.Sha512(progress)) { WalCommit = true };
+                return ProjectionStagingWriter.RegisteredWalSnapshot.Verify(target, evidence, header, map, progress);
+            }
+            var prior = Cut(7);
+            var successor = Cut(8);
+#else
             var prior=new ProjectionStagingWriter.VerifiedProgress(Guid.NewGuid(),Guid.NewGuid(),
                 new string('a',128),"synthetic-cut",0,new Dictionary<Guid,string>(),0);
-            coordinator.RestoreVerified(owner,prior);
             var successor=prior with {Checkpoint=Guid.NewGuid(),ImageHash=new string('b',128)};
+#endif
+            coordinator.RestoreVerified(owner,prior);
             string root=LogRoot();bool installed=false;
             using(var writer=new EventLogWriter("LEDGER_SERVICE","v2-control",_=>{}))
             using(var scope=EventDiagnostics.Enter(new(writer,root,"SERVICE",new(DatabaseId:target.InstanceId,LocationId:Guid.NewGuid()))))

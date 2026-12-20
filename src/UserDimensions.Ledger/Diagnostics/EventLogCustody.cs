@@ -148,7 +148,11 @@ internal sealed class EventLogCustody : IDisposable
                 return;
             }
             _ = Paths.Absolute(path);
+#if UDDL_WAL_TARGET_READER
+            SinkStorage.ValidateRetainedRoot(segment ? Path.GetDirectoryName(path)! : path);
+#else
             SinkStorage.ValidatePrivateRoot(segment ? Path.GetDirectoryName(path)! : path);
+#endif
         }
         if(result.HealthRoot is {} healthRoot)
             ValidateRoute(healthRoot, false);
@@ -506,7 +510,7 @@ internal sealed class EventLogCustody : IDisposable
     private void RequireDrained(Guid? finishingStop = null)
     {
         if (state.Prepared.Keys.Any(id => id != finishingStop) || state.Pending.Values.Any(entry => !entry.Readable))
-            throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
+            throw new EventLogFailure("EVENT_LOG_UNAVAILABLE") { KnownUndrained = true };
     }
 
     internal void PublishHealth(string sinkRoot, string health, bool unknown = false)

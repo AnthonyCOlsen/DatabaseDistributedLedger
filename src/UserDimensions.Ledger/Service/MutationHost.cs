@@ -1248,6 +1248,14 @@ internal sealed class MutationHost : IDisposable
         internal bool RunTurn(MutationIdentityOwnership identityOwnership, MutationSharedOwnership shared, MutationSharedHistory knownHistory)
         {
             lock (lifecycleGate) { if (!started || Stopped) return false; }
+            string? projector = null;
+#if UDDL_WAL_TARGET_READER
+            if (service is null && registration.AllowFirstSetup)
+            {
+                try { projector = host.EventLog?.AutomaticProjector(Target); }
+                catch (Exception e) { FailOwner(e); return true; }
+            }
+#endif
             var background=host.EventLog?.ForTarget(Target);
             using var backgroundDiagnostic=EventDiagnostics.Enter(background is null ? null :
                 background with {DispatchOwner=Group.DiagnosticOwner});
@@ -1258,7 +1266,7 @@ internal sealed class MutationHost : IDisposable
                 {
                     service = MutationService.Open(Target.InstanceRoot, registration.ServiceRoot, registration.CheckpointRoot,
                         expectedTarget: Target, identityOwnership: identityOwnership, firstSetupAuthorized: firstSetupAuthorized,
-                        registration: registration);
+                        registration: registration, projector: projector);
                     service.ValidateTarget(Target);
                     sharedOwnership = shared;
                     service.BindSharedOwnership(shared);

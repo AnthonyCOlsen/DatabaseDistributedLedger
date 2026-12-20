@@ -14,6 +14,7 @@ def main():
     for name in ("deployment", "state", "registry", "dotnet", "cli", "expect"):
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--uid", type=int, required=True)
+    parser.add_argument("--reader-uid", type=int, required=True)
     parser.add_argument("--collector-gid", type=int, required=True)
     # Accept the same sealed inputs as the isolated installer's verify action.
     seals = ("package", "inventory-sha256", "cli-sha256", "sqlite-sha256",

@@ -272,10 +272,17 @@ internal static partial class Tests
                     var inventory=Directory.GetFiles(Path.Combine(support,"BLK"),"*.BLK",SearchOption.AllDirectories)
                         .Select(File.ReadAllBytes).ToArray();
                     var plan=ProjectionReplayPlan.Create(target,inventory,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),new());
+#if UDDL_WAL_TARGET_READER
+                    var stage=ProjectionStagingWriter.BuildWalStage(root,plan,Guid.NewGuid(),default,engine);
+#else
                     var stage=ProjectionStagingWriter.Write(root,plan,Guid.NewGuid(),native:engine);
+#endif
                     var proof=CheckpointLogRecovery.For(target,manualReplay,stage);
                     var metadata=new ProjectionInstallEvidence(manualReplay,stage.Generation,stage.Checkpoint,
                         stage.ImageHash,stage.MapHash,stage.ProgressHash,Path.GetFileName(stage.Path),true);
+#if UDDL_WAL_TARGET_READER
+                    metadata = metadata with { WalReplacement = true };
+#endif
                     using var fence=ProjectionReadFence.AcquireWriter(target,files);
                     checkpointDebt=replayCustody.Reserve("PROJECTION_CHECKPOINT_COMMITTED",
                         replayCorrelation with {GenerationId=stage.Generation},proof);

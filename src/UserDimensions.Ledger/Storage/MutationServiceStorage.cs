@@ -87,7 +87,7 @@ internal static partial class MutationServiceStorage
     // Only a configured first-setup grant plus a freshly authenticated Identity
     // call may reach this method. Normal Open is never a regeneration fallback.
     internal static void ProvisionOnValidatedCall(LedgerInstance ledger,
-        MutationDatabaseTarget target, string serviceRoot, string checkpointRoot, DurableFiles files)
+        MutationDatabaseTarget target, string serviceRoot, string checkpointRoot, DurableFiles files, string? projector = null)
     {
         if (CompleteRetainedSetupBinding(ledger, target, serviceRoot, checkpointRoot, files)) return;
         var reservation = FirstSetupReservation(ledger, target, serviceRoot, checkpointRoot);
@@ -98,6 +98,12 @@ internal static partial class MutationServiceStorage
         Errors.Require(Paths.ReadBounded(path, 128 * 1024).AsSpan().SequenceEqual(bytes),
             "SERVICE_SETUP_RECOVERY_REQUIRED", 4, "First-setup reservation readback differs.");
         Provision(ledger, serviceRoot, checkpointRoot, files, bindingBytes => {
+#if UDDL_WAL_TARGET_READER
+            // Publish only in a proven fresh, reserved location. Recovery must
+            // validate the same installed pair, never silently replace it.
+            if (OperatingSystem.IsLinux() && projector is not null)
+                ProjectionNativeImage.InstallAutomatic(serviceRoot, projector, files);
+#endif
             var retainedPath = path + ".binding";
             files.Publish(retainedPath, bindingBytes);
             ValidatePrivateFile(retainedPath);

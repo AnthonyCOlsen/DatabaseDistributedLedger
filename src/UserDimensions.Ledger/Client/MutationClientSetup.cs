@@ -12,6 +12,39 @@ internal static class MutationClientSetup
     private const string ParentMarker = "client-request-parent.v1";
     private const int MaxEntries = 2048;
 
+    private static byte[] ParentBytes(string sid, string application, string parent)
+        => StrictJson.Write(new {
+            format = "UDDL-CLIENT-SETUP-PARENT", version = 1,
+            principal = sid, application_root = application, spool_parent = parent
+        });
+
+#if UDDL_WAL_TARGET_READER
+    // Module startup can precede the first managed open. Initialize only
+    // the neutral private parent in a fresh profile, under the same lease
+    // as explicit provisioning. An existing parent is never adopted here.
+    [SupportedOSPlatform("linux")]
+    internal static void EnsureFreshLogParent(string local, DurableFiles files)
+    {
+        var application = Path.Combine(local, "UDDL");
+        var parent = Path.Combine(application, "ClientRequests");
+        if (Exists(application)) return;
+        using var lease = Acquire("client-spool-parent:" + Paths.LeaseName(parent));
+        if (Exists(application)) return;
+        var uid = LinuxServicePaths.EffectiveUid();
+        LinuxServicePaths.RequireParents(application, uid);
+        Errors.Require(LinuxServicePaths.Inspect(local).Owner == uid, "CLIENT_CONFIGURATION_UNAVAILABLE", 4,
+            "The local application directory must belong to the client.");
+        var bytes = ParentBytes(MutationServiceStorage.ServicePrincipal(), application, parent);
+        Errors.Require(bytes.Length <= 128 * 1024, "RESOURCE_LIMIT", 5, "Client setup evidence exceeds its bound.");
+        files.Directory(application);
+        LinuxServicePaths.RequirePrivateRoot(application);
+        var marker = Path.Combine(application, ParentMarker);
+        files.Publish(marker, bytes);
+        files.ConfirmNamespace(marker, bytes);
+        MutationServiceStorage.CreatePrivateRoot(parent, files);
+    }
+#endif
+
     internal static void Ensure(MutationDatabaseTarget target, MutationClientRoute route,
         bool requireNew = false, Action? beforeWrite = null)
     {
@@ -42,10 +75,7 @@ internal static class MutationClientSetup
             Errors.Require(!Overlaps(application, path), "INVALID_ARGUMENT", 2,
                 "Client setup must remain outside the database and its support tree.");
         var sid = MutationServiceStorage.ServicePrincipal();
-        var parentBytes = StrictJson.Write(new {
-            format = "UDDL-CLIENT-SETUP-PARENT", version = 1,
-            principal = sid, application_root = application, spool_parent = parent
-        });
+        var parentBytes = ParentBytes(sid, application, parent);
         var marker = Path.Combine(application, ParentMarker);
         var reservation = Reservation(application, target);
         var reservationBytes = ReservationBytes(target, sid, root, route);

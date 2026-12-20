@@ -9,7 +9,7 @@
 #include <string.h>
 
 #define FUNCTIONS(F) \
- F(open_v2) F(close) F(db_readonly) F(limit) F(set_authorizer) F(progress_handler) \
+ F(open_v2) F(close) F(shutdown) F(db_readonly) F(limit) F(set_authorizer) F(progress_handler) \
  F(prepare_v3) F(stmt_readonly) F(bind_parameter_count) F(bind_parameter_name) \
  F(bind_null) F(bind_int64) F(bind_double) F(bind_text) F(bind_blob) \
  F(column_count) F(column_name) F(column_decltype) F(column_type) \
@@ -176,6 +176,8 @@ int main(int argc, char **argv) {
     if (rc == SQLITE_OK && q_db_readonly(db, "main") == 1)
         result = query(db, &stmt, &state);
     if (stmt && q_finalize(stmt) != SQLITE_OK && !result) result = 4;
+    // This one-request process owns the runtime. Retire its writer after close.
     if (db && q_close(db) != SQLITE_OK) result = 4;
+    else if (q_shutdown() != SQLITE_OK && !result) result = 4;
     return fflush(stdout) == 0 ? result : 4;
 }

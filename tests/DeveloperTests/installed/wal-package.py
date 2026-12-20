@@ -34,7 +34,7 @@ def components():
     namespace.update(os=SimpleNamespace(name="posix", path=posixpath), struct=struct)
     module = ast.parse((install / "install-linux.py").read_bytes())
     module.body = [node for node in module.body if isinstance(node, ast.FunctionDef)
-                   and node.name in {"wal_binding", "wal_role_hashes", "wal_acl", "require_wal_acl"}]
+                   and node.name in {"wal_binding", "wal_bindings", "wal_role_hashes", "wal_acl", "require_wal_acl"}]
     exec(compile(module, "wal-controls", "exec"), namespace)
     bind = namespace["wal_binding"]
     target = dict(database_path="/local/a.DLDB", instance_root="/local/a", signer="a"*64,
@@ -48,7 +48,24 @@ def components():
                 dict(databases=[dict(target=dict(target, instance_root="/other"))]),
                 dict(databases=[dict(target=dict(target, genesis_hash="c"*127))])):
         reject(lambda: bind(dict(reg, **bad), 31, 32))
-    print("PASS explicit registered target, distinct reader and no retarget or automatic location")
+    print("PASS explicit target stamp refuses retargeting, unbound use and implicit setup")
+    bindings = namespace["wal_bindings"]
+    roots = dict(service_parent="/auto/service", checkpoint_parent="/recovery/slots")
+    empty = dict(reg, version=3, automatic_locations=roots, databases=[])
+    check(bindings(empty, 31, 32) == [])
+    reject(lambda: bindings(empty, 31, 31))
+    reject(lambda: bindings(dict(empty, version=2), 31, 32))
+    reject(lambda: bindings(dict(empty, service_principal="uid:32"), 31, 32))
+    a = dict(target=target, service_root="/services/a", checkpoint_root="/checkpoints/a")
+    b = dict(target=dict(target, database_path="/local/b.DLDB", instance_root="/local/b"),
+             service_root="/services/b", checkpoint_root="/checkpoints/b")
+    check(bindings(dict(empty, databases=[a]), 31, 32) == [bind(reg, 31, 32)])
+    for entries in (dict(reg, version=1, databases=[a,b]), dict(empty, databases=[a,b])):
+        check([row["support"] for row in bindings(entries, 31, 32)] == ["/local/a", "/local/b"])
+    for rows in ([a,a], [a]*65, [a,dict(b, service_root=a["service_root"])],
+                 [dict(a, checkpoint_root="/recovery/slots/sub")]):
+        reject(lambda: bindings(dict(empty, databases=rows), 31, 32))
+    print("PASS optional catalog, explicit pairs, independent roots, limits and role guards")
     acl = namespace["wal_acl"]
     require_acl = namespace["require_wal_acl"]
     entries = dict(access=acl(32, 5, 7), default=acl(32, 4, 7))
