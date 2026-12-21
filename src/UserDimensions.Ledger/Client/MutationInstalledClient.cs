@@ -154,6 +154,18 @@ internal static class MutationInstalledClient
     }
 
     [SupportedOSPlatform("windows")]
+    internal static bool ServiceAbsentForStatus()
+    {
+        try { return InstalledAccount() is null; }
+        catch (LedgerException e) when (e.Code == "SERVICE_CONFIGURATION_UNAVAILABLE")
+        {
+            // Inconclusive SCM inquiry means unknown, not absent. This advisory
+            // observation must not invalidate an independently qualified identity.
+            return false;
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
     private static string? InstalledAccount()
     {
         using var manager = OpenSCManagerW(null, null, ScManagerConnect);

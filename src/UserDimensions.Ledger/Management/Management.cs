@@ -379,9 +379,10 @@ public static class Management
                     {
                         snapshot = instance.Snapshot();
                         // A successfully qualified standalone instance and explicit
-                        // absence of the installed Linux profile establish absence.
-                        // Recovery or unreadable configuration stays unavailable.
-                        projectorAbsent = OperatingSystem.IsLinux() && !LinuxMutationEndpoint.ProfileDirectoryPresent();
+                        // platform installation absence establish projector absence.
+                        // Recovery or inconclusive Windows SCM inquiry stays unavailable.
+                        projectorAbsent = (OperatingSystem.IsLinux() && !LinuxMutationEndpoint.ProfileDirectoryPresent()) ||
+                            (OperatingSystem.IsWindows() && MutationInstalledClient.ServiceAbsentForStatus());
                         authorized = manifest.Binding != null && snapshot.AuthorizedKeys.Contains(manifest.PublicKey);
                     }
                 }
