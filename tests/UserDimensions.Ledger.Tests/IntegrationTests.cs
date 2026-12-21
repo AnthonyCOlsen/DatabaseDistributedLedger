@@ -87,7 +87,19 @@ internal static partial class Tests
         });
         Check("CLI exact envelopes, DDLB get/export distinction, duplicate and partial imports",()=>
         {
-            var root=Path.Combine(Scratch,"cli"); Assert(Cli(root,"instance","init").Exit==0); var result=Cli(root,"ledger","init"); Assert(result.Exit==0);
+            var root=Path.Combine(Scratch,"cli"); Assert(Cli(root,"instance","init").Exit==0);
+            var identity=Cli(root,"instance","status"); var identityData=identity.Json.GetProperty("data");
+            Assert(identity.Exit==0 && identityData.GetProperty("state").GetString()=="unbound" && identityData.GetProperty("signing_available").GetBoolean());
+            var standalone=Cli(root,"status"); var standaloneData=standalone.Json.GetProperty("data");
+            Assert(standalone.Exit==0 && standaloneData.GetProperty("instance").GetProperty("state").GetString()=="unbound");
+            Assert(standaloneData.GetProperty("instance").GetProperty("instance_guid").GetString()==identityData.GetProperty("instance_guid").GetString());
+            Assert(standaloneData.GetProperty("instance").GetProperty("public_key_hex").GetString()==identityData.GetProperty("public_key_hex").GetString());
+            Assert(standaloneData.GetProperty("signing").GetProperty("available").GetBoolean());
+            Assert(standaloneData.GetProperty("projection").GetProperty("state").GetString()=="not_installed");
+            Assert(standaloneData.GetProperty("projection").GetProperty("read_gate").GetProperty("reason").GetString()=="NOT_INSTALLED");
+            foreach(var count in new[]{"retained_count","pending_count","quarantined_count","disputed_count","opaque_count"})
+                Assert(standaloneData.GetProperty("blocks").GetProperty(count).GetInt32()==0);
+            var result=Cli(root,"ledger","init"); Assert(result.Exit==0);
             var id=result.Json.GetProperty("data").GetProperty("genesis_block_guid").GetString()!;
             var rawPath=Path.Combine(Scratch,"single.blk"); var exportPath=Path.Combine(Scratch,"batch.ddlb");
             Assert(Cli(root,"block","get","--id",id,"--output",rawPath).Exit==0); Assert(new FileInfo(rawPath).Length==227);
