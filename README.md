@@ -256,7 +256,7 @@ for qualification requirements.
 
 ## Attribution and license
 
-Project Owner: **Anthony Charles Olsen (Tony Olsen)**. OpenAI ChatGPT and Codex
+Project Owner: **Anthony Charles Olsen (Tony Olsen)** ([LinkedIn Profile](https://www.linkedin.com/in/anthonycolsen/)). OpenAI ChatGPT and Codex
 have assisted with architecture, implementation, testing, documentation and
 review. AI tools are acknowledged as tools, not legal copyright holders or
 independent human contributors. See [Contributing](CONTRIBUTING.md) for coding
