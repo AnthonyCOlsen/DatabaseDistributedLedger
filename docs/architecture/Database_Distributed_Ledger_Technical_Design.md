@@ -429,7 +429,7 @@ A matching manifest and decryptable key are mandatory for ordinary operation. Mi
 
 For a managed database named `ABC.DLDB`, the only entries belonging to it in the resolved parent directory are `ABC.DLDB` and `ABC/`. The support directory can exist before reconstruction creates the main file. Other databases may share the parent with distinct basenames.
 
-Keep every other database-specific file under `ABC/`, including temporary files, SQLite sidecars, per-database logs, metadata, replay staging and recovery evidence. This rule applies throughout the database lifecycle. It leaves shared service and installation storage unchanged. See [SQLite Plan section 11.1](SQLite_Architecture_and_Implementation_Plan.md#111-per-database-file-layout) for placement, recovery and implementation limits.
+Only `ABC.DLDB` may reside outside `ABC/`. Ledger Service, the SQL Engine and clients must keep every other file specific to this database under `ABC/` throughout setup, normal use, replay, recovery and cleanup. Shared service and installation files retain their existing locations. See [SQLite Plan section 11.1](SQLite_Architecture_and_Implementation_Plan.md#111-per-database-file-layout) for placement, recovery and implementation limits.
 
 There is **no `.DLID`**; the manifest stores the persistent instance GUID and expected public key, plus nullable trusted ledger binding. Relocation/rename must preserve that support folder and identity, subject to alias/copy checks; a missing identity after prior use requires recovery. Do not silently adopt a different genesis or overwrite an existing instance.
 

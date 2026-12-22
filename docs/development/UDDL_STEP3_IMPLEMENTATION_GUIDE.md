@@ -180,7 +180,9 @@ Use the `ledgerctl` Release output (`src/ledgerctl/bin/Release/net10.0/` by defa
 
 Resolve both paths relative to the package root. Use case-sensitive, slash-separated paths with nonempty components matching `[A-Za-z0-9._-]+`. Reject `.`, `..`, absolute paths, links including symlinked ancestors, nonregular files and any escape from the protected package. Verify installed artifact hashes against the sealed build. Never search for substitutes.
 
-**Provisioning.** The runner selects and protects the service account, endpoint, deployment directory, host state and separate database, recovery and client roots. The optional `uddl-projector-setup.json` remains separate and cannot change these bindings or replace the receipt. Run the existing commands under the provisioned service identity. Substitute absolute paths for the assembly (`CLI`), protected input registry (`INPUT`), host-state directory (`STATE`) and deployment directory (`DEPLOYMENT`).
+**Provisioning.** The runner selects and protects the service account, endpoint, deployment directory, host state and database location. For `P/ABC.DLDB`, place every other file specific to that database under `P/ABC/` as required by [SQLite Plan section 11.1](../architecture/SQLite_Architecture_and_Implementation_Plan.md#111-per-database-file-layout). Within that tree, keep the service request store, independent checkpoints and client recovery files in separate areas with their existing access and backup protections. `STATE` and `DEPLOYMENT` retain their shared installation roles.
+
+**Installation commands.** The optional `uddl-projector-setup.json` remains separate and cannot change these bindings or replace the receipt. Run the existing commands under the provisioned service identity. Substitute absolute paths for the assembly (`CLI`), protected input registry (`INPUT`), host-state directory (`STATE`) and deployment directory (`DEPLOYMENT`).
 
 ```text
 dotnet CLI service provision --registry INPUT
