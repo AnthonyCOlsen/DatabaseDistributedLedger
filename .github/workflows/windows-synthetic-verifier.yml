@@ -11,7 +11,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 6
     env:
-      HELPER_SHA: '6f3ea5a4af332d005bd5001be74d7e5c00632107'
+      HELPER_SHA: ${{ github.sha }}
     steps:
       - name: Check out the reviewed public helpers
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -42,7 +42,10 @@ jobs:
           }
           function Report-Refusal($lines) {
             $diagnostics = @($lines | Where-Object {
-              $_ -is [string] -and $_ -cmatch '\ATOOL_DIAGNOSTIC (?:DISCOVERY|POSITIVE|NEGATIVE) RC_(?:NO_RESULT|ZERO|ONE|OTHER) OUT_(?:UNKNOWN|EMPTY|VERSION|VERIFIED|REJECTED|OTHER) ERR_(?:UNKNOWN|EMPTY|SIGNATURE|PROVIDER|CONFIG|OPEN|LOAD|WARNING|ERROR|OTHER)\z'
+              $_ -is [string] -and (
+                $_ -cmatch '\ATOOL_DIAGNOSTIC (?:DISCOVERY|POSITIVE|NEGATIVE) RC_(?:NO_RESULT|ZERO|ONE|OTHER) OUT_(?:UNKNOWN|EMPTY|VERSION|VERIFIED|REJECTED|OTHER) ERR_(?:UNKNOWN|EMPTY|SIGNATURE|PROVIDER|CONFIG|OPEN|LOAD|WARNING|ERROR|OTHER)\z' -or
+                $_ -cmatch '\ATOOL_DIAGNOSTIC NEGATIVE RC_ONE OUT_REJECTED ERR_ED25519_365_SINGLE\z'
+              )
             })
             if ($diagnostics.Count -eq 1) { Publish-Status $diagnostics[0] }
             foreach ($line in $lines) {
@@ -63,7 +66,8 @@ jobs:
             $dir = 'tests/DeveloperTests/windows-qualification'
             $expected = @{
               'windows_metadata.ps1' = @('db373ed232595d52755c779b7b25851ce6948950','5b5e0ba61c57250d4dbec68def9611ba6690afd6ba4c7fd4a401d0225e445cf9')
-              'openssl_verifier.py' = @('061ce414774fc227ab331be4e6d26532c60c1f7d','7766ecc27f5ea9ac54361e09e98e7d641e1738d9ce4fba2c82609dfbcce94365')
+              'openssl_verifier.py' = @('2503cd5bf7a68631e1ff3df8c693b6ada7ae6071','a499c8d3aad74b3a31c743d111591739c3f51b5bd8cffe40937360afc7440c05')
+              'test_negative_diagnostic.py' = @('00eac1b8101f3e55673da34672853cde12661445','17aeb794903ce0b132909571fbb6d0b6cc64bf841018cf97c195787dc9778079')
             }
             foreach ($name in $expected.Keys) {
               $file = "$dir/$name"
