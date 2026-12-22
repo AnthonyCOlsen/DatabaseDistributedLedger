@@ -1,0 +1,122 @@
+name: Windows synthetic verifier and metadata
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'AnthonyCOlsen/DatabaseDistributedLedger' && github.event.repository.private == false && github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 6
+    env:
+      HELPER_SHA: 'd62b1d2efd10c3343894ef162b0810baee5d8c92'
+    steps:
+      - name: Check out the reviewed public helpers
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ env.HELPER_SHA }}
+          persist-credentials: false
+          fetch-depth: 1
+          show-progress: false
+
+      - name: Check source and report metadata and synthetic verification
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          function Publish-Status([string]$text) {
+            $record = 'UDDL_REPORT ' + $text
+            Write-Host $record
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Value ('    ' + $record)
+          }
+          function Require-Lines($lines, $patterns) {
+            if ($lines.Count -ne $patterns.Count) { throw 'Shape' }
+            for ($i=0; $i -lt $patterns.Count; $i++) {
+              if ($lines[$i] -isnot [string] -or $lines[$i] -cnotmatch ('\A' + $patterns[$i] + '\z')) {
+                throw 'Unexpected result'
+              }
+            }
+          }
+          function Report-Refusal($lines) {
+            foreach ($line in $lines) {
+              if ($line -is [string] -and $line -cmatch '\AHOLD (?:WINDOWS_X64_REQUIRED|PYTHON_VERSION|TOOL_PATH|TOOL_ABSENT|TOOL_CHANGED|VERSION_UNCONFIRMED|TOOL_TIMEOUT|UNEXPECTED_TOOL_DIAGNOSTIC|VERIFIER_OR_SCRATCH_UNAVAILABLE|TOOL_METADATA_INCOMPLETE|PUBLIC_VECTOR_REJECTED|NEGATIVE_CONTROL_ACCEPTED|UNCLASSIFIED_VERIFY_RESULT)\z') {
+                Publish-Status $line
+                break
+              }
+            }
+          }
+          $stage = 'SOURCE'
+          $hold = 'INSTALLED HOLD CLIENT NOT_RUN SERVICE NOT_RUN'
+          Publish-Status $hold
+          try {
+            $head = & git rev-parse --verify HEAD 2>$null
+            if ($LASTEXITCODE -ne 0 -or $head -cne $env:HELPER_SHA -or $head -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Pin' }
+            $changes = @(& git status --porcelain=v1 --untracked-files=all 2>$null)
+            if ($LASTEXITCODE -ne 0 -or $changes.Count) { throw 'Checkout' }
+            $dir = 'tests/DeveloperTests/windows-qualification'
+            $expected = @{
+              'windows_metadata.ps1' = @('37e6496da7b9ae151b1aa591d1410328839418d4','cce7aff5d95021dd6a9893641d639f3d31718ecd358ec3f373360bbcde8bec3c')
+              'openssl_verifier.py' = @('009da89374b895f2b4617a48ac51d28fd06ec077','4cd467f50d8531f78c4785012968faa16afb93bf5aeccdeb13df5a16ed41cfd2')
+            }
+            foreach ($name in $expected.Keys) {
+              $file = "$dir/$name"
+              $tree = & git ls-tree HEAD -- $file 2>$null
+              if ($LASTEXITCODE -ne 0 -or $tree -cne ("100644 blob " + $expected[$name][0] + [char]9 + $file)) { throw 'Blob' }
+              # The two ASCII files may have CRLF checkouts on Windows.
+              $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $file).Path)
+              if ($bytes.Where({ $_ -gt 127 }, 'First').Count) { throw 'Encoding' }
+              $normalized = [Text.Encoding]::ASCII.GetString($bytes).Replace(([string][char]13 + [char]10), [string][char]10)
+              $sha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::ASCII.GetBytes($normalized)))
+              if ($sha -ine $expected[$name][1]) { throw 'Contents' }
+            }
+            Publish-Status "SOURCE_VERIFIED $head"
+            $stage = 'METADATA'
+            $version = '[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}'
+            $meta = @(& pwsh.exe -NoLogo -NoProfile -NonInteractive -File "$dir/windows_metadata.ps1" 2>&1)
+            $metadataExit = $LASTEXITCODE
+            if ($meta.Count -lt 5) { Report-Refusal $meta; throw 'Metadata' }
+            Require-Lines ($meta[0..4]) @(
+              $hold
+              "POWERSHELL_VERSION $version"
+              'SERVICE_QUERY_NO_MATCH (?:TRUE|FALSE|UNKNOWN)'
+              'REGISTERED_DOTNET_10_X64_CANDIDATES (?:TRUE|FALSE|UNKNOWN)'
+              'IDENTITY UNKNOWN STORAGE UNKNOWN OWNERSHIP UNKNOWN COLLECTOR UNKNOWN'
+            )
+            foreach ($line in $meta[1..4]) { Publish-Status "METADATA $line" }
+            if ($metadataExit -ne 0) { Report-Refusal $meta; throw 'Metadata' }
+            if ($meta.Count -ne 8) { throw 'Metadata shape' }
+            Require-Lines ($meta[5..7]) @(
+              "PYTHON_VERSION $version"
+              'OPENSSL_VERSION 3\.[0-9]{1,5}\.[0-9]{1,5}'
+              'PUBLIC_VECTOR NOT_RUN'
+            )
+            foreach ($line in $meta[5..7]) { Publish-Status "METADATA $line" }
+            $stage = 'SCRATCH'
+            $scratch = Join-Path $env:RUNNER_TEMP 'uddl-public-vector'
+            New-Item -ItemType Directory -Path $scratch -ErrorAction Stop | Out-Null
+            $env:TMPDIR = $scratch
+            $env:TEMP = $scratch
+            $env:TMP = $scratch
+            $stage = 'VECTOR'
+            $vector = @(& python.exe -I -B "$dir/openssl_verifier.py" --public-vector 2>&1)
+            $rc = $LASTEXITCODE
+            $stage = 'SCRATCH'
+            if (@(Get-ChildItem -LiteralPath $scratch -Force).Count) { throw 'Residue' }
+            Publish-Status 'VECTOR SCRATCH_EMPTY TRUE'
+            $stage = 'VECTOR'
+            if ($rc -ne 0) { Report-Refusal $vector; throw 'Vector' }
+            Require-Lines $vector @(
+              $hold
+              [regex]::Escape($meta[5])
+              [regex]::Escape($meta[6])
+              'PUBLIC_VECTOR PASS NEGATIVE_CONTROL PASS'
+            )
+            Publish-Status ('VECTOR ' + $vector[3])
+            Publish-Status $hold
+          } catch {
+            Publish-Status "HOLD $stage"
+            exit 1
+          }
