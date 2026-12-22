@@ -3,11 +3,9 @@
 #include <sqlite3.h>
 #include <string.h>
 #if defined(_WIN32)
-#define uddl_mcp_strcasecmp _stricmp
 #define uddl_mcp_strncasecmp _strnicmp
 #else
 #include <strings.h>
-#define uddl_mcp_strcasecmp strcasecmp
 #define uddl_mcp_strncasecmp strncasecmp
 #endif
 
@@ -27,8 +25,8 @@ static int native_failure(int rc, const QueryState *state) {
     return 4;
 }
 
-static int prepare_failure(int rc, int extended, const char *message, const QueryState *state) {
-    // The fork's resolver can refuse a function before our authorizer runs.
+static int query_failure(int rc, int extended, const char *message, const QueryState *state) {
+    // The fork can refuse a function during preparation or execution.
     static const char expected[] = "UDDL: SQL functions are unsupported";
     if (rc == SQLITE_AUTH && extended == SQLITE_AUTH && message &&
         strncmp(message, expected, sizeof expected) == 0) return 2;
@@ -51,9 +49,9 @@ static int authorize(void *ctx, int action, const char *a, const char *b,
             return SQLITE_OK;
         break;
     case SQLITE_FUNCTION:
-        if (b && (!uddl_mcp_strcasecmp(b, "count") || !uddl_mcp_strcasecmp(b, "length") ||
-                  !uddl_mcp_strcasecmp(b, "typeof") || !uddl_mcp_strcasecmp(b, "min") ||
-                  !uddl_mcp_strcasecmp(b, "max"))) return SQLITE_OK;
+        // Function resolution and admission belong to the pinned UDDL fork.
+        if (b && *b) return SQLITE_OK;
+        break;
     }
 deny:
     ((QueryState *)ctx)->refused = 1;

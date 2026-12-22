@@ -34,7 +34,12 @@ FUNCTIONS(DECLARE)
 #include "query_policy.inc"
 #include "binary_stdio.inc"
 
-static int read_exact(void *p, size_t n) { return fread(p, 1, n, stdin) == n; }
+static size_t input_remaining = 32768;
+static int read_exact(void *p, size_t n) {
+    if (n > input_remaining || fread(p, 1, n, stdin) != n) return 0;
+    input_remaining -= n;
+    return 1;
+}
 static size_t remaining = 131072;
 static int emit(const void *p, size_t n) {
     if (n > remaining || (n && (!p || fwrite(p, 1, n, stdout) != n))) return 0;
@@ -64,6 +69,11 @@ static int bind(sqlite3_stmt *s, int i) {
     }
 }
 
+static int statement_failure(int rc, sqlite3 *db, const QueryState *state) {
+    int extended = rc == SQLITE_AUTH ? q_extended_errcode(db) : rc;
+    return query_failure(rc, extended, rc == SQLITE_AUTH ? q_errmsg(db) : NULL, state);
+}
+
 static int output(sqlite3 *db, sqlite3_stmt *s, const QueryState *state) {
     int columns = q_column_count(s);
     if (columns < 1 || columns > 32 || !number(columns)) return 2;
@@ -75,7 +85,7 @@ static int output(sqlite3 *db, sqlite3_stmt *s, const QueryState *state) {
     for (int row = 0; ; ++row) {
         int rc = q_step(s);
         if (rc == SQLITE_DONE) return number(0) ? 0 : 3;
-        if (rc != SQLITE_ROW) return native_failure(rc, state);
+        if (rc != SQLITE_ROW) return statement_failure(rc, db, state);
         if (row == 100) return number(2) ? 0 : 3;
         if (!number(1)) return 3;
         for (int i = 0; i < columns; ++i) {
@@ -100,8 +110,8 @@ static int output(sqlite3 *db, sqlite3_stmt *s, const QueryState *state) {
 static int query(sqlite3 *db, sqlite3_stmt **stmt, QueryState *state) {
     int32_t n, count;
     char sql[8193];
-    if (!read_exact(&n, 4) || n < 6 || n > 8192 || !read_exact(sql, n) ||
-        memchr(sql, 0, n) || uddl_mcp_strncasecmp(sql, "SELECT", 6)) return 2;
+    if (!read_exact(&n, 4) || n < 1 || n > 8192 || !read_exact(sql, n) ||
+        memchr(sql, 0, n)) return 2;
     sql[n] = 0;
     q_limit(db, SQLITE_LIMIT_SQL_LENGTH, 8192);
     q_limit(db, SQLITE_LIMIT_LENGTH, 65536);
@@ -114,10 +124,7 @@ static int query(sqlite3 *db, sqlite3_stmt **stmt, QueryState *state) {
     q_progress_handler(db, 1000, progress, state);
     const char *tail = NULL;
     int rc = q_prepare_v3(db, sql, n, SQLITE_PREPARE_NO_VTAB | SQLITE_PREPARE_DONT_LOG, stmt, &tail);
-    if (rc != SQLITE_OK) {
-        int extended = rc == SQLITE_AUTH ? q_extended_errcode(db) : rc;
-        return prepare_failure(rc, extended, rc == SQLITE_AUTH ? q_errmsg(db) : NULL, state);
-    }
+    if (rc != SQLITE_OK) return statement_failure(rc, db, state);
     if (!*stmt || !tail || !q_stmt_readonly(*stmt)) return 2;
     while (*tail && strchr(" \t\r\n", *tail)) ++tail;
     if (*tail || !read_exact(&count, 4) || count < 0 || count > 32 ||

@@ -8,7 +8,7 @@ try
     var tool = new Tool
     {
         Name = "uddl_query",
-        Description = "Run one read-only SELECT on the configured UDDL database. Bind ? slots in order. INTEGER uses signed decimal strings, BLOB uses base64, REAL uses JSON numbers. Returns ordered columns and positional typed cells.",
+        Description = "Run one read-only query on the configured UDDL database. Bind ? slots in order. INTEGER uses signed decimal strings, BLOB uses base64, REAL uses JSON numbers. Returns ordered columns and positional typed cells.",
         InputSchema = JsonSerializer.Deserialize<JsonElement>("""
         {
           "type":"object","additionalProperties":false,"required":["sql","parameters"],

@@ -74,14 +74,15 @@ def main(mode, dll):
         tools = rpc("tools/list", {})["tools"]
         require([t["name"] for t in tools] == ["uddl_query"], "tool inventory")
         print("initialized", info["protocolVersion"], "one tool")
-        for sql in ("UPDATE samples SET i=i WHERE 0", "PRAGMA user_version",
-                    "BEGIN", "ATTACH ':memory:' AS extra", "CREATE TABLE denied(x)",
-                    "SELECT 1\0", "SELECT " + " " * 8192):
+        for sql in ("", "SELECT 1\0", "SELECT " + " " * 8192, " " * 8192 + "SELECT 1"):
             require(query(sql, reject=True) == "INVALID_REQUEST", "input refusal")
         query("SELECT 1", reject=True, extra={"path": "ignored"})
         query("SELECT ?", [cell("INTEGER", "9223372036854775808")], True)
         if mode == "offline":
-            require(query("SELECT 1", reject=True) == "UNAVAILABLE", "unconfigured")
+            for sql in ("SELECT 1", "/*prefix*/ SELECT 1", "VALUES (1)", "WITH q AS (SELECT 1) SELECT * FROM q",
+                        "UPDATE samples SET i=i WHERE 0", "PRAGMA user_version", "BEGIN",
+                        "ATTACH ':memory:' AS extra", "CREATE TABLE denied(x)", "bad syntax"):
+                require(query(sql, reject=True) == "UNAVAILABLE", "unconfigured")
         else:
             actual = query("SELECT i,t,v FROM samples WHERE i>=? ORDER BY i",
                            [cell("INTEGER", "1")])
@@ -98,6 +99,12 @@ def main(mode, dll):
             result = query("SELECT ? AS x, ? AS x, ?, ?, ?, ?, ? FROM samples WHERE i=1", values)
             require(result["rows"] == [values] and
                     [c["name"] for c in result["columns"][:2]] == ["x", "x"], "typed positional values")
+            require(query("/*prefix*/ SELECT i FROM samples WHERE i=1")["rows"] ==
+                    [[cell("INTEGER", "1")]], "engine parses leading comment")
+            require(query("SELECT FROM samples", reject=True) == "QUERY_FAILED", "syntax error")
+            for sql in ("UPDATE samples SET i=i WHERE 0", "PRAGMA user_version", "BEGIN",
+                        "ATTACH ':memory:' AS extra", "CREATE TABLE denied(x)"):
+                require(query(sql, reject=True) in ("REFUSED", "QUERY_FAILED"), "read-only boundary")
             for sql in ("SELECT 1; SELECT 2", "SELECT random()", "SELECT ?",
                         "SELECT * FROM sqlite_schema"):
                 require(query(sql, reject=True) == "REFUSED", "native refusal")

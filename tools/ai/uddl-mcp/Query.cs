@@ -68,9 +68,9 @@ sealed partial record Query(byte[] Input)
     {
         Require(sql.ValueKind == JsonValueKind.String && parameters.ValueKind == JsonValueKind.Array &&
                 parameters.GetArrayLength() <= 32);
-        var text = sql.GetString()!.TrimStart(' ', '\t', '\r', '\n');
-        Require(!text.Contains('\0') && text.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase) &&
-                text.Length > 6 && " \t\r\n(".Contains(text[6]));
+        // Preserve the exact SQL. Only the pinned engine parses the statement.
+        var text = sql.GetString()!;
+        Require(text.Length != 0 && !text.Contains('\0'));
         using var data = new MemoryStream();
         using var w = new BinaryWriter(data);
         Put(w, Utf8.GetBytes(text));
@@ -126,12 +126,7 @@ sealed partial record Query(byte[] Input)
             catch (IOException) { /* Early refusal. Still require a clean terminal result. */ }
             finally { child.StandardInput.Close(); }
             await Task.WhenAll(receive, discard, child.WaitForExitAsync(timeout.Token));
-            if (child.ExitCode != 0)
-                throw new Rejected(child.ExitCode switch
-                {
-                    2 => "REFUSED", 3 => "LIMIT", 5 => "INTERRUPTED", 6 => "BUSY",
-                    7 => "QUERY_FAILED", _ => "UNAVAILABLE"
-                });
+            CheckExit(child.ExitCode);
             return Decode(output);
         }
         catch (OperationCanceledException) when (timeout.IsCancellationRequested && !cancel.IsCancellationRequested)
@@ -146,6 +141,15 @@ sealed partial record Query(byte[] Input)
                 await child.WaitForExitAsync();
             }
         }
+    }
+
+    private static void CheckExit(int code)
+    {
+        if (code != 0) throw new Rejected(code switch
+        {
+            2 => "REFUSED", 3 => "LIMIT", 5 => "INTERRUPTED", 6 => "BUSY",
+            7 => "QUERY_FAILED", _ => "UNAVAILABLE"
+        });
     }
 
     private static async Task Receive(Stream source, MemoryStream output, CancellationToken token)
