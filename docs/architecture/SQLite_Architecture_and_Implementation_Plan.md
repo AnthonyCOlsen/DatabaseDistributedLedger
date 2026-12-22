@@ -373,8 +373,8 @@ ABC/
     STAT/                        # disposable status cache; rebuilt/rotated independently
     DEL1/                        # optional retired STAT directory pending cleanup
     eventlog/                    # target-bound SQL Engine events and health receipts
-    # File-backed SQLite companions, private stages and other database-specific
-    # state also reside under ABC/. Section 11.1 does not prescribe new leaf names.
+    # All other SQL Engine files for this database, including SQLite sidecars
+    # and private replay images, also reside under ABC/. See section 11.1.
 ```
 
 **Manifest JSON Version 2 (Owner-approved ARCH-012; previously approved Version 1 remains historical):** UTF-8 without BOM, one JSON object, field names shown, strict types and duplicate-field rejection; writer uses compact deterministic field ordering and final LF, reader accepts independent whitespace/property order. Unknown required fields or unknown versions are not interpreted silently. Example of a new unbound instance:
@@ -442,22 +442,21 @@ For `ABC.DLDB`, place `ABC/` next to the resolved main database path. **No `.DLI
 
 ### 11.1 Per-database file layout
 
-**Required layout.** For a resolved target `P/ABC.DLDB`, the only entries in `P/` belonging to that database are the main file `ABC.DLDB` and the directory `ABC/`. This limits placement, not existence. A missing projection does not invalidate the support directory or authorize creation of a new identity. Other independently bound databases may have their own pairs in `P/`.
+**SQL Engine files.** For `P/ABC.DLDB`, the UDDL SQL Engine may create only the main file `ABC.DLDB` and the support directory `ABC/` in `P/` for this database. All other SQL Engine files for this database, including short-lived files, must reside physically under `P/ABC/` throughout creation, ordinary operation, replay, interrupted recovery and cleanup. A missing projection does not invalidate the support directory or authorize creation of a new identity. Other databases may have their own pairs in `P/`.
 
-All other files specific to this database must physically reside within `P/ABC/`, including during creation, ordinary operation, replay, interrupted recovery and cleanup. The rule covers the following files.
+- Keep the live image's file-backed WAL, shared memory (SHM), rollback journals and temporary files under `P/ABC/`.
+- Keep private replay images, their own SQLite companions, staged replacements and SQL Engine recovery files under `P/ABC/`, including when the Ledger Service initiates replay.
+- Keep the SQL Engine's target-bound event records and health receipts in `P/ABC/eventlog/`.
 
-- File-backed WAL, shared memory (SHM), rollback journals and temporary files for both the live image and each private image.
-- Identity, keys, configuration, signed history, local archives, advisory state, per-database logs and health receipts.
-- Database-specific locks, fences, checkpoints, journals, registration and installation evidence, staged replacements and recovery artifacts.
-- Client files dedicated to this database, including setup records, frozen requests, transmission records and recovery evidence.
+**Database contents.** Keep signed blocks in `P/ABC/BLK/`, advisory status in `P/ABC/STAT/` and retired status trees in `P/ABC/DELn/`. Local archives retain their existing locations under `P/ABC/`. These belong to the database even when the Ledger Service maintains them. The instance manifest, encrypted signing key and optional instance configuration retain their locations directly under `P/ABC/`.
 
-Classify files by what they serve. A dedicated file remains in scope regardless of which component creates it. Keep private records separate within `P/ABC/` and preserve their independent backup and recovery requirements. The service-wide log, even on a single-target host, still follows the [event log contract](UDDL_EVENT_LOG_CONTRACT.md). This rule does not relocate shared installation or service files. Retain all existing isolation, access, identity and durability requirements within the support tree. Containment grants no new access to private state.
+**Ledger Service operations.** The SQL Engine placement rule does not govern the Ledger Service's internal file structure. Its registry, location records, credentials, request journals, independent checkpoints and recovery evidence may reside outside `P/ABC/` even when specific to one target. The service-wide log remains in the provisioned service directory under the [event log contract](UDDL_EVENT_LOG_CONTRACT.md). Separately managed client request spools retain their existing storage and recovery requirements. Preserve all existing access, isolation, identity, backup and durability requirements. Containment grants no new access to private state.
 
 **SQLite integration.** [SQLite normally derives sidecar paths beside the database](https://www.sqlite.org/tempfiles.html). Files such as `P/ABC.DLDB-wal`, `P/ABC.DLDB-shm` and `P/ABC.DLDB-journal` would violate this layout even temporarily. The UDDL SQLite engine must resolve the correct physical paths before use, including VFS shared-memory operations. Keep SQLite's transaction, locking, snapshot, checkpoint and recovery semantics. Readers, writers, installation, recovery and cleanup must agree on one set per image. Do not move live sidecars, share them between A and B, follow aliases outside the root, or fall back to adjacent files.
 
-**Implementation gap.** At [revision e8c391c](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/tree/e8c391c2f2daa43ae4db49bd638f0b9d5ca06d81), registered Linux checks still derive adjacent sidecars, staging uses the parent's `.uddl-wal-stages/`, and registration requires disjoint service, checkpoint and instance roots. Coordinated changes to SQLite path handling, registration, provisioning and recovery are required. If existing files cannot be securely paired and reconciled, preserve the evidence and keep affected access closed. This requirement does not authorize migration, deletion or a change to shared storage.
+**Implementation gap.** At [revision e8c391c](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/tree/e8c391c2f2daa43ae4db49bd638f0b9d5ca06d81), registered Linux checks derive adjacent sidecars and staging uses the parent's `.uddl-wal-stages/`. Both paths require correction. Separate Ledger Service and checkpoint roots are compatible with this layout. If existing files cannot be securely paired and reconciled, preserve the evidence and keep affected access closed. This requirement does not authorize migration or deletion.
 
-**Verification.** Observe resolved file operations as well as the directory tree across first open, concurrent reads and commits, checkpoint, close, replay, interrupted replacement and restart. With two databases in one parent, verify that all database-specific files other than each main image stay within their respective support trees. Include transient files, client setup and request records, registration and recovery evidence. Confirm that missing or conflicting recovery evidence cannot cause an empty replacement, cross-image pairing or false readiness.
+**Verification.** Observe resolved file operations and the directory tree across first open, concurrent reads and commits, checkpoint, close, replay, interrupted replacement and restart. With two databases in one parent, verify that the SQL Engine keeps each database's supporting files, including transient files and private images, in the correct support directory. Check that each database retains its own `BLK/` and `STAT/` trees under its support directory. Verify independent Ledger Service recovery without assuming its files are under `ABC/`. Confirm that missing or conflicting recovery evidence cannot cause an empty replacement, cross-image pairing or false readiness.
 
 ## 12. Separate `BLK` and `STAT` trees and full-replay rotation — OWNER APPROVED
 
