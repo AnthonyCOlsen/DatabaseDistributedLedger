@@ -7,7 +7,7 @@ namespace UserDimensions.Ledger;
 // Keep the exact configured module pinned while the projector uses its API.
 [SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
-internal sealed class ProjectionNativeImage : IDisposable
+internal sealed partial class ProjectionNativeImage : IDisposable
 {
     private const string ManifestLeaf = "projection-engine.v1.json";
     private const string ModuleLeaf = "sqlite3.projector.dll";
@@ -119,6 +119,17 @@ internal sealed class ProjectionNativeImage : IDisposable
 
     public void Dispose()
     {
+#if UDDL_WIN_OWNER_COMPONENT
+        lock (stageLock)
+        {
+            retireModule = true;
+            if (stageCall is null) DisposeModule();
+        }
+    }
+
+    private void DisposeModule()
+    {
+#endif
         if (library != IntPtr.Zero) { NativeLibrary.Free(library); library = IntPtr.Zero; }
         pinnedModule.Dispose();
     }

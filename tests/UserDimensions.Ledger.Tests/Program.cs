@@ -106,6 +106,12 @@ if (args is ["--wal-writer-component", ..])
     return 0;
 }
 #endif
+if (args is ["--windows-private-wal-stage"])
+{
+    if (!OperatingSystem.IsWindows()) return 2;
+    Tests.WindowsRegisteredStageControls();
+    return Tests.Finish();
+}
 if (args is ["--wal-admission"]) { WalAdmissionTests.Run(); return 0; }
 if (OperatingSystem.IsWindows() && args is ["--projection-push-cost"])
 { Tests.PushCost().GetAwaiter().GetResult(); return 0; }

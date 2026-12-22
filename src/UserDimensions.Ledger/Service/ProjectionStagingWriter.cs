@@ -643,7 +643,9 @@ internal static partial class ProjectionStagingWriter
 
         public void Dispose()
         {
-#if UDDL_WAL_TARGET_READER
+#if UDDL_WIN_OWNER_COMPONENT
+            if (Borrowed) return; // Native owner alone closes the borrowed connection.
+#elif UDDL_WAL_TARGET_READER
             if (ledgerFile)
             {
                 Verify(api.CloseLedger(handle, drained ? 1 : 0));
@@ -663,7 +665,7 @@ internal static partial class ProjectionStagingWriter
             return result;
         }
         internal long Integer() => api.ColumnInt64(handle, 0);
-#if UDDL_WAL_TARGET_READER
+#if UDDL_WAL_TARGET_READER || UDDL_WIN_OWNER_COMPONENT
         internal long IntegerAt(int column) => api.ColumnInt64(handle, column);
 #endif
         internal string? Text() => Marshal.PtrToStringUTF8(api.ColumnText(handle, 0));

@@ -1,7 +1,6 @@
 // Compile only as a standalone synthetic control. No SQLite library or database.
-#define main unused_helper_entry
-#include "../read.c"
-#undef main
+#include <stdio.h>
+#include "../query_policy.inc"
 #define CHECK(expr) do { if (!(expr)) return __LINE__; } while (0)
 
 int main(void) {

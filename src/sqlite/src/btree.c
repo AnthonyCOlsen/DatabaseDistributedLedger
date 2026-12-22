@@ -2598,6 +2598,9 @@ int sqlite3BtreeOpen(
   ** B-tree, including ATTACH/VACUUM destinations or temporary databases,
   ** may reach pager recovery or a write transaction in the interim. */
   if( !isMemdb && !sqlite3IsMemdb(pVfs)
+#ifdef UDDL_WIN_ISSUED_STAGE_COMPONENT
+      && !uddlIssuedBtree(db,pVfs,zFilename,vfsFlags)
+#endif
 #if defined(UDDL_WAL_READER) || defined(UDDL_WAL_PROJECTOR)
       && !PILOT_MAIN(zFilename,vfsFlags)
 #elif defined(UDDL_WAL_TARGET_WRITER)
@@ -3388,6 +3391,12 @@ static int lockBtree(BtShared *pBt){
       }
     }else
 #endif
+#ifdef UDDL_WIN_ISSUED_STAGE_COMPONENT
+    if( !sqlite3PagerIsMemdb(pBt->pPager) ){
+      if( !uddlIssuedPager(pBt->pPager) || memcmp(page1,"UDDL database 1",16) )
+        goto page1_init_failed;
+    }else
+#endif
     if( memcmp(page1, zMagicHeader, 16)!=0 ){
       goto page1_init_failed;
     }
@@ -3601,6 +3610,12 @@ static int newDatabase(BtShared *pBt){
 #ifdef UDDL_WAL_TARGET_WRITER
   if( !sqlite3PagerIsMemdb(pBt->pPager) ){
     if( !uddlWriterSeed ) return SQLITE_CANTOPEN;
+    memcpy(data,"UDDL database 1",16);
+  }else
+#endif
+#ifdef UDDL_WIN_ISSUED_STAGE_COMPONENT
+  if( !sqlite3PagerIsMemdb(pBt->pPager) ){
+    if( !uddlIssuedPager(pBt->pPager) ) return SQLITE_CANTOPEN;
     memcpy(data,"UDDL database 1",16);
   }else
 #endif

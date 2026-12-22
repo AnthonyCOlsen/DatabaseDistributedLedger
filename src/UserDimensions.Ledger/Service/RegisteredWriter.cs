@@ -1,4 +1,4 @@
-#if UDDL_WAL_TARGET_READER
+#if UDDL_WAL_TARGET_READER || UDDL_WIN_OWNER_COMPONENT
 using System.Runtime.Versioning;
 using System.Runtime.InteropServices;
 
@@ -14,16 +14,64 @@ internal static partial class ProjectionStagingWriter
 
     private sealed partial class Database
     {
-        private readonly bool ledgerFile;
         private bool drained;
+#if UDDL_WIN_OWNER_COMPONENT
+        // Synchronous borrow inside the one native stage callback. The
+        // projector owns sqlite3_close and its separate cleanup result.
+        private readonly WindowsStageIngress? ingress;
+        private readonly IntPtr session;
+        private readonly ProjectionNativeImage.InspectStage? inspect;
+        internal bool Borrowed => ingress is not null;
+        internal bool Drained => drained;
 
-        internal Database(ProjectionNativeImage engine, string path, bool seed)
+        internal Database(ProjectionSqliteApi api, WindowsStageIngress ingress, IntPtr session,
+            IntPtr db, IntPtr inspect)
+        {
+            RequireWal(db != IntPtr.Zero && session != IntPtr.Zero && inspect != IntPtr.Zero);
+            this.api = api;
+            this.ingress = ingress;
+            this.session = session;
+            this.handle = db;
+            this.inspect = Marshal.GetDelegateForFunctionPointer<ProjectionNativeImage.InspectStage>(inspect);
+        }
+
+        internal byte[] ObserveStage(int phase)
+        {
+            IntPtr memory = IntPtr.Zero;
+            long size = 0;
+            try
+            {
+                ingress!.CheckIssued(session, (owner, evidence) =>
+                    inspect!(owner, evidence, phase, out memory, out size));
+                if (phase != 2)
+                {
+                    RequireWal(memory == IntPtr.Zero && size == 0);
+                    return Array.Empty<byte>();
+                }
+                RequireWal(memory != IntPtr.Zero && size is >= 100 and <= MaxImageBytes);
+                var copy = new byte[(int)size];
+                Marshal.Copy(memory, copy, 0, copy.Length);
+                return copy;
+            }
+            finally { if (memory != IntPtr.Zero) api.Free(memory); }
+        }
+
+        internal byte[] Pages(bool preview)
+        {
+            RequireWal(!preview);
+            return ObserveStage(2);
+        }
+#else
+        private readonly bool ledgerFile;
+
+        internal Database(ProjectionNativeImage engine, RegisteredOpenImage image)
         {
             api = engine.Api;
             ledgerFile = true;
-            Verify(api.OpenLedger(path, out handle, seed ? 1 : 0));
+            Verify(api.OpenLedger(image.ActiveMain, out handle, image.IsStage ? 1 : 0));
         }
 
+#endif
         internal void RequireWalMode()
         {
             using var mode = Prepare("PRAGMA journal_mode");
@@ -32,6 +80,7 @@ internal static partial class ProjectionStagingWriter
                 Integer("PRAGMA busy_timeout") == 0);
         }
 
+#if UDDL_WAL_TARGET_READER
         internal byte[] Pages(bool preview)
         {
             Verify(api.LedgerPages(handle, preview ? 1 : 0, out var memory, out long size));
@@ -45,6 +94,7 @@ internal static partial class ProjectionStagingWriter
             finally { api.Free(memory); }
         }
 
+#endif
         internal void Integrity()
         {
             using var check = Prepare("PRAGMA quick_check");
@@ -60,6 +110,50 @@ internal static partial class ProjectionStagingWriter
         }
     }
 
+    // Same fresh-stage transaction for the existing Linux writer and
+    // the disabled Windows component. No append, reservations or promotion.
+    private static (byte[] Map, byte[] Progress, byte[] Pages) RunStageTransaction(
+        Database db, ProjectionReplayPlan cut, ProjectionReplayImage image,
+        Guid generation, Guid checkpoint, CancellationToken stop)
+    {
+        db.RequireWalMode();
+        db.Execute("BEGIN IMMEDIATE");
+#if UDDL_WIN_OWNER_COMPONENT
+        db.ObserveStage(0);
+#endif
+        var (map, progress) = ApplyCut(db, cut, image, generation, checkpoint, stop);
+#if UDDL_WIN_OWNER_COMPONENT
+        db.ObserveStage(1);
+#endif
+        stop.ThrowIfCancellationRequested();
+        db.Execute("COMMIT");
+        db.Execute("BEGIN");
+        db.Integrity();
+        RequireWal(db.ReadBlob(WalMap).SequenceEqual(map) && db.ReadBlob(WalProgress).SequenceEqual(progress));
+        var pages = db.Pages(false);
+        db.Execute("COMMIT");
+        db.Drain();
+        return (map, progress, pages);
+    }
+
+#if UDDL_WIN_OWNER_COMPONENT
+    internal sealed record PrivateReadback(byte[] Pages, string ImageHash, string MapHash, string ProgressHash);
+
+    [SupportedOSPlatform("windows")]
+    internal static PrivateReadback ApplyBorrowedStage(ProjectionSqliteApi api, WindowsStageIngress ingress,
+        IntPtr session, IntPtr handle, IntPtr inspect, ProjectionReplayPlan cut, ProjectionReplayImage image,
+        Guid generation, Guid checkpoint, CancellationToken stop)
+    {
+        var db = new Database(api, ingress, session, handle, inspect);
+        var (map, progress, pages) = RunStageTransaction(db, cut, image, generation, checkpoint, stop);
+        RequireWal(db.Drained);
+        var hash = Binary.Sha512(pages);
+        var result = DecodeProgress(progress, generation, checkpoint, hash, cut.Target);
+        RequireWal(result.HistoryDigest == cut.HistoryDigest && result.CutoffUtcMs == cut.CutoffUtcMs &&
+            result.Applied.SequenceEqual(cut.EventIds.Zip(cut.SignedHashes, KeyValuePair.Create)));
+        return new(pages, hash, Binary.Sha512(map), Binary.Sha512(progress));
+    }
+#else
     // The installed file may inherit a provisioned read ACL. Keep even a
     // closed replacement behind a service-only directory until publication.
     internal static string WalStageRoot(string parent, bool create = false)
@@ -88,19 +182,9 @@ internal static partial class ProjectionStagingWriter
         _ = ProjectionPhysicalStorage.PhysicalPath(path);
         var checkpoint = Guid.NewGuid();
         byte[] map, progress, pages;
-        using (var db = new Database(engine, path, true))
+        using (var db = new Database(engine, RegisteredOpenImage.ForIssuedStage(cut.Target, path, name)))
         {
-            db.RequireWalMode();
-            db.Execute("BEGIN IMMEDIATE");
-            (map, progress) = ApplyCut(db, cut, image, generation, checkpoint, stop);
-            stop.ThrowIfCancellationRequested();
-            db.Execute("COMMIT");
-            db.Execute("BEGIN");
-            db.Integrity();
-            RequireWal(db.ReadBlob(WalMap).SequenceEqual(map) && db.ReadBlob(WalProgress).SequenceEqual(progress));
-            pages = db.Pages(false);
-            db.Execute("COMMIT");
-            db.Drain();
+            (map, progress, pages) = RunStageTransaction(db, cut, image, generation, checkpoint, stop);
         }
         RequireNoSidecars(path);
         var hash = Binary.Sha512(pages);
@@ -157,7 +241,7 @@ internal static partial class ProjectionStagingWriter
             try
             {
                 RequireWal(engine.ModuleHash == moduleHash);
-                db = new Database(engine, path, false);
+                db = new Database(engine, RegisteredOpenImage.ForTarget(target));
                 try
                 {
                     db.RequireWalMode();
@@ -270,5 +354,6 @@ internal static partial class ProjectionStagingWriter
             engine.Dispose();
         }
     }
+#endif
 }
 #endif

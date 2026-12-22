@@ -1,6 +1,8 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 
@@ -112,7 +114,24 @@ public sealed class DurableFiles(Action<string>? checkpoint = null)
     internal void PublishProjectionFence(string path, byte[] bytes)
         => PublishCore(path, bytes, replace: false, projectionReaderAccess: true);
 
-    private void PublishCore(string path, byte[] bytes, bool replace, bool projectionReaderAccess)
+    internal void PublishPrivateCredential(string path, byte[] bytes)
+        => PublishCore(path, bytes, replace: false, projectionReaderAccess: false, privateCredential: true);
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static FileStream CreateCredentialTemporary(string temporary)
+    {
+        // The token's default owner may be a group. Specify the service user
+        // at CREATE_NEW, leaving access rules to the private parent's inheritance.
+        using var identity = WindowsIdentity.GetCurrent();
+        var security = new FileSecurity();
+        security.SetOwner(identity.User ?? throw new UnauthorizedAccessException("No service identity."));
+        const FileSystemRights write = FileSystemRights.Write | FileSystemRights.ReadPermissions | FileSystemRights.Synchronize;
+        return new FileInfo(temporary).Create(FileMode.CreateNew, write, FileShare.None, 4096,
+            FileOptions.WriteThrough, security);
+    }
+
+    private void PublishCore(string path, byte[] bytes, bool replace, bool projectionReaderAccess,
+        bool privateCredential = false)
     {
         Paths.Safe(path); Errors.Require(!System.IO.Directory.Exists(path), "OUTPUT_EXISTS", 4, "Destination is a directory.");
         if (!replace) Errors.Require(!File.Exists(path), "OUTPUT_EXISTS", 4, "Destination already exists.");
@@ -126,7 +145,9 @@ public sealed class DurableFiles(Action<string>? checkpoint = null)
         Checkpoint("before-write:" + Path.GetFileName(path));
         // Temp remnants are preserved on failure for explicit diagnosis/recovery.
         using (var stream = ProductStorageEventLog.ObserveIo(path, "CREATE", () =>
-            new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough), null))
+            privateCredential && OperatingSystem.IsWindows()
+                ? CreateCredentialTemporary(temporary)
+                : new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough), null))
         {
             if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(temporary, UnixFileMode.UserRead | UnixFileMode.UserWrite);
             ProductStorageEventLog.Run(path,"WRITE",()=>stream.Write(bytes),true);

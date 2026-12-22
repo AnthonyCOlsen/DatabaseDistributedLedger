@@ -7,7 +7,7 @@ internal sealed record MutationRoutedProjectionExecution(MutationDatabaseTarget 
 
 [SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
-internal sealed class ProjectionExecutionWork(ProjectionReconstruction reconstruction, Guid replayId,
+internal sealed partial class ProjectionExecutionWork(ProjectionReconstruction reconstruction, Guid replayId,
     ProjectionReconstruction.Attempt? attempt, ProjectionApplicationContext owner,
     MutationDatabaseTarget target, OwnedProjectionHistory history,
     LedgerInstance.InstanceConfiguration config, IReadOnlySet<string>? prior, ProjectionNativeImage engine,
@@ -86,9 +86,7 @@ internal sealed class ProjectionExecutionWork(ProjectionReconstruction reconstru
         if (WalBase is not null)
             return BuildReplacement(history, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), stop);
 #endif
-        var cutoff = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - config.ProjectionDelaySeconds * 1000;
-        var plan = ProjectionReplayPlan.FromOwnedHistory(target, history, cutoff, stop,
-            prior, AppendProgress?.Applied);
+        var plan = PlanForBuild(stop);
         var stagingRoot = Path.GetDirectoryName(target.DatabasePath)!;
 #if UDDL_WAL_TARGET_READER
         if (AppendEvidence is not null) return new(plan, null);
@@ -99,6 +97,13 @@ internal sealed class ProjectionExecutionWork(ProjectionReconstruction reconstru
             : reconstruction.BuildPrivateStage(Attempt!, Owner, stagingRoot, plan, stop, Engine);
 #endif
         return new(plan, stage);
+    }
+
+    private ProjectionReplayPlan PlanForBuild(CancellationToken stop)
+    {
+        var cutoff = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - config.ProjectionDelaySeconds * 1000;
+        return ProjectionReplayPlan.FromOwnedHistory(target, history, cutoff, stop,
+            prior, AppendProgress?.Applied);
     }
 
     internal bool StillCurrent(IReadOnlyList<SignedBlock> observed, LedgerInstance.InstanceConfiguration observedConfig,

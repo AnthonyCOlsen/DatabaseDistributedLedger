@@ -47,7 +47,7 @@ sealed record Target(string Database, string Library, string Digest)
     }
 }
 
-sealed record Query(byte[] Input)
+sealed partial record Query(byte[] Input)
 {
     private static readonly UTF8Encoding Utf8 = new(false, true);
     private static readonly CultureInfo Invariant = CultureInfo.InvariantCulture;
@@ -110,6 +110,7 @@ sealed record Query(byte[] Input)
 
     public async Task<string> Execute(Target target, CancellationToken cancel)
     {
+        if (OperatingSystem.IsWindows()) return await ExecuteWindows(target, cancel);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         timeout.CancelAfter(TimeSpan.FromSeconds(15));
         using var child = new Process { StartInfo = target.Command() };

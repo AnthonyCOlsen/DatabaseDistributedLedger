@@ -1,5 +1,6 @@
 """Run the current platform's UDDL regressions and the offline C1 tool tests."""
 
+import argparse
 import importlib.util
 import os
 from pathlib import Path
@@ -14,12 +15,14 @@ LINUX_SUITES = ("default", "linux-local-persistence", "intent-progress-journal",
                 "frozen-intent-store", "event-log")
 
 
-def execute(command, directory, expected, summaries=0):
+def execute(command, directory, expected, summaries=0, drop_env=()):
     """Require positive completion evidence as well as a successful exit."""
     pending = set(expected)
     skipped = False
     optional = False
     env = dict(os.environ, DOTNET_ADD_GLOBAL_TOOLS_TO_PATH="false")
+    for name in drop_env:
+        env.pop(name, None)
     try:
         with subprocess.Popen(command, cwd=directory, env=env, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True, errors="replace") as child:
@@ -65,7 +68,11 @@ def developer():
         return "NOT RUN", 2, f"unsupported platform {sys.platform}"
     if not shell or not script.is_file() or not shutil.which("dotnet"):
         return "NOT RUN", 2, f"check shell, {script.name} and .NET SDK (global.json)"
-    return execute([shell, *args], ROOT, expected, summaries=len(expected))
+    # vcvars64 sets Platform=x64, which is not a managed solution configuration.
+    # Keep native compiler variables for the native controls, but do not pass
+    # that platform selection into the managed Developer child.
+    return execute([shell, *args], ROOT, expected, summaries=len(expected),
+                   drop_env=("PLATFORM",) if sys.platform == "win32" else ())
 
 
 def synthetic():
@@ -77,14 +84,35 @@ def synthetic():
                    TRIAGE, ["unittest count", "OK"])
 
 
+def windows_wal_components(native):
+    if sys.platform != "win32":
+        return "NOT RUN", 2, "Windows native tools required"
+    shell = shutil.which("pwsh") or shutil.which("powershell")
+    script = ROOT / "tests" / "native" / "run-wal-portable-windows.ps1"
+    if not shell or not shutil.which("cl") or not script.is_file():
+        return "NOT RUN", 2, "use Visual Studio x64 Native Tools PowerShell"
+    native = Path(native).resolve()
+    if not (native / "sqlite3.h").is_file() or not (native / "sqlite3.c").is_file():
+        return "NOT RUN", 2, "choose generated SQLite native build directory"
+    return execute([shell, "-NoProfile", "-NonInteractive", "-File", str(script),
+                    "-NativeBuildDirectory", str(native)], ROOT,
+                   ["WAL session call-sequence mock: 15/15 passed",
+                    "PASS synthetic pager observation, distinct mapping/locking facts, read-only/unlocked/wrong-method refusal.",
+                    "Portable Windows WAL component controls: PASS"])
+
 def main():
-    if len(sys.argv) != 1:
-        print("Usage: python tests/run.py (see tests/README.md)", file=sys.stderr)
-        return 2
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--windows-wal-components", metavar="NATIVE_BUILD_DIRECTORY",
+                        help="also run portable Windows WAL component controls (not installed qualification)")
+    args = parser.parse_args()
     results = []
     for name, run in (("UDDL Developer", developer), ("LangGraph synthetic", synthetic)):
         print(f"\n--- {name} ---", flush=True)
         results.append((name, *run()))
+
+    if args.windows_wal_components:
+        print("\n--- Windows WAL components ---", flush=True)
+        results.append(("Windows WAL components", *windows_wal_components(args.windows_wal_components)))
 
     print("\nCurrent platform results")
     for name, outcome, _, detail in results:
