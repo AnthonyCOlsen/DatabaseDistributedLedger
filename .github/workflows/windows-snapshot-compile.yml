@@ -1,0 +1,286 @@
+name: Windows x64 snapshot compile and prerequisite report
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      SOURCE_SHA: fdad7d37e0e53c0a9f4e8647d058ce72b4531c54
+      HARNESS_SHA: c77e39e949549d529bc6f7440bef700207f31efa
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: product
+    steps:
+      - name: Check out reviewed WAL source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: product
+          persist-credentials: false
+
+      - name: Check out the public synthetic test source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.HARNESS_SHA }}
+          path: harness
+          persist-credentials: false
+
+      - name: Verify source before setup
+        run: |
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:SOURCE_SHA) { throw 'Wrong WAL source' }
+          $harness = Join-Path $env:GITHUB_WORKSPACE 'harness'
+          $testHead = git -C $harness rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $testHead -cne $env:HARNESS_SHA) { throw 'Wrong test revision' }
+          $expected = @{
+            'tests/DeveloperTests/windows-qualification/snapshot.c' = 'f758c2752402dd5b0424a51019a301164dda1e18'
+            'tests/DeveloperTests/installed/client.c' = '46b0bc127ba803f69111ae6f01feb6ad019ec1b0'
+          }
+          foreach ($file in $expected.Keys) {
+            $blob = git -C $harness rev-parse "HEAD:$file"
+            if ($LASTEXITCODE -ne 0 -or $blob -cne $expected[$file]) { throw 'Wrong test source blob' }
+            git -C $harness diff --quiet HEAD -- $file
+            if ($LASTEXITCODE -ne 0) { throw 'Test input changed' }
+          }
+
+      - name: Select repository SDK
+        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          global-json-file: product/global.json
+
+      - name: Restore locked packages and build the registered pair
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdk = dotnet --version
+          if ($LASTEXITCODE -ne 0 -or $sdk -notmatch '^10\.0\.4\d\d$') { throw 'Expected SDK 10.0.4xx' }
+          $dotnet = (Get-Command dotnet.exe).Source
+          $pack = Join-Path (Split-Path $dotnet) 'packs\Microsoft.NETCore.App.Host.win-x64\10.0.16'
+          if (!(Test-Path -LiteralPath "$pack\runtimes\win-x64\native\nethost.dll" -PathType Leaf)) {
+            throw 'Missing installed win-x64 host pack 10.0.16 or nethost.dll'
+          }
+          dotnet restore UserDimensions.Ledger.slnx --locked-mode --verbosity quiet
+          if ($LASTEXITCODE -ne 0) { throw 'Locked restore failed' }
+
+          $locator = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $locator -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or !$vs) { throw 'Missing Visual Studio x64 C++ tools' }
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64' -or !$env:WindowsSdkDir -or
+              (Get-Command dotnet.exe).Source -ne $dotnet) { throw 'Unexpected x64 toolchain or SDK' }
+          foreach ($tool in 'cl.exe','link.exe','nmake.exe','dumpbin.exe') {
+            Get-Command $tool -CommandType Application -ErrorAction Stop | Out-Null
+          }
+          Write-Host "SDK $sdk, MSVC $env:VCToolsVersion, host pack 10.0.16"
+          # The packager checks x64 PE headers and both export sets using dumpbin.
+          & ./build/Build-Step2Package.ps1 -RegisteredWindowsWal -DotnetHostPack $pack -OutputRoot "$PWD\artifacts\wal-pilot"
+
+      - name: Verify WAL inventory and managed pin, compile the client and inspect imports
+        id: client
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dotnet = (Get-Command dotnet.exe).Source
+          $locator = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $locator -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or !$vs) { throw 'Missing Visual Studio x64 C++ tools' }
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64' -or !$env:WindowsSdkDir -or
+              (Get-Command dotnet.exe).Source -ne $dotnet) { throw 'Unexpected x64 toolchain or SDK' }
+          foreach ($tool in 'cl.exe','link.exe','nmake.exe','dumpbin.exe') {
+            Get-Command $tool -CommandType Application -ErrorAction Stop | Out-Null
+          }
+          $root = Join-Path $PWD 'artifacts\wal-pilot'
+          $pkg = Join-Path $root 'package'
+          $receipt = Join-Path $root 'package-manifest.json'
+          $m = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json
+          if ($m.format -cne 'uddl-step2-build-package-v1' -or $m.platform -cne 'win-x64' -or
+              $m.nativeSelection -cne 'UDDL_NATIVE=1 UDDL_WIN_REGISTERED_WAL=1' -or
+              $m.qualification -cne 'compile_and_link_only' -or $m.tests -cne 'NOT_RUN' -or
+              $m.installed -ne $false -or $m.serviceStarted -ne $false -or $m.wal.installed -ne $false) {
+            throw 'Expected a compile-only Windows WAL receipt'
+          }
+          $files = @{}
+          foreach ($item in Get-ChildItem -LiteralPath $pkg -File -Force -Recurse) {
+            $name = [IO.Path]::GetRelativePath($pkg, $item.FullName)
+            $files.Add($name, $item)
+          }
+          $total = $files.Count
+          foreach ($entry in $m.files) {
+            $item = $files[$entry.path]
+            if (!$item -or $item.Length -ne $entry.bytes -or
+                (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash -ne $entry.sha256) {
+              throw 'Missing, duplicate or mismatched package entry'
+            }
+            $files.Remove($entry.path)
+          }
+          if ($files.Count) { throw 'Unlisted package files' }
+          $pack = Join-Path (Split-Path (Get-Command dotnet.exe).Source) 'packs\Microsoft.NETCore.App.Host.win-x64\10.0.16'
+          if ($m.hostPack -ne $pack -or (Get-FileHash "$pkg\nethost.dll").Hash -ne
+              (Get-FileHash "$pack\runtimes\win-x64\native\nethost.dll").Hash) { throw 'Host pack mismatch' }
+          $reader = (Get-FileHash "$pkg\sqlite3.dll").Hash.ToLowerInvariant()
+          $writer = (Get-FileHash "$pkg\projector\sqlite3.projector.dll").Hash.ToLowerInvariant()
+          if ($reader -ne (Get-FileHash "$root\native\sqlite3.dll").Hash -or
+              $writer -ne (Get-FileHash "$root\native\sqlite3.projector.dll").Hash) {
+            throw 'Packaged images differ from export-checked binaries'
+          }
+          $descriptor = Get-Content "$pkg\projector\projection-engine.v1.json" -Raw | ConvertFrom-Json
+          if ($reader -eq $writer -or $reader -cne $m.wal.reader_sha256 -or
+              $writer -cne $m.wal.projector_sha256 -or $descriptor.format -cne 'UDDL-PROJECTION-ENGINE' -or
+              $descriptor.version -ne 1 -or $descriptor.sqlite_sha256 -cne $writer) {
+            throw 'Reader, writer or descriptor mismatch'
+          }
+
+          function Read-AssemblyPins($path) {
+            $stream = [IO.File]::OpenRead($path)
+            try {
+              $pe = [System.Reflection.PortableExecutable.PEReader]::new($stream)
+              $md = [System.Reflection.Metadata.PEReaderExtensions]::GetMetadataReader($pe)
+              foreach ($handle in $md.GetAssemblyDefinition().GetCustomAttributes()) {
+                $attr = $md.GetCustomAttribute($handle)
+                if ($attr.Constructor.Kind -ne 'MemberReference') { continue }
+                $ctor = $md.GetMemberReference([System.Reflection.Metadata.MemberReferenceHandle]$attr.Constructor)
+                if ($ctor.Parent.Kind -ne 'TypeReference') { continue }
+                $type = $md.GetTypeReference([System.Reflection.Metadata.TypeReferenceHandle]$ctor.Parent)
+                if ($md.GetString($type.Namespace) -cne 'System.Reflection' -or
+                    $md.GetString($type.Name) -cne 'AssemblyMetadataAttribute') { continue }
+                $blob = $md.GetBlobReader($attr.Value)
+                if ($blob.ReadUInt16() -ne 1) { throw 'Invalid assembly attribute' }
+                if ($blob.ReadSerializedString() -ceq 'UddlWindowsProjectorSha256') {
+                  $blob.ReadSerializedString()
+                }
+              }
+            } finally {
+              if ($pe) { $pe.Dispose() }
+              $stream.Dispose()
+            }
+          }
+          $pins = @(Read-AssemblyPins "$pkg\UserDimensions.Ledger.dll")
+          if ($pins.Count -ne 1 -or $pins[0] -cne $writer) { throw 'Managed projector pin mismatch' }
+          $digest = (Get-FileHash $receipt).Hash
+          @(
+            '## Windows x64 WAL compile and link passed'
+            "- Source $env:SOURCE_SHA"
+            "- Verified $total files, distinct role exports and projector binding"
+            "- Manifest SHA-256 $digest"
+            '- No installation, service startup or runtime tests'
+          ) >> $env:GITHUB_STEP_SUMMARY
+
+          $native = Join-Path $root 'native'
+          $lib = Join-Path $native 'sqlite3.lib'
+          $source = Join-Path $env:GITHUB_WORKSPACE 'harness\tests\DeveloperTests\windows-qualification\snapshot.c'
+          $out = Join-Path $env:RUNNER_TEMP 'snapshot-compile'
+          New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
+          if ((Get-FileHash "$pkg\sqlite3.h").Hash -ne (Get-FileHash "$native\sqlite3.h").Hash) {
+            throw 'Header mismatch'
+          }
+          if (!(Test-Path -LiteralPath $lib -PathType Leaf)) { throw 'Missing same-job reader import library' }
+          $archive = & dumpbin.exe /nologo /all $lib
+          if ($LASTEXITCODE -ne 0) { throw 'Import library inspection failed' }
+          $names = @($archive | ForEach-Object {
+            if ($_ -match '^\s*DLL name\s*:\s*(\S+)\s*$') { $Matches[1] }
+          } | Sort-Object -Unique)
+          if ($names.Count -ne 1 -or $names[0] -ine 'sqlite3.dll') { throw 'Wrong import library' }
+
+          & cl.exe /nologo /TC /std:c11 /W4 /c "/I$pkg" "/Fo$out\snapshot.obj" $source
+          if ($LASTEXITCODE -ne 0) { throw 'C11 compilation failed' }
+          $exe = Join-Path $out 'snapshot.exe'
+          & link.exe /nologo /MACHINE:X64 /SUBSYSTEM:CONSOLE "/OUT:$exe" "$out\snapshot.obj" $lib
+          if ($LASTEXITCODE -ne 0) { throw 'Client link failed' }
+          $headers = & dumpbin.exe /nologo /headers $exe
+          if ($LASTEXITCODE -ne 0 -or !($headers -match '^\s*8664 machine \(x64\)') -or
+              !($headers -match '^\s*20B magic # \(PE32\+\)')) { throw 'Expected x64 PE32+ client' }
+          $imports = & dumpbin.exe /nologo /imports $exe
+          if ($LASTEXITCODE -ne 0) { throw 'Client import inspection failed' }
+          $sqlite = @($imports | Where-Object { $_ -match '^\s*\S*sqlite\S*\.dll\s*$' })
+          if ($sqlite.Count -ne 1 -or $sqlite[0].Trim() -ine 'sqlite3.dll') { throw 'Wrong SQLite role' }
+          $symbols = & dumpbin.exe /nologo /imports:sqlite3.dll $exe
+          if ($LASTEXITCODE -ne 0) { throw 'Reader symbol inspection failed' }
+          foreach ($symbol in 'sqlite3_open_v2','sqlite3_db_readonly','sqlite3_step','sqlite3_close') {
+            if (!($symbols -cmatch ("\s" + $symbol + "\s*$"))) { throw "Missing import $symbol" }
+          }
+          if ((Get-FileHash $receipt).Hash -ne $digest) { throw 'Build receipt changed' }
+          if (@(Get-ChildItem $pkg -File -Force -Recurse).Count -ne $total) { throw 'Package count changed' }
+          foreach ($entry in $m.files) {
+            if ((Get-FileHash -LiteralPath (Join-Path $pkg $entry.path)).Hash -ne $entry.sha256) {
+              throw 'Package changed'
+            }
+          }
+          @(
+            '## Synthetic client compile and link passed'
+            "- Public test revision $env:HARNESS_SHA"
+            '- x64 PE32+ and reader imports verified statically'
+            '- Client execution NOT RUN'
+          ) >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Report read-only prerequisites without activating the fixture
+        if: always() && !cancelled()
+        working-directory: .
+        env:
+          CLIENT_STEP: ${{ steps.client.outcome }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $slot = 'UNKNOWN'
+          try {
+            $rows = @(Get-CimInstance -ClassName Win32_Service -Filter "Name='UDDLLedgerService'" -Property Name -OperationTimeoutSec 15)
+            $slot = if ($rows.Count -eq 0) { 'absent' } else { 'occupied' }
+          } catch { $slot = 'UNKNOWN' }
+          $runtime = 'UNKNOWN'
+          $machine = $key = $null
+          try {
+            $machine = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine','Registry32')
+            $key = $machine.OpenSubKey('SOFTWARE\dotnet\Setup\InstalledVersions\x64', $false)
+            $runtime = 'no registered candidate'
+            if ($key -and $key.GetValueKind('InstallLocation') -eq 'String') {
+              $location = $key.GetValue('InstallLocation')
+              if ($location -notmatch '^[A-Za-z]:\\') { throw 'Unexpected runtime root' }
+              $file = 'product\artifacts\wal-pilot\package\UserDimensions.Ledger.runtimeconfig.json'
+              $cfg = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
+              $framework = $cfg.runtimeOptions.framework
+              if ($framework.name -cne 'Microsoft.NETCore.App' -or $framework.version -notmatch '^10\.0\.\d+$') {
+                throw 'Unknown runtime configuration'
+              }
+              $missing = 0
+              foreach ($part in 'host\fxr','shared\Microsoft.NETCore.App') {
+                $leaf = if ($part -eq 'host\fxr') { 'hostfxr.dll' } else { 'coreclr.dll' }
+                $available = @(Get-ChildItem -Directory -LiteralPath (Join-Path $location $part) | Where-Object {
+                  $_.Name -match '^10\.0\.\d+$' -and [version]$_.Name -ge [version]$framework.version -and
+                    (Test-Path -LiteralPath (Join-Path $_.FullName $leaf) -PathType Leaf)
+                })
+                if (!$available.Count) { $missing++ }
+              }
+              if (!$missing) { $runtime = 'registered candidates present, loading unverified' }
+            }
+          } catch { $runtime = 'UNKNOWN' }
+          finally {
+            if ($key) { $key.Dispose() }
+            if ($machine) { $machine.Dispose() }
+          }
+          $verifier = 'UNKNOWN (optional probe inconclusive)'
+          $priorExit = [int](Get-Variable LASTEXITCODE -ValueOnly -ErrorAction SilentlyContinue)
+          try {
+            $metadata = & python.exe -I -B -c "import importlib.metadata as m; print(int(any(d.name == 'cryptography' for d in m.distributions())))" 2>$null
+            if ($LASTEXITCODE -eq 0 -and $metadata -eq '1') { $verifier = 'metadata present, unqualified' }
+            if ($LASTEXITCODE -eq 0 -and $metadata -eq '0') { $verifier = 'metadata absent' }
+          } catch { $verifier = 'UNKNOWN (optional probe inconclusive)' }
+          finally {
+            # Actions propagates the last native exit code even after a handled failure.
+            $global:LASTEXITCODE = $priorExit
+          }
+          @(
+            '## Installed qualification HOLD'
+            "- Package verification and client compile step $env:CLIENT_STEP"
+            "- Registered x64 runtime $runtime"
+            "- Temporary service slot $slot"
+            "- Independent signature verifier $verifier"
+            '- Service identity and offline context UNKNOWN'
+            '- Application, collector and deployment identities UNKNOWN'
+            '- Protected NTFS storage and fresh destinations UNKNOWN'
+            '- Fixture ownership, log continuity and module attribution UNKNOWN'
+            '- Service and runtime tests NOT RUN'
+          ) >> $env:GITHUB_STEP_SUMMARY
