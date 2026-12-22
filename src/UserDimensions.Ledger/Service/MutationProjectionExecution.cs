@@ -35,10 +35,8 @@ internal sealed partial class ProjectionExecutionWork(ProjectionReconstruction r
             if (reservationStarted) return;
             try
             {
-                var parent = Path.GetDirectoryName(Plan.Target.DatabasePath)!;
-#if UDDL_WAL_TARGET_READER
-                parent = ProjectionStagingWriter.WalStageRoot(parent);
-#endif
+                var parent = ProjectionStagingWriter.StageDirectory(Plan.Target);
+                ProjectionStagingWriter.RequireNoSidecars(Stage.Path);
                 if (OperatingSystem.IsLinux()) LinuxDurableFiles.RemoveProjectionStage(parent, Stage.Path, Stage.ImageHash);
                 else if (OperatingSystem.IsWindows())
                     MutationDisposableHost.RemoveUnreservedProjectionStage(parent, Stage.Path, Stage.ImageHash);

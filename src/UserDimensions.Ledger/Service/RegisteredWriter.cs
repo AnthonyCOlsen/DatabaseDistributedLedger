@@ -68,7 +68,7 @@ internal static partial class ProjectionStagingWriter
         {
             api = engine.Api;
             ledgerFile = true;
-            Verify(api.OpenLedger(image.ActiveMain, out handle, image.IsStage ? 1 : 0));
+            Verify(api.OpenLedger(image.Proposed().Main, out handle, image.IsStage ? 1 : 0));
         }
 
 #endif
@@ -156,12 +156,14 @@ internal static partial class ProjectionStagingWriter
 #else
     // The installed file may inherit a provisioned read ACL. Keep even a
     // closed replacement behind a service-only directory until publication.
-    internal static string WalStageRoot(string parent, bool create = false)
+    internal static string WalStageRoot(MutationDatabaseTarget target, bool create = false)
     {
         if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException();
-        var root = Path.Combine(Paths.Absolute(parent), ".uddl-wal-stages");
+        var paths = RegisteredImagePaths.Live(target);
+        var parent = Path.GetDirectoryName(paths.Main)!;
+        var root = paths.StageRoot;
         LinuxServicePaths.RequireParents(root, LinuxServicePaths.EffectiveUid());
-        if (create) new DurableFiles().Directory(root);
+        if (create) new DurableFiles().EnsureStageDirectory(paths);
         LinuxServicePaths.RequirePrivateRoot(root);
         RequireWal(LinuxServicePaths.Inspect(root).MountId == LinuxServicePaths.Inspect(parent).MountId);
         return root;
@@ -173,7 +175,10 @@ internal static partial class ProjectionStagingWriter
     {
         MutationPrivateStorage.ValidatePrivateRoot(engine.PrivateRoot, requireProtected: true);
         var name = ".uddl-projection-" + Guid.NewGuid().ToString("N") + ".stage";
-        var path = Path.Combine(WalStageRoot(parent, create: true), name);
+        var live = RegisteredImagePaths.Live(cut.Target);
+        RequireWal(Paths.Absolute(parent) == Path.GetDirectoryName(live.Main));
+        var path = live.PrivateStage(name).Main;
+        RequireWal(WalStageRoot(cut.Target, create: true) == Path.GetDirectoryName(path));
         RequireWal(generation != Guid.Empty);
         RequireNoSidecars(path);
         stop.ThrowIfCancellationRequested();
@@ -212,6 +217,7 @@ internal static partial class ProjectionStagingWriter
         private readonly ProjectionNativeImage engine;
         private readonly Database db;
         private readonly WalReaderFiles files;
+        private readonly RegisteredImagePaths paths;
         private bool failed, disposed;
 
         internal VerifiedProgress Current { get; private set; }
@@ -222,19 +228,23 @@ internal static partial class ProjectionStagingWriter
             string moduleHash)
         {
             this.target = target;
-            string path = target.DatabasePath;
+            paths = RegisteredImagePaths.Live(target);
+            string path = paths.Main;
+            RequireAbsentCompanions(path); // Quarantine unresolved adjacent legacy evidence.
             uint service = LinuxServicePaths.EffectiveUid();
             RequireWal(service is > 0 and < uint.MaxValue && Paths.Absolute(path) == path &&
-                !Paths.ExistsOrRefuse(path + "-journal"));
+                !Paths.ExistsOrRefuse(paths.Journal));
             LinuxServicePaths.RequireParents(path, service);
+            LinuxServicePaths.RequireParents(paths.Wal, service);
             LinuxDurableFiles.ObserveWalFile(path);
             var main = LinuxServicePaths.Inspect(path);
             var mount = LinuxServicePaths.Inspect(Path.GetDirectoryName(path)!).MountId;
-            RequireWal(main.Owner == service && main.Links == 1 && (main.Mode & 0xf012) == 0x8000 &&
+            RequireWal(LinuxServicePaths.Inspect(paths.SupportRoot).MountId == mount &&
+                main.Owner == service && main.Links == 1 && (main.Mode & 0xf012) == 0x8000 &&
                 main.MountId == mount && main.Inode != 0);
             // Never ask SQLite to initialize an unpaired or foreign sidecar.
-            bool hasWal = Paths.ExistsOrRefuse(path + "-wal");
-            RequireWal(hasWal == Paths.ExistsOrRefuse(path + "-shm"));
+            bool hasWal = Paths.ExistsOrRefuse(paths.Wal);
+            RequireWal(hasWal == Paths.ExistsOrRefuse(paths.Shm));
             WalReaderFiles? before = hasWal ? WalReaderFiles.ObserveWriter(path) : null;
             if (!hasWal) RequireWal(ProjectionImageInstaller.MatchesClosedImage(path, confirmed.ImageHash));
             engine = ProjectionNativeImage.OpenInstalled(root);
@@ -248,6 +258,7 @@ internal static partial class ProjectionStagingWriter
                     files = WalReaderFiles.ObserveWriter(path);
                     RequireWal(files.Main == main.Inode && (before is null || before == files));
                     LinuxDurableFiles.ConfirmWalParent(path);
+                    LinuxDurableFiles.ConfirmWalParent(paths.Wal);
                     Current = Read(confirmed);
                 }
                 catch { db.Dispose(); throw; }
@@ -256,7 +267,7 @@ internal static partial class ProjectionStagingWriter
         }
 
         private void Named() => RequireWal(!disposed && !failed &&
-            !Paths.ExistsOrRefuse(target.DatabasePath + "-journal") &&
+            !Paths.ExistsOrRefuse(paths.Journal) &&
             WalReaderFiles.ObserveWriter(target.DatabasePath) == files);
 
         private VerifiedProgress Read(ProjectionInstallEvidence confirmed)
@@ -320,6 +331,7 @@ internal static partial class ProjectionStagingWriter
                     db.Execute("COMMIT");
                     transaction = false;
                     LinuxDurableFiles.ConfirmWalParent(target.DatabasePath);
+                    LinuxDurableFiles.ConfirmWalParent(paths.Wal);
                     var observed = Read(next);
                     Current = receipts.ConfirmReserved(next.ReplayId, observed);
                     return Current;
@@ -343,6 +355,7 @@ internal static partial class ProjectionStagingWriter
             _ = Read(confirmed);
             db.Drain();
             Dispose();
+            LinuxDurableFiles.ConfirmWalParent(paths.Wal);
             RequireWal(ProjectionImageInstaller.MatchesClosedImage(target.DatabasePath, confirmed.ImageHash));
         }
 

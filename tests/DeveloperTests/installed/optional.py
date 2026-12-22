@@ -178,6 +178,7 @@ def exercise(host, client, reg, digest, targets, count, again, snapshots):
         check(len(locations()) == (2-count if again else max(0,i+1-count)) and host.poll() is None,
               "registration count")
         print("PASS authenticated", path.name,"retained" if again else "new")
+    s.check_layout(*paths)
     expected = [t for t in targets[count:]]
     records = [json.loads(entry.read_bytes()) for entry in locations()]
     check(all(record["registry_id"] == reg["registry_id"] for record in records) and
@@ -212,6 +213,7 @@ def exercise(host, client, reg, digest, targets, count, again, snapshots):
         snapshots.append([cp,history,s.row_effects(before,history)])
     check(snapshots[0][0]["generation"] != snapshots[1][0]["generation"],"independent cuts")
     exchange(client,"pin","pinned",end)
+    s.check_layout(*paths)
     print("PASS concurrent COMMIT independent signed effects and distinct typed reads")
     north = expect_database(targets[0])
     rid = str(uuid4())
@@ -232,6 +234,7 @@ def exercise(host, client, reg, digest, targets, count, again, snapshots):
           "replay continuity")
     snapshots[0][0] = fresh
     exchange(client,"reopened","verified",end)
+    s.check_layout(*paths)
     for t,(cp,history,_) in zip(targets,snapshots):
         target = expect_database(t)
         check(s.signed_history(target) == history and s.status(target,end)[0]["applied_checkpoint"] == cp,
@@ -274,6 +277,7 @@ def main(count):
             check(exit_code == 0 and terminal["ok"] and terminal["operation"] == "service.stopped" and
                   terminal["registry_id"] == reg["registry_id"] and
                   not Path("/run/uddl/ledger.sock").exists(), "clean service stop")
+            s.check_layout(*paths, live=False)
             print("PASS stopped", "retained" if again else "initial")
     for t,(_,_,effects) in zip(targets,snapshots):
         target = expect_database(t)

@@ -182,6 +182,25 @@ internal sealed class ProjectionInstallReceipt(string serviceRoot, MutationDatab
             "Only an original WAL replacement may enter replacement recovery.");
 #endif
         if (!recovery.PendingWitness && !recovery.CandidatePresent) return VerifyImage(evidence);
+#if !UDDL_WAL_PILOT
+        // An unresolved receipt from the former layout may still own a
+        // stage. Never adopt it, or mistake a missing mapped stage for
+        // permission to abandon it. Probe only the receipt's exact leaf.
+        if (evidence.StageLeaf is { } leaf)
+        {
+            var original = Path.GetDirectoryName(target.DatabasePath)!;
+#if UDDL_WAL_TARGET_READER
+            original = Path.Combine(original, ".uddl-wal-stages");
+#endif
+            if (Paths.ExistsOrRefuse(original))
+            {
+                var old = Path.Combine(original, leaf);
+                Errors.Require(!Paths.ExistsOrRefuse(old), "PROJECTION_RECOVERY_REQUIRED", 4,
+                    "An unresolved stage remains at the former location.");
+                ProjectionStagingWriter.RequireAbsentCompanions(old);
+            }
+        }
+#endif
         var stagedAbandonment = checkpoints.ReadStagedProjectionAbandonment(target.InstanceId);
         if (stagedAbandonment is null && ProjectionImageInstaller.MatchesClosedImage(target.DatabasePath, evidence.ImageHash))
         {
@@ -209,10 +228,7 @@ internal sealed class ProjectionInstallReceipt(string serviceRoot, MutationDatab
             Abandon();
             return null;
         }
-        var parent = Path.GetDirectoryName(target.DatabasePath)!;
-#if UDDL_WAL_TARGET_READER
-        parent = ProjectionStagingWriter.WalStageRoot(parent);
-#endif
+        var parent = ProjectionStagingWriter.StageDirectory(target);
         var path = Path.Combine(parent, evidence.StageLeaf!);
         ProjectionStagingWriter.RequireNoSidecars(path);
         if (MutationLocation.ProjectionMissing(path))

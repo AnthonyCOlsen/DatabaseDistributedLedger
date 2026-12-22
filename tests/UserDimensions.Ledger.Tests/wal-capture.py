@@ -20,13 +20,19 @@ def require(ok, name):
 
 def inventory(root):
     files = {}
-    for p in [root, *sorted(root.iterdir())]:
+    supports = (root / "closed", root / "absent")
+    entries = [root, *sorted(root.iterdir())]
+    for support in supports:
+        require(stat.S_ISDIR(support.lstat().st_mode), "expected support directory")
+        entries.extend(sorted(support.iterdir()))
+    for p in entries:
         s = p.lstat()
-        require(stat.S_ISREG(s.st_mode) if p != root else stat.S_ISDIR(s.st_mode), "unexpected entry")
-        files[p.name if p != root else "."] = [
+        directory = p == root or p in supports
+        require(stat.S_ISDIR(s.st_mode) if directory else stat.S_ISREG(s.st_mode), "unexpected entry")
+        files[p.relative_to(root).as_posix()] = [
             s.st_mode, s.st_dev, s.st_ino, s.st_uid, s.st_gid, s.st_nlink,
             s.st_size, s.st_mtime_ns, s.st_ctime_ns,
-            hashlib.sha256(p.read_bytes()).hexdigest() if p != root else None]
+            None if directory else hashlib.sha256(p.read_bytes()).hexdigest()]
     return files
 
 
@@ -36,6 +42,10 @@ def run():
     linux = sys.platform == "linux"
     require(os.name == "nt" or (linux and os.geteuid() != 0), "fixture platform or identity")
     root = Path(tempfile.mkdtemp(prefix="wal-capture-", dir=Path.cwd()))
+    # Both registered targets have support directories, even when the
+    # projection itself is missing. Neither may gain files during capture.
+    for name in ("closed", "absent"):
+        (root / name).mkdir(mode=0o700)
     db = root / "closed.DLDB"
     os.close(os.open(db, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
     connection = sqlite3.connect(db)
@@ -53,8 +63,8 @@ def run():
     # No sidecar removal. Natural cleanup on close must have succeeded.
     (root / "writable-parent.control").write_bytes(b"offline fixture\n")
     before = inventory(root)
-    require(set(before) == {".", db.name, "writable-parent.control"} and os.access(root, os.W_OK),
-            "writable parent and sidecars absent")
+    require(set(before) == {".", "closed", "absent", db.name, "writable-parent.control"} and
+            os.access(root, os.W_OK), "writable parent and empty support directories")
     original = db.read_bytes()
     require(original[:16] == b"SQLite format 3\0" and original[18:20] == b"\x02\x02", "WAL mode on disk")
     digest = hashlib.sha512(original).hexdigest()

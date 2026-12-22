@@ -9,7 +9,13 @@ internal static partial class Tests
     internal static void CheckCheckpointStopOrder()
     {
         Check("held physical reader refuses install without a checkpoint debt", () => CheckInstallRefusal(heldReader: true));
-        Check("sidecar refuses install and releases the writer fence without a checkpoint debt", () => CheckInstallRefusal(heldReader: false));
+        foreach (var suffix in new[] { "-wal", "-shm", "-journal" })
+        {
+            Check("mapped " + suffix + " refuses installation without checkpoint debt",
+                () => CheckInstallRefusal(heldReader: false, suffix: suffix));
+            Check("unresolved adjacent " + suffix + " refuses installation without checkpoint debt",
+                () => CheckInstallRefusal(heldReader: false, suffix: suffix, adjacent: true));
+        }
         Check("drained writer records one clean stop and a durable CLOSED receipt", () =>
         {
             string sink = LogRoot();
@@ -80,12 +86,12 @@ internal static partial class Tests
 
     [SupportedOSPlatform("linux")]
     [SupportedOSPlatform("windows")]
-    private static void CheckInstallRefusal(bool heldReader)
+    private static void CheckInstallRefusal(bool heldReader, string suffix = "", bool adjacent = false)
     {
         string sink = LogRoot();
         string root = Path.GetDirectoryName(sink)!;
         var files = new DurableFiles();
-        var target = new MutationDatabaseTarget(Path.Combine(root, "synthetic.DLDB"), Path.Combine(root, "support"),
+        var target = new MutationDatabaseTarget(Path.Combine(root, "synthetic.DLDB"), Path.Combine(root, "synthetic"),
             Guid.NewGuid(), new string('a', 64), new string('b', 64), new string('c', 128));
         files.Directory(target.InstanceRoot);
         byte[] original = "synthetic unchanged predecessor"u8.ToArray();
@@ -93,9 +99,12 @@ internal static partial class Tests
         using (ProjectionReadFence.AcquireWriter(target, files)) { }
         using var reader = heldReader ? new FileStream(Path.Combine(target.InstanceRoot, ProjectionReadFence.Leaf),
             FileMode.Open, FileAccess.Read, FileShare.Read) : null;
-        if (!heldReader) files.Publish(target.DatabasePath + "-wal", "synthetic sidecar"u8.ToArray());
+        var layout = RegisteredImagePaths.Live(target);
+        string side = (adjacent ? target.DatabasePath : Path.Combine(target.InstanceRoot, "synthetic.DLDB")) + suffix;
+        if (!heldReader) files.Publish(side, "synthetic sidecar"u8.ToArray());
         string digest = new('0', 128);
-        var stage = new ProjectionStagingWriter.Stage(Path.Combine(root, "stage"), Guid.NewGuid(), Guid.NewGuid(),
+        string issued = layout.PrivateStage(".uddl-projection-" + Guid.NewGuid().ToString("N") + ".stage").Main;
+        var stage = new ProjectionStagingWriter.Stage(issued, Guid.NewGuid(), Guid.NewGuid(),
             digest, digest, digest);
         using var log = new EventLogWriter("LEDGER_SERVICE", "control", _ => { });
         var ctx = new EventDiagnosticContext(log, sink, "SERVICE", new(DatabaseId: target.InstanceId));
@@ -111,6 +120,7 @@ internal static partial class Tests
         Assert(TriggerRows(sink, "PROJECTION_CHECKPOINT_COMMITTED").Length == 0);
         if (!heldReader)
         {
+            Assert(File.ReadAllBytes(side).AsSpan().SequenceEqual("synthetic sidecar"u8));
             using var released = ProjectionReadFence.AcquireWriter(target, files, requireExisting: true);
         }
         string? pending = CheckpointStopHealth(sink, log.WriterId).GetProperty("pending_count").GetString();

@@ -4803,6 +4803,8 @@ int sqlite3PagerOpen(
   int memJM = 0;           /* Memory journal mode */
   int readOnly = 0;        /* True if this is a read-only file */
   int journalFileSize;     /* Bytes to allocate for each journal fd */
+  const char *zAux = 0;   /* Companion stem, distinct from the main filename */
+  int nAux = 0;
   char *zPathname = 0;     /* Full path to database file */
   int nPathname = 0;       /* Number of bytes in zPathname */
   int useJournal = (flags & PAGER_OMIT_JOURNAL)==0; /* False to omit journal */
@@ -4826,6 +4828,8 @@ int sqlite3PagerOpen(
       zPathname = sqlite3DbStrDup(0, zFilename);
       if( zPathname==0  ) return SQLITE_NOMEM_BKPT;
       nPathname = sqlite3Strlen30(zPathname);
+      zAux = zPathname;
+      nAux = nPathname;
       zFilename = 0;
     }
   }
@@ -4861,7 +4865,29 @@ int sqlite3PagerOpen(
     }
     nUriByte = (int)(&z[1] - zUri);
     assert( nUriByte>=1 );
-    if( rc==SQLITE_OK && nPathname+8>pVfs->mxPathname ){
+    zAux = zPathname;
+    nAux = nPathname;
+#ifdef UDDL_REGISTERED_UNIX
+    /* Keep the packed database/URI/journal/WAL ordering. The VFS checks
+    ** the same borrowed scope; the pager owns copies after open. */
+    if( rc==SQLITE_OK && uddlAuxStem && (vfsFlags & SQLITE_OPEN_MAIN_DB) ){
+#ifdef UDDL_WAL_TARGET_READER
+      if( !uddlWalName(zPathname,"") ) rc = SQLITE_CANTOPEN_BKPT;
+#else
+      if( !uddlWriterName(zPathname,"") ) rc = SQLITE_CANTOPEN_BKPT;
+#endif
+      zAux = uddlAuxStem;
+      nAux = sqlite3Strlen30(zAux);
+    }
+#endif
+#ifdef UDDL_WIN_ISSUED_STAGE_COMPONENT
+    if( rc==SQLITE_OK && uddlIssuedActive() && (vfsFlags & SQLITE_OPEN_MAIN_DB) ){
+      zAux = uddlIssuedAux(pVfs,zFilename,zPathname);
+      if( zAux==0 ) rc = SQLITE_CANTOPEN_BKPT;
+      else nAux = sqlite3Strlen30(zAux);
+    }
+#endif
+    if( rc==SQLITE_OK && nAux+8>pVfs->mxPathname ){
       /* This branch is taken when the journal path required by
       ** the database being opened will be more than pVfs->mxPathname
       ** bytes in length. This means the database cannot be opened,
@@ -4889,8 +4915,8 @@ int sqlite3PagerOpen(
   **     \0\0\0\0 database prefix        (4 bytes)
   **     Database file name              (nPathname+1 bytes)
   **     URI query parameters            (nUriByte bytes)
-  **     Journal filename                (nPathname+8+1 bytes)
-  **     WAL filename                    (nPathname+4+1 bytes)
+  **     Journal filename                (nAux+8+1 bytes)
+  **     WAL filename                    (nAux+4+1 bytes)
   **     \0\0\0 terminator               (3 bytes)
   **
   ** Some 3rd-party software, over which we have no control, depends on
@@ -4930,9 +4956,9 @@ int sqlite3PagerOpen(
     4 +                                  /* Database prefix */
     (u64)nPathname + 1 +                 /* database filename */
     (u64)nUriByte +                      /* query parameters */
-    (u64)nPathname + 8 + 1 +             /* Journal filename */
+    (u64)nAux + 8 + 1 +                  /* Journal filename */
 #ifndef SQLITE_OMIT_WAL
-    (u64)nPathname + 4 + 1 +             /* WAL filename */
+    (u64)nAux + 4 + 1 +                  /* WAL filename */
 #endif
     3                                    /* Terminator */
   );
@@ -4965,10 +4991,10 @@ int sqlite3PagerOpen(
   /* Fill in Pager.zJournal */
   if( nPathname>0 ){
     pPager->zJournal = (char*)pPtr;
-    memcpy(pPtr, zPathname, nPathname);   pPtr += nPathname;
+    memcpy(pPtr, zAux, nAux);             pPtr += nAux;
     memcpy(pPtr, "-journal",8);           pPtr += 8 + 1;
 #ifdef SQLITE_ENABLE_8_3_NAMES
-    sqlite3FileSuffix3(zFilename,pPager->zJournal);
+    if( zAux==zPathname ) sqlite3FileSuffix3(zFilename,pPager->zJournal);
     pPtr = (u8*)(pPager->zJournal + sqlite3Strlen30(pPager->zJournal)+1);
 #endif
   }else{
@@ -4979,10 +5005,10 @@ int sqlite3PagerOpen(
   /* Fill in Pager.zWal */
   if( nPathname>0 ){
     pPager->zWal = (char*)pPtr;
-    memcpy(pPtr, zPathname, nPathname);   pPtr += nPathname;
+    memcpy(pPtr, zAux, nAux);             pPtr += nAux;
     memcpy(pPtr, "-wal", 4);              pPtr += 4 + 1;
 #ifdef SQLITE_ENABLE_8_3_NAMES
-    sqlite3FileSuffix3(zFilename, pPager->zWal);
+    if( zAux==zPathname ) sqlite3FileSuffix3(zFilename, pPager->zWal);
     pPtr = (u8*)(pPager->zWal + sqlite3Strlen30(pPager->zWal)+1);
 #endif
   }else{

@@ -33,7 +33,8 @@ internal static partial class Tests
             throw new IOException("Use a fresh endpoint fixture directory under an existing parent.");
         Directory.CreateDirectory(fixtureRoot);
         var database = Path.Combine(fixtureRoot, "synthetic.DLDB");
-        var settings = database + MutationPipeEndpoint.SettingsSuffix;
+        var support = Directory.CreateDirectory(Path.Combine(fixtureRoot, "synthetic")).FullName;
+        var settings = Path.Combine(support, Path.GetFileName(database) + MutationPipeEndpoint.SettingsSuffix);
 
         Check("absent database settings preserve the compiled default selection", () =>
         {
@@ -46,6 +47,19 @@ internal static partial class Tests
             File.WriteAllBytes(settings, StrictJson.Write(new { version = 1, pipe_name = "uddl-fixture_01" }));
             Assert(MutationPipeEndpoint.ReadSelection(database) == "uddl-fixture_01");
             Assert(MutationPipeEndpoint.Validate(new string('a', 96)) == new string('a', 96));
+        });
+
+        Check("adjacent settings are refused both alone and alongside mapped settings", () =>
+        {
+            var other = Path.Combine(fixtureRoot, "conflict.DLDB");
+            var root = Directory.CreateDirectory(Path.Combine(fixtureRoot, "conflict")).FullName;
+            var leaf = Path.GetFileName(other) + MutationPipeEndpoint.SettingsSuffix;
+            File.WriteAllBytes(other + MutationPipeEndpoint.SettingsSuffix,
+                StrictJson.Write(new { version = 1, pipe_name = "uddl-adjacent" }));
+            Throws("SERVICE_ENDPOINT_INVALID", () => MutationPipeEndpoint.ReadSelection(other));
+            File.WriteAllBytes(Path.Combine(root, leaf),
+                StrictJson.Write(new { version = 1, pipe_name = "uddl-mapped" }));
+            Throws("SERVICE_ENDPOINT_INVALID", () => MutationPipeEndpoint.ReadSelection(other));
         });
 
         Check("remote aliases, separators, ambiguous case and overlong pipe names refuse", () =>
@@ -75,7 +89,6 @@ internal static partial class Tests
 
         var pipeName = "uddl-fixture-" + Guid.NewGuid().ToString("N");
         const string fixtureSid = "S-1-5-21-12345-23456-34567-45678";
-        var support = Directory.CreateDirectory(Path.Combine(fixtureRoot, "synthetic")).FullName;
         var original = new InstanceManifest(Guid.NewGuid(), new string('a', 64),
             new(new string('b', 64), new string('c', 128)));
         File.WriteAllBytes(Path.Combine(support, "instance.identity.json"), original.Encode());

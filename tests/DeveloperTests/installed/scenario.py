@@ -8,6 +8,7 @@ import pwd
 import runpy
 import select
 import socket
+import stat
 import subprocess as sp
 import sys
 import tempfile
@@ -52,6 +53,44 @@ def run_json(argv, timeout=60, **kwargs):
 
 def manage(*args, timeout=60):
     return run_json([DOTNET, CLI, "--instance-root", ROOT, *args], timeout, **APP)["data"]
+
+
+def check_layout(*roots, live=True):
+    # This directory belongs only to the disposable targets. Observe names
+    # and inodes at protocol barriers without opening SQLite files or locks.
+    parent = roots[0].parent
+    expected = set()
+    seen = set()
+    for root in roots:
+        main = Path(str(root) + ".DLDB")
+        expected.update((root, main))
+        check(root.parent == parent and stat.S_ISDIR(root.lstat().st_mode), "support directory")
+        stage = (root / ".uddl-wal-stages").lstat()
+        check(stat.S_ISDIR(stage.st_mode) and stage.st_uid == UID and
+              stat.S_IMODE(stage.st_mode) == 0o700 and stage.st_dev == parent.stat().st_dev,
+              "private staging location")
+        for name in ("BLK", "STAT", "eventlog", "eventlog/health"):
+            directory = (root / name).lstat()
+            check(stat.S_ISDIR(directory.st_mode) and directory.st_dev == stage.st_dev and
+                  directory.st_ino not in seen, "distinct support directories")
+            seen.add(directory.st_ino)
+        for name in ("instance.identity.json", "signing-key.v1.json"):
+            item = (root / name).lstat()
+            check(stat.S_ISREG(item.st_mode) and item.st_nlink == 1 and
+                  item.st_dev == stage.st_dev and item.st_ino not in seen, "distinct identity records")
+            seen.add(item.st_ino)
+        files = [main]
+        if live:
+            check(not os.path.lexists(root / (main.name + "-journal")), "rollback journal during live WAL")
+            files.extend(root / (main.name + suffix) for suffix in ("-wal", "-shm"))
+        for path in files:
+            info = path.lstat()
+            check(stat.S_ISREG(info.st_mode) and info.st_uid == UID and info.st_nlink == 1 and
+                  info.st_dev == stage.st_dev and info.st_ino not in seen, "distinct image files")
+            seen.add(info.st_ino)
+        check(stage.st_ino not in seen, "shared stage directory")
+        seen.add(stage.st_ino)
+    check(set(parent.iterdir()) == expected, "unexpected database sibling")
 
 
 def provision(replay):
@@ -258,6 +297,7 @@ def seed(client, target, publication):
     after = signed_history(target)
     effects = row_effects(before, after)
     original = projected(target, schema_count + len(effects), end)
+    check_layout(ROOT)
     if publication:
         exchange(client, "read", "verified", end)
         return effects
@@ -309,6 +349,7 @@ def replay_test(client, channel, target):
     current = projected(target, original["applied_event_count"], end, rid)
     check(current["generation"] != original["generation"] and
           current["history_revision"] == original["history_revision"], "reconstructed checkpoint")
+    check_layout(ROOT)
     exchange(client, "recovered", "verified", end)
     check(signed_history(target) == history, "replay changed signed originals")
     print("Reconstructed generation", current["generation"], "three typed rows, signed history unchanged")
@@ -437,6 +478,7 @@ def exercise(target, channel, mode):
             check(opened == "opened", "authenticated OPEN failed")
         first = projected(target, 0, end)
         readiness(ROOT / "eventlog", "DATABASE", end, client, target, first["generation"])
+        check_layout(ROOT)
         print("DATABASE ready")
         effects = None
         if mode == "publication":
@@ -488,6 +530,7 @@ def main(mode):
             output.seek(0)
             check(host.returncode == 0 and json.loads(output.readlines()[-1])["operation"] == "service.stopped"
                   and not Path(launch["socket_path"]).exists(), "service shutdown")
+    check_layout(ROOT, live=False)
     if mode == "publication":
         # ACK_SENT can be appended after the fork returns. Inspect both drained
         # writers, never compare clocks or assume delivery from a send alone.

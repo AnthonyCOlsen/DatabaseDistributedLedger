@@ -9,7 +9,7 @@
     defined(SQLITE_ENABLE_8_3_NAMES)
 # error "Isolated Win64 image name component only"
 #endif
-#include "RegisteredImagePaths.inc"
+/* The shared companion renderer is in sqliteInt.h. */
 #ifdef __cplusplus
 # define UDDL_NAME_FN static constexpr
 #else

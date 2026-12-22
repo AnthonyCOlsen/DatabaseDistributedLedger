@@ -3474,7 +3474,7 @@ static int winIsRemoteVolume(const char *zFile){
 */
 #ifdef UDDL_WIN_READER_SHM_SOURCECHECK
 #include "RegisteredWalWindowsFile.inc"
-#include "RegisteredImagePaths.inc"
+/* The shared companion renderer is in sqliteInt.h. */
 #include "WindowsRegisteredReaderShmOpen.inc"
 struct UddlWinReaderShmRoute {
   sqlite3_vfs *vfs;

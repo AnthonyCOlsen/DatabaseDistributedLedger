@@ -57,8 +57,9 @@ internal sealed partial class MutationService
         private bool LegacyClosed(ProjectionInstallEvidence confirmed, ProjectionInstallReceipt receipts)
         {
             string path = databaseTarget.DatabasePath;
+            var paths = RegisteredImagePaths.Live(databaseTarget);
             if (registeredWriter is not null || confirmed.WalCommit ||
-                Paths.ExistsOrRefuse(path + "-wal") || Paths.ExistsOrRefuse(path + "-shm")) return false;
+                Paths.ExistsOrRefuse(paths.Wal) || Paths.ExistsOrRefuse(paths.Shm)) return false;
             _ = receipts.VerifyCommitted() ?? throw WalUnavailable();
             using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
             Span<byte> header = stackalloc byte[20];

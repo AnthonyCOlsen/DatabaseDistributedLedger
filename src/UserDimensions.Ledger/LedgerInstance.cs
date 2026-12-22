@@ -101,20 +101,17 @@ public sealed partial class LedgerInstance : IDisposable
     {
         root=Paths.Absolute(root); files ??= new();
         using var lease=new IdentityLease("root:"+Normalize(root));
-        Errors.Require(!Directory.Exists(root) || !Directory.EnumerateFileSystemEntries(root).Any(),"RECOVERY_REQUIRED",4,"Existing instance content requires original-identity recovery.");
+        bool supportExisted = Directory.Exists(root);
+        Errors.Require(!supportExisted || !Directory.EnumerateFileSystemEntries(root).Any(),"RECOVERY_REQUIRED",4,"Existing instance content requires original-identity recovery.");
         Errors.Require(!File.Exists(root + ".DLDB") || new FileInfo(root+".DLDB").Length==0,"RECOVERY_REQUIRED",4,"Existing database requires recovery.");
-        Paths.Safe(root+".DLDB-journal");
+        Paths.Safe(RegisteredImagePaths.Live(root + ".DLDB").Journal);
+        if (Directory.Exists(Path.GetDirectoryName(root)))
+            ProjectionStagingWriter.RequireAbsentCompanions(root + ".DLDB");
         Errors.Require(root.Length + 250 < 32000,"INVALID_ARGUMENT",2,"Root leaves insufficient room for ledger paths.");
-        // Check fixed media and platform before creating identity remnants.
-        if (OperatingSystem.IsLinux()) LinuxDurableFiles.RequireInstanceStorage(root);
-        else
-        {
-            Errors.Require(OperatingSystem.IsWindows(),"DURABILITY_UNCERTAIN",6,"Unsupported durability platform.");
-            var drive=new DriveInfo(Path.GetPathRoot(root)!); Errors.Require(drive.DriveType==DriveType.Fixed && drive.DriveFormat=="NTFS","DURABILITY_UNCERTAIN",6,"Local NTFS is required.");
-        }
-        files.Directory(root); using var key=SigningIdentity.Create(); var manifest=new InstanceManifest(key.InstanceId,Binary.Hex(key.PublicKey),null);
-        files.Publish(Path.Combine(root,"signing-key.v1.json"),key.Encode());
-        files.Publish(Path.Combine(root,"instance.identity.json"),manifest.Encode()); return manifest;
+        files.InitializeSupportDirectory(root, supportExisted);
+        using var key=SigningIdentity.Create(); var manifest=new InstanceManifest(key.InstanceId,Binary.Hex(key.PublicKey),null);
+        files.PublishIdentityMember(Path.Combine(root,"signing-key.v1.json"),key.Encode());
+        files.PublishIdentityMember(Path.Combine(root,"instance.identity.json"),manifest.Encode()); return manifest;
     }
     private static void Match(InstanceManifest manifest, SigningIdentity key) => Errors.Require(manifest.InstanceId==key.InstanceId && manifest.PublicKey==Binary.Hex(key.PublicKey),"IDENTITY_MISMATCH",4,"Manifest and signing key do not match.");
     public void Dispose()
@@ -506,7 +503,7 @@ public sealed partial class LedgerInstance : IDisposable
     }
     private void Bind(SignedBlock genesis)
     {
-        var next=Manifest with { Binding=new(genesis.LedgerId,genesis.Hash) }; files.Publish(ManifestPath,next.Encode(),true); Manifest=next;
+        var next=Manifest with { Binding=new(genesis.LedgerId,genesis.Hash) }; files.PublishIdentityMember(ManifestPath,next.Encode(),true); Manifest=next;
     }
     public SignedBlock InitializeLedger()
     {
@@ -790,7 +787,10 @@ public sealed partial class LedgerInstance : IDisposable
     public static InstanceManifest Recover(string root,string source,bool keyOnly=false,DurableFiles? files=null)
     {
         root=Paths.Absolute(root); source=Paths.Absolute(source); files ??= new(); using var rootLock=new IdentityLease("root:"+Normalize(root));
-        var sourceKey=keyOnly?source:Path.Combine(source,"signing-key.v1.json"); using var key=SigningIdentity.Decode(Paths.ReadBounded(sourceKey,4096,"IDENTITY_MISMATCH"));
+        var supportExisted = Directory.Exists(root);
+        var sourceKey=keyOnly?source:Path.Combine(source,"signing-key.v1.json");
+        var originalBytes = Paths.ReadBounded(sourceKey,4096,"IDENTITY_MISMATCH");
+        using var key=SigningIdentity.Decode(originalBytes);
         using var lease=new IdentityLease("identity:"+key.InstanceId.ToString("D")); InstanceManifest manifest;
         var manifestPath=Path.Combine(root,"instance.identity.json"); var keyPath=Path.Combine(root,"signing-key.v1.json");
         if (keyOnly)
@@ -840,7 +840,7 @@ public sealed partial class LedgerInstance : IDisposable
             if(existing!=null)
             {
                 Errors.Require(existing.InstanceId==manifest.InstanceId && existing.PublicKey==manifest.PublicKey && (existing.Binding==null || existing.Binding==manifest.Binding),"IDENTITY_MISMATCH",4,"Existing manifest is a different original identity/binding.");
-                if(existing!=manifest) files.Publish(manifestPath,manifest.Encode(),true);
+                if(existing!=manifest) files.PublishIdentityMember(manifestPath,manifest.Encode(),true);
             }
             else
             {
@@ -849,7 +849,7 @@ public sealed partial class LedgerInstance : IDisposable
                 if(File.Exists(keyPath)) try { original=SigningIdentity.Decode(Paths.ReadBounded(keyPath,4096,"IDENTITY_MISMATCH")); } catch(LedgerException) { }
                 if(original!=null) { using(original) Match(manifest,original); }
                 else Errors.Require(!keyOnly,"RECOVERY_REQUIRED",4,"Explicit original backup is required.");
-                files.Move(manifestPath,Path.Combine(root,".uddl-corrupt-manifest-"+Guid.NewGuid().ToString("N")+".tmp"));
+                files.RetainCorruptMember(manifestPath,Path.Combine(root,".uddl-corrupt-manifest-"+Guid.NewGuid().ToString("N")+".tmp"));
             }
         }
         if (File.Exists(keyPath))
@@ -860,11 +860,14 @@ public sealed partial class LedgerInstance : IDisposable
             else
             {
                 Errors.Require(!keyOnly,"RECOVERY_REQUIRED",4,"Explicit original backup is required for corrupt key restoration.");
-                files.Move(keyPath,Path.Combine(root,".uddl-corrupt-key-"+Guid.NewGuid().ToString("N")+".tmp"));
+                files.RetainCorruptMember(keyPath,Path.Combine(root,".uddl-corrupt-key-"+Guid.NewGuid().ToString("N")+".tmp"));
             }
         }
-        if (!File.Exists(keyPath)) files.Publish(keyPath,Paths.ReadBounded(sourceKey,4096,"IDENTITY_MISMATCH"));
-        if (!File.Exists(manifestPath)) files.Publish(manifestPath,manifest.Encode());
+        // Only complete, validated original backup evidence can restore a
+        // missing directory. Publish exactly the bytes that were verified.
+        if (!supportExisted && !keyOnly) files.InitializeSupportDirectory(root, existed: false);
+        if (!File.Exists(keyPath)) files.PublishIdentityMember(keyPath,originalBytes);
+        if (!File.Exists(manifestPath)) files.PublishIdentityMember(manifestPath,manifest.Encode());
         return manifest;
     }
 }

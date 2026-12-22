@@ -34,7 +34,8 @@ def components():
     namespace.update(os=SimpleNamespace(name="posix", path=posixpath), struct=struct)
     module = ast.parse((install / "install-linux.py").read_bytes())
     module.body = [node for node in module.body if isinstance(node, ast.FunctionDef)
-                   and node.name in {"wal_binding", "wal_bindings", "wal_role_hashes", "wal_acl", "require_wal_acl"}]
+                   and node.name in {"wal_binding", "wal_bindings", "wal_stage_path",
+                                     "wal_role_hashes", "wal_acl", "require_wal_acl"}]
     exec(compile(module, "wal-controls", "exec"), namespace)
     bind = namespace["wal_binding"]
     target = dict(database_path="/local/a.DLDB", instance_root="/local/a", signer="a"*64,
@@ -61,9 +62,14 @@ def components():
              service_root="/services/b", checkpoint_root="/checkpoints/b")
     check(bindings(dict(empty, databases=[a]), 31, 32) == [bind(reg, 31, 32)])
     for entries in (dict(reg, version=1, databases=[a,b]), dict(empty, databases=[a,b])):
-        check([row["support"] for row in bindings(entries, 31, 32)] == ["/local/a", "/local/b"])
+        stamps = bindings(entries, 31, 32)
+        check([row["support"] for row in stamps] == ["/local/a", "/local/b"])
+        check([namespace["wal_stage_path"](row) for row in stamps] ==
+              ["/local/a/.uddl-wal-stages", "/local/b/.uddl-wal-stages"])
     for rows in ([a,a], [a]*65, [a,dict(b, service_root=a["service_root"])],
-                 [dict(a, checkpoint_root="/recovery/slots/sub")]):
+                 [dict(a, checkpoint_root="/recovery/slots/sub")],
+                 [dict(a, service_root="/local/a/.uddl-service/slot")],
+                 [dict(a, checkpoint_root="/local/a/.uddl-checkpoints/slot")]):
         reject(lambda: bindings(dict(empty, databases=rows), 31, 32))
     print("PASS optional catalog, explicit pairs, independent roots, limits and role guards")
     acl = namespace["wal_acl"]

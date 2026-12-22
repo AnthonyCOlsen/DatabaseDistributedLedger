@@ -75,6 +75,24 @@ internal static partial class LinuxDurableFiles
         checkpoint("after-publish:" + name);
     }
 
+    internal static void CreateSupportDirectory(string path)
+    {
+        using var parent = OpenParent(path, out var origin);
+        Flush(parent, path);
+        var leaf = Leaf(path);
+        if (MkdirAt(parent, leaf, 0x1c0) != 0)
+            throw ProductStorageEventLog.ObservedFailure(path, "CREATE",
+                Io("create support directory", path, Marshal.GetLastPInvokeError()), false);
+        using var directory = Open(Descriptor(parent), leaf, DirectoryOnly, path);
+        var pinned = ReadStat(directory, "", AtEmptyPath, path);
+        RequireSameMount(origin, pinned, path);
+        Flush(directory, path);
+        Flush(parent, path);
+        var named = ReadStat(parent, leaf, AtNoFollow, path);
+        if (named.Type != DirectoryType || named.Inode != pinned.Inode || named.MountId != pinned.MountId)
+            throw Uncertain("The newly created support directory changed.", path);
+    }
+
     internal static void PublishDirectory(string path, string temporary, Action<string> checkpoint)
     {
         using var parent = OpenParent(path, out _);

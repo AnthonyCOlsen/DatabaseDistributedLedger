@@ -124,7 +124,7 @@ internal static class WalReaderLog
         {
             LinuxServicePaths.RequireParents(target.InstanceRoot,service);
             var root = Inspect(target.InstanceRoot);
-            var stage = Inspect(Path.Combine(Path.GetDirectoryName(target.InstanceRoot)!, ".uddl-wal-stages"));
+            var stage = Inspect(RegisteredImagePaths.Live(target).StageRoot);
             var leaf = Inspect(RegisteredImagePaths.ReaderEventRoot(target));
             Require(root.Owner == service && (root.Mode & 0xf012) == 0x4000 &&
                 Private(stage,service,root.Mount,true) && Private(leaf,reader,root.Mount,true) &&

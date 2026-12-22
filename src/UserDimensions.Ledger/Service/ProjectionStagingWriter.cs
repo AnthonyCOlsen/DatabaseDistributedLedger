@@ -82,6 +82,13 @@ internal static partial class ProjectionStagingWriter
         Errors.Require(generation != Guid.Empty, "PROJECTION_STAGE_INVALID", 4, "The staging generation is missing.");
         var image = ProjectionReplayImage.Build(cut, stop);
         var root = Paths.Absolute(stagingDirectory);
+#if !UDDL_WAL_PILOT && !UDDL_WAL_TARGET_READER
+        // Resolve and create the rollback stage only inside the owner's
+        // existing build operation, after authorization and cut validation.
+        Errors.Require(root.Equals(Path.GetDirectoryName(cut.Target.DatabasePath), Paths.Comparison),
+            "PROJECTION_STAGE_INVALID", 4, "The staging parent differs from the original target.");
+        root = StageDirectory(cut.Target, create: true);
+#endif
         Errors.Require(Directory.Exists(root), "PROJECTION_STAGE_INVALID", 4, "The private staging directory is unavailable.");
         var path = Path.Combine(root, ".uddl-projection-" + Guid.NewGuid().ToString("N") + ".stage");
         if (OperatingSystem.IsLinux())
@@ -118,6 +125,7 @@ internal static partial class ProjectionStagingWriter
         {
             db.Execute(native is null ? "PRAGMA journal_mode=DELETE" : "PRAGMA journal_mode=MEMORY");
 #endif
+            if (native is null) db.UseInboxMemoryTemporaries();
             db.Execute("PRAGMA synchronous=FULL");
             db.Execute("BEGIN IMMEDIATE");
             (map, progress) = ApplyCut(db, cut, image, generation, checkpoint, stop);
@@ -195,6 +203,7 @@ internal static partial class ProjectionStagingWriter
             "PROJECTION_STAGE_INVALID", 4, "Closed image differs from its expected byte evidence.");
         "SQLite format 3\0"u8.CopyTo(bytes);
         using var db = new Database(native?.Api ?? ProjectionSqliteApi.Inbox, ":memory:", create: true);
+        if (native is null) db.UseInboxMemoryTemporaries();
         db.LoadReadOnly(bytes);
         using var check = db.Prepare("PRAGMA quick_check");
         Errors.Require(check.Step() == 100 && check.Text() == "ok" && check.Step() == 101,
@@ -310,7 +319,42 @@ internal static partial class ProjectionStagingWriter
             deferred, conflicted, incompatible, fullyOmitted);
     }
 
+    internal static string StageDirectory(MutationDatabaseTarget target, bool create = false)
+    {
+#if UDDL_WAL_TARGET_READER
+        return WalStageRoot(target, create);
+#elif UDDL_WAL_PILOT
+        return Path.GetDirectoryName(target.DatabasePath)!;
+#else
+        var paths = RegisteredImagePaths.Live(target);
+        var root = Paths.Absolute(paths.StageRoot);
+        var parent = ProjectionPhysicalStorage.PhysicalPath(Path.GetDirectoryName(paths.Main)!);
+        var support = Path.Combine(parent, Path.GetFileName(paths.SupportRoot));
+        // A resolved path may describe an absent tail. A projection rebuild
+        // must never initialize or restore the database support directory.
+        Errors.Require(Directory.Exists(paths.SupportRoot) &&
+            ProjectionPhysicalStorage.PhysicalPath(paths.SupportRoot).Equals(support, Paths.Comparison),
+            "PROJECTION_STAGE_INVALID", 4, "The registered support directory is missing or differs.");
+        var identity = ProjectionPhysicalStorage.PhysicalDirectoryIdentity(paths.SupportRoot);
+        if (create) new DurableFiles().EnsureStageDirectory(paths);
+        Errors.Require(ProjectionPhysicalStorage.PhysicalDirectoryIdentity(paths.SupportRoot) == identity &&
+            Directory.Exists(root) && ProjectionPhysicalStorage.PhysicalPath(root).Equals(
+                Path.Combine(support, Path.GetFileName(root)), Paths.Comparison),
+            "PROJECTION_STAGE_INVALID", 4, "The registered staging directory is unavailable.");
+        return root;
+#endif
+    }
+
     internal static void RequireNoSidecars(string path)
+    {
+        // Live A must be clean in its mapped location. An adjacent legacy
+        // file is unresolved evidence, never another candidate to open.
+        if (path.EndsWith(".DLDB", StringComparison.OrdinalIgnoreCase))
+            RequireAbsentCompanions(RegisteredImagePaths.Live(path).AuxStem);
+        RequireAbsentCompanions(path);
+    }
+
+    internal static void RequireAbsentCompanions(string path)
     {
         foreach (string suffix in new[] { "-journal", "-wal", "-shm" })
             Errors.Require(!Paths.ExistsOrRefuse(path + suffix), "PROJECTION_STAGE_INVALID", 4,
@@ -581,6 +625,18 @@ internal static partial class ProjectionStagingWriter
             if (result == 0) return;
             if (handle != IntPtr.Zero) _ = api.Close(handle);
             Verify(result);
+        }
+
+        // The Windows inbox engine does not inherit the fork's in-memory
+        // temp store. Keep per-connection scratch out of the OS temp folder.
+        // A build fixed to disk can echo the pragma without honoring it.
+        // This leaves the stage's main rollback journal and sync mode alone.
+        internal void UseInboxMemoryTemporaries()
+        {
+            Execute("PRAGMA temp_store=MEMORY");
+            Errors.Require(Integer("PRAGMA temp_store") == 2 &&
+                Integer("SELECT sqlite_compileoption_used('TEMP_STORE=0')") == 0,
+                "PROJECTION_STAGE_INVALID", 4, "SQLite staging requires in-memory temporary storage.");
         }
 
         internal Statement Prepare(string sql)

@@ -20,12 +20,16 @@ int uddlLedgerWalOpen(const char *path,sqlite3 **out,int seed){
   sqlite3 *db=0;
   int rc;
   size_t n;
+  char *stem;
   *out=0;
   if( !path || path[0]!='/' || uddlWriterPath || !geteuid() ||
       (seed!=0 && seed!=1) ) return SQLITE_CANTOPEN;
   n=strlen(path);
   if( seed ? (n<6 || strcmp(path+n-6,".stage")) :
              (n<5 || sqlite3_stricmp(path+n-5,".DLDB")) ) return SQLITE_CANTOPEN;
+  stem=uddlImageStem(path);
+  if( !stem ) return SQLITE_CANTOPEN;
+  uddlAuxStem=stem;
   uddlWriterSeed=seed;
   uddlWriterPath=path;
   rc=sqlite3_open_v2(path,&db,SQLITE_OPEN_READWRITE|SQLITE_OPEN_PRIVATECACHE|
@@ -40,6 +44,8 @@ int uddlLedgerWalOpen(const char *path,sqlite3 **out,int seed){
   if( rc==SQLITE_OK ) *out=db;
   else if( db ) sqlite3_close(db);
   uddlWriterSeed=0;
+  uddlAuxStem=0;
+  sqlite3_free(stem);
   uddlWriterPath=0;
   return rc;
 }
@@ -48,12 +54,17 @@ int uddlLedgerWalOpen(const char *path,sqlite3 **out,int seed){
 ** is closed without last-close checkpoint or sidecar cleanup. */
 int uddlLedgerWalClose(sqlite3 *db,int drained){
   int rc;
-  char *path;
+  char *path,*stem;
   if( !db || uddlWriterPath ) return SQLITE_MISUSE;
   path=sqlite3_mprintf("%s",sqlite3_db_filename(db,"main"));
   if( !path ) return SQLITE_NOMEM;
+  stem=uddlImageStem(path);
+  if( !stem ){ sqlite3_free(path); return SQLITE_CANTOPEN; }
+  uddlAuxStem=stem;
   uddlWriterPath=path;
   rc=uddlCloseWalSession(db,drained);
+  uddlAuxStem=0;
+  sqlite3_free(stem);
   uddlWriterPath=0;
   sqlite3_free(path);
   return rc;
@@ -86,10 +97,15 @@ int uddlLedgerWalPages(sqlite3 *db,int preview,void **out,sqlite3_int64 *size){
       !(shm=mainFile->pShm->pShmNode) || shm->isReadonly || shm->isUnlocked ||
       !writerFile(mainFile->h,path,0) ||
       (preview && sqlite3BtreeTxnState(bt)!=SQLITE_TXN_WRITE) ) goto finish;
-  side=sqlite3_mprintf("%s-wal",path);
+  {
+    char *stem=uddlImageStem(path);
+    if( !stem ) goto finish;
+    side=sqlite3_mprintf("%s-wal",stem);
+    sqlite3_free(stem);
+  }
   if( !side ){ rc=SQLITE_NOMEM; goto finish; }
   i=writerFile(wal->h,side,-1);
-  memcpy(side+strlen(path),"-shm",5);
+  memcpy(side+strlen(side)-4,"-shm",5);
   i=i && writerFile(shm->hShm,side,-1);
   sqlite3_free(side);
   if( !i ) goto finish;
