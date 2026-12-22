@@ -70,12 +70,25 @@ jobs:
           }
           $exports = & dumpbin.exe /nologo /exports "$pkg\sqlite3.dll"
           if ($LASTEXITCODE -ne 0) { throw 'Reader export inspection failed' }
-          # Require a concrete RVA. Forwarded exports have no local RVA.
+          # Accept a nonzero local RVA and, optionally, a same-name incremental
+          # linker thunk. Reject forwarders, other aliases and unrecognized suffixes.
+          $directRow = '^\s*[0-9]+\s+[0-9A-Fa-f]+\s+(?!00000000)[0-9A-Fa-f]{8}\s+(sqlite3_[A-Za-z0-9_]+)(?:\s+=\s+@ILT\+[0-9]+\(\1\))?\s*$'
           $direct = @($exports | ForEach-Object {
-            if ($_ -cmatch '^\s*\d+\s+[\dA-Fa-f]+\s+[\dA-Fa-f]{8}\s+(sqlite3_\w+)\s*$') { $Matches[1] }
+            if ($_ -cmatch $directRow) { $Matches[1] }
           })
-          foreach ($name in $needed) {
-            if ($direct -cnotcontains $name) { throw "Missing direct reader export $name" }
+          $missing = @($needed | Where-Object { $direct -cnotcontains $_ })
+          if ($missing.Count) {
+            Write-Host "Parsed $($direct.Count) direct SQLite rows. Missing required names: $($missing -join ', ')"
+            foreach ($name in ($missing | Select-Object -First 3)) {
+              $symbol = '^\s*[0-9]+\s+[0-9A-Fa-f]+\s+.*\b' + [regex]::Escape($name) + '\b'
+              $rows = @($exports | Where-Object { $_ -match $symbol } | Select-Object -First 2)
+              Write-Host "Candidate rows for $name (up to 2): $($rows.Count)"
+              foreach ($row in $rows) {
+                $sample = $row.Substring(0, [Math]::Min(160, $row.Length)) -replace '[^A-Za-z0-9_ .@+=()-]', '?'
+                Write-Host "DUMPBIN row: $sample"
+              }
+            }
+            throw "Missing direct reader export $($missing[0])"
           }
           $checkedReader = (Get-FileHash "$pkg\sqlite3.dll").Hash.ToLowerInvariant()
           "MCP_CHECKED_READER=$checkedReader" >> $env:GITHUB_ENV
