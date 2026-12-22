@@ -1,0 +1,86 @@
+name: Windows managed pilot
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  managed:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      TEST_SHA: 3a4501963a18ac3672ce80a6354a8b0f282b9910
+      DOTNET_CLI_UI_LANGUAGE: en-US
+    steps:
+      - name: Check out the fixed public pilot revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.TEST_SHA }}
+          persist-credentials: false
+
+      - name: Verify checkout
+        shell: pwsh
+        run: |
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:TEST_SHA) {
+            throw 'Unexpected pilot revision'
+          }
+
+      - name: Select repository SDK
+        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          global-json-file: global.json
+
+      - name: Run Windows Developer regressions
+        id: developer
+        shell: pwsh
+        run: |
+          $sdk = dotnet --version
+          if ($LASTEXITCODE -ne 0) { throw 'SDK selection failed' }
+          "sdk=$sdk" >> $env:GITHUB_OUTPUT
+          $log = Join-Path $env:RUNNER_TEMP 'windows-managed.log'
+          pwsh -NoProfile -NonInteractive -File ./scripts/test.ps1 2>&1 |
+            Tee-Object -FilePath $log
+          exit $LASTEXITCODE
+
+      - name: Summarize results and require completion evidence
+        if: always()
+        shell: pwsh
+        env:
+          SDK: ${{ steps.developer.outputs.sdk }}
+          RESULT: ${{ steps.developer.outcome }}
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'windows-managed.log'
+          $lines = @(
+            if (Test-Path -LiteralPath $log) {
+              Get-Content -LiteralPath $log | ForEach-Object { $_.Trim() }
+            }
+          )
+          $build = 'No completion evidence'
+          if ($lines -contains 'Build succeeded.') { $build = 'Passed' }
+          if ($lines -contains 'Build FAILED.') { $build = 'Failed' }
+          $counts = @($lines -match '^Developer regressions: [0-9]+ passed, [0-9]+ failed$')
+          $skips = @($lines -match '\b(SKIP(PED)?|NOT RUN)\b' |
+            Where-Object { $_ -ne 'Independent historical QA: NOT RUN' })
+          $required = @($skips | Where-Object {
+            $_ -ne 'SKIP optional independent encoder check: 7-Zip is not installed'
+          })
+          $complete = $env:RESULT -eq 'success' -and $build -eq 'Passed' -and
+            $counts.Count -eq 1 -and $counts[0] -match '^Developer regressions: [1-9][0-9]* passed, 0 failed$' -and
+            $lines -contains 'Developer build and regressions: PASS' -and $required.Count -eq 0
+          @(
+            '## Windows managed pilot'
+            "- Test revision: $env:TEST_SHA"
+            "- SDK: $(if ($env:SDK) { $env:SDK } else { 'unavailable' })"
+            "- Release build: $build"
+            "- Developer step: $env:RESULT"
+            if ($counts.Count) { $counts | ForEach-Object { "- $_" } }
+            else { '- No regression counts reported' }
+            "- Reported skips: $($skips.Count)"
+            $skips | ForEach-Object { "- $([Net.WebUtility]::HtmlEncode($_))" }
+            '- Historical QA, native qualification and installed-service tests excluded'
+            if ($complete) { '**PASS**' } else { '**Failed or incomplete**' }
+          ) >> $env:GITHUB_STEP_SUMMARY
+          if (-not $complete) { throw 'Windows managed pilot failed or incomplete' }
