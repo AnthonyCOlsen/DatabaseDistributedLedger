@@ -342,6 +342,11 @@ def replay_test(client, channel, target):
           "no matching held replay with unavailable generation")
     print("HELD", rid, p["read_gate"]["reason"], "no admitted generation")
     exchange(client, "probe", "busy", hold)
+    # HELD follows reader drain and STAT rotation, before the new stage is built.
+    # Inspect the live predecessor without opening an image or taking a lock.
+    check_layout(ROOT)
+    check(not any((ROOT / ".uddl-wal-stages").iterdir()), "unexpected stage before replay build")
+    print("HELD layout", rid, "WAL and SHM under support root, empty staging, no extra siblings")
     frame("RELEASED", f"RELEASE {run}")
     print("RELEASED", rid)
 
