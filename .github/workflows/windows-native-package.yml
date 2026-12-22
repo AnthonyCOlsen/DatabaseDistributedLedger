@@ -2,6 +2,11 @@ name: Windows x64 WAL package pilot
 
 on:
   workflow_dispatch:
+    inputs:
+      offline_mcp:
+        description: Run synthetic MCP diagnostics and offline stdio checks after the build
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -205,5 +210,29 @@ jobs:
             "- Managed SHA-256 $((Get-FileHash "$out\Uddl.Mcp.dll").Hash)"
             "- Analyzer SHA-256 $((Get-FileHash $pinned[0].FullPath).Hash)"
             "- Reader SHA-256 $reader"
-            '- 30 direct reader exports verified. No MCP execution, installation or live queries.'
+            '- 30 direct reader exports verified. This step only builds and inspects files.'
+          ) >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Check MCP diagnostics and offline stdio without a database
+        if: inputs.offline_mcp
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $python = (Get-Command python.exe -CommandType Application -ErrorAction Stop).Source
+          $diagnostics = & .\artifacts\mcp-native\diagnostics.exe
+          if ($LASTEXITCODE -ne 0 -or $diagnostics -cne 'PASS native diagnostic controls') {
+            throw 'Synthetic MCP policy diagnostics failed'
+          }
+          $client = 'tools\ai\uddl-mcp\tests\stdio.py'
+          $server = 'artifacts\mcp-managed\Uddl.Mcp.dll'
+          $result = & $python -IBu $client offline $server
+          if ($LASTEXITCODE -ne 0 -or $result -cnotcontains 'PASS offline 18 requests') {
+            throw 'Offline MCP stdio checks failed'
+          }
+          @(
+            '## Offline MCP checks passed'
+            "- Source $env:SOURCE_SHA"
+            '- Synthetic policy diagnostics and 18 stdio requests, including clean shutdown'
+            '- No installed dispatch, database access, service operations or live SQL qualification'
           ) >> $env:GITHUB_STEP_SUMMARY
