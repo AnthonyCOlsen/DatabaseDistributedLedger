@@ -1,14 +1,18 @@
 """Installed Linux scenario. Run only inside the disposable run-linux.sh container."""
+from contextlib import contextmanager
+import ctypes
 import hashlib
 import json
 import lzma
 import os
 from pathlib import Path
 import pwd
+import re
 import runpy
 import select
 import socket
 import stat
+import struct
 import subprocess as sp
 import sys
 import tempfile
@@ -305,6 +309,91 @@ def seed(client, target, publication):
     return original, after
 
 
+# Linux inotify events. One queue preserves ordering across both directories.
+CREATE, DELETE = 0x100, 0x200
+MOVED_FROM, MOVED_TO = 0x40, 0x80
+EVENT = struct.Struct("=iIII")
+
+
+def replay_events(fd):
+    while True:
+        try:
+            data = os.read(fd, 65536)
+        except BlockingIOError:
+            return
+        check(data, "unexpected end of replay watch")
+        offset = 0
+        while offset < len(data):
+            watch, mask, cookie, size = EVENT.unpack_from(data, offset)
+            offset += EVENT.size
+            # Overflow, lost watches, directory changes and self events fail closed.
+            check(mask in (CREATE, DELETE, MOVED_FROM, MOVED_TO) and
+                  0 < size <= len(data) - offset, f"invalid replay event {mask:#x}")
+            name = os.fsdecode(data[offset:offset + size].split(b"\0", 1)[0])
+            offset += size
+            yield watch, mask, cookie, name
+
+
+def check_replay_events(events, private, parent):
+    stage = None
+    active, observed = set(), set()
+    move = None
+    published = False
+    for watch, mask, cookie, name in events:
+        if watch == parent:
+            check(not published and move and mask == MOVED_TO and cookie == move and
+                  name == DB.name, "unexpected database sibling event")
+            published = True
+        elif watch == private and not move:
+            if stage is None:
+                check(mask == CREATE and re.fullmatch(r"\.uddl-projection-[0-9a-f]{32}\.stage", name),
+                      "missing private replay stage creation")
+                stage = name
+            elif name == stage:
+                check(mask == MOVED_FROM and cookie and not active, "stage not drained before move")
+                move = cookie
+            else:
+                check(name in (stage + "-wal", stage + "-shm", stage + "-journal"),
+                      "unexpected private stage companion")
+                if mask == CREATE and name not in active:
+                    active.add(name)
+                    observed.add(name)
+                else:
+                    check(mask == DELETE and name in active, "unmatched stage companion event")
+                    active.remove(name)
+        else:
+            raise RuntimeError("unexpected replay watch or post-move stage event")
+    check(published and {stage + "-wal", stage + "-shm"} <= observed,
+          "incomplete stage, WAL, SHM or publication evidence")
+
+
+@contextmanager
+def watch_replay_stage(rid):
+    # Arm before RELEASE. Drain after the matching completed replay, without
+    # polling, opening a database file or altering service-owned resources.
+    libc = ctypes.CDLL(None, use_errno=True)
+    stage = ROOT / ".uddl-wal-stages"
+    fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+    if fd < 0:
+        raise OSError(ctypes.get_errno(), "inotify_init1")
+    try:
+        # IN_ONLYDIR | IN_DONT_FOLLOW | IN_DELETE_SELF | IN_MOVE_SELF
+        mask = 0x03000c00 | CREATE | DELETE | MOVED_FROM | MOVED_TO
+        watches = []
+        for directory in (stage, ROOT.parent):
+            wd = libc.inotify_add_watch(fd, os.fsencode(directory), mask)
+            if wd < 0:
+                raise OSError(ctypes.get_errno(), "inotify_add_watch", directory)
+            watches.append(wd)
+        check(watches[0] != watches[1], "aliased replay directories")
+        yield
+        check_replay_events(replay_events(fd), *watches)
+        check(not any(stage.iterdir()), "residual replay stage")
+        print("STAGED", rid, "private WAL and SHM removed, matched database rename, no extra siblings")
+    finally:
+        os.close(fd)
+
+
 def replay_test(client, channel, target):
     original, history = seed(client, target, publication=False)
 
@@ -347,11 +436,12 @@ def replay_test(client, channel, target):
     check_layout(ROOT)
     check(not any((ROOT / ".uddl-wal-stages").iterdir()), "unexpected stage before replay build")
     print("HELD layout", rid, "WAL and SHM under support root, empty staging, no extra siblings")
-    frame("RELEASED", f"RELEASE {run}")
-    print("RELEASED", rid)
+    with watch_replay_stage(rid):
+        frame("RELEASED", f"RELEASE {run}")
+        print("RELEASED", rid)
 
-    end = time.monotonic() + 300
-    current = projected(target, original["applied_event_count"], end, rid)
+        end = time.monotonic() + 300
+        current = projected(target, original["applied_event_count"], end, rid)
     check(current["generation"] != original["generation"] and
           current["history_revision"] == original["history_revision"], "reconstructed checkpoint")
     check_layout(ROOT)
