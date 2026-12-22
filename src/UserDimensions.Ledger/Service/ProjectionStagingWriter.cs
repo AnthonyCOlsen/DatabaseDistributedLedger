@@ -355,11 +355,7 @@ internal static partial class ProjectionStagingWriter
     }
 
     internal static void RequireAbsentCompanions(string path)
-    {
-        foreach (string suffix in new[] { "-journal", "-wal", "-shm" })
-            Errors.Require(!Paths.ExistsOrRefuse(path + suffix), "PROJECTION_STAGE_INVALID", 4,
-                "A closed image still has a SQLite sidecar.");
-    }
+        => Paths.RequireAbsentCompanions(path);
 
     // The caller owns BEGIN IMMEDIATE, the authenticated cut, the reservation
     // and the final COMMIT. Never infer success or retry after a COMMIT error.

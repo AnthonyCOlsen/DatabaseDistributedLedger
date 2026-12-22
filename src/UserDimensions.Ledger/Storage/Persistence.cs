@@ -30,6 +30,13 @@ public static class Paths
             if (File.Exists(p) || Directory.Exists(p)) Errors.Require((File.GetAttributes(p) & FileAttributes.ReparsePoint) == 0, "INVALID_ARGUMENT", 2, "Symlink/junction paths are not supported.");
         }
     }
+    internal static void RequireAbsentCompanions(string path)
+    {
+        foreach (string suffix in new[] { "-journal", "-wal", "-shm" })
+            Errors.Require(!ExistsOrRefuse(path + suffix), "PROJECTION_STAGE_INVALID", 4,
+                "A closed image still has a SQLite sidecar.");
+    }
+
     // Only an absent leaf beneath an accessible parent is absence. File.Exists
     // suppresses access/I/O errors and is unsuitable for choosing recovery defaults.
     internal static bool ExistsOrRefuse(string path)

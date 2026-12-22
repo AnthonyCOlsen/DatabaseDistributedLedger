@@ -106,7 +106,7 @@ public sealed partial class LedgerInstance : IDisposable
         Errors.Require(!File.Exists(root + ".DLDB") || new FileInfo(root+".DLDB").Length==0,"RECOVERY_REQUIRED",4,"Existing database requires recovery.");
         Paths.Safe(RegisteredImagePaths.Live(root + ".DLDB").Journal);
         if (Directory.Exists(Path.GetDirectoryName(root)))
-            ProjectionStagingWriter.RequireAbsentCompanions(root + ".DLDB");
+            Paths.RequireAbsentCompanions(root + ".DLDB");
         Errors.Require(root.Length + 250 < 32000,"INVALID_ARGUMENT",2,"Root leaves insufficient room for ledger paths.");
         files.InitializeSupportDirectory(root, supportExisted);
         using var key=SigningIdentity.Create(); var manifest=new InstanceManifest(key.InstanceId,Binary.Hex(key.PublicKey),null);
