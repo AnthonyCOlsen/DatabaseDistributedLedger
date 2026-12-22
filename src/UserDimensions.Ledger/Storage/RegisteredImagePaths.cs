@@ -25,9 +25,15 @@ internal sealed record RegisteredImagePaths
         => Path.Combine(target.InstanceRoot, "eventlog");
 
     internal static RegisteredImagePaths Live(MutationDatabaseTarget target)
+        => Live(target.DatabasePath, target.InstanceRoot);
+
+    // For existing closed-image and descriptor checks that only receive the
+    // registered filename. Never use a scratch stage as a registered target.
+    internal static RegisteredImagePaths Live(string main)
+        => Live(main, Path.ChangeExtension(main, null)!);
+
+    private static RegisteredImagePaths Live(string main, string root)
     {
-        var main = target.DatabasePath;
-        var root = target.InstanceRoot;
         var parent = Path.GetDirectoryName(main);
         var basename = Path.GetFileNameWithoutExtension(main);
         var expected = parent is null ? null : Path.Combine(parent, basename);
@@ -59,9 +65,8 @@ internal sealed record RegisteredImagePaths
     }
 }
 
-// Compatibility carrier for existing authorized entry points. Existing native
-// and metadata operations consume only ActiveMain until the entire protected
-// per-image layout is installed. Computing Proposed is not authorization.
+// Carries the original authorized target and, for B, the issued leaf.
+// Matching the layout does not grant authority to open either image.
 internal sealed record RegisteredOpenImage
 {
     private readonly MutationDatabaseTarget target;
@@ -83,6 +88,10 @@ internal sealed record RegisteredOpenImage
     internal RegisteredImagePaths Proposed()
     {
         var live = RegisteredImagePaths.Live(target);
-        return issuedStageLeaf is { } leaf ? live.PrivateStage(leaf) : live;
+        var paths = issuedStageLeaf is { } leaf ? live.PrivateStage(leaf) : live;
+        if (!string.Equals(paths.Main, ActiveMain, StringComparison.Ordinal))
+            throw new LedgerException("PROJECTION_RECOVERY_REQUIRED", 4,
+                "The issued projection does not match its original registered location.");
+        return paths;
     }
 }

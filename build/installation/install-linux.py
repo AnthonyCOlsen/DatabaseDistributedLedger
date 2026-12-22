@@ -155,7 +155,7 @@ def wal_bindings(reg, service, reader):
     explicit.pop("automatic_locations", None)
     stamps = [wal_binding(dict(explicit, databases=[row]), service, reader) for row in rows]
     # No row may share or contain another target's state. The data parent
-    # (including its protected stage directory) may be shared.
+    # may be shared. Each stage directory belongs to its own support root.
     for stamp, row in zip(stamps, rows):
         for path in (stamp["database"], stamp["support"], canonical(row["service_root"]),
                      canonical(row["checkpoint_root"])):
@@ -240,6 +240,10 @@ def wal_modules(args, reg):
     return hashes
 
 
+def wal_stage_path(stamp):
+    return os.path.join(stamp["support"], ".uddl-wal-stages")
+
+
 def wal_target(args, stamp, *, new_location=False):
     service, reader = args.uid, args.reader_uid
     support = stamp["support"]
@@ -261,13 +265,14 @@ def wal_target(args, stamp, *, new_location=False):
                 require_wal_acl(fd, reader, False)
             finally:
                 os.close(fd)
-        stages = ".uddl-wal-stages"
+        stage_path = wal_stage_path(stamp)
+        stages = os.path.basename(stage_path)
         if fresh:
             require("eventlog" not in os.listdir(root),
                     "prior reader evidence exists")
-            if stages not in os.listdir(data):
-                wal_new_directory(data, stages, service)
-        with protected_dir(os.path.join(parent, stages), {0, service}, service, {0o700}) as stage:
+            if stages not in os.listdir(root):
+                wal_new_directory(root, stages, service)
+        with protected_dir(stage_path, {0, service}, service, {0o700}) as stage:
             require(local_ext4(stage) == mount and os.fstat(stage).st_dev == os.fstat(data).st_dev and
                     os.getxattr(stage, "system.posix_acl_default") == wal_acl(reader, 4, 7),
                     "private local WAL stage with read-only inheritance required")

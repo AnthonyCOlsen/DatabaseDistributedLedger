@@ -6,6 +6,65 @@ internal static partial class Tests
 {
     public static void RunAdversarial()
     {
+        Check("missing support recovery validates first and resumes inside the target after key publication",()=>
+        {
+            var parent=Directory.CreateDirectory(Path.Combine(Scratch,"recovery-layout")).FullName;
+            var root=Path.Combine(parent,"Sample");
+            var source=Path.Combine(Scratch,"recovery-source");
+            var backup=Path.Combine(Scratch,"recovery-backup");
+            var other=Path.Combine(Scratch,"recovery-mismatch");
+            var original=LedgerInstance.Initialize(source);
+            using(var instance=LedgerInstance.Open(source)) instance.Backup(backup);
+            LedgerInstance.Initialize(other);
+            const string manifest="instance.identity.json", key="signing-key.v1.json";
+            File.Copy(Path.Combine(backup,manifest),Path.Combine(other,manifest),true);
+            Throws("IDENTITY_MISMATCH",()=>LedgerInstance.Recover(root,other));
+            Assert(!Directory.EnumerateFileSystemEntries(parent).Any());
+
+            var seen=new List<string>();
+            var files=new DurableFiles(point=>
+            {
+                Assert(Directory.EnumerateFileSystemEntries(parent).All(p=>p==root));
+                seen.Add(point);
+                if(point=="after-flush:"+key)
+                {
+                    Assert(!File.Exists(Path.Combine(root,key)));
+                    Assert(Directory.EnumerateFiles(root,".uddl-*.tmp").Count()==1);
+                }
+                if(point=="after-publish:"+key) throw new IOException("injected interruption");
+            });
+            try { LedgerInstance.Recover(root,backup,files:files); }
+            catch(IOException error) when(error.Message=="injected interruption") { }
+            Assert(seen.SequenceEqual(new[] {
+                "before-support-create:Sample", "after-support-create:Sample",
+                "before-write:"+key, "after-flush:"+key, "before-rename:"+key,
+                "after-rename:"+key, "after-publish:"+key
+            }));
+            Assert(!File.Exists(Path.Combine(root,manifest)));
+            Assert(File.ReadAllBytes(Path.Combine(root,key)).SequenceEqual(File.ReadAllBytes(Path.Combine(backup,key))));
+            Assert(Cli(root,"instance","recover","--from",backup).Exit==0);
+            using(var reopened=LedgerInstance.Open(root)) Assert(reopened.Manifest==original);
+            Assert(Directory.EnumerateFileSystemEntries(parent).Single()==root);
+            Assert(!Directory.EnumerateFiles(root,".uddl-*.tmp").Any());
+
+            var lost = Path.Combine(parent, "Lost");
+            var retained = Path.Combine(Scratch, "retained-recovery-evidence");
+            var interrupted = new DurableFiles(point =>
+            {
+                if (point == "after-publish:" + key) Directory.Move(lost, retained);
+            });
+            Throws("DURABILITY_UNCERTAIN", () => LedgerInstance.Recover(lost, backup, files: interrupted));
+            Assert(!Directory.Exists(lost) && Directory.EnumerateFileSystemEntries(parent).Single() == root);
+            Assert(File.ReadAllBytes(Path.Combine(retained,key)).SequenceEqual(File.ReadAllBytes(Path.Combine(backup,key))));
+            Assert(!File.Exists(Path.Combine(retained,manifest)));
+            var fresh=Path.Combine(Scratch,"restore-layout","Other");
+            Directory.CreateDirectory(Path.GetDirectoryName(fresh)!);
+            Assert(Cli(fresh,"key","restore","--directory",backup).Exit==0);
+            using var restored=LedgerInstance.Open(fresh);
+            Assert(restored.Manifest==original);
+            Assert(File.ReadAllBytes(Path.Combine(fresh,key)).SequenceEqual(File.ReadAllBytes(Path.Combine(backup,key))));
+            Assert(File.ReadAllBytes(Path.Combine(fresh,manifest)).SequenceEqual(File.ReadAllBytes(Path.Combine(backup,manifest))));
+        });
         Check("explicit original backup restores two corrupt records using surviving genesis evidence",()=>
         {
             var root=Path.Combine(Scratch,"two-corrupt"); var backup=Path.Combine(Scratch,"two-corrupt-backup"); LedgerInstance.Initialize(root); InstanceManifest original;

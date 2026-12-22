@@ -68,7 +68,14 @@ internal static partial class LinuxDurableFiles
             _ = MutationCallBinding.TargetDigest(registered);
             if (Binary.Utf8.GetByteCount(path) >= 4096 || Binary.Utf8.GetByteCount(Leaf(path)) > 247)
                 return new(CaptureState.Indeterminate);
-            var before = Observe();
+            var layout = RegisteredImagePaths.Live(registered);
+            // Retain a second directory descriptor across the entire observation.
+            // Never follow an alias or use the main parent for the mapped set.
+            var descriptor = OpenAt(Descriptor(parent), Leaf(layout.SupportRoot),
+                DirectoryOnly | NoFollow | CloseOnExec, 0);
+            if (descriptor < 0) throw Error();
+            using var support = new SafeFileHandle(new IntPtr(descriptor), ownsHandle: true);
+            var before = Observe(support);
             byte[]? bytes = null;
             if (before.File is { } file)
             {
@@ -77,7 +84,7 @@ internal static partial class LinuxDurableFiles
                     return new(CaptureState.Incomplete);
             }
             rechecking = true;
-            var after = Observe();
+            var after = Observe(support);
             if (!before.Equals(after)) return new(CaptureState.Changed);
             return new(bytes is null ? CaptureState.Missing :
                 CaptureState.Captured, new(before.Name, after.Name, bytes ?? []));
@@ -93,7 +100,7 @@ internal static partial class LinuxDurableFiles
             ObjectDisposedException or ArgumentException or NotSupportedException)
         { return new(CaptureState.Indeterminate); }
 
-        (Name Name, Stat Parent, Stat? File) Observe()
+        (Name Name, Stat Parent, Stat Support, Stat? File) Observe(SafeFileHandle support)
         {
             var directory = Parent(path);
             // Absolute ancestor checks are for attribution only. All leaf
@@ -115,16 +122,21 @@ internal static partial class LinuxDurableFiles
                 ProjectionIdentity(parent, true) != anchor.ParentIdentity)
                 throw new ObservationFailure(CaptureState.Unrelated);
 
+            var supportNode = Inspect("", support);
+            if (supportNode.MountId != anchor.Mount || supportNode.Type != DirectoryType ||
+                supportNode.Owner != anchor.Service || (supportNode.Mode & 0x12) != 0 ||
+                !supportNode.Equals(Inspect(Leaf(registered.InstanceRoot))))
+                throw new ObservationFailure(CaptureState.Unrelated);
             var leaf = Leaf(path);
             foreach (var suffix in new[] { "-journal", "-wal", "-shm" })
-                if (LookupLeaf(leaf + suffix) is not null)
+                if (LookupLeaf(support, leaf + suffix) is not null || LookupLeaf(parent, leaf + suffix) is not null)
                     throw new ObservationFailure(CaptureState.Sidecars);
-            var node = LookupLeaf(leaf);
+            var node = LookupLeaf(parent, leaf);
             if (node is null)
             {
                 if (image is not null) throw new ObservationFailure(CaptureState.Changed);
                 return (new(path, anchor.ParentIdentity, 2, null, null, null,
-                    Lookup.LeafAbsent, Lookup.LeafAbsent, Lookup.LeafAbsent), pinned, null);
+                    Lookup.LeafAbsent, Lookup.LeafAbsent, Lookup.LeafAbsent), pinned, supportNode, null);
             }
             var n = node.Value;
             if (n.Type != RegularFile || n.Links != 1 || n.Owner != anchor.Service ||
@@ -141,12 +153,12 @@ internal static partial class LinuxDurableFiles
                 throw new ObservationFailure(CaptureState.Unrelated);
             var file = new WalReaderFiles.File(n.Owner, n.MountId, n.Inode, n.Links, n.Mode);
             return (new(path, anchor.ParentIdentity, 0, file, anchor.FileIdentity, (long)n.Size,
-                Lookup.LeafAbsent, Lookup.LeafAbsent, Lookup.LeafAbsent), pinned, n);
+                Lookup.LeafAbsent, Lookup.LeafAbsent, Lookup.LeafAbsent), pinned, supportNode, n);
         }
 
-        Stat? LookupLeaf(string name)
+        Stat? LookupLeaf(SafeFileHandle directory, string name)
         {
-            if (StatAt(parent, name, AtNoFollow, CaptureFields, out var n) != 0)
+            if (StatAt(directory, name, AtNoFollow, CaptureFields, out var n) != 0)
             {
                 if (Marshal.GetLastPInvokeError() == 2) return null;
                 throw Error();

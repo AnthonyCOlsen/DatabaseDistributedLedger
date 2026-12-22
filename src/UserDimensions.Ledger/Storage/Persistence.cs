@@ -62,6 +62,78 @@ public static class Paths
 public sealed class DurableFiles(Action<string>? checkpoint = null)
 {
     public void Checkpoint(string name) => checkpoint?.Invoke(name);
+    // The sole support directory cannot itself be staged in an adjacent
+    // temporary sibling. mkdir is exclusive and publishes only an empty
+    // namespace. Keys and manifests still use durable, no-overwrite moves
+    // inside it, and interrupted initialization is never rolled back here.
+    internal void InitializeSupportDirectory(string path, bool existed)
+    {
+        // Check fixed media and platform before creating identity remnants.
+        if (OperatingSystem.IsLinux()) LinuxDurableFiles.RequireInstanceStorage(path);
+        else
+        {
+            Errors.Require(OperatingSystem.IsWindows(),"DURABILITY_UNCERTAIN",6,"Unsupported durability platform.");
+            var drive=new DriveInfo(Path.GetPathRoot(path)!); Errors.Require(drive.DriveType==DriveType.Fixed && drive.DriveFormat=="NTFS","DURABILITY_UNCERTAIN",6,"Local NTFS is required.");
+        }
+        Paths.Safe(path);
+        if (existed)
+        {
+            RequireSupportDirectory(path);
+            return;
+        }
+        Directory(Path.GetDirectoryName(path)!);
+        Checkpoint("before-support-create:" + Path.GetFileName(path));
+        if (OperatingSystem.IsLinux()) LinuxDurableFiles.CreateSupportDirectory(path);
+        else if (OperatingSystem.IsWindows())
+        {
+            if (!CreateDirectoryW(Extended(path), IntPtr.Zero))
+            {
+                int error = Marshal.GetLastWin32Error();
+                var failure = new LedgerException(error is 80 or 183 ? "OUTPUT_EXISTS" : "IO_ERROR",
+                    error is 80 or 183 ? 4 : 6, "Support directory creation failed.",
+                    new { path, native_error = error });
+                ProductStorageEventLog.Failed(path, "CREATE", failure);
+                throw failure;
+            }
+            Paths.Safe(path);
+        }
+        else throw new PlatformNotSupportedException();
+        Checkpoint("after-support-create:" + Path.GetFileName(path));
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CreateDirectoryW(string path, IntPtr securityAttributes);
+
+    // Only the staging child may be created. Both the temporary directory
+    // and the no-replace rename require the original parent to exist.
+    internal void EnsureStageDirectory(RegisteredImagePaths paths)
+    {
+        var path = paths.StageRoot;
+        Paths.Safe(path);
+        Errors.Require(System.IO.Directory.Exists(paths.SupportRoot), "PROJECTION_STAGE_INVALID", 4,
+            "Staging requires the existing database support directory.");
+        if (System.IO.Directory.Exists(path)) return;
+        var temporary = Path.Combine(paths.SupportRoot, ".uddl-dir-" + Guid.NewGuid().ToString("N") + ".tmp");
+        if (OperatingSystem.IsLinux())
+        {
+            LinuxDurableFiles.PublishDirectory(path, temporary, Checkpoint);
+            return;
+        }
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+        // CreateDirectoryW, unlike Directory.CreateDirectory, creates one leaf.
+        if (!CreateDirectoryW(Extended(temporary), IntPtr.Zero))
+        {
+            int error = Marshal.GetLastWin32Error();
+            var failure = new LedgerException(error is 80 or 183 ? "OUTPUT_EXISTS" : "IO_ERROR",
+                error is 80 or 183 ? 4 : 6, "Stage directory creation failed.",
+                new { path, native_error = error });
+            ProductStorageEventLog.Failed(path, "CREATE", failure);
+            throw failure;
+        }
+        MoveCore(temporary, path, replace: false, createParent: false);
+    }
+
     public void Directory(string path)
     {
         Paths.Safe(path);
@@ -111,6 +183,21 @@ public sealed class DurableFiles(Action<string>? checkpoint = null)
     public void Publish(string path, byte[] bytes, bool replace = false)
         => PublishCore(path, bytes, replace, projectionReaderAccess: false);
 
+    // The identity owner establishes the support directory once. A lost
+    // parent during publication is not permission to start a second tree.
+    internal void PublishIdentityMember(string path, byte[] bytes, bool replace = false)
+        => PublishCore(path, bytes, replace, projectionReaderAccess: false, identityMember: true);
+
+    internal void RetainCorruptMember(string source, string destination)
+        => MoveCore(source, destination, replace: false, createParent: false);
+
+    private static void RequireSupportDirectory(string path)
+    {
+        Paths.Safe(path);
+        Errors.Require(System.IO.Directory.Exists(path), "DURABILITY_UNCERTAIN", 6,
+            "The identity support directory is unavailable during publication.");
+    }
+
     internal void PublishProjectionFence(string path, byte[] bytes)
         => PublishCore(path, bytes, replace: false, projectionReaderAccess: true);
 
@@ -131,12 +218,14 @@ public sealed class DurableFiles(Action<string>? checkpoint = null)
     }
 
     private void PublishCore(string path, byte[] bytes, bool replace, bool projectionReaderAccess,
-        bool privateCredential = false)
+        bool privateCredential = false, bool identityMember = false)
     {
         Paths.Safe(path); Errors.Require(!System.IO.Directory.Exists(path), "OUTPUT_EXISTS", 4, "Destination is a directory.");
         if (!replace) Errors.Require(!File.Exists(path), "OUTPUT_EXISTS", 4, "Destination already exists.");
-        Directory(Path.GetDirectoryName(path)!);
-        var temporary = Path.Combine(Path.GetDirectoryName(path)!, ".uddl-" + Guid.NewGuid().ToString("N") + ".tmp");
+        var parent = Path.GetDirectoryName(path)!;
+        if (identityMember) RequireSupportDirectory(parent);
+        else Directory(parent);
+        var temporary = Path.Combine(parent, ".uddl-" + Guid.NewGuid().ToString("N") + ".tmp");
         if (OperatingSystem.IsLinux())
         {
             LinuxDurableFiles.Publish(path, temporary, bytes, replace, Checkpoint, projectionReaderAccess);
@@ -154,7 +243,9 @@ public sealed class DurableFiles(Action<string>? checkpoint = null)
             ProductStorageEventLog.Run(path,"FLUSH",()=>stream.Flush(flushToDisk:true),true);
         }
         Checkpoint("after-flush:" + Path.GetFileName(path));
-        Move(temporary, path, replace);
+        // If the recovery root disappeared, fail the rename. Never recreate
+        // it via generic sibling staging after the temporary file was flushed.
+        MoveCore(temporary, path, replace, createParent: !identityMember);
         Checkpoint("after-publish:" + Path.GetFileName(path));
     }
     /// <summary>Verify unchanged existing bytes and flush their file data. This is a
@@ -234,14 +325,19 @@ public sealed class DurableFiles(Action<string>? checkpoint = null)
             "RECOVERY_REQUIRED", 4, "Namespace confirmation readback differs.");
     }
     public void Move(string source, string destination, bool replace = false)
+        => MoveCore(source, destination, replace, createParent: true);
+
+    private void MoveCore(string source, string destination, bool replace, bool createParent)
     {
         Paths.Safe(source); Paths.Safe(destination);
         if (OperatingSystem.IsLinux())
         {
-            LinuxDurableFiles.Move(source, destination, replace, Directory, Checkpoint);
+            LinuxDurableFiles.Move(source, destination, replace,
+                createParent ? Directory : RequireSupportDirectory, Checkpoint);
             return;
         }
-        Directory(Path.GetDirectoryName(destination)!);
+        if (createParent) Directory(Path.GetDirectoryName(destination)!);
+        else RequireSupportDirectory(Path.GetDirectoryName(destination)!);
         Checkpoint("before-rename:" + Path.GetFileName(destination));
         if (OperatingSystem.IsWindows())
         {

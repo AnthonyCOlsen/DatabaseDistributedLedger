@@ -94,7 +94,7 @@ internal sealed class ProjectionSession(MutationDatabaseTarget target) : IDispos
         : throw new LedgerException("PROJECTION_FENCE_UNAVAILABLE", 4, "Linux WAL reader required.");
 
     private WalReaderFiles ImageIdentity() => OperatingSystem.IsLinux() && channel is { } pipe
-        ? WalReaderFiles.Observe(RegisteredOpenImage.ForTarget(target).ActiveMain, pipe.WalServiceUid)
+        ? WalReaderFiles.Observe(RegisteredOpenImage.ForTarget(target).Proposed().Main, pipe.WalServiceUid)
         : throw new LedgerException("PROJECTION_UNAVAILABLE", 4, "Linux WAL reader required.");
 #else
     private string FenceIdentity() =>

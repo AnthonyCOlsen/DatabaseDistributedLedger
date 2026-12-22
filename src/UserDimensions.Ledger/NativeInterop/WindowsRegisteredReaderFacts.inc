@@ -1,6 +1,6 @@
 /* Private Windows registered-reader candidate: include only after the full
-** SQLite Windows amalgamation, RegisteredWalWindowsFile.inc and the proposed
-** common RegisteredImagePaths.inc. Not wired to an installed runtime.
+** SQLite Windows amalgamation with the shared sqliteInt.h companion renderer
+** and RegisteredWalWindowsFile.inc. Not wired to an installed runtime.
 **
 ** Caller owns the already authorized reader lease, db/B-tree lifetime and
 ** mutexes. expected identity facts must come from the corresponding authorized

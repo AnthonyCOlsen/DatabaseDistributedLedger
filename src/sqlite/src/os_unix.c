@@ -4957,6 +4957,18 @@ static int unixOpenSharedMemory(unixFile *pDbFd){
   char *zShm;             /* Name of the file used for SHM */
   int nShmFilename;               /* Size of the SHM filename in bytes */
 
+#ifdef UDDL_REGISTERED_UNIX
+  /* Only the registered opener can establish a new SHM attachment. Use the
+  ** same stem even on builds with an alternate ordinary SHM directory. */
+  if( !uddlAuxStem
+#ifdef UDDL_WAL_TARGET_READER
+   || !uddlWalName(pDbFd->zPath,"")
+#else
+   || !uddlWriterName(pDbFd->zPath,"")
+#endif
+  ) return SQLITE_CANTOPEN;
+#endif
+
   /* Allocate space for the new unixShm object. */
   p = sqlite3_malloc64( sizeof(*p) );
   if( p==0 ) return SQLITE_NOMEM_BKPT;
@@ -4972,7 +4984,7 @@ static int unixOpenSharedMemory(unixFile *pDbFd){
   pShmNode = pInode->pShmNode;
   if( pShmNode==0 ){
     struct stat sStat;                 /* fstat() info for database file */
-#ifndef SQLITE_SHM_DIRECTORY
+#if !defined(SQLITE_SHM_DIRECTORY) && !defined(UDDL_REGISTERED_UNIX)
     const char *zBasePath = pDbFd->zPath;
 #endif
 
@@ -4985,7 +4997,9 @@ static int unixOpenSharedMemory(unixFile *pDbFd){
       goto shm_open_err;
     }
 
-#ifdef SQLITE_SHM_DIRECTORY
+#ifdef UDDL_REGISTERED_UNIX
+    nShmFilename = 6 + sqlite3Strlen30(uddlAuxStem);
+#elif defined(SQLITE_SHM_DIRECTORY)
     nShmFilename = sizeof(SQLITE_SHM_DIRECTORY) + 31;
 #else
     nShmFilename = 6 + (int)strlen(zBasePath);
@@ -4997,7 +5011,13 @@ static int unixOpenSharedMemory(unixFile *pDbFd){
     }
     memset(pShmNode, 0, sizeof(*pShmNode)+nShmFilename);
     zShm = pShmNode->zFilename = (char*)&pShmNode[1];
-#ifdef SQLITE_SHM_DIRECTORY
+#ifdef UDDL_REGISTERED_UNIX
+    if( sqlite3UddlSidecarPath(uddlAuxStem,UDDL_IMAGE_SHM,zShm,nShmFilename)!=SQLITE_OK ){
+      sqlite3_free(pShmNode);
+      rc = SQLITE_CANTOPEN;
+      goto shm_open_err;
+    }
+#elif defined(SQLITE_SHM_DIRECTORY)
     sqlite3_snprintf(nShmFilename, zShm,
                      SQLITE_SHM_DIRECTORY "/sqlite-shm-%x-%x",
                      (u32)sStat.st_ino, (u32)sStat.st_dev);
@@ -5069,6 +5089,12 @@ static int unixOpenSharedMemory(unixFile *pDbFd){
     }
   }
 
+#ifdef UDDL_REGISTERED_UNIX
+  if( !uddlImageName(pDbFd->zPath,pShmNode->zFilename,"-shm") ){
+    rc = SQLITE_CANTOPEN;
+    goto shm_open_err;
+  }
+#endif
   /* Make the new connection a child of the unixShmNode */
   p->pShmNode = pShmNode;
 #ifdef SQLITE_DEBUG
@@ -6480,6 +6506,19 @@ static int findCreateFileMode(
   *pUid = 0;
   *pGid = 0;
   if( flags & (SQLITE_OPEN_WAL|SQLITE_OPEN_MAIN_JOURNAL) ){
+#ifdef UDDL_WAL_TARGET_WRITER
+    /* Permissions follow the validated main inode, not a nonexistent
+    ** database at the mapped companion stem. */
+    if( uddlWriterName(zPath,"-wal") || uddlWriterName(zPath,"-journal") )
+      return getFileMode(uddlWriterPath,pMode,pUid,pGid);
+    return SQLITE_CANTOPEN;
+#elif defined(UDDL_WAL_TARGET_READER)
+    /* unixOpen asks for the main's mode even for a read-only WAL.
+    ** Its existing zero-mode/no-create rules still apply afterwards. */
+    if( uddlWalName(zPath,"-wal") )
+      return getFileMode(uddlWalOpening,pMode,pUid,pGid);
+    return SQLITE_CANTOPEN;
+#else
     char zDb[MAX_PATHNAME+1];     /* Database file path */
     int nDb;                      /* Number of valid bytes in zDb */
 
@@ -6511,6 +6550,7 @@ static int findCreateFileMode(
       }
       nDb--;
     }
+#endif
   }else if( flags & SQLITE_OPEN_DELETEONCLOSE ){
     *pMode = 0600;
   }else if( flags & SQLITE_OPEN_URI ){

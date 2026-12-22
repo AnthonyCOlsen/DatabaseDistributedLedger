@@ -220,6 +220,7 @@ static int uddlIssuedActive(void);
 static int uddlIssuedMain(sqlite3*,const char*,const char*,const char*,int);
 static int uddlIssuedBtree(sqlite3*,sqlite3_vfs*,const char*,int);
 static int uddlIssuedPager(Pager*);
+static const char *uddlIssuedAux(sqlite3_vfs*,const char*,const char*);
 static int uddlIssuedOpen(sqlite3_vfs*,const char*,sqlite3_file*,int,int*);
 static int uddlIssuedDelete(sqlite3_vfs*,const char*,int);
 #endif

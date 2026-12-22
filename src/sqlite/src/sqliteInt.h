@@ -1702,6 +1702,68 @@ typedef int (*sqlite3_xauth)(void*,int,const char*,const char*,const char*,
 # define UDDL_WAL_TARGET_READER 1
 #endif
 
+/* Part of sqliteInt.h so every supported amalgamation has the same
+** checked companion renderer, including private Win32 component builds. */
+#if defined(UDDL_WAL_TARGET_WRITER) || defined(UDDL_WAL_TARGET_READER) \
+ || defined(UDDL_WIN_STEM_COMPONENT_CHECK) || defined(UDDL_WIN_READER_SHM_SOURCECHECK)
+#ifndef UDDL_REGISTERED_IMAGE_PATHS_INC
+#define UDDL_REGISTERED_IMAGE_PATHS_INC
+typedef enum UddlImageCompanion {
+  UDDL_IMAGE_WAL,
+  UDDL_IMAGE_SHM,
+  UDDL_IMAGE_JOURNAL
+} UddlImageCompanion;
+
+/* Calling code includes the SQLite internal headers defining error codes
+** and the C library prototypes for strlen and memmove.
+*/
+static int sqlite3UddlSidecarPath(const char *stem, UddlImageCompanion kind,
+                                char *out, size_t cap){
+  const char *suffix;
+  size_t nStem, nSuffix;
+  if( !stem || !stem[0] || !out ) return SQLITE_CANTOPEN;
+  switch( kind ){
+    case UDDL_IMAGE_WAL: suffix = "-wal"; break;
+    case UDDL_IMAGE_SHM: suffix = "-shm"; break;
+    case UDDL_IMAGE_JOURNAL: suffix = "-journal"; break;
+    default: return SQLITE_CANTOPEN;
+  }
+  nStem = strlen(stem);
+  nSuffix = strlen(suffix);
+  if( nStem >= cap || nSuffix >= cap - nStem ) return SQLITE_CANTOPEN;
+  memmove(out, stem, nStem);
+  memcpy(out+nStem, suffix, nSuffix+1);
+  return SQLITE_OK;
+}
+#endif
+#endif
+
+#if defined(UDDL_WAL_TARGET_WRITER) || defined(UDDL_WAL_TARGET_READER)
+# define UDDL_REGISTERED_UNIX 1
+/* Only the authorized physical open/close owns this borrowed stem. Never
+** infer registration from a URI parameter or a caller-supplied file name.
+** Private stages already have a unique issued name inside the support tree. */
+static _Thread_local const char *uddlAuxStem;
+static char *uddlImageStem(const char *path){
+  const char *leaf;
+  size_t n;
+  if( !path || *path!='/' || !(leaf=strrchr(path,'/')) ) return 0;
+  n=strlen(path);
+#ifdef UDDL_WAL_TARGET_WRITER
+  if( n>6 && !strcmp(path+n-6,".stage") ) return sqlite3_mprintf("%s",path);
+#endif
+  if( n>0x3fffffff || strlen(++leaf)<=5 || sqlite3_stricmp(path+n-5,".DLDB")
+   || (n==6+(size_t)(leaf-path) && leaf[0]=='.')
+   || (n==7+(size_t)(leaf-path) && leaf[0]=='.' && leaf[1]=='.') ) return 0;
+  return sqlite3_mprintf("%.*s/%s",(int)n-5,path,leaf);
+}
+static int uddlImageName(const char *mainPath, const char *name, const char *suffix){
+  const char *base = suffix[0] ? uddlAuxStem : mainPath;
+  return mainPath && name && base && !strncmp(name,base,strlen(base))
+      && !strcmp(name+strlen(base),suffix);
+}
+#endif
+
 #ifdef UDDL_WAL_TARGET_WRITER
 # if !defined(__linux__) || !defined(__x86_64__) || !defined(SQLITE_AMALGAMATION) \
   || !defined(SQLITE_ENABLE_UDDL_NATIVE) || !defined(SQLITE_ENABLE_UDDL_STEP2A) \
@@ -1715,10 +1777,7 @@ static _Thread_local const char *uddlWriterPath;
 static _Thread_local int uddlWriterSeed;
 static sqlite3_vfs *uddlWriterUnix;
 static int uddlWriterName(const char *name, const char *suffix){
-  size_t n;
-  if( !name || !uddlWriterPath ) return 0;
-  n = strlen(uddlWriterPath);
-  return !strncmp(name,uddlWriterPath,n) && !strcmp(name+n,suffix);
+  return uddlImageName(uddlWriterPath,name,suffix);
 }
 static int uddlWriterAllowed(sqlite3_vfs *vfs, const char *path, int f){
   if( !vfs || vfs!=uddlWriterUnix || (f & (SQLITE_OPEN_READONLY |
@@ -1751,10 +1810,7 @@ static int uddlWriterDelete(const char *path){
 static _Thread_local const char *uddlWalOpening;
 static sqlite3_vfs *uddlWalUnix;
 static int uddlWalName(const char *name, const char *suffix){
-  size_t n;
-  if( !uddlWalOpening || !name ) return 0;
-  n = strlen(uddlWalOpening);
-  return strncmp(name,uddlWalOpening,n)==0 && strcmp(name+n,suffix)==0;
+  return uddlImageName(uddlWalOpening,name,suffix);
 }
 static int uddlWalAllowed(sqlite3_vfs *vfs, const char *name, int flags){
   int kind = flags & (SQLITE_OPEN_MAIN_DB | SQLITE_OPEN_WAL);

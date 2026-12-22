@@ -20,7 +20,9 @@ internal static class MutationPipeEndpoint
 
     internal static string? ReadSelection(string databasePath)
     {
-        var settings = databasePath + SettingsSuffix;
+        var settings = RegisteredImagePaths.Live(databasePath).AuxStem + SettingsSuffix;
+        Errors.Require(!Paths.ExistsOrRefuse(databasePath + SettingsSuffix), "SERVICE_ENDPOINT_INVALID", 4,
+            "An adjacent endpoint selection requires reconciliation.");
         if (!Paths.ExistsOrRefuse(settings)) return null;
         try
         {

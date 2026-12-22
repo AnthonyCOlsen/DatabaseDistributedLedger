@@ -39,20 +39,30 @@ internal readonly record struct WalReaderFiles(uint Owner, ulong Mount, ulong Ma
     internal static WalReaderFiles ObserveWriter(string path)
     {
         uint service = LinuxServicePaths.EffectiveUid();
+        var paths = RegisteredImagePaths.Live(path);
         LinuxServicePaths.RequireParents(path, service);
+        LinuxServicePaths.RequireParents(paths.Wal, service);
+        ProjectionStagingWriter.RequireAbsentCompanions(path);
+        Errors.Require(!Paths.ExistsOrRefuse(paths.Journal), "PROJECTION_RECOVERY_REQUIRED", 4,
+            "A mapped rollback journal conflicts with the live WAL image.");
         var mount = LinuxServicePaths.Inspect(Path.GetDirectoryName(path)!).MountId;
         LinuxDurableFiles.RequireWalMount(mount, path);
-        return ProtectedSet(service, mount, Inspect(path), Inspect(path + "-wal"), Inspect(path + "-shm"));
+        return ProtectedSet(service, mount, Inspect(path), Inspect(paths.Wal), Inspect(paths.Shm));
     }
 
     [SupportedOSPlatform("linux")]
     internal static WalReaderFiles Observe(string path, uint service)
     {
+        var paths = RegisteredImagePaths.Live(path);
         LinuxServicePaths.RequireParents(path, service);
+        LinuxServicePaths.RequireParents(paths.Wal, service);
+        ProjectionStagingWriter.RequireAbsentCompanions(path);
+        Errors.Require(!Paths.ExistsOrRefuse(paths.Journal), "PROJECTION_RECOVERY_REQUIRED", 4,
+            "A mapped rollback journal conflicts with the live WAL image.");
         var mount = LinuxServicePaths.Inspect(Path.GetDirectoryName(path)!).MountId;
         LinuxDurableFiles.RequireWalMount(mount, path);
         return Validate(LinuxServicePaths.EffectiveUid(), service, mount, Inspect(path),
-            Inspect(path + "-wal"), Inspect(path + "-shm"));
+            Inspect(paths.Wal), Inspect(paths.Shm));
     }
 
     [SupportedOSPlatform("linux")]

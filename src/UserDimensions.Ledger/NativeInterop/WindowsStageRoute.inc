@@ -21,6 +21,16 @@ static int uddlIssuedBtree(sqlite3 *db,sqlite3_vfs *vfs,const char *z,int flags)
          flags==(UDDL_STAGE_OPEN|SQLITE_OPEN_MAIN_DB) &&
          vfs==t->files->vfs && !strcmp(z,t->files->view.mainName);
 }
+/* Borrow only the immutable route already supplied by this stage's owner.
+** The pager copies both companion names before this open scope ends. */
+static const char *uddlIssuedAux(sqlite3_vfs *vfs,const char *input,const char *full){
+  UddlMainTrace *t=uddlMainTrace;
+  if( !t || !t->files || !t->opening || t->opened || t->uncertain ||
+      t->filename!=input || t->files->vfs!=vfs ||
+      t->files->view.purpose!=UDDL_WIN_STAGE ||
+      !full || strcmp(full,t->files->view.mainName) ) return 0;
+  return t->files->view.auxStem;
+}
 static int uddlIssuedPager(Pager *p){
   UddlMainTrace *t=uddlMainTrace;
   return t && t->opened && !t->closed && !t->uncertain &&

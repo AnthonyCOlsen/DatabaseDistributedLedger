@@ -6594,10 +6594,28 @@ static int uddlProjectionImage(sqlite3 *db, const char *path, const u8 expectedH
   if( !GetFileInformationByHandle(file,&info) ||
       info.nNumberOfLinks!=1 ||
       (info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) ) goto done;
-  for(i=0; i<ArraySize(suffix); i++){
-    size_t bytes=wcslen(suffix[i])+1;
-    memcpy(side,wide,(n-1)*sizeof(WCHAR));
-    memcpy(side+n-1,suffix[i],bytes*sizeof(WCHAR));
+  /* The authenticated path is already the canonical main. Probe A's
+  ** mapped set first. Adjacent legacy artifacts can only deny access. */
+  if( n<7 || sqlite3_stricmp(path+strlen(path)-5,".DLDB") ) goto done;
+  for(i=0; i<2*(int)ArraySize(suffix); i++){
+    const WCHAR *tail=suffix[i%ArraySize(suffix)];
+    const WCHAR *leaf=wcsrchr(wide,L'\\');
+    size_t k=(size_t)n-1, bytes=wcslen(tail)+1;
+    if( !leaf || wcslen(leaf)<=6 ) goto done;
+    if( i<(int)ArraySize(suffix) ){
+      k-=5;
+      memcpy(side,wide,k*sizeof(WCHAR));
+      side[k]=0;
+      attributes=GetFileAttributesW(side);
+      if( attributes==INVALID_FILE_ATTRIBUTES ||
+          (attributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))
+              !=FILE_ATTRIBUTE_DIRECTORY || k+wcslen(leaf)+bytes>32768 ) goto done;
+      memcpy(side+k,leaf,wcslen(leaf)*sizeof(WCHAR));
+      k+=wcslen(leaf);
+    }else{
+      memcpy(side,wide,k*sizeof(WCHAR));
+    }
+    memcpy(side+k,tail,bytes*sizeof(WCHAR));
     attributes=GetFileAttributesW(side);
     error=GetLastError();
     if( attributes!=INVALID_FILE_ATTRIBUTES ){
@@ -6722,10 +6740,15 @@ static int uddlWalReadSet(Btree *bt){
       !shm->isReadonly || shm->isUnlocked || fstat(file->h,&owner)!=0 ||
       !owner.st_uid || !geteuid() || owner.st_uid==geteuid() ||
       !uddlWalReadFd(file->h,name,owner.st_uid,owner.st_dev) ) return 0;
-  other = sqlite3_mprintf("%s-wal",name);
+  {
+    char *stem = uddlImageStem(name);
+    if( !stem ) return 0;
+    other = sqlite3_mprintf("%s-wal",stem);
+    sqlite3_free(stem);
+  }
   if( !other ) return 0;
   ok = uddlWalReadFd(wal->h,other,owner.st_uid,owner.st_dev);
-  memcpy(other+strlen(name),"-shm",5);
+  memcpy(other+strlen(other)-4,"-shm",5);
   ok = ok && uddlWalReadFd(shm->hShm,other,owner.st_uid,owner.st_dev);
   sqlite3_free(other);
   return ok;
@@ -6833,6 +6856,7 @@ static int uddlPilotOpen(sqlite3 *db,const char *path,const u8 expected[64]){
     if( rc==SQLITE_OK ) rc=sqlite3BtreeRollback(bt,SQLITE_OK,0);
     sqlite3BtreeClose(bt);
     uddlWalOpening=0;
+    uddlAuxStem=0;
     if( rc!=SQLITE_OK ){
       sqlite3_free(image);
       return rc;
@@ -6910,9 +6934,16 @@ static int uddlProjectionImage(
   if( refresh && (!uddlWalEvaluator(db) || db->pVdbe || !db->autoCommit ||
        db->nVdbeActive || db->uddlProjectionLeaseActive ||
        db->pUddlFrozen || sqlite3UddlHasRequest(db)) ) return SQLITE_BUSY;
-  uddlWalOpening=db->zUddlProjectionPath;
-  rc=uddlPilotOpen(db,path,expected);
-  uddlWalOpening=0;
+  {
+    char *stem=uddlImageStem(db->zUddlProjectionPath);
+    if( !stem ) return SQLITE_CANTOPEN;
+    uddlWalOpening=db->zUddlProjectionPath;
+    uddlAuxStem=stem;
+    rc=uddlPilotOpen(db,path,expected);
+    uddlWalOpening=0;
+    uddlAuxStem=0;
+    sqlite3_free(stem);
+  }
   return rc;
 }
 
@@ -6959,9 +6990,15 @@ static int uddlProjectionImage(sqlite3 *db,const char *path,const u8 expected[64
   }
   if( fstat(fd,&st)!=0 || !S_ISREG(st.st_mode) || st.st_nlink!=1 || (st.st_mode&0022) ) goto done;
   size=st.st_size;
-  for(i=0; i<ArraySize(suffix); i++){
+  for(i=0; i<2*(int)ArraySize(suffix); i++){
     int exists, err;
-    char *name=sqlite3_mprintf("%s%s",path,suffix[i]);
+    const char *leaf=strrchr(path,'/');
+    size_t n=strlen(path);
+    char *name;
+    if( !leaf || strlen(leaf)<=6 || sqlite3_stricmp(path+n-5,".DLDB") ) goto done;
+    name=i<(int)ArraySize(suffix)
+       ? sqlite3_mprintf("%.*s%s%s",(int)n-5,path,leaf,suffix[i])
+       : sqlite3_mprintf("%s%s",path,suffix[i-ArraySize(suffix)]);
     if( !name ){ rc=SQLITE_NOMEM; goto done; }
     exists=lstat(name,&st)==0;
     err=errno;

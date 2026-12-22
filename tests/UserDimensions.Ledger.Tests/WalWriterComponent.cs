@@ -42,9 +42,9 @@ internal static class WalWriterComponent
         return id!;
     }
 
-    private static void CheckStageOpen(ProjectionSqliteApi api, string root)
+    private static void CheckStageOpen(ProjectionSqliteApi api, MutationDatabaseTarget target)
     {
-        var stage = Path.Combine(ProjectionStagingWriter.WalStageRoot(root, create: true),
+        var stage = Path.Combine(ProjectionStagingWriter.WalStageRoot(target, create: true),
             ".uddl-projection-" + Guid.NewGuid().ToString("N") + ".stage");
         using (var seed = LinuxDurableFiles.CreateProjectionStage(stage)) seed.Flush(true);
         int direct = api.OpenV2(stage, out var denied, 2, IntPtr.Zero);
@@ -75,10 +75,12 @@ internal static class WalWriterComponent
             !Directory.EnumerateFileSystemEntries(root).Any() && LinuxServicePaths.EffectiveUid() != 0);
         LinuxServicePaths.RequirePrivateRoot(root);
         var files = new DurableFiles();
+        var support = Path.Combine(root, "case");
         var service = Path.Combine(root, "private");
         var store = Path.Combine(root, "checkpoints");
-        var support = Path.Combine(root, "case");
-        foreach (string directory in new[] { service, store, support }) files.Directory(directory);
+        files.InitializeSupportDirectory(support, existed: false);
+        files.Directory(service);
+        files.Directory(store);
         var library = Paths.ReadBounded(module, 32 * 1024 * 1024);
         var hash = Binary.Hex(SHA256.HashData(library));
         Check(hash == expectedHash);
@@ -118,12 +120,12 @@ internal static class WalWriterComponent
         catch (LedgerException ex) when (ex.Code == "PROJECTION_ENGINE_MISMATCH") { }
         Console.WriteLine("PASS missing descriptor, absent module and wrong projector hash refused without fallback");
         using var engine = ProjectionNativeImage.OpenInstalled(service);
-        CheckStageOpen(engine.Api, root);
         byte[] key = RandomNumberGenerator.GetBytes(32);
         string signer = Binary.Hex(Signing.PublicKey(key));
         byte[] genesis = BlockCodec.Create(signer, Guid.NewGuid(), 1, key, null);
         var target = new MutationDatabaseTarget(support + ".DLDB", support, Guid.NewGuid(), signer, signer,
             BlockCodec.Parse(genesis).Hash);
+        CheckStageOpen(engine.Api, target);
         var table = Guid.NewGuid();
         var field = new ColumnDefinition(Guid.NewGuid(), "value", "INTEGER", false, null);
         byte[] Sign(long time, LedgerEvent change) =>
@@ -150,7 +152,7 @@ internal static class WalWriterComponent
         Check(Loaded("replay-writer", engine.WriterSymbols, installed, hash) == source);
         var original = new ProjectionInstallEvidence(replay, generation, stage.Checkpoint, stage.ImageHash,
             stage.MapHash, stage.ProgressHash, Path.GetFileName(stage.Path), true) { WalReplacement = true };
-        Check(Path.GetDirectoryName(stage.Path) == ProjectionStagingWriter.WalStageRoot(root) &&
+        Check(Path.GetDirectoryName(stage.Path) == ProjectionStagingWriter.WalStageRoot(target) &&
             ProjectionInstallEvidence.Decode(original.Encode(target), target) == original);
         using (ProjectionReadFence.AcquireWriter(target, files))
         {
