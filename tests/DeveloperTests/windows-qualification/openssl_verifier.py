@@ -24,7 +24,24 @@ def begin_control(phase):
         _observation.set((phase, "NO_RESULT", "UNKNOWN", "UNKNOWN"))
 
 
-def observe_result(result):
+# Observation only. OpenSSL 3.6.5, EVP_DigestVerify, default Ed25519.
+# Never use this as a verification result or a reason to ignore stderr.
+def exact_negative_record(phase, version, result):
+    return (
+        phase == "NEGATIVE" and version == "3.6.5"
+        and result.returncode == 1
+        and result.stdout in (b"Signature Verification Failure\n",
+                              b"Signature Verification Failure\r\n")
+        and re.fullmatch(
+            rb"[0-9A-F]{8}:error:030000EA:digital envelope routines:"
+            rb"EVP_DigestVerify:provider signature failure:"
+            rb"(?:crypto\\evp\\m_sigver\.c|crypto/evp/m_sigver\.c)"
+            rb":785:ED25519 digest_verify:\r?\n",
+            result.stderr) is not None
+    )
+
+
+def observe_result(result, version):
     current = _observation.get()
     if current is None:
         return
@@ -44,6 +61,8 @@ def observe_result(result):
         if marker in prefix:
             err = category
             break
+    if exact_negative_record(current[0], version, result):
+        err = "ED25519_365_SINGLE"
     _observation.set((current[0], rc, out, err))
 
 
@@ -110,7 +129,7 @@ class Verifier:
             raise Unavailable("TOOL_TIMEOUT") from None
         if fingerprint(self.path) != self.digest:
             raise Unavailable("TOOL_CHANGED")
-        observe_result(result)
+        observe_result(result, self.version)
         if result.stderr:
             raise Unavailable("UNEXPECTED_TOOL_DIAGNOSTIC")
         return result.returncode, result.stdout.strip()
