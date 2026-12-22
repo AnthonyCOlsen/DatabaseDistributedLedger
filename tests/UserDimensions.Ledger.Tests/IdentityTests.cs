@@ -52,6 +52,16 @@ internal static partial class Tests
             using var locked=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.None);
             Throws("IO_ERROR",()=>files.Publish(path,[5],true));
         });
+        foreach (string suffix in new[] { "-journal", "-wal", "-shm" })
+            Check("initialization refuses adjacent " + suffix + " before identity creation", () =>
+            {
+                var root = Path.Combine(Scratch, "instance" + suffix);
+                var companion = root + ".DLDB" + suffix;
+                File.WriteAllText(companion, "preserve");
+                Throws("PROJECTION_STAGE_INVALID", () => LedgerInstance.Initialize(root));
+                Assert(!Directory.Exists(root));
+                Assert(File.ReadAllText(companion) == "preserve");
+            });
         Check("persistent instance, duplicate-open protection, missing-key gate",()=>
         {
             var root=Path.Combine(Scratch,"instance"); var manifest=LedgerInstance.Initialize(root);
