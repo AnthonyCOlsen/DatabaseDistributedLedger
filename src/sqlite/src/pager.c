@@ -4867,7 +4867,7 @@ int sqlite3PagerOpen(
     assert( nUriByte>=1 );
     zAux = zPathname;
     nAux = nPathname;
-#ifdef UDDL_REGISTERED_UNIX
+#if defined(UDDL_REGISTERED_UNIX) || defined(UDDL_WIN_LIVE_READER)
     /* Keep the packed database/URI/journal/WAL ordering. The VFS checks
     ** the same borrowed scope; the pager owns copies after open. */
     if( rc==SQLITE_OK && uddlAuxStem && (vfsFlags & SQLITE_OPEN_MAIN_DB) ){

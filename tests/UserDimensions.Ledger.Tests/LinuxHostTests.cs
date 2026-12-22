@@ -258,6 +258,9 @@ internal static partial class Tests
                 using var replayCustody=new EventLogCustody(Path.Combine(hostState,"eventlog"),Guid.NewGuid());
                 if (projector is not null)
                 {
+#if UDDL_WIN_REGISTERED_WAL
+                    throw new PlatformNotSupportedException("A Linux projector is required for this host fixture.");
+#else
                     // Offline fixture. Install the hash-matched test module only in
                     // this fresh service root; no system package or host profile.
                     files.Publish(Path.Combine(service,"libsqlite3.projector.so"),projector);
@@ -292,6 +295,7 @@ internal static partial class Tests
                     Assert(proof.VerifiedDetail(null,imageProgress) is null);
                     Assert(proof.VerifiedDetail(metadata with {MapHash=new string('0',128)},imageProgress) is null);
                     Assert(proof.VerifiedDetail(metadata,imageProgress with {Checkpoint=Guid.NewGuid()}) is null);
+#endif
                 }
                 var manual=new ReplayLogRecovery(2,MutationCallBinding.TargetDigest(target),false,null,"REQUESTED");
                 replayDebts.Add(replayCustody.Reserve("REPLAY_REQUESTED",replayCorrelation,manual));

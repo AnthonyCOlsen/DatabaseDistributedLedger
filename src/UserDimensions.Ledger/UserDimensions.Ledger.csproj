@@ -1,1 +1,10 @@
-<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><GenerateRuntimeConfigurationFiles>true</GenerateRuntimeConfigurationFiles><CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies></PropertyGroup><ItemGroup><PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0"/><PackageReference Include="SharpCompress" Version="1.0.0"/></ItemGroup></Project>
+<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><GenerateRuntimeConfigurationFiles>true</GenerateRuntimeConfigurationFiles><CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies></PropertyGroup><ItemGroup><PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0"/><PackageReference Include="SharpCompress" Version="1.0.0"/></ItemGroup>
+  <ItemGroup Condition="'$(UddlWindowsWalCompileOnly)' == 'true'">
+    <AssemblyMetadata Include="UddlWindowsProjectorSha256" Value="$(UddlWindowsProjectorSha256)" />
+  </ItemGroup>
+  <Target Name="RequireWindowsProjectorPin" BeforeTargets="GenerateAssemblyInfo;CoreCompile"
+          Condition="'$(UddlWindowsWalCompileOnly)' == 'true'">
+    <Error Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(UddlWindowsProjectorSha256)', '^[0-9a-f]{64}$'))"
+           Text="The private Windows WAL package requires the matching projector SHA-256." />
+  </Target>
+</Project>

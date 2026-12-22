@@ -11,6 +11,9 @@ internal sealed partial class MutationService
     private interface ISqlProjectionEngine : IDisposable
     {
         bool HasWriter { get; }
+#if UDDL_WIN_REGISTERED_WAL
+        string ObjectsFor(Progress progress);
+#endif
         Progress OpenVerified(ProjectionInstallEvidence? evidence, ProjectionNativeImage installed);
         Progress OpenPredecessor(ProjectionInstallEvidence confirmed, ProjectionInstallReceipt receipts,
             ProjectionNativeImage installed, out bool migration);
@@ -32,13 +35,24 @@ internal sealed partial class MutationService
         DurableFiles serviceFiles, ProjectionReconstruction reconstruction) : ISqlProjectionEngine
     {
         private ProjectionStagingWriter.RegisteredWriter? registeredWriter;
+#if UDDL_WIN_REGISTERED_WAL
+        [System.Runtime.Versioning.SupportedOSPlatformGuard("windows")]
+        private static bool WriterPlatform => OperatingSystem.IsWindows();
+#else
+        [System.Runtime.Versioning.SupportedOSPlatformGuard("linux")]
+        private static bool WriterPlatform => OperatingSystem.IsLinux();
+#endif
 
         public bool HasWriter => registeredWriter is not null;
+#if UDDL_WIN_REGISTERED_WAL
+        public string ObjectsFor(Progress progress) => OperatingSystem.IsWindows() && registeredWriter is not null
+            ? registeredWriter.ObjectsFor(progress) : throw WalUnavailable();
+#endif
 
         public Progress OpenVerified(ProjectionInstallEvidence? evidence,
             ProjectionNativeImage installed)
         {
-            if (!OperatingSystem.IsLinux() || evidence is null) throw WalUnavailable();
+            if (!WriterPlatform || evidence is null) throw WalUnavailable();
             registeredWriter ??= new(databaseTarget, serviceRoot, evidence, installed.ModuleHash);
             if (registeredWriter.ModuleHash != installed.ModuleHash) throw WalUnavailable();
             return registeredWriter.Check(evidence);
@@ -47,7 +61,7 @@ internal sealed partial class MutationService
         private void RetireWal(ProjectionInstallEvidence? prior)
         {
             if (registeredWriter is null) return;
-            if (!OperatingSystem.IsLinux() || prior is null) throw WalUnavailable();
+            if (!WriterPlatform || prior is null) throw WalUnavailable();
             registeredWriter.Retire(prior);
             registeredWriter = null;
         }
@@ -88,7 +102,7 @@ internal sealed partial class MutationService
             ProjectionInstallEvidence baseline, ProjectionExecutionWork.Built batch, Progress? previous,
             ProjectionNativeImage installed, CancellationToken stop)
         {
-            if (!OperatingSystem.IsLinux() || registeredWriter is null || batch.Replacement is not null ||
+            if (!WriterPlatform || registeredWriter is null || batch.Replacement is not null ||
                 previous is null || registeredWriter.ModuleHash != installed.ModuleHash)
                 throw new LedgerException("PROJECTION_RECOVERY_REQUIRED", 4, "No exact live writer for the eligible cut.");
             return registeredWriter.Append(reconstruction, owner, receipts, baseline, batch.Plan, previous, stop);
@@ -114,7 +128,7 @@ internal sealed partial class MutationService
 
         public void Dispose()
         {
-            if (OperatingSystem.IsLinux()) registeredWriter?.Dispose();
+            if (WriterPlatform) registeredWriter?.Dispose();
         }
     }
 }

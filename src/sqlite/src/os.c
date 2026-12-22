@@ -220,6 +220,9 @@ static int uddlIssuedActive(void);
 static int uddlIssuedMain(sqlite3*,const char*,const char*,const char*,int);
 static int uddlIssuedBtree(sqlite3*,sqlite3_vfs*,const char*,int);
 static int uddlIssuedPager(Pager*);
+#ifdef UDDL_WIN_REGISTERED_WAL
+static int uddlIssuedLive(void);
+#endif
 static const char *uddlIssuedAux(sqlite3_vfs*,const char*,const char*);
 static int uddlIssuedOpen(sqlite3_vfs*,const char*,sqlite3_file*,int,int*);
 static int uddlIssuedDelete(sqlite3_vfs*,const char*,int);
@@ -274,6 +277,11 @@ int sqlite3OsOpen(
   ** SQLITE_OPEN_FULLMUTEX or SQLITE_OPEN_SHAREDCACHE) are blocked before
   ** reaching the VFS. */
   assert( zPath || (flags & SQLITE_OPEN_EXCLUSIVE) );
+#ifdef UDDL_WIN_LIVE_READER
+  if( !sqlite3IsMemdb(pVfs) ){
+    rc = uddlWinReadDispatch(pVfs,zPath,pFile,flags & 0x1087f7f,pFlagsOut);
+  }else
+#endif
   rc = pVfs->xOpen(pVfs, zPath, pFile, flags & 0x1087f7f, pFlagsOut);
   assert( rc==SQLITE_OK || pFile->pMethods==0 );
   return rc;

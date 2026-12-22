@@ -143,7 +143,7 @@ struct winFile {
 #ifndef SQLITE_OMIT_WAL
   winShm *pShm;           /* Instance of shared memory on this file */
 # ifdef UDDL_WIN_READER_SHM_SOURCECHECK
-  /* Borrowed from the admitted reader for the full file lifetime. */
+  /* Private live readers own a copy through winClose. */
   const UddlWinReaderShmRoute *pUddlReaderShm;
 # endif
 #ifdef UDDL_WIN_SHM_COMPONENT_CHECK
@@ -1824,6 +1824,10 @@ static int winClose(sqlite3_file *id){
 #ifdef UDDL_WIN_OWNER_COMPONENT
   uddlRecordMainClose(pFile,rc);
 #endif
+#ifdef UDDL_WIN_LIVE_READER
+  sqlite3_free((void*)pFile->pUddlReaderShm);
+  pFile->pUddlReaderShm=0;
+#endif
   if( rc ){
     pFile->h = NULL;
   }
@@ -3071,8 +3075,12 @@ struct winShm {
 */
 #define WIN_SHM_BASE   ((22+SQLITE_SHM_NLOCK)*4)        /* first lock byte */
 #define WIN_SHM_DMS    (WIN_SHM_BASE+SQLITE_SHM_NLOCK)  /* deadman switch */
-#ifdef UDDL_WIN_SHM_COMPONENT_CHECK
+/* The amalgamator retains only the first inclusion of a private header.
+** Reader and writer are separate translation units. Both need file facts. */
+#if defined(UDDL_WIN_SHM_COMPONENT_CHECK) || defined(UDDL_WIN_READER_SHM_SOURCECHECK)
 #include "RegisteredWalWindowsFile.inc"
+#endif
+#ifdef UDDL_WIN_SHM_COMPONENT_CHECK
 #include "RegisteredWalWindowsShm.inc"
 #include "RegisteredWalWindowsShmHooks.inc"
 #ifdef UDDL_WIN_ISSUED_STAGE_COMPONENT
@@ -3306,7 +3314,11 @@ static int winHandleOpen(
       FILE_SHARE_READ | FILE_SHARE_WRITE,        /* dwShareMode */
       NULL,                                      /* lpSecurityAttributes */
 #ifdef UDDL_WIN_OWNER_COMPONENT
+#ifdef UDDL_WIN_REGISTERED_WAL
+      uddlMainTrace ? uddlWriterShmDisposition(locking) : OPEN_ALWAYS,
+#else
       uddlMainTrace ? (locking ? OPEN_EXISTING : CREATE_NEW) : OPEN_ALWAYS,
+#endif
 #else
       OPEN_ALWAYS,                               /* dwCreationDisposition */
 #endif
@@ -3473,7 +3485,6 @@ static int winIsRemoteVolume(const char *zFile){
 ** Open the shared-memory area associated with database file pDbFd.
 */
 #ifdef UDDL_WIN_READER_SHM_SOURCECHECK
-#include "RegisteredWalWindowsFile.inc"
 /* The shared companion renderer is in sqliteInt.h. */
 #include "WindowsRegisteredReaderShmOpen.inc"
 struct UddlWinReaderShmRoute {
@@ -3481,6 +3492,9 @@ struct UddlWinReaderShmRoute {
   const char *auxStem;
   UddlWinFileFacts shm;
   u8 generation[16];
+#ifdef UDDL_WIN_LIVE_READER
+  UddlWinWalFileFacts expected;
+#endif
 };
 #endif
 static int winOpenSharedMemory(winFile *pDbFd){
@@ -4656,6 +4670,9 @@ static int winAccess(
 /*
 ** Open a file.
 */
+#ifdef UDDL_WIN_LIVE_READER
+#include "WindowsWalReadDispatch.inc"
+#endif
 static int winOpen(
   sqlite3_vfs *pVfs,        /* Used to get maximum path length and AppData */
   const char *zName,        /* Name of the file (UTF-8) */
@@ -4704,7 +4721,9 @@ static int winOpen(
 #endif
 
 #ifdef SQLITE_ENABLE_UDDL_STEP2A
-#ifdef UDDL_WIN_ISSUED_STAGE_COMPONENT
+#ifdef UDDL_WIN_LIVE_READER
+  if( !uddlWinReadConsume(pVfs,zName,id,flags) ){
+#elif defined(UDDL_WIN_ISSUED_STAGE_COMPONENT)
   if( !uddlMainTrace || uddlMainTrace->dispatch!=id ||
       uddlMainTrace->packed!=zName || uddlMainTrace->openFlags!=flags ){
 #endif
@@ -4713,7 +4732,9 @@ static int winOpen(
   id->pMethods = 0;
   if( pOutFlags ) *pOutFlags = 0;
   return SQLITE_CANTOPEN;
-#ifdef UDDL_WIN_ISSUED_STAGE_COMPONENT
+#ifdef UDDL_WIN_LIVE_READER
+  }
+#elif defined(UDDL_WIN_ISSUED_STAGE_COMPONENT)
   }
   uddlMainTrace->dispatch=0; /* consume once, before any OS call */
 #endif
@@ -4833,6 +4854,9 @@ static int winOpen(
   }else{
     dwFlagsAndAttributes = FILE_ATTRIBUTE_NORMAL;
   }
+#ifdef UDDL_WIN_LIVE_READER
+  dwFlagsAndAttributes |= FILE_FLAG_OPEN_REPARSE_POINT;
+#endif
   do{
     h = osCreateFileW(zConverted,
                       dwDesiredAccess,
@@ -5747,6 +5771,9 @@ int sqlite3_os_init(void){
   assert( winSysInfo.dwAllocationGranularity>0 );
   assert( winSysInfo.dwPageSize>0 );
 
+#ifdef UDDL_WIN_LIVE_READER
+  uddlWalVfs = &winVfs;
+#endif
   sqlite3_vfs_register(&winVfs, 1);
   sqlite3_vfs_register(&winLongPathVfs, 0);
   sqlite3_vfs_register(&winNolockVfs, 0);

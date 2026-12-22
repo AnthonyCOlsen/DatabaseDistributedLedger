@@ -7,6 +7,10 @@ internal sealed record MutationRoutedProjectionRead(MutationDatabaseTarget Targe
 {
     [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public long? ValidBeforeUtcMs { get; init; }
+#if UDDL_WIN_REGISTERED_WAL
+    [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? WalObjects { get; init; }
+#endif
 }
 
 [SupportedOSPlatform("windows")]
@@ -104,7 +108,14 @@ internal sealed partial class MutationService
             {
                 Errors.Require(subscription is not null && owner.Connected && ready && progress is not null,
                     "REPLAY_IN_PROGRESS", 4, "Projection subscription unavailable.");
+#if UDDL_WIN_REGISTERED_WAL
+                var objects = sqlEngine.ObjectsFor(progress!);
+#endif
                 var current = reconstruction.Subscribe(subscription!, horizon.Latest);
+#if UDDL_WIN_REGISTERED_WAL
+                Errors.Require(current.Generation == progress!.Generation && current.ImageHash == progress.ImageHash,
+                    "PROJECTION_RECOVERY_REQUIRED", 4, "The WAL writer changed during registration.");
+#endif
 #if UDDL_WAL_PILOT
                 if (pilotWriter is null || !pilotWriter.Matches(progress!) || current.ImageHash != progress!.ImageHash)
                     throw new LedgerException("PROJECTION_RECOVERY_REQUIRED", 4, "Pilot snapshot not verified.");
@@ -112,7 +123,12 @@ internal sealed partial class MutationService
 #else
                 return new(databaseTarget, leaseId, current.Generation, false, current.ImageHash)
 #endif
-                    { ValidBeforeUtcMs = horizon.Until };
+                    {
+#if UDDL_WIN_REGISTERED_WAL
+                        WalObjects = objects,
+#endif
+                        ValidBeforeUtcMs = horizon.Until
+                    };
             }
             var physicalFenceIdentity = generation is null && position != MutationCallBinding.FenceFirstOpen
                 ? null : ProjectionPhysicalStorage.PhysicalFileIdentity(
@@ -162,7 +178,11 @@ internal sealed partial class MutationService
 #if UDDL_WAL_TARGET_READER
         // A closed-stage receipt cannot authorize the live image. In particular,
         // do not schedule a legacy reconstruction to resolve a format mismatch.
+#if UDDL_WIN_REGISTERED_WAL
+        Errors.Require(OperatingSystem.IsWindows() && progress.WalSnapshot?.Matches(databaseTarget, progress) == true,
+#else
         Errors.Require(OperatingSystem.IsLinux() && progress.WalSnapshot?.Matches(databaseTarget, progress) == true,
+#endif
             "PROJECTION_RECOVERY_REQUIRED", 4, "A registered WAL transaction is required.");
         if (required != ProjectionSchedule.Work.Reconstruct)
 #else

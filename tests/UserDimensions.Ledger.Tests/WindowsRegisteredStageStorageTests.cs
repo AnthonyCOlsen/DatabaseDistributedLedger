@@ -7,7 +7,79 @@ internal static partial class Tests
     [SupportedOSPlatform("windows")]
     internal static void WindowsRegisteredStageControls()
     {
-#if !UDDL_WAL_TARGET_READER && !UDDL_WAL_PILOT
+#if UDDL_WIN_REGISTERED_WAL
+        Check("Windows projector provisioning requires matching package, module and Ledger pin", () =>
+        {
+            byte[] module = [1, 2, 3];
+            byte[] different = [3, 2, 1];
+            static string Hash(byte[] data) => Binary.Hex(SHA256.HashData(data));
+            static byte[] Descriptor(byte[] data) => System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
+                new { format = "UDDL-PROJECTION-ENGINE", version = 1, sqlite_sha256 = Hash(data) });
+            var pin = Hash(module);
+            var descriptor = Descriptor(module);
+            ProjectionNativeImage.CheckWindowsPair(descriptor, module, pin);
+            void Reject(byte[] manifest, byte[] bytes) => Throws("PROJECTION_ENGINE_MISMATCH",
+                () => ProjectionNativeImage.CheckWindowsPair(manifest, bytes, pin));
+            Reject([], module);
+            Reject(new byte[4097], module);
+            Reject(descriptor, []);
+            Reject(descriptor, different);
+            Reject(Descriptor(different), module);
+            Reject(Descriptor(different), different);
+        });
+        Check("Windows projector publication requires an existing root and never overwrites", () =>
+        {
+            var parent = Path.Combine(Repository(), "local", "win-projector-" + Guid.NewGuid().ToString("N"));
+            var files = new DurableFiles();
+            files.Directory(parent);
+            var service = Path.Combine(parent, "service");
+            var leaf = Path.Combine(service, "synthetic.bin");
+            Throws("DURABILITY_UNCERTAIN", () => files.PublishPrivateModule(leaf, [1]));
+            Assert(!Directory.EnumerateFileSystemEntries(parent).Any());
+            MutationServiceStorage.CreatePrivateRoot(service, files);
+            files.PublishPrivateModule(leaf, [1]);
+            MutationPrivateStorage.ValidatePrivateFile(leaf);
+            Throws("OUTPUT_EXISTS", () => files.PublishPrivateModule(leaf, [2]));
+            Assert(File.ReadAllBytes(leaf).SequenceEqual(new byte[] { 1 }) &&
+                Directory.EnumerateFileSystemEntries(service).Single() == leaf);
+        });
+        Check("Windows authenticated WAL subscription requires exact ordered file identities", () =>
+        {
+            var request = Guid.NewGuid();
+            var generation = Guid.NewGuid();
+            var target = new MutationDatabaseTarget("Example.DLDB", "Example", Guid.NewGuid(),
+                new string('a', 64), new string('b', 64), new string('c', 128));
+            var ids = new ProjectionStagingWriter.WindowsSet("parent", "support",
+                new string('A', 40), new string('B', 40), new string('C', 40));
+            Assert(ids.Objects == new string('a', 40) + new string('b', 40) + new string('c', 40));
+            var evidence = new MutationRoutedProjectionRead(target, request, generation, false, new string('d', 128))
+                { ValidBeforeUtcMs = 123, WalObjects = ids.Objects };
+            MutationRoutedProjectionRead Parse(string? objects, Guid expected) =>
+                MutationPipeResults.ProjectionRead(System.Text.Json.JsonSerializer.SerializeToElement(
+                    evidence with { WalObjects = objects }), target, request, expected, false, true);
+            Assert(Parse(ids.Objects, generation) == evidence);
+            Throws("IDENTITY_MISMATCH", () => Parse(null, generation));
+            foreach (var bad in new[] { ids.Objects[..^2], ids.Objects + "00", ids.Objects.ToUpperInvariant() })
+                Throws("SERVICE_RESPONSE_INVALID", () => Parse(bad, generation));
+            Throws("SERVICE_RESPONSE_INVALID", () => Parse(ids.Objects, Guid.NewGuid()));
+        });
+        Check("Windows live writer requires both restart files or neither", () =>
+        {
+            ProjectionStagingWriter.WindowsSet.RequirePair(false, false);
+            ProjectionStagingWriter.WindowsSet.RequirePair(true, true);
+            Throws("PROJECTION_RECOVERY_REQUIRED", () => ProjectionStagingWriter.WindowsSet.RequirePair(true, false));
+            Throws("PROJECTION_RECOVERY_REQUIRED", () => ProjectionStagingWriter.WindowsSet.RequirePair(false, true));
+        });
+        Check("Windows live writer requires distinct same-volume file and directory identities", () =>
+        {
+            static string Id(int index) => $"01234567{index:X32}";
+            ProjectionStagingWriter.WindowsSet.RequireSameVolume(Id(1), Id(2), Id(3), Id(4), Id(5));
+            foreach (var invalid in new[] { Id(2), Id(3), Id(4), "FFFFFFFF" + Id(5)[8..], string.Empty })
+                Throws("PROJECTION_RECOVERY_REQUIRED", () =>
+                    ProjectionStagingWriter.WindowsSet.RequireSameVolume(Id(1), Id(2), Id(3), Id(4), invalid));
+        });
+#endif
+#if (!UDDL_WAL_TARGET_READER || UDDL_WIN_REGISTERED_WAL) && !UDDL_WAL_PILOT
         Check("Windows staging refuses missing support without creating a sibling or restoring identity", () =>
         {
             var parent = Path.Combine(Repository(), "local", "win-stage-parent-" + Guid.NewGuid().ToString("N"));
@@ -19,6 +91,9 @@ internal static partial class Tests
             byte[] original = [1, 2, 3];
             files.Publish(target.DatabasePath, original);
             var before = Directory.GetLastWriteTimeUtc(parent);
+#if UDDL_WIN_REGISTERED_WAL
+            Throws("PROJECTION_STAGE_INVALID", () => MutationServiceStorage.PrepareWindowsStage(target, create: true));
+#endif
             Throws("PROJECTION_STAGE_INVALID", () => ProjectionStagingWriter.StageDirectory(target, create: true));
             Throws("PROJECTION_STAGE_INVALID", () => files.EnsureStageDirectory(image));
             Assert(Directory.GetLastWriteTimeUtc(parent) == before &&
@@ -27,6 +102,15 @@ internal static partial class Tests
 
             files.Directory(target.InstanceRoot);
             var identity = ProjectionPhysicalStorage.PhysicalDirectoryIdentity(target.InstanceRoot);
+#if UDDL_WIN_REGISTERED_WAL
+            Throws("PROJECTION_STAGE_INVALID", () => MutationServiceStorage.PrepareWindowsStage(target, create: false));
+            Assert(!Directory.EnumerateFileSystemEntries(target.InstanceRoot).Any());
+            MutationServiceStorage.PrepareWindowsStage(target, create: true);
+            var provisioned = ProjectionPhysicalStorage.PhysicalDirectoryIdentity(image.StageRoot);
+            MutationServiceStorage.PrepareWindowsStage(target, create: false);
+            MutationServiceStorage.PrepareWindowsStage(target, create: true);
+            Assert(ProjectionPhysicalStorage.PhysicalDirectoryIdentity(image.StageRoot) == provisioned);
+#endif
             Assert(ProjectionStagingWriter.StageDirectory(target, create: true) == image.StageRoot);
             var child = ProjectionPhysicalStorage.PhysicalDirectoryIdentity(image.StageRoot);
             Assert(ProjectionStagingWriter.StageDirectory(target, create: true) == image.StageRoot &&
@@ -41,10 +125,14 @@ internal static partial class Tests
             var image = RegisteredImagePaths.Live(Path.Combine(parent, "synthetic.DLDB"));
             var root = image.StageRoot;
             var files = new DurableFiles();
-            // Existing product provisioner; applies only to this fresh synthetic
-            // private test directory, exactly like existing event-log controls.
             files.Directory(image.SupportRoot);
+#if UDDL_WIN_REGISTERED_WAL
+            var target = new MutationDatabaseTarget(image.Main, image.SupportRoot, Guid.NewGuid(),
+                new string('a', 64), new string('b', 64), new string('c', 128));
+            MutationServiceStorage.PrepareWindowsStage(target, create: true);
+#else
             MutationServiceStorage.CreatePrivateRoot(root, files);
+#endif
             var stage = WindowsRegisteredStageStorage.CreateEmpty(root);
             var issued = image.PrivateStage(Path.GetFileName(stage.Path));
             Assert(stage.Path == issued.Main && issued.Wal != image.Wal && issued.Shm != image.Shm &&

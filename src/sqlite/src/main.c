@@ -25,7 +25,7 @@ static int uddlLoggerAvailable(void);
 static void uddlLogUnavailable(void);
 #ifdef UDDL_PROJECTION_NATIVE
 enum { UDDL_ACQUIRE_PROJECTION = 17, UDDL_RELEASE_PROJECTION = 18, UDDL_ACQUIRE_PINNED_PROJECTION = 19, UDDL_PROBE_UNPINNED_PROJECTION = 20 };
-static int uddlProjectionLeaseRpc(i64,int,u8*,u8*,char*,sqlite3*);
+static int uddlProjectionLeaseRpc(i64,int,u8*,u8*,char*,u8*);
 static int uddlCloseProjectionFence(sqlite3*);
 #endif
 #endif
@@ -6424,9 +6424,13 @@ void sqlite3UddlNativeClose(i64 connection){
 
 #ifdef UDDL_PROJECTION_NATIVE
 static int uddlProjectionLeaseRpc(
-  i64 owner, int operation, u8 lease[32], u8 imageHash[64], char *code, sqlite3 *diagnosticDb
+  i64 owner, int operation, u8 lease[32], u8 imageHash[64], char *code, u8 *objects
 ){
+#ifdef UDDL_WIN_LIVE_READER
+  u8 call[64], result[232+60];
+#else
   u8 call[64], result[232];
+#endif
   int i, anyLease=0, anyGeneration=0, anyHash=0, rc;
   int release = operation==UDDL_RELEASE_PROJECTION;
   assert( operation==UDDL_ACQUIRE_PROJECTION || release || operation==UDDL_ACQUIRE_PINNED_PROJECTION
@@ -6474,6 +6478,12 @@ static int uddlProjectionLeaseRpc(
   if( !anyLease || !anyGeneration || !anyHash ) return SQLITE_IOERR;
   memcpy(lease,result+136,32);
   memcpy(imageHash,result+168,64);
+#ifdef UDDL_WIN_LIVE_READER
+  if( !objects ) return SQLITE_IOERR;
+  memcpy(objects,result+232,60);
+#else
+  UNUSED_PARAMETER(objects);
+#endif
   return SQLITE_OK;
 }
 
@@ -6482,11 +6492,30 @@ static int uddlProjectionLeaseUnlocked(
 ){
   int rc;
   i64 owner=db->uddlConnection;
+#ifdef UDDL_WIN_LIVE_READER
+  u8 keys[60];
+  u8 *objects=keys;
+#else
+  u8 *objects=0;
+#endif
   assert( !db->uddlBusy );
   db->uddlBusy=1;
   sqlite3_mutex_leave(db->mutex);
-  rc=uddlProjectionLeaseRpc(owner,operation,lease,imageHash,code,db);
+  rc=uddlProjectionLeaseRpc(owner,operation,lease,imageHash,code,objects);
   sqlite3_mutex_enter(db->mutex);
+#ifdef UDDL_WIN_LIVE_READER
+  if( rc==SQLITE_OK && operation!=UDDL_RELEASE_PROJECTION ){
+    if( !db->uddlWalBound ){
+      memcpy(db->uddlWalObjects,keys,60);
+      memcpy(db->uddlWalGeneration,lease+16,16);
+      db->uddlWalBound=1;
+    }else if( memcmp(keys,db->uddlWalObjects,60) ||
+              memcmp(lease+16,db->uddlWalGeneration,16) ){
+      /* Never rebind. Keep the acquired token intact for ordinary release. */
+      db->uddlWalBound=-1;
+    }
+  }
+#endif
   assert( db->uddlConnection==owner && db->uddlBusy );
   db->uddlBusy=0;
   return rc;
@@ -6562,6 +6591,9 @@ static int uddlCloseProjectionFence(sqlite3 *db){
   return SQLITE_OK;
 }
 
+#ifdef UDDL_WIN_LIVE_READER
+#include "WindowsWalReadSnapshot.inc"
+#else
 /* Read a bounded, clean projection snapshot without opening the official file
 ** through a writable SQLite VFS. Keep the read handle until the complete copy
 ** is acquired; Windows sharing denies a concurrent modifying/deleting handle.
@@ -6675,6 +6707,7 @@ done:
   return rc;
 }
 
+#endif /* Windows snapshot loader */
 #else /* Linux x64 */
 #include <errno.h>
 #include <fcntl.h>
@@ -6755,6 +6788,8 @@ static int uddlWalReadSet(Btree *bt){
 }
 #endif
 
+#endif /* platform-specific storage observations */
+
 #if defined(UDDL_WAL_READER) || defined(UDDL_WAL_TARGET_READER)
 /* The transaction on the actual managed B-tree owns this snapshot. Reject
 ** page errors, a replaced inode, a changed grant or a transaction end. */
@@ -6762,9 +6797,12 @@ static int uddlWalPages(
   Btree *bt, const u8 expected[64], u8 **out, i64 *nOut, i64 limit
 ){
   Pager *pager = sqlite3BtreePager(bt);
+#ifndef UDDL_WIN_LIVE_READER
   sqlite3_file *file = sqlite3PagerFile(pager);
+  int moved = 1;
+#endif
   Pgno i, pages;
-  int rc, moved = 1, bytes;
+  int rc, bytes;
   i64 size;
   u8 *copy;
   if( sqlite3BtreeTxnState(bt)!=SQLITE_TXN_READ || !sqlite3BtreeIsReadonly(bt) )
@@ -6772,8 +6810,14 @@ static int uddlWalPages(
 #ifdef UDDL_WAL_TARGET_READER
   if( !uddlWalReadSet(bt) ) return SQLITE_CANTOPEN;
 #endif
+#ifndef UDDL_WIN_LIVE_READER
   rc = sqlite3OsFileControl(file,SQLITE_FCNTL_HAS_MOVED,&moved);
   if( rc!=SQLITE_OK || moved ) return SQLITE_IOERR;
+#else
+  /* Win32 lacks HAS_MOVED. uddlWalReadSet checks the exact three
+  ** held objects against their registered names on both sides. */
+  rc = SQLITE_OK;
+#endif
   bytes = sqlite3BtreeGetPageSize(bt);
   pages = sqlite3BtreeLastPage(bt);
   size = (i64)bytes * pages;
@@ -6792,7 +6836,11 @@ static int uddlWalPages(
 #ifdef UDDL_WAL_TARGET_READER
        && memcmp(copy,"UDDL database 1",16)==0 && uddlWalReadSet(bt)
 #endif
+#ifdef UDDL_WIN_LIVE_READER
+       ? uddlVerifyImageHash(copy,(DWORD)size,expected) : SQLITE_NOTADB;
+#else
        ? uddlVerifyImageHash(copy,(size_t)size,expected) : SQLITE_NOTADB;
+#endif
   }
   if( rc==SQLITE_OK && out ){
     *out = copy;
@@ -6827,7 +6875,10 @@ static int uddlPilotOpen(sqlite3 *db,const char *path,const u8 expected[64]){
   int evaluate = uddlWalEvaluator(db);
   u8 *image = 0;
   i64 size = 0;
-  if( !name || name[0]!='/' || strcmp(path,name) || db->pVfs!=uddlWalUnix ||
+  if( !name || strcmp(path,name) || db->pVfs!=uddlWalVfs ||
+#ifndef UDDL_WIN_LIVE_READER
+      name[0]!='/' ||
+#endif
       (!evaluate && (db->openFlags&7)!=SQLITE_OPEN_READONLY) ||
       !db->pUddlProjectionFence ||
       !db->uddlIdentityKnown || uddlWalOpening!=name ) return SQLITE_CANTOPEN;
@@ -6884,6 +6935,7 @@ static int uddlPilotOpen(sqlite3 *db,const char *path,const u8 expected[64]){
 }
 #endif
 
+#if !defined(_WIN32)
 static int uddlOpenProjectionFence(sqlite3 *db){
   u8 identity[152];
   struct stat st;
@@ -6905,7 +6957,7 @@ static int uddlOpenProjectionFence(sqlite3 *db){
   return rc;
 }
 
-static int uddlLinuxFenceStillNamed(sqlite3 *db){
+static int uddlFenceStillNamed(sqlite3 *db){
   struct stat pinned, named;
   int fd=uddlLinuxOpen(db->zUddlProjectionFence,O_RDONLY), ok=0;
   if( fd>=0 && db->pUddlProjectionFence ){
@@ -6925,6 +6977,8 @@ static int uddlCloseProjectionFence(sqlite3 *db){
   return SQLITE_OK;
 }
 
+#endif /* Linux fence */
+#if !defined(_WIN32) || defined(UDDL_WIN_LIVE_READER)
 #ifdef UDDL_WAL_TARGET_READER
 static int uddlProjectionImage(
   sqlite3 *db, const char *path, const u8 expected[64], int refresh
@@ -6934,6 +6988,9 @@ static int uddlProjectionImage(
   if( refresh && (!uddlWalEvaluator(db) || db->pVdbe || !db->autoCommit ||
        db->nVdbeActive || db->uddlProjectionLeaseActive ||
        db->pUddlFrozen || sqlite3UddlHasRequest(db)) ) return SQLITE_BUSY;
+#ifdef UDDL_WIN_LIVE_READER
+  rc=uddlWinSnapshot(db,path,expected);
+#else
   {
     char *stem=uddlImageStem(db->zUddlProjectionPath);
     if( !stem ) return SQLITE_CANTOPEN;
@@ -6944,6 +7001,7 @@ static int uddlProjectionImage(
     uddlAuxStem=0;
     sqlite3_free(stem);
   }
+#endif
   return rc;
 }
 
@@ -6959,7 +7017,7 @@ static int uddlWalConfirm(
     memcpy(probe+16,lease+16,16);
     rc = uddlProjectionLeaseUnlocked(db,UDDL_ACQUIRE_PROJECTION,probe,digest,code);
     if( rc==SQLITE_OK ){
-      if( !uddlLinuxFenceStillNamed(db) || memcmp(probe+16,lease+16,16) ||
+      if( !uddlFenceStillNamed(db) || memcmp(probe+16,lease+16,16) ||
           memcmp(digest,imageHash,64) ){
         rc = SQLITE_BUSY;
         sqlite3_snprintf(80,code,"PROJECTION_UNAVAILABLE");
@@ -7140,8 +7198,8 @@ static int uddlNativeLoad(sqlite3 *db, const char *path){
     return rc;
   }
   rc=fenceRc;
-#if defined(__linux__)
-  if( rc==SQLITE_OK && !uddlLinuxFenceStillNamed(db) ) rc=SQLITE_CANTOPEN;
+#if defined(__linux__) || defined(UDDL_WIN_LIVE_READER)
+  if( rc==SQLITE_OK && !uddlFenceStillNamed(db) ) rc=SQLITE_CANTOPEN;
 #endif
 #if defined(UDDL_WAL_READER)
   if( rc==SQLITE_OK ){
@@ -7392,8 +7450,8 @@ int sqlite3UddlReadBarrier(sqlite3 *db){
     memcpy(lease+16,db->uddlProjectionGeneration,16);
     rc=uddlProjectionLeaseUnlocked(db,UDDL_ACQUIRE_PROJECTION,lease,imageHash,code);
     if( rc==SQLITE_OK ){
-#if defined(__linux__)
-      if( !uddlLinuxFenceStillNamed(db) ){
+#if defined(__linux__) || defined(UDDL_WIN_LIVE_READER)
+      if( !uddlFenceStillNamed(db) ){
         db->uddlProjectionRetired=1;
         if( !db->uddlLogRetired ){
           db->uddlLogRetired=1;

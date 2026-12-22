@@ -112,6 +112,35 @@ public sealed class DurableFiles(Action<string>? checkpoint = null)
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CreateDirectoryW(string path, IntPtr securityAttributes);
 
+#if UDDL_WIN_REGISTERED_WAL
+    [StructLayout(LayoutKind.Sequential)]
+    private struct StageAttributes
+    {
+        internal int Length;
+        internal IntPtr Descriptor;
+        internal int Inherit;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    private static extern bool CreateDirectoryW(string path, ref StageAttributes attributes);
+
+    // Apply the existing private-root descriptor at exclusive creation of
+    // just this child. Never retag an existing directory or its parent.
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static int CreateStageChild(string temporary)
+    {
+        var descriptor = MutationServiceStorage.PrivateRootSecurity().GetSecurityDescriptorBinaryForm();
+        var pin = GCHandle.Alloc(descriptor, GCHandleType.Pinned);
+        try
+        {
+            var attributes = new StageAttributes { Length = Marshal.SizeOf<StageAttributes>(),
+                Descriptor = pin.AddrOfPinnedObject(), Inherit = 0 };
+            return CreateDirectoryW(Extended(temporary), ref attributes) ? 0 : Marshal.GetLastWin32Error();
+        }
+        finally { pin.Free(); }
+    }
+#endif
+
     // Only the staging child may be created. Both the temporary directory
     // and the no-replace rename require the original parent to exist.
     internal void EnsureStageDirectory(RegisteredImagePaths paths)
@@ -129,9 +158,15 @@ public sealed class DurableFiles(Action<string>? checkpoint = null)
         }
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
         // CreateDirectoryW, unlike Directory.CreateDirectory, creates one leaf.
+#if UDDL_WIN_REGISTERED_WAL
+        int error = CreateStageChild(temporary);
+        if (error != 0)
+        {
+#else
         if (!CreateDirectoryW(Extended(temporary), IntPtr.Zero))
         {
             int error = Marshal.GetLastWin32Error();
+#endif
             var failure = new LedgerException(error is 80 or 183 ? "OUTPUT_EXISTS" : "IO_ERROR",
                 error is 80 or 183 ? 4 : 6, "Stage directory creation failed.",
                 new { path, native_error = error });
@@ -207,6 +242,14 @@ public sealed class DurableFiles(Action<string>? checkpoint = null)
 
     internal void PublishProjectionFence(string path, byte[] bytes)
         => PublishCore(path, bytes, replace: false, projectionReaderAccess: true);
+
+#if UDDL_WIN_REGISTERED_WAL
+    // Use the established service-owner CREATE_NEW path. Never recreate
+    // the provisioned root if it disappears before publication.
+    internal void PublishPrivateModule(string path, byte[] bytes)
+        => PublishCore(path, bytes, replace: false, projectionReaderAccess: false,
+            privateCredential: true, identityMember: true);
+#endif
 
     internal void PublishPrivateCredential(string path, byte[] bytes)
         => PublishCore(path, bytes, replace: false, projectionReaderAccess: false, privateCredential: true);

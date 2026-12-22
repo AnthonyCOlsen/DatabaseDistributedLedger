@@ -31,6 +31,12 @@ typedef struct UddlRemoval {
 } UddlRemoval;
 #endif
 struct UddlStageFiles {
+#ifdef UDDL_WIN_REGISTERED_WAL
+  /* Set only by the private projector, never by a pathname or open flag.
+  ** Paired restart pins are independently held during acquisition. */
+  int live,reopen;
+  UddlWinFileFacts priorWal,priorShm;
+#endif
 #ifdef UDDL_WIN_ISSUED_STAGE_COMPONENT
   UddlRemoval journalRemoval,walRemoval,shmRemoval;
   int deletion;
@@ -85,9 +91,9 @@ static int uddlVerifyStageMain(UddlStageMain *s){
       file->zPath && !strcmp(file->zPath,s->path) &&
       pager->zFilename && !strcmp(pager->zFilename,s->path) &&
       uddlWinObserveFile(file->h,&actual) && uddlWinWalFileFactsUsable(&actual) &&
-      actual.length==0 && uddlWinSameObject(&s->original,&actual) &&
+      actual.length==s->original.length && uddlWinSameObject(&s->original,&actual) &&
       uddlWinObserveFile(s->pin,&again) && uddlWinWalFileFactsUsable(&again) &&
-      again.length==0 && uddlWinSameObject(&s->original,&again) )
+      again.length==s->original.length && uddlWinSameObject(&s->original,&again) )
     rc=SQLITE_OK;
   sqlite3BtreeLeave(s->tree);
 done:
@@ -105,8 +111,11 @@ static int uddlAnchor(UddlRemoval*,HANDLE);
 #include "WindowsStageSession.inc"
 
 /* Dedicated role, never given a caller-owned db or a choice of VFS.
-** No dllexport. This name is reserved for a future private module only.
+** Exported only by the separate private registered projector.
 ** A nonzero held pointer is only an unresolved custody receipt. */
+#ifdef UDDL_WIN_REGISTERED_WAL
+__declspec(dllexport)
+#endif
 int __cdecl uddlWinStageSessionCycle(HANDLE pin,const char *activeMain,
   const UddlStageKey *key,const UddlStageRoute *route,UddlApplyStage apply,
   UddlStageMain **held,int *closeCode){

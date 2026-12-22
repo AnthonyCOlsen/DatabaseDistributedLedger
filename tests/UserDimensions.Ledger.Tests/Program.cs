@@ -101,9 +101,14 @@ if (args is ["--wal-reader-restart-child", var nonce])
 }
 if (args is ["--wal-writer-component", ..])
 {
+#if UDDL_WIN_REGISTERED_WAL
+    Console.Error.WriteLine("This writer fixture requires the Linux projector.");
+    return 2;
+#else
     if (!OperatingSystem.IsLinux() || args.Length != 5) return 2;
     WalWriterComponent.Run(args[1], args[2], args[3], args[4]);
     return 0;
+#endif
 }
 #endif
 if (args is ["--windows-private-wal-stage"])

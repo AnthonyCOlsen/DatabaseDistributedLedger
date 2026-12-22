@@ -20,7 +20,7 @@ internal sealed class ProjectionSqliteApi
         if (NativeLibrary.TryGetExport(library, "openPilotWriter", out var pilotOpen))
             OpenWriter = Marshal.GetDelegateForFunctionPointer<OpenV2Call>(pilotOpen);
 #endif
-#if UDDL_WAL_TARGET_READER
+#if UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
         OpenLedger = Export<LedgerOpenCall>(library, "uddlLedgerWalOpen");
         CloseLedger = Export<LedgerCloseCall>(library, "uddlLedgerWalClose");
         LedgerPages = Export<LedgerPagesCall>(library, "uddlLedgerWalPages");
@@ -58,7 +58,7 @@ internal sealed class ProjectionSqliteApi
     internal ControlCall FileControl { get; }
     internal OpenV2Call? OpenWriter { get; }
 #endif
-#if UDDL_WAL_TARGET_READER
+#if UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     internal delegate int LedgerOpenCall([MarshalAs(UnmanagedType.LPUTF8Str)] string path, out IntPtr db, int seed);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]

@@ -12,6 +12,8 @@
     <UddlLinuxWal Condition="'$(RuntimeIdentifier)' == 'linux-x64' Or ('$(RuntimeIdentifier)' == '' And $([MSBuild]::IsOSPlatform('Linux')))">true</UddlLinuxWal>
     <UddlWalTargetReader Condition="'$(UddlLinuxWal)' == 'true' And '$(UddlWalPilot)' != 'true' And '$(UddlWalTargetReader)' == ''">true</UddlWalTargetReader>
     <DefineConstants Condition="'$(UddlWalTargetReader)' == 'true'">$(DefineConstants);UDDL_WAL_TARGET_READER</DefineConstants>
+    <!-- Explicit private win-x64 build. The default Windows package remains unchanged. -->
+    <DefineConstants Condition="'$(UddlWindowsWalCompileOnly)' == 'true'">$(DefineConstants);UDDL_WAL_TARGET_READER;UDDL_WIN_REGISTERED_WAL;UDDL_WIN_OWNER_COMPONENT;UDDL_WIN_STAGE_INGRESS_COMPONENT</DefineConstants>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
     <MSBuildEnableWorkloadResolver>false</MSBuildEnableWorkloadResolver>
   </PropertyGroup>
@@ -20,6 +22,8 @@
     <None Include="$(MSBuildThisFileDirectory)THIRD_PARTY_NOTICES.txt" Link="THIRD_PARTY_NOTICES.txt" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
   <Target Name="RequireRegisteredLinuxWal" BeforeTargets="CoreCompile">
+    <Error Condition="'$(UddlWindowsWalCompileOnly)' == 'true' And (!$([MSBuild]::IsOSPlatform('Windows')) Or ('$(RuntimeIdentifier)' != '' And '$(RuntimeIdentifier)' != 'win-x64') Or '$(UddlWalPilot)' == 'true')"
+           Text="The private Windows registered WAL build requires Windows x64 without the companion pilot." />
     <Error Condition="'$(UddlLinuxWal)' == 'true' And '$(UddlWalPilot)' != 'true' And '$(UddlWalTargetReader)' != 'true'"
            Text="Linux requires the registered WAL writer and reader." />
     <Error Condition="'$(UddlWalPilot)' == 'true' And '$(UddlWalTargetReader)' == 'true'"

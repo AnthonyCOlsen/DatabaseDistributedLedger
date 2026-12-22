@@ -52,7 +52,11 @@ public static class MutationNativeBridge
     private const int Ok = 0, Error = 1, Abort = 4, Busy = 5, NoMemory = 7, Interrupt = 9, CantOpen = 14, Misuse = 21;
     private const int MaxConnections = 64, MaxRequests = 64;
     internal const int ProjectionLeasePayloadSize = 32;
+#if UDDL_WIN_REGISTERED_WAL
+    private const int ProjectionLeaseOutputSize = ProjectionLeasePayloadSize + 64 + 60;
+#else
     private const int ProjectionLeaseOutputSize = ProjectionLeasePayloadSize + 64;
+#endif
     private static readonly object gate = new();
     private static readonly Dictionary<long, Connection> connections = new();
     private static long nextHandle;
@@ -591,6 +595,11 @@ public static class MutationNativeBridge
             observed = reply.ProjectionRead;
         }
         Errors.Require(!diagnostic, "SERVICE_RESPONSE_INVALID", 4, "An unpinned diagnostic cannot acquire a reader lease.");
+#if UDDL_WIN_REGISTERED_WAL
+        if (!release)
+            StrictJson.Hex(observed.WalObjects ?? "", 60, "SERVICE_RESPONSE_INVALID")
+                .CopyTo(result, ResultSize + ProjectionLeasePayloadSize + 64);
+#endif
         if (release) connection.ProjectionReads.Remove(lease);
         else connection.ProjectionReads[lease] = observed.Generation;
         lease.TryWriteBytes(result.AsSpan(ResultSize, 16), true, out _);
