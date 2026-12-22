@@ -56,6 +56,29 @@ jobs:
           Write-Host "SDK $sdk, MSVC $env:VCToolsVersion, host pack 10.0.16"
           # The packager checks x64 PE headers and both export sets using dumpbin.
           & ./build/Build-Step2Package.ps1 -RegisteredWindowsWal -DotnetHostPack $pack -OutputRoot "$PWD\artifacts\wal-pilot"
+          if ($LASTEXITCODE -ne 0) { throw 'Registered package build failed' }
+
+          # Use this job's package and developer shell. Never load the reader.
+          $mcp = Join-Path $PWD 'tools\ai\uddl-mcp'
+          $pkg = Join-Path $PWD 'artifacts\wal-pilot\package'
+          & "$mcp\tests\windows-native.ps1" -BuildOnly -SqliteInclude $pkg -OutputRoot "$PWD\artifacts\mcp-native"
+          if ($LASTEXITCODE -ne 0) { throw 'MCP native build failed' }
+          $api = [regex]::Matches((Get-Content "$mcp\read.c" -Raw), '\bF\((\w+)\)')
+          $needed = @($api | ForEach-Object { 'sqlite3_' + $_.Groups[1].Value })
+          if ($needed.Count -ne 30 -or ($needed | Sort-Object -Unique).Count -ne 30) {
+            throw 'Review changed MCP API set'
+          }
+          $exports = & dumpbin.exe /nologo /exports "$pkg\sqlite3.dll"
+          if ($LASTEXITCODE -ne 0) { throw 'Reader export inspection failed' }
+          # Require a concrete RVA. Forwarded exports have no local RVA.
+          $direct = @($exports | ForEach-Object {
+            if ($_ -cmatch '^\s*\d+\s+[\dA-Fa-f]+\s+[\dA-Fa-f]{8}\s+(sqlite3_\w+)\s*$') { $Matches[1] }
+          })
+          foreach ($name in $needed) {
+            if ($direct -cnotcontains $name) { throw "Missing direct reader export $name" }
+          }
+          $checkedReader = (Get-FileHash "$pkg\sqlite3.dll").Hash.ToLowerInvariant()
+          "MCP_CHECKED_READER=$checkedReader" >> $env:GITHUB_ENV
 
       - name: Verify complete inventory and projector binding without loading binaries
         shell: pwsh
@@ -96,7 +119,7 @@ jobs:
             throw 'Packaged images differ from export-checked binaries'
           }
           $descriptor = Get-Content "$pkg\projector\projection-engine.v1.json" -Raw | ConvertFrom-Json
-          if ($reader -eq $writer -or $reader -cne $m.wal.reader_sha256 -or
+          if ($reader -cne $env:MCP_CHECKED_READER -or $reader -eq $writer -or $reader -cne $m.wal.reader_sha256 -or
               $writer -cne $m.wal.projector_sha256 -or $descriptor.format -cne 'UDDL-PROJECTION-ENGINE' -or
               $descriptor.version -ne 1 -or $descriptor.sqlite_sha256 -cne $writer) {
             throw 'Reader, writer or descriptor mismatch'
@@ -135,4 +158,39 @@ jobs:
             "- Verified $total files, distinct role exports and projector binding"
             "- Manifest SHA-256 $digest"
             '- No installation, service startup or runtime tests'
+          ) >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Build locked MCP managed output with analyzers enabled
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $project = 'tools\ai\uddl-mcp\Uddl.Mcp.csproj'
+          $out = Join-Path $PWD 'artifacts\mcp-managed'
+          $items = Join-Path $PWD 'artifacts\mcp-analyzers.json'
+          dotnet restore $project --locked-mode --verbosity quiet
+          if ($LASTEXITCODE -ne 0) { throw 'Locked MCP restore failed' }
+          # Publish to local disk only. Record the analyzer items from this same build.
+          dotnet msbuild $project -t:Publish -p:Configuration=Release "-p:PublishDir=$out" `
+            -p:RunAnalyzers=true -p:RunAnalyzersDuringBuild=true -p:TreatWarningsAsErrors=true `
+            -getItem:Analyzer "-getResultOutputFile:$items" -verbosity:minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Managed MCP build failed' }
+          $analyzers = (Get-Content $items -Raw | ConvertFrom-Json).Items.Analyzer
+          $pinned = @($analyzers | Where-Object {
+            $_.FullPath -match '[\\/]modelcontextprotocol\.core[\\/]2\.5\.0[\\/]analyzers[\\/].*[\\/]ModelContextProtocol\.Analyzers\.dll$'
+          })
+          if ($pinned.Count -ne 1 -or !(Test-Path -LiteralPath $pinned[0].FullPath -PathType Leaf)) {
+            throw 'Expected the locked ModelContextProtocol.Core analyzer'
+          }
+          foreach ($file in 'Uddl.Mcp.dll','Uddl.Mcp.deps.json','Uddl.Mcp.runtimeconfig.json','ModelContextProtocol.Core.dll') {
+            if (!(Test-Path -LiteralPath (Join-Path $out $file) -PathType Leaf)) { throw "Missing $file" }
+          }
+          $reader = (Get-FileHash 'artifacts\wal-pilot\package\sqlite3.dll').Hash.ToLowerInvariant()
+          if ($reader -cne $env:MCP_CHECKED_READER) { throw 'Reader changed after inspection' }
+          @(
+            '## MCP compile-only checks passed'
+            "- Source $env:SOURCE_SHA"
+            "- Managed SHA-256 $((Get-FileHash "$out\Uddl.Mcp.dll").Hash)"
+            "- Analyzer SHA-256 $((Get-FileHash $pinned[0].FullPath).Hash)"
+            "- Reader SHA-256 $reader"
+            '- 30 direct reader exports verified. No MCP execution, installation or live queries.'
           ) >> $env:GITHUB_STEP_SUMMARY
