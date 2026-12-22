@@ -11,7 +11,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 6
     env:
-      HELPER_SHA: 'd62b1d2efd10c3343894ef162b0810baee5d8c92'
+      HELPER_SHA: '6f3ea5a4af332d005bd5001be74d7e5c00632107'
     steps:
       - name: Check out the reviewed public helpers
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -41,6 +41,10 @@ jobs:
             }
           }
           function Report-Refusal($lines) {
+            $diagnostics = @($lines | Where-Object {
+              $_ -is [string] -and $_ -cmatch '\ATOOL_DIAGNOSTIC (?:DISCOVERY|POSITIVE|NEGATIVE) RC_(?:NO_RESULT|ZERO|ONE|OTHER) OUT_(?:UNKNOWN|EMPTY|VERSION|VERIFIED|REJECTED|OTHER) ERR_(?:UNKNOWN|EMPTY|SIGNATURE|PROVIDER|CONFIG|OPEN|LOAD|WARNING|ERROR|OTHER)\z'
+            })
+            if ($diagnostics.Count -eq 1) { Publish-Status $diagnostics[0] }
             foreach ($line in $lines) {
               if ($line -is [string] -and $line -cmatch '\AHOLD (?:WINDOWS_X64_REQUIRED|PYTHON_VERSION|TOOL_PATH|TOOL_ABSENT|TOOL_CHANGED|VERSION_UNCONFIRMED|TOOL_TIMEOUT|UNEXPECTED_TOOL_DIAGNOSTIC|VERIFIER_OR_SCRATCH_UNAVAILABLE|TOOL_METADATA_INCOMPLETE|PUBLIC_VECTOR_REJECTED|NEGATIVE_CONTROL_ACCEPTED|UNCLASSIFIED_VERIFY_RESULT)\z') {
                 Publish-Status $line
@@ -58,8 +62,8 @@ jobs:
             if ($LASTEXITCODE -ne 0 -or $changes.Count) { throw 'Checkout' }
             $dir = 'tests/DeveloperTests/windows-qualification'
             $expected = @{
-              'windows_metadata.ps1' = @('37e6496da7b9ae151b1aa591d1410328839418d4','cce7aff5d95021dd6a9893641d639f3d31718ecd358ec3f373360bbcde8bec3c')
-              'openssl_verifier.py' = @('009da89374b895f2b4617a48ac51d28fd06ec077','4cd467f50d8531f78c4785012968faa16afb93bf5aeccdeb13df5a16ed41cfd2')
+              'windows_metadata.ps1' = @('db373ed232595d52755c779b7b25851ce6948950','5b5e0ba61c57250d4dbec68def9611ba6690afd6ba4c7fd4a401d0225e445cf9')
+              'openssl_verifier.py' = @('061ce414774fc227ab331be4e6d26532c60c1f7d','7766ecc27f5ea9ac54361e09e98e7d641e1738d9ce4fba2c82609dfbcce94365')
             }
             foreach ($name in $expected.Keys) {
               $file = "$dir/$name"
