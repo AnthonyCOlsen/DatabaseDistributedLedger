@@ -1,4 +1,5 @@
 """Private Windows qualification helper. No product, client or SCM operations."""
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache, wraps
 import hashlib
@@ -12,6 +13,43 @@ from tempfile import TemporaryDirectory
 
 class Unavailable(RuntimeError):
     """No trustworthy independent verification result."""
+
+
+# Retain only fixed labels for the current CLI invocation. Never keep raw output.
+_observation = ContextVar("observation", default=None)
+
+
+def begin_control(phase):
+    if _observation.get() is not None:
+        _observation.set((phase, "NO_RESULT", "UNKNOWN", "UNKNOWN"))
+
+
+def observe_result(result):
+    current = _observation.get()
+    if current is None:
+        return
+    rc = {0: "ZERO", 1: "ONE"}.get(result.returncode, "OTHER")
+    stdout = result.stdout.strip()
+    out = {b"Signature Verified Successfully": "VERIFIED",
+           b"Signature Verification Failure": "REJECTED", b"": "EMPTY"}.get(stdout, "OTHER")
+    if current[0] == "DISCOVERY" and re.match(rb"OpenSSL (3\.\d+\.\d+)(?:\s|$)", stdout):
+        out = "VERSION"
+    # Prefix categories are clues only. Any stderr still fails the original check.
+    prefix = result.stderr[:2048].lower()
+    err = "EMPTY" if not prefix else "OTHER"
+    for marker, category in ((b"signature", "SIGNATURE"), (b"provider", "PROVIDER"),
+                             (b"config", "CONFIG"), (b"could not open", "OPEN"),
+                             (b"unable to load", "LOAD"), (b"warning", "WARNING"),
+                             (b"error:", "ERROR")):
+        if marker in prefix:
+            err = category
+            break
+    _observation.set((current[0], rc, out, err))
+
+
+def report_failure():
+    phase, rc, out, err = _observation.get()
+    print(f"TOOL_DIAGNOSTIC {phase} RC_{rc} OUT_{out} ERR_{err}")
 
 
 def fingerprint(path):
@@ -72,6 +110,7 @@ class Verifier:
             raise Unavailable("TOOL_TIMEOUT") from None
         if fingerprint(self.path) != self.digest:
             raise Unavailable("TOOL_CHANGED")
+        observe_result(result)
         if result.stderr:
             raise Unavailable("UNEXPECTED_TOOL_DIAGNOSTIC")
         return result.returncode, result.stdout.strip()
@@ -101,8 +140,10 @@ class Verifier:
         signature = bytes.fromhex(
             "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
             "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00")
+        begin_control("POSITIVE")
         if not self.accepts(public, b"\x72", signature):
             raise Unavailable("PUBLIC_VECTOR_REJECTED")
+        begin_control("NEGATIVE")
         if self.accepts(public, b"\x73", signature):
             raise Unavailable("NEGATIVE_CONTROL_ACCEPTED")
 
@@ -122,6 +163,7 @@ def main():
     if sys.version_info < (3, 11):
         print("HOLD PYTHON_VERSION")
         return 1
+    token = _observation.set(("DISCOVERY", "NO_RESULT", "UNKNOWN", "UNKNOWN"))
     try:
         tool = bound_tool()
         print("OPENSSL_VERSION", tool.version)
@@ -132,9 +174,13 @@ def main():
             print("PUBLIC_VECTOR NOT_RUN")
         return 0
     except Unavailable as error:
+        report_failure()
         print("HOLD", str(error))
     except Exception:
+        report_failure()
         print("HOLD VERIFIER_OR_SCRATCH_UNAVAILABLE")
+    finally:
+        _observation.reset(token)
     return 1
 
 

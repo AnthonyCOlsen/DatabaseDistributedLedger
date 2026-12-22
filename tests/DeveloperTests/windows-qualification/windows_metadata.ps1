@@ -41,6 +41,9 @@ try {
     $report = @(& $python -I -B (Join-Path $PSScriptRoot 'openssl_verifier.py') --metadata 2>$null)
     $rc = $LASTEXITCODE
     foreach ($line in $report) {
+        if ($rc -ne 0 -and $line -cmatch '\ATOOL_DIAGNOSTIC DISCOVERY RC_(?:NO_RESULT|ZERO|ONE|OTHER) OUT_(?:UNKNOWN|EMPTY|VERSION|VERIFIED|REJECTED|OTHER) ERR_(?:UNKNOWN|EMPTY|SIGNATURE|PROVIDER|CONFIG|OPEN|LOAD|WARNING|ERROR|OTHER)\z') {
+            $line
+        }
         if ($line -cmatch '^(?:PYTHON_VERSION \d+\.\d+\.\d+|OPENSSL_VERSION 3\.\d+\.\d+|HOLD (?:PYTHON_VERSION|TOOL_PATH|TOOL_ABSENT|TOOL_CHANGED|VERSION_UNCONFIRMED|TOOL_TIMEOUT|UNEXPECTED_TOOL_DIAGNOSTIC|VERIFIER_OR_SCRATCH_UNAVAILABLE)|PUBLIC_VECTOR NOT_RUN)$') {
             $line
         }
