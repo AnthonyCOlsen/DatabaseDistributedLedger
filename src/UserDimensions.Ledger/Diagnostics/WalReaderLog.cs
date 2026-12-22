@@ -125,7 +125,7 @@ internal static class WalReaderLog
             LinuxServicePaths.RequireParents(target.InstanceRoot,service);
             var root = Inspect(target.InstanceRoot);
             var stage = Inspect(Path.Combine(Path.GetDirectoryName(target.InstanceRoot)!, ".uddl-wal-stages"));
-            var leaf = Inspect(Path.Combine(target.InstanceRoot,"eventlog"));
+            var leaf = Inspect(RegisteredImagePaths.ReaderEventRoot(target));
             Require(root.Owner == service && (root.Mode & 0xf012) == 0x4000 &&
                 Private(stage,service,root.Mount,true) && Private(leaf,reader,root.Mount,true) &&
                 StrictJson.Text(stamp,"support_inode") == root.Inode.ToString(System.Globalization.CultureInfo.InvariantCulture) &&
@@ -149,7 +149,7 @@ internal static class WalReaderLog
     [SupportedOSPlatform("linux")]
     private static Binding ValidateRoute(MutationDatabaseTarget target, string root, string digest)
     {
-        Require(root == Paths.Absolute(root) && root == Path.Combine(target.InstanceRoot, "eventlog") &&
+        Require(root == Paths.Absolute(root) && root == RegisteredImagePaths.ReaderEventRoot(target) &&
             target.DatabasePath == Paths.Absolute(target.DatabasePath));
         var service = LinuxMutationEndpoint.Installed().ServiceUid;
         var reader = LinuxServicePaths.EffectiveUid();

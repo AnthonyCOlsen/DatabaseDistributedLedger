@@ -68,7 +68,11 @@ internal static class MutationResetInstallation
         {
             stop.ThrowIfCancellationRequested();
             var destination = Path.Combine(root, pair.Key);
-            if (!sources.TryGetValue(pair.Key, out var source)) files.Publish(destination, pair.Value);
+            if (!sources.TryGetValue(pair.Key, out var source))
+            {
+                if (pair.Key == MutationCredential.FileName) files.PublishPrivateCredential(destination, pair.Value);
+                else files.Publish(destination, pair.Value);
+            }
             else if (Path.GetFileName(source) == pair.Key || Path.GetFileName(source) == ".confirm-" + pair.Key)
                 files.ConfirmNamespace(destination, pair.Value);
             else { files.Confirm(source, pair.Value); files.Move(source, destination); }
@@ -89,7 +93,7 @@ internal static class MutationResetInstallation
         PrivateDirectory(registration.CheckpointRoot, files);
         string[] children = ["requests", "registrations", "history"];
         EnsurePrivateFiles(registration.ServiceRoot, new Dictionary<string, byte[]> {
-            ["journal-credential.v1"] = c["journal-credential"]
+            [MutationCredential.FileName] = c["journal-credential"]
         }, children, files, stop);
         EnsurePrivateFiles(registration.CheckpointRoot, new Dictionary<string, byte[]> {
             ["identity"] = c["checkpoint-identity"]

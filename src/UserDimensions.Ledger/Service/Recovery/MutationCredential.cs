@@ -18,7 +18,8 @@ internal sealed class MutationCredential : IDisposable
         get { ObjectDisposedException.ThrowIf(disposed, this); return secret; }
     }
     private static byte[] Binding(InstanceManifest original) => SHA256.HashData(original.Encode());
-    private static string FileAt(string root) => Path.Combine(Paths.Absolute(root), "journal-credential.v1");
+    internal const string FileName = "journal-credential.v1";
+    private static string FileAt(string root) => Path.Combine(Paths.Absolute(root), FileName);
 
     internal static void Provision(string root, InstanceManifest original, DurableFiles files)
     {
@@ -29,7 +30,7 @@ internal sealed class MutationCredential : IDisposable
         else if (OperatingSystem.IsWindows()) MutationServiceStorage.ValidatePrivateRoot(root, requireProtected: true);
         else throw new PlatformNotSupportedException();
         var packet = CreatePacket(original);
-        files.Publish(FileAt(root), packet);
+        files.PublishPrivateCredential(FileAt(root), packet);
         using var expected = OpenPacket(packet, original);
         using var reopened = Open(root, original);
         if (!CryptographicOperations.FixedTimeEquals(expected.Key, reopened.Key))

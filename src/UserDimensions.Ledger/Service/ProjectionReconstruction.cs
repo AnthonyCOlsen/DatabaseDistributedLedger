@@ -414,6 +414,26 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
 
     [SupportedOSPlatform("linux")]
     [SupportedOSPlatform("windows")]
+    internal WriteAdmission EnterPrivateStage(Attempt attempt, ProjectionApplicationContext context, ProjectionReplayPlan cut)
+    {
+        Errors.Require(MutationCallBinding.SameTarget(target, cut.Target), "SERVICE_BINDING_MISMATCH", 4,
+            "The projection cut differs from its original destination.");
+        var writer = EnterWriter(attempt, context, mayTouchOfficial: false);
+        try
+        {
+            EventDiagnostics.Phase("REBUILDING",attempt.ReplayId,attempt.Generation,cut.HistoryDigest,0,cut.EventIds.Count);
+            EventDiagnostics.RequireHealthy();
+            return writer;
+        }
+        catch
+        {
+            writer.Dispose();
+            throw;
+        }
+    }
+
+    [SupportedOSPlatform("linux")]
+    [SupportedOSPlatform("windows")]
     internal ProjectionStagingWriter.Stage BuildPrivateStage(Attempt attempt, ProjectionApplicationContext context, string stagingRoot,
 #if UDDL_WAL_PILOT
         ProjectionReplayPlan cut, CancellationToken stop = default, ProjectionNativeImage? engine = null, string? privateWal = null)
@@ -421,11 +441,7 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
         ProjectionReplayPlan cut, CancellationToken stop = default, ProjectionNativeImage? engine = null)
 #endif
     {
-        Errors.Require(MutationCallBinding.SameTarget(target, cut.Target), "SERVICE_BINDING_MISMATCH", 4,
-            "The projection cut differs from its original destination.");
-        using var writer = EnterWriter(attempt, context, mayTouchOfficial: false);
-        EventDiagnostics.Phase("REBUILDING",attempt.ReplayId,attempt.Generation,cut.HistoryDigest,0,cut.EventIds.Count);
-        EventDiagnostics.RequireHealthy();
+        using var writer = EnterPrivateStage(attempt, context, cut);
 #if UDDL_WAL_PILOT
         return ProjectionStagingWriter.Write(stagingRoot, cut, attempt.Generation, stop, engine, privateWal);
 #elif UDDL_WAL_TARGET_READER

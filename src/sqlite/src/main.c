@@ -3828,6 +3828,12 @@ static int openDatabase(
       goto opendb_out;
     }
 #else
+#ifdef UDDL_WIN_ISSUED_STAGE_COMPONENT
+    if( uddlIssuedMain(db,zFilename,zOpen,zVfs,flags) ){
+      /* Exact original private seed only. No public path or URI grant. */
+      flags |= SQLITE_OPEN_PRIVATECACHE|SQLITE_OPEN_NOFOLLOW;
+    }else
+#endif
     if( len>=5 && sqlite3_stricmp(zOpen+len-5,".DLDB")==0 ){
       if( strcmp(zFilename,zOpen)!=0 || zVfs ||
 #ifdef SQLITE_ENABLE_UDDL_NATIVE

@@ -129,6 +129,9 @@ typedef struct winShmNode winShmNode;   /* A region of shared-memory */
 ** portability layer.
 */
 typedef struct winFile winFile;
+#ifdef UDDL_WIN_READER_SHM_SOURCECHECK
+typedef struct UddlWinReaderShmRoute UddlWinReaderShmRoute;
+#endif
 struct winFile {
   const sqlite3_io_methods *pMethod; /*** Must be first ***/
   sqlite3_vfs *pVfs;      /* The VFS used to open this file */
@@ -139,6 +142,13 @@ struct winFile {
   DWORD lastErrno;        /* The Windows errno from the last I/O error */
 #ifndef SQLITE_OMIT_WAL
   winShm *pShm;           /* Instance of shared memory on this file */
+# ifdef UDDL_WIN_READER_SHM_SOURCECHECK
+  /* Borrowed from the admitted reader for the full file lifetime. */
+  const UddlWinReaderShmRoute *pUddlReaderShm;
+# endif
+#ifdef UDDL_WIN_SHM_COMPONENT_CHECK
+  struct UddlWinShmTrace *pUddlShm; /* optional borrowed component trace */
+#endif /* UDDL_WIN_SHM_COMPONENT_CHECK */
 #endif
   const char *zPath;      /* Full pathname of this file */
   int szChunk;            /* Chunk size configured by FCNTL_CHUNK_SIZE */
@@ -1781,6 +1791,9 @@ static int winUnmapfile(winFile*);
 ** giving up and returning an error.
 */
 #define MX_CLOSE_ATTEMPT 3
+#ifdef UDDL_WIN_OWNER_COMPONENT
+# include "WindowsStageTrace.inc"
+#endif
 static int winClose(sqlite3_file *id){
   int rc, cnt = 0;
   winFile *pFile = (winFile*)id;
@@ -1794,13 +1807,23 @@ static int winClose(sqlite3_file *id){
            osGetCurrentProcessId(), pFile, pFile->h));
 
 #if SQLITE_MAX_MMAP_SIZE>0
+#ifdef UDDL_WIN_OWNER_COMPONENT
+  if( winUnmapfile(pFile)!=SQLITE_OK && uddlMainTrace )
+    uddlMainTrace->uncertain=1;
+#else
   winUnmapfile(pFile);
 #endif
-
+#endif
   do{
     rc = osCloseHandle(pFile->h);
+#ifdef UDDL_WIN_OWNER_COMPONENT
+    if( !rc && uddlMainTrace ) uddlMainTrace->uncertain=1;
+#endif
     /* SimulateIOError( rc=0; cnt=MX_CLOSE_ATTEMPT; ); */
   }while( rc==0 && ++cnt < MX_CLOSE_ATTEMPT && (osSleep(100), 1) );
+#ifdef UDDL_WIN_OWNER_COMPONENT
+  uddlRecordMainClose(pFile,rc);
+#endif
   if( rc ){
     pFile->h = NULL;
   }
@@ -2038,11 +2061,18 @@ static int winHandleSize(HANDLE h, sqlite3_int64 *pnByte){
 /*
 ** Close the handle passed as the only argument.
 */
+#ifdef UDDL_WIN_SHM_COMPONENT_CHECK
+static BOOL winHandleClose(HANDLE h){
+  assert( h && h!=INVALID_HANDLE_VALUE );
+  return osCloseHandle(h);
+}
+#else
 static void winHandleClose(HANDLE h){
   if( h!=INVALID_HANDLE_VALUE ){
     osCloseHandle(h);
   }
 }
+#endif /* UDDL_WIN_SHM_COMPONENT_CHECK */
 #endif /* #ifndef SQLITE_OMIT_WAL */
 
 /*
@@ -2988,6 +3018,10 @@ struct winShmNode {
   char *zFilename;           /* Name of the file */
   HANDLE hSharedShm;         /* File handle open on zFilename */
   int bUseSharedLockHandle;  /* True to use hSharedShm for everything */
+#ifdef UDDL_WIN_READER_SHM_SOURCECHECK
+  int uddlReaderNode;
+  u8 uddlGeneration[16];
+#endif
 
   int isUnlocked;            /* DMS lock has not yet been obtained */
   int isReadonly;            /* True if read-only */
@@ -3037,6 +3071,14 @@ struct winShm {
 */
 #define WIN_SHM_BASE   ((22+SQLITE_SHM_NLOCK)*4)        /* first lock byte */
 #define WIN_SHM_DMS    (WIN_SHM_BASE+SQLITE_SHM_NLOCK)  /* deadman switch */
+#ifdef UDDL_WIN_SHM_COMPONENT_CHECK
+#include "RegisteredWalWindowsFile.inc"
+#include "RegisteredWalWindowsShm.inc"
+#include "RegisteredWalWindowsShmHooks.inc"
+#ifdef UDDL_WIN_ISSUED_STAGE_COMPONENT
+static void uddlIssuedSweep(UddlWinShmTrace*,sqlite3_vfs*,const char*);
+#endif
+#endif /* UDDL_WIN_SHM_COMPONENT_CHECK */
 
 /* Forward references to VFS methods */
 static int winOpen(sqlite3_vfs*,const char*,sqlite3_file*,int,int*);
@@ -3048,7 +3090,12 @@ static int winDelete(sqlite3_vfs *,const char*,int);
 ** This is not a VFS shared-memory method; it is a utility function called
 ** by VFS shared-memory methods.
 */
+#ifdef UDDL_WIN_SHM_COMPONENT_CHECK
+static void winShmPurge(sqlite3_vfs *pVfs, int deleteFlag,
+                        UddlWinShmTrace *closing, const winShmNode *departing){
+#else
 static void winShmPurge(sqlite3_vfs *pVfs, int deleteFlag){
+#endif /* UDDL_WIN_SHM_COMPONENT_CHECK */
   winShmNode **pp;
   winShmNode *p;
   assert( winShmMutexHeld() );
@@ -3058,21 +3105,74 @@ static void winShmPurge(sqlite3_vfs *pVfs, int deleteFlag){
   while( (p = *pp)!=0 ){
     if( p->pWinShmList==0 ){
       int i;
+#ifdef UDDL_WIN_SHM_COMPONENT_CHECK
+      UddlWinShmTrace *trace=uddlTracePurge(closing,departing,p);
+#endif /* UDDL_WIN_SHM_COMPONENT_CHECK */
       if( p->mutex ){ sqlite3_mutex_free(p->mutex); }
       for(i=0; i<p->nRegion; i++){
+#ifdef UDDL_WIN_SHM_COMPONENT_CHECK
+        BOOL bRc=FALSE;
+        int unmapRc=SQLITE_IOERR_CLOSE;
+        if( p->aRegion[i].pMap ){
+          bRc=osUnmapViewOfFile(p->aRegion[i].pMap);
+          unmapRc=uddlTraceResult(trace,UDDL_CLEAN_VIEW,i,bRc);
+        }else{
+          uddlTraceMissing(trace,UDDL_CLEAN_VIEW);
+        }
+#else
         BOOL bRc = osUnmapViewOfFile(p->aRegion[i].pMap);
+#endif /* UDDL_WIN_SHM_COMPONENT_CHECK */
         OSTRACE(("SHM-PURGE-UNMAP pid=%lu, region=%d, rc=%s\n",
                  osGetCurrentProcessId(), i, bRc ? "ok" : "failed"));
         UNUSED_VARIABLE_VALUE(bRc);
+#ifdef UDDL_WIN_SHM_COMPONENT_CHECK
+        bRc=FALSE;
+        if( uddlTraceHandle(p->aRegion[i].hMap) ){
+          int sectionRc;
+          bRc=osCloseHandle(p->aRegion[i].hMap);
+          sectionRc=uddlTraceResult(trace,UDDL_CLEAN_REGION,i,bRc);
+          if( trace && p->aRegion[i].pMap ){
+            uddlTraceObserver(trace,uddlWinShmRegion(trace->life,p,i,
+                                                    unmapRc,sectionRc));
+          }
+        }else{
+          uddlTraceMissing(trace,UDDL_CLEAN_REGION);
+        }
+#else
         bRc = osCloseHandle(p->aRegion[i].hMap);
+#endif /* UDDL_WIN_SHM_COMPONENT_CHECK */
         OSTRACE(("SHM-PURGE-CLOSE pid=%lu, region=%d, rc=%s\n",
                  osGetCurrentProcessId(), i, bRc ? "ok" : "failed"));
         UNUSED_VARIABLE_VALUE(bRc);
       }
+#ifdef UDDL_WIN_SHM_COMPONENT_CHECK
+      if( uddlTraceHandle(p->hSharedShm) ){
+        BOOL closed=winHandleClose(p->hSharedShm);
+        int fileRc=uddlTraceResult(trace,UDDL_CLEAN_FILE,-1,closed);
+        if( trace ){
+          uddlTraceObserver(trace,uddlWinShmReleased(trace->life,trace->pin,
+                                                    p,p->hSharedShm,fileRc));
+        }
+      }else{
+        uddlTraceMissing(trace,UDDL_CLEAN_FILE);
+      }
+      /* The departing pointer must never be consulted again after free. */
+      if( p==departing ){ closing=0; departing=0; }
+#else
       winHandleClose(p->hSharedShm);
+#endif /* UDDL_WIN_SHM_COMPONENT_CHECK */
+#ifdef UDDL_WIN_READER_SHM_SOURCECHECK
+      if( deleteFlag && !p->uddlReaderNode ){
+#else
       if( deleteFlag ){
+#endif
         SimulateIOErrorBenign(1);
         sqlite3BeginBenignMalloc();
+#ifdef UDDL_WIN_ISSUED_STAGE_COMPONENT
+        if( uddlMainTrace ){
+          uddlIssuedSweep(trace,pVfs,p->zFilename);
+        }else
+#endif
         winDelete(pVfs, p->zFilename, 0);
         sqlite3EndBenignMalloc();
         SimulateIOErrorBenign(0);
@@ -3162,6 +3262,9 @@ static int winHandleOpen(
   const char *zUtf8,              /* File to open */
   int *pbReadonly,                /* IN/OUT: True for readonly handle */
   HANDLE *ph                      /* OUT: New HANDLE for file */
+#ifdef UDDL_WIN_OWNER_COMPONENT
+  ,int locking
+#endif
 ){
   int rc = SQLITE_OK;
   LPWSTR zConverted = 0;
@@ -3175,6 +3278,12 @@ static int winHandleOpen(
 #endif
 
   /* Convert the filename to the system encoding. */
+#ifdef UDDL_WIN_OWNER_COMPONENT
+  if( uddlMainTrace && uddlStageShmPlan(zUtf8,locking,bReadonly) ){
+    *ph=INVALID_HANDLE_VALUE;
+    return SQLITE_CANTOPEN;
+  }
+#endif
   zConverted = winConvertFromUtf8Filename(zUtf8);
   if( zConverted==0 ){
     OSTRACE(("OPEN name=%s, rc=SQLITE_IOERR_NOMEM", zUtf8));
@@ -3196,7 +3305,11 @@ static int winHandleOpen(
       (GENERIC_READ | (bReadonly ? 0 : GENERIC_WRITE)),  /* dwDesiredAccess */
       FILE_SHARE_READ | FILE_SHARE_WRITE,        /* dwShareMode */
       NULL,                                      /* lpSecurityAttributes */
+#ifdef UDDL_WIN_OWNER_COMPONENT
+      uddlMainTrace ? (locking ? OPEN_EXISTING : CREATE_NEW) : OPEN_ALWAYS,
+#else
       OPEN_ALWAYS,                               /* dwCreationDisposition */
+#endif
       FILE_ATTRIBUTE_NORMAL|flag_overlapped,
       NULL
   );
@@ -3204,12 +3317,25 @@ static int winHandleOpen(
   if( h==INVALID_HANDLE_VALUE ){
     if( bReadonly==0 ){
       bReadonly = 1;
+#ifdef UDDL_WIN_OWNER_COMPONENT
+      rc = uddlMainTrace ? uddlStageRefuse()
+                         : winHandleOpen(zUtf8,&bReadonly,&h,locking);
+#else
       rc = winHandleOpen(zUtf8, &bReadonly, &h);
+#endif
     }else{
       rc = SQLITE_CANTOPEN_BKPT;
     }
   }
 
+#ifdef UDDL_WIN_OWNER_COMPONENT
+  if( uddlMainTrace && rc==SQLITE_OK && uddlStageShmOpened(h,locking) ){
+    BOOL closed=osCloseHandle(h);
+    uddlStageRefusedClose(h,closed);
+    h=INVALID_HANDLE_VALUE;
+    rc=SQLITE_CANTOPEN;
+  }
+#endif
  winopenfile_out:
   sqlite3_free(zConverted);
   *pbReadonly = bReadonly;
@@ -3221,16 +3347,38 @@ static int winHandleOpen(
 ** Close pDbFd's connection to shared-memory.  Delete the underlying
 ** *-shm file if deleteFlag is true.
 */
+#ifdef UDDL_WIN_SHM_COMPONENT_CHECK
+static int winCloseSharedMemory(winFile *pDbFd, int deleteFlag, int openRc){
+  UddlWinShmTrace *trace=uddlTraceFor(pDbFd);
+  UddlWinShmClose actual={0};
+  const UddlWinShmClose *event=0;
+#else
 static int winCloseSharedMemory(winFile *pDbFd, int deleteFlag){
+#endif /* UDDL_WIN_SHM_COMPONENT_CHECK */
   winShm *p;            /* The connection to be closed */
   winShm **pp;          /* Iterator for pShmNode->pWinShmList */
   winShmNode *pShmNode; /* The underlying shared-memory file */
 
   p = pDbFd->pShm;
   if( p==0 ) return SQLITE_OK;
+#ifdef UDDL_WIN_SHM_COMPONENT_CHECK
+  uddlTraceOperation(trace,openRc);
+  if( trace && !openRc ){
+    uddlTraceObserver(trace,uddlWinShmBeforeDetach(trace->life,&trace->ref,
+                                                  trace->pin,p));
+  }
+  if( uddlTraceHandle(p->hShm) ){
+    actual.handle=p->hShm;
+    actual.rc=uddlTraceResult(trace,UDDL_CLEAN_LOCK,-1,osCloseHandle(p->hShm));
+    event=&actual;
+  }else if( !openRc && uddlWinShmSlot(p)!=UDDL_SHM_UNUSED ){
+    uddlTraceMissing(trace,UDDL_CLEAN_LOCK);
+  }
+#else
   if( p->hShm!=INVALID_HANDLE_VALUE ){
     osCloseHandle(p->hShm);
   }
+#endif /* UDDL_WIN_SHM_COMPONENT_CHECK */
 
   winShmEnterMutex();
   pShmNode = p->pShmNode;
@@ -3238,10 +3386,24 @@ static int winCloseSharedMemory(winFile *pDbFd, int deleteFlag){
   /* Remove this connection from the winShmNode.pWinShmList list */
   sqlite3_mutex_enter(pShmNode->mutex);
   for(pp=&pShmNode->pWinShmList; *pp!=p; pp=&(*pp)->pWinShmNext){}
+#ifdef UDDL_WIN_SHM_COMPONENT_CHECK
+  if( trace && openRc ){
+    uddlTraceObserver(trace,uddlWinShmFailedLink(trace->life,trace->pin,p,openRc));
+  }
+#endif /* UDDL_WIN_SHM_COMPONENT_CHECK */
   *pp = p->pWinShmNext;
+#ifdef UDDL_WIN_SHM_COMPONENT_CHECK
+  if( trace ){
+    uddlTraceObserver(trace,uddlWinShmUnlinked(trace->life,trace->pin,p,event));
+  }
+#endif /* UDDL_WIN_SHM_COMPONENT_CHECK */
   sqlite3_mutex_leave(pShmNode->mutex);
 
+#ifdef UDDL_WIN_SHM_COMPONENT_CHECK
+  winShmPurge(pDbFd->pVfs,deleteFlag,trace,pShmNode);
+#else
   winShmPurge(pDbFd->pVfs, deleteFlag);
+#endif /* UDDL_WIN_SHM_COMPONENT_CHECK */
   winShmLeaveMutex();
 
   /* Free the connection p */
@@ -3310,12 +3472,39 @@ static int winIsRemoteVolume(const char *zFile){
 /*
 ** Open the shared-memory area associated with database file pDbFd.
 */
+#ifdef UDDL_WIN_READER_SHM_SOURCECHECK
+#include "RegisteredWalWindowsFile.inc"
+#include "RegisteredImagePaths.inc"
+#include "WindowsRegisteredReaderShmOpen.inc"
+struct UddlWinReaderShmRoute {
+  sqlite3_vfs *vfs;
+  const char *auxStem;
+  UddlWinFileFacts shm;
+  u8 generation[16];
+};
+#endif
 static int winOpenSharedMemory(winFile *pDbFd){
   struct winShm *p;                  /* The connection to be opened */
   winShmNode *pShmNode = 0;          /* The underlying mmapped file */
   int rc = SQLITE_OK;                /* Result code */
   winShmNode *pNew;                  /* Newly allocated winShmNode */
   int nName;                         /* Size of zName in bytes */
+#ifdef UDDL_WIN_OWNER_COMPONENT
+  const int mappedStage=(uddlMainTrace!=0);
+#endif
+
+#ifdef UDDL_WIN_READER_SHM_SOURCECHECK
+  const UddlWinReaderShmRoute *uddl = pDbFd->pUddlReaderShm;
+#ifdef UDDL_WIN_OWNER_COMPONENT
+  if( mappedStage && uddl ) return SQLITE_CANTOPEN_BKPT;
+#endif
+  if( uddl && (!uddl->vfs || uddl->vfs!=pDbFd->pVfs ||
+      !(pDbFd->ctrlFlags&WINFILE_RDONLY) || !uddl->auxStem ||
+      !uddlWinWalFileFactsUsable(&uddl->shm) ||
+      uddl->vfs->mxPathname<5 ||
+      strlen(uddl->auxStem)>(size_t)(uddl->vfs->mxPathname-4)) )
+    return SQLITE_CANTOPEN_BKPT;
+#endif
 
   assert( pDbFd->pShm==0 );    /* Not previously opened */
 
@@ -3323,6 +3512,20 @@ static int winOpenSharedMemory(winFile *pDbFd){
   ** allocate space for a new winShmNode and filename.  */
   p = sqlite3MallocZero( sizeof(*p) );
   if( p==0 ) return SQLITE_IOERR_NOMEM_BKPT;
+#ifdef UDDL_WIN_OWNER_COMPONENT
+  if( mappedStage ){
+    nName=0; /* No stock length used for a mapped node. */
+    rc=uddlStageAcquireShm(pDbFd,&pNew);
+    if( rc ){ sqlite3_free(p); return rc; }
+  }else{
+#endif
+#ifdef UDDL_WIN_READER_SHM_SOURCECHECK
+  if( uddl ) p->hShm = INVALID_HANDLE_VALUE;
+#endif
+#ifdef UDDL_WIN_READER_SHM_SOURCECHECK
+  if( uddl ) nName = sqlite3Strlen30(uddl->auxStem);
+  else
+#endif
   nName = sqlite3Strlen30(pDbFd->zPath);
   pNew = sqlite3MallocZero( sizeof(*pShmNode) + (i64)nName + 17 );
   if( pNew==0 ){
@@ -3332,13 +3535,36 @@ static int winOpenSharedMemory(winFile *pDbFd){
   pNew->zFilename = (char*)&pNew[1];
   pNew->hSharedShm = INVALID_HANDLE_VALUE;
   pNew->isUnlocked = 1;
+#ifdef UDDL_WIN_OWNER_COMPONENT
+  }
+#endif
   if( winIsUNCPath(pDbFd->zPath) || winIsRemoteVolume(pDbFd->zPath) ){
     pNew->bUseSharedLockHandle = 1;
   }else{
     pNew->bUseSharedLockHandle = 0;
   }
-  sqlite3_snprintf(nName+15, pNew->zFilename, "%s-shm", pDbFd->zPath);
-  sqlite3FileSuffix3(pDbFd->zPath, pNew->zFilename);
+#ifdef UDDL_WIN_OWNER_COMPONENT
+  if( !mappedStage ){
+#endif
+#ifdef UDDL_WIN_READER_SHM_SOURCECHECK
+  if( uddl ){
+    rc = sqlite3UddlSidecarPath(uddl->auxStem,UDDL_IMAGE_SHM,pNew->zFilename,(size_t)nName+15);
+    if( rc!=SQLITE_OK ){
+      sqlite3_free(pNew);
+      sqlite3_free(p);
+      return rc;
+    }
+    pNew->uddlReaderNode = 1;
+    memcpy(pNew->uddlGeneration,uddl->generation,sizeof(pNew->uddlGeneration));
+  }else
+#endif
+  {
+    sqlite3_snprintf(nName+15, pNew->zFilename, "%s-shm", pDbFd->zPath);
+    sqlite3FileSuffix3(pDbFd->zPath, pNew->zFilename);
+  }
+#ifdef UDDL_WIN_OWNER_COMPONENT
+  }
+#endif
 
   /* Look to see if there is an existing winShmNode that can be used.
   ** If no matching winShmNode currently exists, then create a new one.  */
@@ -3346,8 +3572,29 @@ static int winOpenSharedMemory(winFile *pDbFd){
   for(pShmNode = winShmNodeList; pShmNode; pShmNode=pShmNode->pNext){
     /* TBD need to come up with better match here.  Perhaps
     ** use FILE_ID_BOTH_DIR_INFO Structure.  */
-    if( sqlite3StrICmp(pShmNode->zFilename, pNew->zFilename)==0 ) break;
+    if( sqlite3StrICmp(pShmNode->zFilename, pNew->zFilename)==0 ){
+#ifdef UDDL_WIN_READER_SHM_SOURCECHECK
+      if( pShmNode->uddlReaderNode!=(uddl!=0) ){
+        rc = SQLITE_CANTOPEN_BKPT;
+      }else if( uddl ){
+        UddlWinFileFacts held;
+        sqlite3_mutex_enter(pShmNode->mutex);
+        if( strcmp(pShmNode->zFilename,pNew->zFilename) ||
+            memcmp(pShmNode->uddlGeneration,uddl->generation,sizeof(pNew->uddlGeneration)) ||
+            !pShmNode->isReadonly ||
+            !uddlWinObserveFile(pShmNode->hSharedShm,&held) ||
+            !uddlWinWalFileFactsUsable(&held) ||
+            !uddlWinSameObject(&held,&uddl->shm) ) rc = SQLITE_CANTOPEN_BKPT;
+        sqlite3_mutex_leave(pShmNode->mutex);
+      }
+#endif
+      break;
+    }
   }
+#ifdef UDDL_WIN_OWNER_COMPONENT
+  /* A newly issued stage never adopts a pre-existing node, even by name. */
+  if( uddlMainTrace && pShmNode!=0 ) rc=uddlStageRefuse();
+#endif
   if( pShmNode==0 ){
     pShmNode = pNew;
 
@@ -3360,8 +3607,20 @@ static int winOpenSharedMemory(winFile *pDbFd){
     /* Open a file-handle to use for mappings, and for the DMS lock. */
     if( rc==SQLITE_OK ){
       HANDLE h = INVALID_HANDLE_VALUE;
-      pShmNode->isReadonly = sqlite3_uri_boolean(pDbFd->zPath,"readonly_shm",0);
-      rc = winHandleOpen(pNew->zFilename, &pShmNode->isReadonly, &h);
+#ifdef UDDL_WIN_READER_SHM_SOURCECHECK
+      if( uddl ){
+        rc = uddlWinOpenRegisteredReaderShm(uddl->vfs,uddl->auxStem,
+          pNew->zFilename,&uddl->shm,&pShmNode->isReadonly,&h);
+      }else
+#endif
+      {
+        pShmNode->isReadonly = sqlite3_uri_boolean(pDbFd->zPath,"readonly_shm",0);
+#ifdef UDDL_WIN_OWNER_COMPONENT
+        rc = winHandleOpen(pNew->zFilename, &pShmNode->isReadonly, &h,0);
+#else
+        rc = winHandleOpen(pNew->zFilename, &pShmNode->isReadonly, &h);
+#endif
+      }
       pShmNode->hSharedShm = h;
     }
 
@@ -3373,9 +3632,20 @@ static int winOpenSharedMemory(winFile *pDbFd){
       pNew = 0;
     }else{
       sqlite3_mutex_free(pShmNode->mutex);
+#ifdef UDDL_WIN_SHM_COMPONENT_CHECK
+      {
+        UddlWinShmTrace *trace=uddlTraceFor(pDbFd);
+        uddlTraceOperation(trace,rc);
+        if( uddlTraceHandle(pShmNode->hSharedShm) ){
+          uddlTraceResult(trace,UDDL_CLEAN_EARLY,-1,
+                          osCloseHandle(pShmNode->hSharedShm));
+        }
+      }
+#else
       if( pShmNode->hSharedShm!=INVALID_HANDLE_VALUE ){
         osCloseHandle(pShmNode->hSharedShm);
       }
+#endif /* UDDL_WIN_SHM_COMPONENT_CHECK */
     }
   }
 
@@ -3403,11 +3673,27 @@ static int winOpenSharedMemory(winFile *pDbFd){
   ** is only used for locking. The mapping of the *-shm file is created using
   ** the shared file handle in winShmNode.hSharedShm.  */
   if( rc==SQLITE_OK && pShmNode->bUseSharedLockHandle==0 ){
-    p->bReadonly = sqlite3_uri_boolean(pDbFd->zPath, "readonly_shm", 0);
-    rc = winHandleOpen(pShmNode->zFilename, &p->bReadonly, &p->hShm);
+#ifdef UDDL_WIN_READER_SHM_SOURCECHECK
+    if( uddl ){
+      rc = uddlWinOpenRegisteredReaderShm(uddl->vfs,uddl->auxStem,
+        pShmNode->zFilename,&uddl->shm,&p->bReadonly,&p->hShm);
+    }else
+#endif
+    {
+      p->bReadonly = sqlite3_uri_boolean(pDbFd->zPath, "readonly_shm", 0);
+#ifdef UDDL_WIN_OWNER_COMPONENT
+      rc = winHandleOpen(pShmNode->zFilename, &p->bReadonly, &p->hShm,1);
+#else
+      rc = winHandleOpen(pShmNode->zFilename, &p->bReadonly, &p->hShm);
+#endif
+    }
     if( rc!=SQLITE_OK ){
       assert( p->hShm==INVALID_HANDLE_VALUE );
+#ifdef UDDL_WIN_SHM_COMPONENT_CHECK
+      winCloseSharedMemory(pDbFd,0,rc);
+#else
       winCloseSharedMemory(pDbFd, 0);
+#endif /* UDDL_WIN_SHM_COMPONENT_CHECK */
     }
   }
 
@@ -3422,7 +3708,11 @@ static int winShmUnmap(
   sqlite3_file *fd,          /* Database holding shared memory */
   int deleteFlag             /* Delete after closing if true */
 ){
+#ifdef UDDL_WIN_SHM_COMPONENT_CHECK
+  return winCloseSharedMemory((winFile*)fd,deleteFlag,SQLITE_OK);
+#else
   return winCloseSharedMemory((winFile*)fd, deleteFlag);
+#endif /* UDDL_WIN_SHM_COMPONENT_CHECK */
 }
 
 /*
@@ -3623,9 +3913,16 @@ static int winShmMap(
   DWORD protect = PAGE_READWRITE;
   DWORD flags = FILE_MAP_WRITE | FILE_MAP_READ;
   int rc = SQLITE_OK;
+#ifdef UDDL_WIN_SHM_COMPONENT_CHECK
+  UddlWinShmTrace *trace=uddlTraceFor(pDbFd);
+  int attaching=(pShm==0);
+#endif /* UDDL_WIN_SHM_COMPONENT_CHECK */
 
   if( !pShm ){
     rc = winOpenSharedMemory(pDbFd);
+#ifdef UDDL_WIN_SHM_COMPONENT_CHECK
+    uddlTraceOperation(trace,rc);
+#endif /* UDDL_WIN_SHM_COMPONENT_CHECK */
     if( rc!=SQLITE_OK ) return rc;
     pShm = pDbFd->pShm;
     assert( pShm!=0 );
@@ -3633,6 +3930,19 @@ static int winShmMap(
   pShmNode = pShm->pShmNode;
 
   sqlite3_mutex_enter(pShmNode->mutex);
+#ifdef UDDL_WIN_SHM_COMPONENT_CHECK
+  if( trace && attaching ){
+    uddlTraceObserver(trace,uddlWinShmAttach(trace->life,&trace->ref,
+                                            trace->pin,pShm));
+  }
+#ifdef UDDL_WIN_OWNER_COMPONENT
+  if( trace && (trace->life->phase!=UDDL_SHM_ATTACHED ||
+                 trace->observeRc || trace->cleanupRc || trace->missing) ){
+    rc=trace->observeRc ? trace->observeRc : SQLITE_IOERR_SHMMAP;
+    goto shmpage_out;
+  }
+#endif
+#endif /* UDDL_WIN_SHM_COMPONENT_CHECK */
   if( pShmNode->isUnlocked ){
     /* Take the DMS lock. */
     assert( pShmNode->nRegion==0 );
@@ -3720,7 +4030,23 @@ static int winShmMap(
         pShmNode->lastErrno = osGetLastError();
         rc = winLogError(SQLITE_IOERR_SHMMAP, pShmNode->lastErrno,
                          "winShmMap3", pDbFd->zPath);
+#ifdef UDDL_WIN_SHM_COMPONENT_CHECK
+        uddlTraceOperation(trace,rc);
+        if( trace ){
+          uddlTraceObserver(trace,uddlWinShmMapFailed(trace->life,trace->pin,
+                   pShmNode,pShmNode->nRegion,hMap,pMap,rc));
+        }
+        if( uddlTraceHandle(hMap) ){
+          int closeRc=uddlTraceResult(trace,UDDL_CLEAN_SECTION,
+                                      pShmNode->nRegion,osCloseHandle(hMap));
+          if( trace ){
+            uddlTraceObserver(trace,uddlWinShmSectionClosed(trace->life,
+                                   trace->pin,pShmNode,hMap,closeRc));
+          }
+        }
+#else
         if( hMap ) osCloseHandle(hMap);
+#endif /* UDDL_WIN_SHM_COMPONENT_CHECK */
         goto shmpage_out;
       }
 
@@ -3742,6 +4068,9 @@ shmpage_out:
   if( pShmNode->isReadonly && rc==SQLITE_OK ){
     rc = SQLITE_READONLY;
   }
+#ifdef UDDL_WIN_SHM_COMPONENT_CHECK
+  uddlTraceOperation(trace,rc);
+#endif /* UDDL_WIN_SHM_COMPONENT_CHECK */
   sqlite3_mutex_leave(pShmNode->mutex);
   return rc;
 }
@@ -3765,6 +4094,9 @@ static int winUnmapfile(winFile *pFile){
            pFile->mmapSize, pFile->mmapSizeMax));
   if( pFile->pMapRegion ){
     if( !osUnmapViewOfFile(pFile->pMapRegion) ){
+#ifdef UDDL_WIN_OWNER_COMPONENT
+      if( uddlMainTrace ) uddlMainTrace->uncertain=1;
+#endif
       pFile->lastErrno = osGetLastError();
       OSTRACE(("UNMAP-FILE pid=%lu, pFile=%p, pMapRegion=%p, "
                "rc=SQLITE_IOERR_MMAP\n", osGetCurrentProcessId(), pFile,
@@ -3777,6 +4109,9 @@ static int winUnmapfile(winFile *pFile){
   }
   if( pFile->hMap!=NULL ){
     if( !osCloseHandle(pFile->hMap) ){
+#ifdef UDDL_WIN_OWNER_COMPONENT
+      if( uddlMainTrace ) uddlStageRefusedClose(pFile->hMap,FALSE);
+#endif
       pFile->lastErrno = osGetLastError();
       OSTRACE(("UNMAP-FILE pid=%lu, pFile=%p, hMap=%p, rc=SQLITE_IOERR_MMAP\n",
                osGetCurrentProcessId(), pFile, pFile->hMap));
@@ -3868,7 +4203,14 @@ static int winMapfile(winFile *pFd, sqlite3_int64 nByte){
     pNew = osMapViewOfFile(pFd->hMap, flags, 0, 0, (SIZE_T)nMap);
 #endif
     if( pNew==NULL ){
+#ifdef UDDL_WIN_OWNER_COMPONENT
+      {
+        BOOL closed=osCloseHandle(pFd->hMap);
+        if( uddlMainTrace ) uddlStageRefusedClose(pFd->hMap,closed);
+      }
+#else
       osCloseHandle(pFd->hMap);
+#endif
       pFd->hMap = NULL;
       pFd->lastErrno = osGetLastError();
       rc = winLogError(SQLITE_IOERR_MMAP, pFd->lastErrno,
@@ -4326,6 +4668,9 @@ static int winOpen(
   DWORD dwDesiredAccess;
   DWORD dwShareMode;
   DWORD dwCreationDisposition;
+#ifdef UDDL_WIN_OWNER_COMPONENT
+  DWORD stageDisposition=0;
+#endif
   DWORD dwFlagsAndAttributes = 0;
   winVfsAppData *pAppData;
   winFile *pFile = (winFile*)id;
@@ -4359,11 +4704,28 @@ static int winOpen(
 #endif
 
 #ifdef SQLITE_ENABLE_UDDL_STEP2A
+#ifdef UDDL_WIN_ISSUED_STAGE_COMPONENT
+  if( !uddlMainTrace || uddlMainTrace->dispatch!=id ||
+      uddlMainTrace->packed!=zName || uddlMainTrace->openFlags!=flags ){
+#endif
   /* UDDL-TODO: no physical VFS capability until storage roles are qualified.
   ** Guard direct use of the built-in VFS as well as sqlite3OsOpen callers. */
   id->pMethods = 0;
   if( pOutFlags ) *pOutFlags = 0;
   return SQLITE_CANTOPEN;
+#ifdef UDDL_WIN_ISSUED_STAGE_COMPONENT
+  }
+  uddlMainTrace->dispatch=0; /* consume once, before any OS call */
+#endif
+#endif
+#ifdef UDDL_WIN_OWNER_COMPONENT
+  if( uddlMainTrace ){
+    if( uddlStageOpenPlan(pVfs,zName,flags,&stageDisposition) ){
+      id->pMethods=0;
+      if( pOutFlags ) *pOutFlags=0;
+      return SQLITE_CANTOPEN;
+    }
+  }
 #endif
   OSTRACE(("OPEN name=%s, pFile=%p, flags=%x, pOutFlags=%p\n",
            zUtf8Name, id, flags, pOutFlags));
@@ -4454,6 +4816,9 @@ static int winOpen(
     /* Opens a file, only if it exists. */
     dwCreationDisposition = OPEN_EXISTING;
   }
+#ifdef UDDL_WIN_OWNER_COMPONENT
+  if( uddlMainTrace ) dwCreationDisposition=stageDisposition;
+#endif
 
   if( 0==sqlite3_uri_boolean(zName, "exclusive", 0) ){
     dwShareMode = FILE_SHARE_READ | FILE_SHARE_WRITE;
@@ -4533,6 +4898,16 @@ static int winOpen(
   }
   pFile->lastErrno = NO_ERROR;
   pFile->zPath = zName;
+#ifdef UDDL_WIN_OWNER_COMPONENT
+  if( uddlMainTrace && uddlRecordMainOpen(pFile,flags) ){
+    BOOL closed=osCloseHandle(h);
+    uddlStageRefusedClose(h,closed);
+    id->pMethods=0;
+    pFile->h=0;
+    if( pOutFlags ) *pOutFlags=0;
+    return SQLITE_CANTOPEN;
+  }
+#endif
 #if SQLITE_MAX_MMAP_SIZE>0
   pFile->hMap = NULL;
   pFile->pMapRegion = 0;
@@ -4567,7 +4942,13 @@ static int winDelete(
   DWORD lastErrno = 0;
   LPWSTR zConverted;
 #ifdef SQLITE_ENABLE_UDDL_STEP2A
+#ifdef UDDL_WIN_ISSUED_STAGE_COMPONENT
+  if( uddlMainTrace ) return uddlRemoveIssued(pVfs,zFilename,syncDir);
+#endif
   /* UDDL-TODO: authorize lifecycle mutations before enabling deletion. */
+#ifdef UDDL_WIN_OWNER_COMPONENT
+  uddlStageRefusedDelete();
+#endif
   return SQLITE_IOERR_DELETE;
 #endif
   UNUSED_PARAMETER(pVfs);
@@ -4633,6 +5014,12 @@ static int winAccess(
   int noRetry = 0;           /* Do not use winRetryIoerr() */
   WIN32_FILE_ATTRIBUTE_DATA sAttrData;
   UNUSED_PARAMETER(pVfs);
+#ifdef UDDL_WIN_OWNER_COMPONENT
+  if( uddlMainTrace && uddlStageAccess(pVfs,zFilename) ){
+    *pResOut=0;
+    return SQLITE_IOERR_ACCESS;
+  }
+#endif
 
   if( (flags & NORETRY)!=0 ){
     noRetry = 1;

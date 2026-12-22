@@ -212,6 +212,17 @@ int sqlite3OsUnfetch(sqlite3_file *id, i64 iOff, void *p){
 ** The next group of routines are convenience wrappers around the
 ** VFS methods.
 */
+#ifdef UDDL_WIN_ISSUED_STAGE_COMPONENT
+#if !defined(SQLITE_AMALGAMATION) || !defined(UDDL_WIN_OWNER_COMPONENT) || !SQLITE_OS_WIN || defined(SQLITE_OMIT_WAL) || defined(SQLITE_OMIT_DESERIALIZE)
+# error "Issued stage requires the private Win32 projector amalgamation"
+#endif
+static int uddlIssuedActive(void);
+static int uddlIssuedMain(sqlite3*,const char*,const char*,const char*,int);
+static int uddlIssuedBtree(sqlite3*,sqlite3_vfs*,const char*,int);
+static int uddlIssuedPager(Pager*);
+static int uddlIssuedOpen(sqlite3_vfs*,const char*,sqlite3_file*,int,int*);
+static int uddlIssuedDelete(sqlite3_vfs*,const char*,int);
+#endif
 int sqlite3OsOpen(
   sqlite3_vfs *pVfs,
   const char *zPath,
@@ -235,6 +246,10 @@ int sqlite3OsOpen(
   if( pilotOpening && (flags&SQLITE_OPEN_WAL) ){
     flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_WAL | SQLITE_OPEN_NOFOLLOW;
   }
+#endif
+#ifdef UDDL_WIN_ISSUED_STAGE_COMPONENT
+  if( !sqlite3IsMemdb(pVfs) && uddlIssuedActive() )
+    return uddlIssuedOpen(pVfs,zPath,pFile,flags,pFlagsOut);
 #endif
   if( !sqlite3IsMemdb(pVfs)
 #if defined(UDDL_WAL_READER) || defined(UDDL_WAL_PROJECTOR)
@@ -264,6 +279,9 @@ int sqlite3OsOpen(
 }
 int sqlite3OsDelete(sqlite3_vfs *pVfs, const char *zPath, int dirSync){
 #ifdef SQLITE_ENABLE_UDDL_STEP2A
+#ifdef UDDL_WIN_ISSUED_STAGE_COMPONENT
+  if( uddlIssuedActive() ) return uddlIssuedDelete(pVfs,zPath,dirSync);
+#endif
   /* UDDL-TODO: qualify cleanup ownership; deletion is a mutation too. */
 #ifdef UDDL_WAL_PROJECTOR
   if( !PILOT_DELETE(zPath) )

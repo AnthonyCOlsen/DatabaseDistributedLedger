@@ -1,8 +1,16 @@
 // One request, one native UDDL runtime, no SQL writes. Linux x64, little endian.
 // Exit 2 = refused, 3 = budget, 4 = unavailable. 5 = interrupted, 6 = busy, 7 = query failed.
 // Partial output is never returned.
+#if defined(_WIN32)
+#if !defined(UDDL_MCP_WIN_COMPONENT_ONLY)
+#error Windows UDDL MCP runtime is unavailable
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include "win_module.inc"
+#else
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#endif
 #include <sqlite3.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -15,57 +23,16 @@
  F(column_count) F(column_name) F(column_decltype) F(column_type) \
  F(column_int64) F(column_double) F(column_text) F(column_blob) F(column_bytes) \
  F(step) F(errcode) F(extended_errcode) F(errmsg) F(finalize)
+#if defined(_WIN32)
+#include "win_bindings.inc"
+#define DECLARE(fn) static McpSql_##fn q_##fn;
+#else
 #define DECLARE(fn) static __typeof__(&sqlite3_##fn) q_##fn;
+#endif
 FUNCTIONS(DECLARE)
 
-typedef struct {
-    int remaining;
-    int limited;
-    int refused;
-} QueryState;
-
-static int native_failure(int rc, const QueryState *state) {
-    int primary = rc & 255;
-    if (primary == SQLITE_INTERRUPT) return state->limited ? 3 : 5;
-    if (state->refused) return 2;
-    if (primary == SQLITE_TOOBIG) return 3;
-    if (primary == SQLITE_BUSY || primary == SQLITE_LOCKED) return 6;
-    if (primary == SQLITE_ERROR) return 7;
-    return 4;
-}
-
-static int prepare_failure(int rc, int extended, const char *message, const QueryState *state) {
-    // The fork's resolver can refuse a function before our authorizer runs.
-    static const char expected[] = "UDDL: SQL functions are unsupported";
-    if (rc == SQLITE_AUTH && extended == SQLITE_AUTH && message &&
-        strncmp(message, expected, sizeof expected) == 0) return 2;
-    return native_failure(rc, state);
-}
-
-static int progress(void *arg) {
-    QueryState *state = arg;
-    if (--state->remaining <= 0) state->limited = 1;
-    return state->limited;
-}
-
-static int authorize(void *ctx, int action, const char *a, const char *b,
-                     const char *db, const char *origin) {
-    if (origin) goto deny;
-    switch (action) {
-    case SQLITE_SELECT: return SQLITE_OK;
-    case SQLITE_READ:
-        if (db && !strcmp(db, "main") && a && strncasecmp(a, "sqlite_", 7))
-            return SQLITE_OK;
-        break;
-    case SQLITE_FUNCTION:
-        if (b && (!strcasecmp(b, "count") || !strcasecmp(b, "length") ||
-                  !strcasecmp(b, "typeof") || !strcasecmp(b, "min") ||
-                  !strcasecmp(b, "max"))) return SQLITE_OK;
-    }
-deny:
-    ((QueryState *)ctx)->refused = 1;
-    return SQLITE_DENY;
-}
+#include "query_policy.inc"
+#include "binary_stdio.inc"
 
 static int read_exact(void *p, size_t n) { return fread(p, 1, n, stdin) == n; }
 static size_t remaining = 131072;
@@ -134,7 +101,7 @@ static int query(sqlite3 *db, sqlite3_stmt **stmt, QueryState *state) {
     int32_t n, count;
     char sql[8193];
     if (!read_exact(&n, 4) || n < 6 || n > 8192 || !read_exact(sql, n) ||
-        memchr(sql, 0, n) || strncasecmp(sql, "SELECT", 6)) return 2;
+        memchr(sql, 0, n) || uddl_mcp_strncasecmp(sql, "SELECT", 6)) return 2;
     sql[n] = 0;
     q_limit(db, SQLITE_LIMIT_SQL_LENGTH, 8192);
     q_limit(db, SQLITE_LIMIT_LENGTH, 65536);
@@ -160,18 +127,11 @@ static int query(sqlite3 *db, sqlite3_stmt **stmt, QueryState *state) {
     return output(db, *stmt, state);
 }
 
-int main(int argc, char **argv) {
-    if (argc != 3 || argv[1][0] != '/' || argv[2][0] != '/') return 4;
-    void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
-    if (!lib) return 4;
-#define LOAD(fn) q_##fn = dlsym(lib, "sqlite3_" #fn); if (!q_##fn) return 4;
-    FUNCTIONS(LOAD)
-    Dl_info location;
-    if (!dladdr((void *)q_open_v2, &location) || strcmp(location.dli_fname, argv[1])) return 4;
+static int run_readonly(const char *database) {
     sqlite3 *db = NULL;
     sqlite3_stmt *stmt = NULL;
     QueryState state = { .remaining = 2000 };
-    int rc = q_open_v2(argv[2], &db, SQLITE_OPEN_READONLY, NULL);
+    int rc = q_open_v2(database, &db, SQLITE_OPEN_READONLY, NULL);
     int result = rc == SQLITE_OK ? 4 : native_failure(rc, &state);
     if (rc == SQLITE_OK && q_db_readonly(db, "main") == 1)
         result = query(db, &stmt, &state);
@@ -181,3 +141,36 @@ int main(int argc, char **argv) {
     else if (q_shutdown() != SQLITE_OK && !result) result = 4;
     return fflush(stdout) == 0 ? result : 4;
 }
+
+#if defined(_WIN32)
+/* Non-serving compile contract only. The one-request owner must supply
+** the pinned, identity-checked module and canonical operator-selected UTF-8
+** database path. It must retain the module through process exit, including
+** when SQLite cannot confirm close or shutdown. No Windows main here. */
+static int uddlWinBoundRead(const UddlWinModule *pinned, const char *database) {
+    UddlWinApi api;
+    if (!database || !*database || !uddlMcpBinaryStdio() ||
+        !uddlBindWinApi(pinned, &api)) return 4;
+#define INSTALL(fn) q_##fn = api.q_##fn;
+    FUNCTIONS(INSTALL)
+#undef INSTALL
+    uddlClearWinApi(&api);
+    int result = run_readonly(database);
+#define DETACH(fn) q_##fn = NULL;
+    FUNCTIONS(DETACH)
+#undef DETACH
+    return result;
+}
+#else
+int main(int argc, char **argv) {
+    if (argc != 3 || argv[1][0] != '/' || argv[2][0] != '/') return 4;
+    if (!uddlMcpBinaryStdio()) return 4;
+    void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    if (!lib) return 4;
+#define LOAD(fn) q_##fn = dlsym(lib, "sqlite3_" #fn); if (!q_##fn) return 4;
+    FUNCTIONS(LOAD)
+    Dl_info location;
+    if (!dladdr((void *)q_open_v2, &location) || strcmp(location.dli_fname, argv[1])) return 4;
+    return run_readonly(argv[2]);
+}
+#endif
