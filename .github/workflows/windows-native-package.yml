@@ -1,0 +1,138 @@
+name: Windows x64 WAL package pilot
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      SOURCE_SHA: fdad7d37e0e53c0a9f4e8647d058ce72b4531c54
+    steps:
+      - name: Check out reviewed WAL source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+
+      - name: Verify source before setup
+        shell: pwsh
+        run: |
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:SOURCE_SHA) { throw 'Wrong WAL source' }
+
+      - name: Select repository SDK
+        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          global-json-file: global.json
+
+      - name: Restore locked packages and build the registered pair
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdk = dotnet --version
+          if ($LASTEXITCODE -ne 0 -or $sdk -notmatch '^10\.0\.4\d\d$') { throw 'Expected SDK 10.0.4xx' }
+          $dotnet = (Get-Command dotnet.exe).Source
+          $pack = Join-Path (Split-Path $dotnet) 'packs\Microsoft.NETCore.App.Host.win-x64\10.0.16'
+          if (!(Test-Path -LiteralPath "$pack\runtimes\win-x64\native\nethost.dll" -PathType Leaf)) {
+            throw 'Missing installed win-x64 host pack 10.0.16 or nethost.dll'
+          }
+          dotnet restore UserDimensions.Ledger.slnx --locked-mode --verbosity quiet
+          if ($LASTEXITCODE -ne 0) { throw 'Locked restore failed' }
+
+          $locator = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $locator -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or !$vs) { throw 'Missing Visual Studio x64 C++ tools' }
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64' -or !$env:WindowsSdkDir -or
+              (Get-Command dotnet.exe).Source -ne $dotnet) { throw 'Unexpected x64 toolchain or SDK' }
+          foreach ($tool in 'cl.exe','link.exe','nmake.exe','dumpbin.exe') {
+            Get-Command $tool -CommandType Application -ErrorAction Stop | Out-Null
+          }
+          Write-Host "SDK $sdk, MSVC $env:VCToolsVersion, host pack 10.0.16"
+          # The packager checks x64 PE headers and both export sets using dumpbin.
+          & ./build/Build-Step2Package.ps1 -RegisteredWindowsWal -DotnetHostPack $pack -OutputRoot "$PWD\artifacts\wal-pilot"
+
+      - name: Verify complete inventory and projector binding without loading binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $PWD 'artifacts\wal-pilot'
+          $pkg = Join-Path $root 'package'
+          $receipt = Join-Path $root 'package-manifest.json'
+          $m = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json
+          if ($m.format -cne 'uddl-step2-build-package-v1' -or $m.platform -cne 'win-x64' -or
+              $m.nativeSelection -cne 'UDDL_NATIVE=1 UDDL_WIN_REGISTERED_WAL=1' -or
+              $m.qualification -cne 'compile_and_link_only' -or $m.tests -cne 'NOT_RUN' -or
+              $m.installed -ne $false -or $m.serviceStarted -ne $false -or $m.wal.installed -ne $false) {
+            throw 'Expected a compile-only Windows WAL receipt'
+          }
+          $files = @{}
+          foreach ($item in Get-ChildItem -LiteralPath $pkg -File -Force -Recurse) {
+            $name = [IO.Path]::GetRelativePath($pkg, $item.FullName)
+            $files.Add($name, $item)
+          }
+          $total = $files.Count
+          foreach ($entry in $m.files) {
+            $item = $files[$entry.path]
+            if (!$item -or $item.Length -ne $entry.bytes -or
+                (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash -ne $entry.sha256) {
+              throw 'Missing, duplicate or mismatched package entry'
+            }
+            $files.Remove($entry.path)
+          }
+          if ($files.Count) { throw 'Unlisted package files' }
+          $pack = Join-Path (Split-Path (Get-Command dotnet.exe).Source) 'packs\Microsoft.NETCore.App.Host.win-x64\10.0.16'
+          if ($m.hostPack -ne $pack -or (Get-FileHash "$pkg\nethost.dll").Hash -ne
+              (Get-FileHash "$pack\runtimes\win-x64\native\nethost.dll").Hash) { throw 'Host pack mismatch' }
+          $reader = (Get-FileHash "$pkg\sqlite3.dll").Hash.ToLowerInvariant()
+          $writer = (Get-FileHash "$pkg\projector\sqlite3.projector.dll").Hash.ToLowerInvariant()
+          if ($reader -ne (Get-FileHash "$root\native\sqlite3.dll").Hash -or
+              $writer -ne (Get-FileHash "$root\native\sqlite3.projector.dll").Hash) {
+            throw 'Packaged images differ from export-checked binaries'
+          }
+          $descriptor = Get-Content "$pkg\projector\projection-engine.v1.json" -Raw | ConvertFrom-Json
+          if ($reader -eq $writer -or $reader -cne $m.wal.reader_sha256 -or
+              $writer -cne $m.wal.projector_sha256 -or $descriptor.format -cne 'UDDL-PROJECTION-ENGINE' -or
+              $descriptor.version -ne 1 -or $descriptor.sqlite_sha256 -cne $writer) {
+            throw 'Reader, writer or descriptor mismatch'
+          }
+
+          function Read-AssemblyPins($path) {
+            $stream = [IO.File]::OpenRead($path)
+            try {
+              $pe = [System.Reflection.PortableExecutable.PEReader]::new($stream)
+              $md = [System.Reflection.Metadata.PEReaderExtensions]::GetMetadataReader($pe)
+              foreach ($handle in $md.GetAssemblyDefinition().GetCustomAttributes()) {
+                $attr = $md.GetCustomAttribute($handle)
+                if ($attr.Constructor.Kind -ne 'MemberReference') { continue }
+                $ctor = $md.GetMemberReference([System.Reflection.Metadata.MemberReferenceHandle]$attr.Constructor)
+                if ($ctor.Parent.Kind -ne 'TypeReference') { continue }
+                $type = $md.GetTypeReference([System.Reflection.Metadata.TypeReferenceHandle]$ctor.Parent)
+                if ($md.GetString($type.Namespace) -cne 'System.Reflection' -or
+                    $md.GetString($type.Name) -cne 'AssemblyMetadataAttribute') { continue }
+                $blob = $md.GetBlobReader($attr.Value)
+                if ($blob.ReadUInt16() -ne 1) { throw 'Invalid assembly attribute' }
+                if ($blob.ReadSerializedString() -ceq 'UddlWindowsProjectorSha256') {
+                  $blob.ReadSerializedString()
+                }
+              }
+            } finally {
+              if ($pe) { $pe.Dispose() }
+              $stream.Dispose()
+            }
+          }
+          $pins = @(Read-AssemblyPins "$pkg\UserDimensions.Ledger.dll")
+          if ($pins.Count -ne 1 -or $pins[0] -cne $writer) { throw 'Managed projector pin mismatch' }
+          $digest = (Get-FileHash $receipt).Hash
+          @(
+            '## Windows x64 WAL compile and link passed'
+            "- Source $env:SOURCE_SHA"
+            "- Verified $total files, distinct role exports and projector binding"
+            "- Manifest SHA-256 $digest"
+            '- No installation, service startup or runtime tests'
+          ) >> $env:GITHUB_STEP_SUMMARY
