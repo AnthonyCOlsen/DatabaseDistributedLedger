@@ -194,12 +194,7 @@ sealed partial record Query
             await transfer.WaitAsync(deadline);
             deadline.ThrowIfCancellationRequested();
             if (!child.Exited) throw new Rejected("UNAVAILABLE");
-            int code = child.Code;
-            if (code != 0) throw new Rejected(code switch
-            {
-                2 => "REFUSED", 3 => "LIMIT", 5 => "INTERRUPTED", 6 => "BUSY",
-                7 => "QUERY_FAILED", _ => "UNAVAILABLE"
-            });
+            CheckExit(child.Code);
             if (!await send) throw new Rejected("UNAVAILABLE");
             string value = Decode(output);
             deadline.ThrowIfCancellationRequested();
