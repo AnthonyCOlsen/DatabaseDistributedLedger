@@ -28,13 +28,15 @@ $env:NUGET_PACKAGES = $NugetCache
 $bin = Join-Path $OutputRoot 'offline-managed'
 $exe = Join-Path $OutputRoot 'diagnostics.exe'
 New-Item -ItemType Directory -Path $OutputRoot | Out-Null
-Push-Location -LiteralPath $OutputRoot
+# Resolve the SDK under the repository global.json even for external output roots.
+Push-Location -LiteralPath $PSScriptRoot
 try {
     $project = Join-Path $PSScriptRoot 'Uddl.Mcp.csproj'
     & $dotnet restore $project --locked-mode --source $NugetCache -p:NuGetAudit=false
     if ($LASTEXITCODE -ne 0) { throw 'Offline locked restore failed.' }
     & $dotnet build $project -c Release --no-restore --disable-build-servers --output $bin
     if ($LASTEXITCODE -ne 0) { throw 'Managed build failed.' }
+    Set-Location -LiteralPath $OutputRoot
     & $cl /nologo /TC /std:c11 /W4 /WX "/I$SqliteInclude" (Join-Path $PSScriptRoot 'tests/diagnostics.c') "/Fe$exe"
     if ($LASTEXITCODE -ne 0) { throw 'Native diagnostics build failed.' }
     & $exe
