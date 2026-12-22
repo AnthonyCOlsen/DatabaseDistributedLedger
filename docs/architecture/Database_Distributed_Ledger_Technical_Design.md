@@ -407,7 +407,7 @@ This specification defines externally required ledger behavior. Implementers may
 2. **SQLite fork and supported SQL:** SQLite 3.54.1 `.DLDB` uses the exact header `UDDL database 1` plus NUL; supported SQL mutations are intercepted natively in Phase 2 and **must create durable signed blocks or fail** without touching official state. Isolated provisional evaluation is not an official database.
 3. **Projection in Phase 3:** the authenticated projector alone modifies `.DLDB`; SQLite transactional progress is authoritative, `.STAT` regenerable. Full replay initially; configurable delayed projection (60-second default; section 20), no hypothetical-network wait for SELECT.
 4. **Peer exchange in Phase 4:** hierarchical inventories and best-effort push/periodic pull; locally archived `.XBLK` never propagates until reauthorized and renamed back to `.BLK`.
-5. **Instance storage:** Only the projection `ABC.DLDB` and its sibling support directory `ABC/` belong to that database at the parent level. See [section 18](#18-database-basename-support-roots-and-approved-inventory-approach) for the layout and persistent identity.
+5. **Instance storage:** The UDDL SQL Engine uses `ABC.DLDB` and its sibling support directory `ABC/`. The Ledger Service maintains the database's `BLK/` and `STAT/` trees inside `ABC/` and manages its own operational storage separately. See [section 18](#18-database-basename-support-roots-and-approved-inventory-approach) for the layout and persistent identity.
 6. **Native values:** Approved five SQLite-native value tags, preserved supported declared SQL type text and affinity, no exact DECIMAL wire extension. Protocol header `0x0103`; DDLB container `0x0001` is unchanged.
 7. **Implementation order:** (1) independent ledger; (2) native SQL interception; (3) ledger-driven SQLite projection/recovery; (4) peer synchronization. PM assigns code/test work; this design authorizes no implementation by the Architect.
 
@@ -427,9 +427,9 @@ A matching manifest and decryptable key are mandatory for ordinary operation. Mi
 
 ## 18. Database-basename support roots and approved inventory approach
 
-For a managed database named `ABC.DLDB`, the only entries belonging to it in the resolved parent directory are `ABC.DLDB` and `ABC/`. The support directory can exist before reconstruction creates the main file. Other databases may share the parent with distinct basenames.
+For a managed database named `ABC.DLDB`, the UDDL SQL Engine may place only `ABC.DLDB` and `ABC/` in the resolved parent directory for that database. Keep every other SQL Engine file for this database under `ABC/` throughout setup, normal use, replay, recovery and cleanup. The support directory can exist before reconstruction creates the main file. Other databases may share the parent with distinct basenames.
 
-Only `ABC.DLDB` may reside outside `ABC/`. Ledger Service, the SQL Engine and clients must keep every other file specific to this database under `ABC/` throughout setup, normal use, replay, recovery and cleanup. Shared service and installation files retain their existing locations. See [SQLite Plan section 11.1](SQLite_Architecture_and_Implementation_Plan.md#111-per-database-file-layout) for placement, recovery and implementation limits.
+`ABC/BLK/` and `ABC/STAT/` are part of the database even though the Ledger Service maintains them. Signed blocks are authoritative. The matching status files are advisory. The Ledger Service may use its own directory structure for internal operations, including records that refer to a single database. See [SQLite Plan section 11.1](SQLite_Architecture_and_Implementation_Plan.md#111-per-database-file-layout) for the storage boundaries.
 
 There is **no `.DLID`**; the manifest stores the persistent instance GUID and expected public key, plus nullable trusted ledger binding. Relocation/rename must preserve that support folder and identity, subject to alias/copy checks; a missing identity after prior use requires recovery. Do not silently adopt a different genesis or overwrite an existing instance.
 
