@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import stat
 import subprocess as sp
 import sys
 import time
@@ -16,6 +17,9 @@ pkg = Path("/data/package")
 cli = s.CLI = pkg / "managed/ledgerctl.dll"
 installer = [sys.executable, "-IB", pkg / "installation/install-linux.py"]
 state = Path("/data/state")
+host_lock = Path("/run/uddl/private/normal-host.lock")
+listener_dir = Path("/run/uddl/listener")
+endpoint = listener_dir / "ledger.sock"
 root = Path("/data/db")
 catalog = Path("/data/auto-checkpoints/locations")
 out = state / "registry.json"
@@ -65,17 +69,17 @@ def install(count):
     check(Path("/.dockerenv").exists() and os.getuid() == 0 and UID and
           READER.pw_uid not in (0, UID) and READER.pw_gid > 0, "disposable container roles")
     os.umask(0o077)
-    sp.run(["install", "-d", "-o", "app", "-g", "app", "-m", "0755", "/run/uddl"], check=True)
+    sp.run(["install", "-d", "-o", "app", "-g", "app", "-m", "0755", "/run/uddl", listener_dir], check=True)
     for directory in (root, "/data/service", "/data/checkpoints", state, "/data/auto", catalog.parent,
                       "/home/app/.local", "/home/app/.local/share", "/run/uddl/private"):
         sp.run(["install", "-d", "-o", "app", "-g", "app", "-m", "0700", directory], check=True)
     sp.run(["install", "-o", "app", "-g", "app", "-m", "0600", "/dev/null",
-            "/run/uddl/private/normal-host.lock"], check=True)
+            host_lock], check=True)
     Path("/data/deployment").mkdir()
     os.umask(0o022)
     Path("/etc/uddl").mkdir()
     Path("/etc/uddl/service.json").write_text(json.dumps(
-        dict(version=1, service_uid=UID, socket_path="/run/uddl/ledger.sock")))
+        dict(version=1, service_uid=UID, socket_path=str(endpoint))))
     os.umask(0o077)
     reg = dict(format="UDDL-SERVICE-REGISTRY", version=3, registry_id=str(uuid4()),
                service_principal=f"uid:{UID}", databases=[],
@@ -132,7 +136,7 @@ def database_ready(path, t, cp, client, end):
         time.sleep(min(0.1,s.remaining(end)))
 
 
-def exercise(host, client, reg, digest, targets, count, again, snapshots):
+def exercise(host, client, reg, digest, targets, count, again, snapshots, rid):
     end = time.monotonic()+300
     def locations():
         return list(catalog.glob("location-*.json"))
@@ -169,7 +173,8 @@ def exercise(host, client, reg, digest, targets, count, again, snapshots):
             exchange(client,"ready","opened",end)
         else:
             check(opened == "opened","authenticated open")
-        cp = s.projected(target,expected,end)
+        # Reconcile the original completed North request without resubmission.
+        cp = s.projected(target, expected, end, rid if again and i == 0 else None)
         print('PASS projected', path.name, expected)
         if again:
             check(cp == snapshots[i][0] and s.signed_history(target) == snapshots[i][1], "restart continuity")
@@ -216,7 +221,6 @@ def exercise(host, client, reg, digest, targets, count, again, snapshots):
     s.check_layout(*paths)
     print("PASS concurrent COMMIT independent signed effects and distinct typed reads")
     north = expect_database(targets[0])
-    rid = str(uuid4())
     ack = s.manage("instance","replay","--replay-id",rid)
     check(ack["target"] == north and ack["request_durable"] and ack["replay_id"] == rid,"replay ACK")
     exchange(client,"blocked","isolated",end)
@@ -242,12 +246,34 @@ def exercise(host, client, reg, digest, targets, count, again, snapshots):
     print("PASS replay replaced only North, typed reopen, signed histories unchanged")
 
 
+def observe_runtime(lock_fd, listening):
+    # The pinned descriptor prevents inode reuse and takes no service lock.
+    original = os.fstat(lock_fd)
+    current = host_lock.lstat()
+    check(stat.S_ISREG(original.st_mode) and os.path.samestat(original, current)
+          and current.st_nlink == 1, "host lock changed")
+    check(set(listener_dir.iterdir()) == ({endpoint} if listening else set()),
+          "unexpected listener directory contents")
+    if listening:
+        check(stat.S_ISSOCK(endpoint.lstat().st_mode), "configured socket missing")
+
+
 def main(count):
     reg,digest = install(count)
+    lock_fd = os.open(host_lock, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        clean_restart(count, reg, digest, lock_fd)
+    finally:
+        os.close(lock_fd)
+
+
+def clean_restart(count, reg, digest, lock_fd):
+    rid = str(uuid4())
     targets = [r["target"] for r in reg["databases"]]
     snapshots = []
     for again in (False, True):
         check(invoke("verify") == digest, "protected installation changed")
+        observe_runtime(lock_fd, False)
         host = sp.Popen([*installer,"launch",*flags], stdin=sp.DEVNULL,stdout=sp.PIPE,bufsize=0)
         try:
             receipt = json.loads(line(host.stdout,time.monotonic()+90))
@@ -255,13 +281,14 @@ def main(count):
                   receipt["registry_id"] == reg["registry_id"] and not receipt["degraded"] and
                   receipt["configured_contexts"] == count and receipt["contexts"] == (2 if again else count),
                   "healthy host")
+            observe_runtime(lock_fd, True)
             print("PASS HOST contexts",receipt["contexts"])
             if not again:
                 s.readiness(state/"eventlog", "HOST",time.monotonic()+60,host)
             client = sp.Popen(["/data/client",*(p.with_suffix(".DLDB") for p in paths),
                                "reopen" if again else "seed"],stdin=sp.PIPE,stdout=sp.PIPE,bufsize=0,**CLIENT)
             try:
-                exercise(host,client,reg,digest,targets,count,again,snapshots)
+                exercise(host,client,reg,digest,targets,count,again,snapshots,rid)
                 client.stdin.write(b"close\n")
                 check(client.wait(timeout=45)==0 and host.poll() is None, "client shutdown")
             finally:
@@ -275,8 +302,8 @@ def main(count):
             exit_code = host.wait(timeout=45)
             terminal = json.loads(host.stdout.read())
             check(exit_code == 0 and terminal["ok"] and terminal["operation"] == "service.stopped" and
-                  terminal["registry_id"] == reg["registry_id"] and
-                  not Path("/run/uddl/ledger.sock").exists(), "clean service stop")
+                  terminal["registry_id"] == reg["registry_id"], "clean service stop")
+            observe_runtime(lock_fd, False)
             s.check_layout(*paths, live=False)
             print("PASS stopped", "retained" if again else "initial")
     for t,(_,_,effects) in zip(targets,snapshots):
