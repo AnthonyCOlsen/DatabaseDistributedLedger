@@ -1,5 +1,5 @@
 #if UDDL_WIN_STAGE_INGRESS_COMPONENT
-#if UDDL_WAL_TARGET_READER || UDDL_WAL_PILOT
+#if (UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL) || UDDL_WAL_PILOT
 #error Isolated Windows component only
 #endif
 using System.Runtime.InteropServices;

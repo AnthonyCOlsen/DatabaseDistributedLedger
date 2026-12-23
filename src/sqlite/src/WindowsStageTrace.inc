@@ -23,6 +23,9 @@ static int uddlStageAccess(sqlite3_vfs*,const char*);
 static int uddlRecordMainOpen(winFile*,int);
 static void uddlRecordMainClose(winFile*,int);
 static int uddlStageAcquireShm(winFile*,winShmNode**);
+#ifdef UDDL_WIN_REGISTERED_WAL
+static DWORD uddlWriterShmDisposition(int);
+#endif
 static int uddlStageShmPlan(const char*,int,int);
 static int uddlStageShmOpened(HANDLE,int);
 static void uddlStageRefusedClose(HANDLE,int);

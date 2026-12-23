@@ -14,7 +14,9 @@ internal sealed class ProjectionSession(MutationDatabaseTarget target) : IDispos
     private MutationPipeClient? channel;
     private MutationRoutedProjectionRead? ready;
     private string? fenceId;
-#if UDDL_WAL_TARGET_READER
+#if UDDL_WIN_REGISTERED_WAL
+    private ProjectionStagingWriter.WindowsSet? imageId;
+#elif UDDL_WAL_TARGET_READER
     private WalReaderFiles? imageId;
 #else
     private string? imageId;
@@ -73,6 +75,10 @@ internal sealed class ProjectionSession(MutationDatabaseTarget target) : IDispos
 #if UDDL_WAL_TARGET_READER
                 // Revalidation may not silently exchange a held SQLite file set.
                 var observed = ImageIdentity();
+#if UDDL_WIN_REGISTERED_WAL
+                Errors.Require(selected.WalObjects == observed.Objects, "REPLAY_REOPEN_REQUIRED", 4,
+                    "The reader cannot pin the writer's registered WAL files.");
+#endif
                 Errors.Require(imageId is null || imageId == observed, "REPLAY_REOPEN_REQUIRED", 4,
                     "The pinned WAL file set changed.");
                 imageId = observed;
@@ -88,7 +94,14 @@ internal sealed class ProjectionSession(MutationDatabaseTarget target) : IDispos
         finally { if (ready is null) Dispose(); }
     }
 
-#if UDDL_WAL_TARGET_READER
+#if UDDL_WIN_REGISTERED_WAL
+    private string FenceIdentity() =>
+        ProjectionPhysicalStorage.PhysicalFileIdentity(Path.Combine(target.InstanceRoot, ProjectionReadFence.Leaf));
+
+    private ProjectionStagingWriter.WindowsSet ImageIdentity() => OperatingSystem.IsWindows() && channel is not null
+        ? ProjectionStagingWriter.WindowsSet.Observe(RegisteredOpenImage.ForTarget(target).Proposed())
+        : throw new LedgerException("PROJECTION_UNAVAILABLE", 4, "Windows WAL reader required.");
+#elif UDDL_WAL_TARGET_READER
     private string FenceIdentity() => OperatingSystem.IsLinux() && channel is { } pipe
         ? WalReaderFiles.Fence(Path.Combine(target.InstanceRoot, ProjectionReadFence.Leaf), pipe.WalServiceUid)
         : throw new LedgerException("PROJECTION_FENCE_UNAVAILABLE", 4, "Linux WAL reader required.");

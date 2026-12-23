@@ -1,4 +1,4 @@
-#if UDDL_WAL_TARGET_READER
+#if UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
 using System.Runtime.Versioning;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;

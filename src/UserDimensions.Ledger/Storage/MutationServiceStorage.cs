@@ -32,6 +32,10 @@ internal static partial class MutationServiceStorage
     private const string BindingName = "mutation-service.binding.v1.json";
     internal static void Provision(LedgerInstance ledger, string serviceRoot, string checkpointRoot, DurableFiles files,
         Action<byte[]>? retainBinding = null, MutationDatabaseTarget? target = null)
+        => ProvisionCore(ledger, serviceRoot, checkpointRoot, files, retainBinding, target, null);
+
+    private static void ProvisionCore(LedgerInstance ledger, string serviceRoot, string checkpointRoot,
+        DurableFiles files, Action<byte[]>? retainBinding, MutationDatabaseTarget? target, Action? reserve)
     {
         ledger.EnsureConfig();
         var original = ledger.Manifest;
@@ -58,8 +62,21 @@ internal static partial class MutationServiceStorage
             LinuxServicePaths.RequirePrivateRoot(Path.GetDirectoryName(serviceRoot)!);
             LinuxServicePaths.RequirePrivateRoot(Path.GetDirectoryName(checkpointRoot)!);
         }
+#if UDDL_WIN_REGISTERED_WAL
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+        var publish = target is null ? null : ProjectionNativeImage.PrepareWindowsProjector();
+#endif
+        // Validate the bundle before consuming the sole first-setup reservation.
+        reserve?.Invoke();
         CreatePrivateRoot(serviceRoot, files);
         CreatePrivateRoot(checkpointRoot, files);
+#if UDDL_WIN_REGISTERED_WAL
+        if (target is not null)
+        {
+            PrepareWindowsStage(target, create: true);
+            publish!(serviceRoot, files);
+        }
+#endif
         MutationCredential.Provision(serviceRoot, original, files);
         using (var credential = MutationCredential.Open(serviceRoot, original))
             MutationCheckpoints.Provision(checkpointRoot, original, credential.Key, files);
@@ -93,11 +110,20 @@ internal static partial class MutationServiceStorage
         var reservation = FirstSetupReservation(ledger, target, serviceRoot, checkpointRoot);
         if (reservation is null) return;
         var (path, bytes) = reservation.Value;
-        files.Publish(path, bytes);
-        ValidatePrivateFile(path);
-        Errors.Require(Paths.ReadBounded(path, 128 * 1024).AsSpan().SequenceEqual(bytes),
-            "SERVICE_SETUP_RECOVERY_REQUIRED", 4, "First-setup reservation readback differs.");
-        Provision(ledger, serviceRoot, checkpointRoot, files, bindingBytes => {
+        void Reserve()
+        {
+            files.Publish(path, bytes);
+            ValidatePrivateFile(path);
+            Errors.Require(Paths.ReadBounded(path, 128 * 1024).AsSpan().SequenceEqual(bytes),
+                "SERVICE_SETUP_RECOVERY_REQUIRED", 4, "First-setup reservation readback differs.");
+        }
+#if UDDL_WIN_REGISTERED_WAL
+        Action? reservationWriter = Reserve;
+#else
+        Reserve();
+        Action? reservationWriter = null;
+#endif
+        ProvisionCore(ledger, serviceRoot, checkpointRoot, files, bindingBytes => {
 #if UDDL_WAL_TARGET_READER
             // Publish only in a proven fresh, reserved location. Recovery must
             // validate the same installed pair, never silently replace it.
@@ -108,8 +134,17 @@ internal static partial class MutationServiceStorage
             files.Publish(retainedPath, bindingBytes);
             ValidatePrivateFile(retainedPath);
             files.ConfirmNamespace(retainedPath, bindingBytes);
-        }, target);
+        }, target, reservationWriter);
     }
+
+#if UDDL_WIN_REGISTERED_WAL
+    [SupportedOSPlatform("windows")]
+    internal static void PrepareWindowsStage(MutationDatabaseTarget target, bool create)
+    {
+        var stage = ProjectionStagingWriter.StageDirectory(target, create);
+        ValidatePrivateRoot(stage, requireProtected: true);
+    }
+#endif
 
     // Registry publication validates eligibility without creating storage.
     internal static void ValidateFirstSetup(LedgerInstance ledger, MutationDatabaseTarget target,
@@ -165,7 +200,15 @@ internal static partial class MutationServiceStorage
         }
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
         files.Directory(root);
-        var sid = WindowsIdentity.GetCurrent().User ?? throw new UnauthorizedAccessException("No service identity.");
+        new DirectoryInfo(root).SetAccessControl(PrivateRootSecurity());
+        ValidatePrivateRoot(root, requireProtected: true);
+    }
+
+    [SupportedOSPlatform("windows")]
+    internal static DirectorySecurity PrivateRootSecurity()
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        var sid = identity.User ?? throw new UnauthorizedAccessException("No service identity.");
         var security = new DirectorySecurity();
         security.SetOwner(sid);
         security.SetAccessRuleProtection(true, false);
@@ -173,8 +216,7 @@ internal static partial class MutationServiceStorage
                      new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null) }.Distinct())
             security.AddAccessRule(new FileSystemAccessRule(trustee, FileSystemRights.FullControl,
                 InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
-        new DirectoryInfo(root).SetAccessControl(security);
-        ValidatePrivateRoot(root, requireProtected: true);
+        return security;
     }
     internal static void ValidatePrivateRoot(string root, bool requireProtected = false)
     {

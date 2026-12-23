@@ -93,7 +93,11 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
                 lastProgress.ImageHash == current.ImageHash, "REPLAY_IN_PROGRESS", 4,
                 "No verified projection can be subscribed.");
 #if UDDL_WAL_TARGET_READER
+#if UDDL_WIN_REGISTERED_WAL
+            Errors.Require(OperatingSystem.IsWindows() && lastProgress?.WalSnapshot?.Matches(target, lastProgress) == true,
+#else
             Errors.Require(OperatingSystem.IsLinux() && lastProgress?.WalSnapshot?.Matches(target, lastProgress) == true,
+#endif
                 "PROJECTION_RECOVERY_REQUIRED", 4, "No registered WAL transaction has been confirmed.");
             // Hold the logical grant until this exact subscription ends. A
             // disconnect still cannot prove physical release for replacement.
@@ -444,6 +448,9 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
         using var writer = EnterPrivateStage(attempt, context, cut);
 #if UDDL_WAL_PILOT
         return ProjectionStagingWriter.Write(stagingRoot, cut, attempt.Generation, stop, engine, privateWal);
+#elif UDDL_WIN_REGISTERED_WAL
+        throw new LedgerException("PROJECTOR_OWNERSHIP_UNRESOLVED", 4,
+            "Windows replay requires the original admitted execution work.");
 #elif UDDL_WAL_TARGET_READER
         if (!OperatingSystem.IsLinux() || engine is null)
             throw new LedgerException("PROJECTOR_NOT_INSTALLED", 4, "Linux Ledger WAL projector required.");

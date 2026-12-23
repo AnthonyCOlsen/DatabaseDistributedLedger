@@ -21,7 +21,11 @@ internal static class MutationPipeResults
         Guid leaseId, Guid? requestedGeneration, bool release, bool subscribed = false)
     {
         if (subscribed)
+#if UDDL_WIN_REGISTERED_WAL
+            StrictJson.Fields(data, "Target", "Correlation", "Generation", "Released", "ImageHash", "ValidBeforeUtcMs", "WalObjects");
+#else
             StrictJson.Fields(data, "Target", "Correlation", "Generation", "Released", "ImageHash", "ValidBeforeUtcMs");
+#endif
         else StrictJson.Fields(data, "Target", "Correlation", "Generation", "Released", "ImageHash");
         var observed = StrictJson.Uuid(StrictJson.Text(data, "Generation"));
         var hash = data.GetProperty("ImageHash").ValueKind == JsonValueKind.Null ? null : StrictJson.Text(data, "ImageHash");
@@ -31,7 +35,13 @@ internal static class MutationPipeResults
             "SERVICE_RESPONSE_INVALID", 4, "Projection lease evidence differs from the original generation operation.");
         if (hash is not null) _ = StrictJson.Hex(hash, 64);
         return new(target, leaseId, observed, release, hash)
-            { ValidBeforeUtcMs = subscribed ? StrictJson.Integer(data, "ValidBeforeUtcMs") : null };
+            {
+#if UDDL_WIN_REGISTERED_WAL
+                WalObjects = subscribed ? Binary.Hex(StrictJson.Hex(StrictJson.Text(data, "WalObjects"), 60,
+                    "SERVICE_RESPONSE_INVALID")) : null,
+#endif
+                ValidBeforeUtcMs = subscribed ? StrictJson.Integer(data, "ValidBeforeUtcMs") : null
+            };
     }
     internal static MutationRoutedProjectionWork ProjectionWork(JsonElement data, MutationDatabaseTarget target, Guid correlation)
     {

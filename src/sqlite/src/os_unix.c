@@ -8628,7 +8628,7 @@ int sqlite3_os_init(void){
   assert( ArraySize(aSyscall)==29 );
 
 #ifdef UDDL_WAL_TARGET_READER
-  uddlWalUnix = &aVfs[0];
+  uddlWalVfs = &aVfs[0];
 #elif defined(UDDL_WAL_TARGET_WRITER)
   uddlWriterUnix = &aVfs[0];
 #endif
