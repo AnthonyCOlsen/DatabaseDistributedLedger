@@ -24,8 +24,8 @@ def begin_control(phase):
         _observation.set((phase, "NO_RESULT", "UNKNOWN", "UNKNOWN"))
 
 
-# Observation only. OpenSSL 3.6.5, EVP_DigestVerify, default Ed25519.
-# Never use this as a verification result or a reason to ignore stderr.
+# OpenSSL 3.6.5, EVP_DigestVerify, default Ed25519. This identifies a
+# diagnostic for the fixed negative control only, never a valid signature.
 def exact_negative_record(phase, version, result):
     return (
         phase == "NEGATIVE" and version == "3.6.5"
@@ -162,8 +162,22 @@ class Verifier:
         begin_control("POSITIVE")
         if not self.accepts(public, b"\x72", signature):
             raise Unavailable("PUBLIC_VECTOR_REJECTED")
-        begin_control("NEGATIVE")
-        if self.accepts(public, b"\x73", signature):
+
+        # Only the fixed changed-message control can expect this refusal.
+        # Start with a fresh observation even when called outside main().
+        standalone = _observation.get() is None
+        token = _observation.set(("NEGATIVE", "NO_RESULT", "UNKNOWN", "UNKNOWN"))
+        try:
+            accepted = self.accepts(public, b"\x73", signature)
+        except Unavailable as error:
+            if (error.args != ("UNEXPECTED_TOOL_DIAGNOSTIC",)
+                    or _observation.get() != ("NEGATIVE", "ONE", "REJECTED", "ED25519_365_SINGLE")):
+                raise
+            return
+        finally:
+            if standalone:
+                _observation.reset(token)
+        if accepted:
             raise Unavailable("NEGATIVE_CONTROL_ACCEPTED")
 
 
