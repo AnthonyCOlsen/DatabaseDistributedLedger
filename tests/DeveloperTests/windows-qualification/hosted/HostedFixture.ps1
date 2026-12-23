@@ -23,6 +23,8 @@ $active=$null
 $hostStamp=0L
 $launchUtc=0L
 $setupRequested=$false
+$barrierStep='ENTER'
+$setupExit=$null
 $stopIssued=$false
 $scPending=$false
 $seenActor=0
@@ -40,13 +42,39 @@ function Status([string]$label) {
 function Inspect-Service {
     Get-CimInstance Win32_Service -Filter "Name='UDDLLedgerService'" -OperationTimeoutSec 8 -ErrorAction Stop
 }
+function Setup-ExitLabel($record) {
+    # CIM exposes both as uint32. Only ERROR_SERVICE_SPECIFIC_ERROR gives
+    # meaning to the second code. Phase numbers follow OfflineSetup.Phase.
+    $code=$null
+    try {
+        $code=$record.ExitCode
+        if ($code -isnot [uint32]) { return 'WIN32_UNKNOWN' }
+        $label='WIN32_'+$code
+        if ($code -ne 1066) { return $label }
+        $detail=$record.ServiceSpecificExitCode
+        if ($detail -is [uint32]) {
+            $names=@('UNKNOWN','DISPATCH','ADMISSION','IDENTITY','FRESH_ROOTS','INSTANCE','GENESIS',
+                'REGISTRY_INPUT','PROVISION','REGISTRY_PUBLISH','SERVICE_LOG','ACCESS','STOP')
+            $name=if ($detail -lt $names.Count) { $names[$detail] } else { 'UNKNOWN' }
+            return ($label+' SPECIFIC_'+$detail+' '+$name)
+        }
+    } catch { if ($code -isnot [uint32]) { return 'WIN32_UNKNOWN' } }
+    return 'WIN32_1066 SPECIFIC_UNKNOWN'
+}
 function Bound-Service([string]$state) {
     $record=Inspect-Service
     Need ($null -ne $record -and $record.PathName -ceq $image -and $record.StartMode -eq 'Manual' -and
         $record.ServiceType -eq 'Own Process' -and
         $record.StartName -ieq $serviceAccount -and ($state -eq '*' -or $record.State -eq $state))
     Need ([Security.Principal.NTAccount]::new($record.StartName).Translate([Security.Principal.SecurityIdentifier]).Value -ceq $sid)
-    if ($record.State -eq 'Stopped') { Need ($record.ProcessId -eq 0) }
+    if ($record.State -eq 'Stopped') {
+        Need ($record.ProcessId -eq 0)
+        if ($setupRequested -and !$setupExit -and ($phase -eq 'SETUP_BARRIER' -or $first -eq 'SETUP_BARRIER')) {
+            # Snapshot the first bound observation before registration removal.
+            $where=if ($stopIssued) { 'AFTER_STOP' } elseif ($first) { 'CLEANUP' } else { 'BARRIER' }
+            $script:setupExit=$where+' '+(Setup-ExitLabel $record)
+        }
+    }
     return $record
 }
 function Budget-Left($timer,[int]$cap) {
@@ -260,19 +288,27 @@ function Check-SetupInputs {
 }
 function Wait-SetupBarrier($timer) {
     do {
+        $script:barrierStep='OWNER'
         Assert-Owner
+        $script:barrierStep='DEADLINE'
         Need ($timer.ElapsedMilliseconds -lt 120000)
+        $script:barrierStep='OBSERVE'
         $record=Bound-Service '*'
+        $script:barrierStep='DEADLINE'
         Need ($timer.ElapsedMilliseconds -lt 120000)
+        $script:barrierStep='PID'
         if ($record.ProcessId -gt 0) {
             Need (!$seenActor -or $seenActor -eq $record.ProcessId)
             $script:seenActor=$record.ProcessId
         }
         if ($record.State -eq 'Running') {
+            $script:barrierStep='BIND'
             Bind-Running $record
+            $script:barrierStep='DEADLINE'
             Need ($timer.ElapsedMilliseconds -lt 120000)
             return
         }
+        $script:barrierStep='STATE'
         Need ($record.State -eq 'Start Pending')
         Start-Sleep -Milliseconds 250
     } while ($true)
@@ -593,6 +629,13 @@ try {
 }
 if ($first) { Status ("HOLD PRIMARY "+$first) }
 if ($cleanup) { Status ("HOLD CLEANUP "+$cleanup) }
+if ($first -eq 'SETUP_BARRIER') {
+    try {
+        Status ('SETUP_BARRIER_CHECK '+$barrierStep)
+        if ($setupExit) { Status ('SETUP_SCM_STOPPED '+$setupExit) }
+        else { Status 'SETUP_SCM_STOPPED_UNOBSERVED' }
+    } catch { } # Supplemental reporting must not replace the primary failure.
+}
 if ($first -or $cleanup -or !$registered -or !$requested -or !$graded) { exit 1 }
 Status 'PASS INSTALLED SYNTHETIC WAL AND MCP'
 exit 0
