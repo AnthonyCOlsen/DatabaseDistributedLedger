@@ -1,8 +1,8 @@
 #!/bin/bash
-# From the repository root: bash tests/DeveloperTests/installed/run-linux.sh IMAGE startup|publication|replay|optional0|optional1|optional2
+# From the repository root: bash tests/DeveloperTests/installed/run-linux.sh IMAGE startup|publication|replay|optional0|optional1|optional2|shared
 set -euo pipefail
-if [[ $# != 2 || ( "$2" != startup && "$2" != publication && "$2" != replay && "$2" != optional[012] ) ]]; then
-    echo "Usage: bash $0 CACHED_IMAGE startup|publication|replay|optional0|optional1|optional2" >&2
+if [[ $# != 2 || ( "$2" != startup && "$2" != publication && "$2" != replay && "$2" != shared && "$2" != optional[012] ) ]]; then
+    echo "Usage: bash $0 CACHED_IMAGE startup|publication|replay|optional0|optional1|optional2|shared" >&2
     exit 2
 fi
 test -f UserDimensions.Ledger.slnx
@@ -31,7 +31,7 @@ git archive "$revision" -- src build scripts docs/architecture tests/DeveloperTe
         cd /data/src
         as_app() { setpriv --reuid=app --regid=app --clear-groups "$@"; }
         as_app tar --no-same-owner -xf -
-        if [[ "$1" == optional[012] ]]; then
+        if [[ "$1" == shared || "$1" == optional[012] ]]; then
             as_app bash build/installation/package-linux.sh
             archive=package-linux-x64.tar.gz
         elif [[ "$1" == replay ]]; then
@@ -46,7 +46,7 @@ git archive "$revision" -- src build scripts docs/architecture tests/DeveloperTe
         tar --no-same-owner --same-permissions -xzf "$archive" -C /data/package
         (cd /data/package && sha256sum -c --quiet SHA256SUMS)
         (cd /usr/share/dotnet && sha256sum -c --quiet /data/package/receipts/runtime.SHA256SUMS)
-        if [[ "$1" == optional[012] ]]; then
+        if [[ "$1" == shared || "$1" == optional[012] ]]; then
             as_app gcc-13 -Wall -Wextra -Werror -pthread -I/data/package/managed \
                 tests/DeveloperTests/installed/optional.c -L/data/package/managed \
                 -Wl,-rpath,/data/package/managed -l:libsqlite3-uddl.so -o client

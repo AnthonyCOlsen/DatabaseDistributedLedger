@@ -33,9 +33,10 @@ static void verify_pair(void) {
 }
 
 int main(int argc, char **argv) {
-    CHECK(argc == 4);
+    int shared = argc == 3 && (!strcmp(argv[2],"seed") || !strcmp(argv[2],"reopen"));
+    CHECK(shared || argc == 4);
     setvbuf(stdout, NULL, _IOLBF, 0);
-    for (int i=0; i<2; ++i) {
+    for (int i=0; i<(shared ? 1 : 2); ++i) {
         expect("open\n");
         int first = sqlite3_open_v2(argv[i+1], &dbs[i], SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
         if (first != SQLITE_OK) {
@@ -53,6 +54,24 @@ int main(int argc, char **argv) {
             dbs[i] = open_db(argv[i+1], 0);
         }
         puts("opened");
+    }
+    if (shared) {
+        if (!strcmp(argv[2],"seed")) {
+            expect("seed\n");
+            seed(argv[1]);
+        }
+        expect("read\n");
+        sqlite3 *reader = NULL;
+        int rc = sqlite3_open_v2(argv[1], &reader, SQLITE_OPEN_READONLY, NULL);
+        result(reader, rc, SQLITE_OK, NULL);
+        CHECK(sqlite3_db_readonly(reader, "main") == 1);
+        read_rows(reader);
+        CHECK(sqlite3_close(reader) == SQLITE_OK);
+        puts("verified");
+        expect("close\n");
+        CHECK(sqlite3_close(dbs[0]) == SQLITE_OK);
+        CHECK(sqlite3_shutdown() == SQLITE_OK);
+        return 0;
     }
     if (strcmp(argv[3], "seed") == 0) {
         expect("schema\n");
