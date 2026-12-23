@@ -28,6 +28,7 @@ may become visible later. **The signed history is the source of truth.**
 | WAL projection and replay · Step 3 | The standard Linux package uses SQLite write-ahead logging (WAL). Fresh installs demonstrated restart and replay of one database while another stayed readable. Full Step 3 acceptance remains open. | [Linux package](build/installation/package-linux.sh) · [Installed checks](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/pull/74) |
 | Peer synchronization · Step 4 | Planned. Today, operators can transfer signed blocks by export and import. Automatic peer discovery, reconciliation and repair are future work. | [SQLite plan](docs/architecture/SQLite_Architecture_and_Implementation_Plan.md) |
 | Read-only MCP adapter | Optional local integration tested on Linux x64 with an existing projection and synthetic data. Windows support and production deployment remain unverified. | [Adapter guide](tools/ai/uddl-mcp/README.md) · [Fixture results](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/pull/74) |
+| Shared MCP and telemetry · Step 4 | Planned after Step 3 testing and repairs. One optional server per computer serves multiple clients and registered databases. | [Part 4 plan](docs/architecture/UDDL_STEP4_MCP_AND_TELEMETRY.md) |
 
 The installed WAL tests covered fresh installations with separate service and reader
 accounts. [PR #73](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/pull/73)

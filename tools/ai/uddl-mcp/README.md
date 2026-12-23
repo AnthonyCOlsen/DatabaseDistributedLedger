@@ -6,6 +6,9 @@ change clients' settings. Run only as the ordinary authorized application user
 with a trusted package and a trusted local MCP client. A query can read all
 accessible main tables. Do not send results to an external model without approval.
 
+For the planned multi-client, multi-database service, see the
+[Step 4 MCP and telemetry design](../../../docs/architecture/UDDL_STEP4_MCP_AND_TELEMETRY.md).
+
 ## Linux build and run
 
 From this directory in the pinned checkout, set WORK to a fresh private build
