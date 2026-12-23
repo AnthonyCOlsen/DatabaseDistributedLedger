@@ -1,8 +1,8 @@
 #!/bin/bash
-# From the repository root: bash tests/DeveloperTests/installed/run-linux.sh IMAGE startup|publication|replay|replay-interrupted|optional0|optional1|optional2|shared
+# From the repository root: bash tests/DeveloperTests/installed/run-linux.sh IMAGE startup|publication|replay|replay-interrupted|replay-before|replay-after|optional0|optional1|optional2|shared
 set -euo pipefail
-if [[ $# != 2 || ( "$2" != startup && "$2" != publication && "$2" != replay && "$2" != replay-interrupted && "$2" != shared && "$2" != optional[012] ) ]]; then
-    echo "Usage: bash $0 CACHED_IMAGE startup|publication|replay|replay-interrupted|optional0|optional1|optional2|shared" >&2
+if [[ $# != 2 || ( "$2" != startup && "$2" != publication && "$2" != replay && "$2" != replay-interrupted && "$2" != replay-before && "$2" != replay-after && "$2" != shared && "$2" != optional[012] ) ]]; then
+    echo "Usage: bash $0 CACHED_IMAGE startup|publication|replay|replay-interrupted|replay-before|replay-after|optional0|optional1|optional2|shared" >&2
     exit 2
 fi
 test -f UserDimensions.Ledger.slnx
@@ -34,7 +34,7 @@ git archive "$revision" -- src build scripts docs/architecture tests/DeveloperTe
         if [[ "$1" == shared || "$1" == optional[012] ]]; then
             as_app bash build/installation/package-linux.sh
             archive=package-linux-x64.tar.gz
-        elif [[ "$1" == replay || "$1" == replay-interrupted ]]; then
+        elif [[ "$1" == replay || "$1" == replay-interrupted || "$1" == replay-before || "$1" == replay-after ]]; then
             as_app bash build/installation/package-linux.sh --isolated-step3 -p:UddlReplayTest=true
             archive=package-replay-test-linux-x64.tar.gz
         else

@@ -224,6 +224,7 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
                 !attempt.WhenDrained.IsCompletedSuccessfully || attempt.WriterActive || attempt.HasAdmittedWriter ||
                 diagnosticTransition || diagnosticFailure is not null || reconciliationRequired)
                 return Task.CompletedTask;
+            attempt.PublicationTest = hook;
         }
         return hook.HoldIfBound(attempt.ReplayId, target, owner, stop);
     }
@@ -524,7 +525,13 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
                 boundary("before", attempt.ReplayId, stage);
             }
 #endif
+#if UDDL_REPLAY_TEST
+            attempt.PublicationTest?.AtPublication("BEFORE", attempt.ReplayId, target, stage, prior, checkpoint, stop);
+#endif
             ProjectionImageInstaller.Publish(target, stage, prior, files, predecessorAbsent);
+#if UDDL_REPLAY_TEST
+            attempt.PublicationTest?.AtPublication("AFTER", attempt.ReplayId, target, stage, prior, checkpoint, stop);
+#endif
 #if UDDL_WAL_PILOT
             if (retiring is not null) PilotTrace.Boundary?.Invoke("after", attempt.ReplayId, stage);
 #endif
@@ -833,6 +840,9 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
 
     internal sealed class Attempt(ProjectionApplicationContext context, Guid replayId, ProjectionGenerationGate.Rebuild rebuild)
     {
+#if UDDL_REPLAY_TEST
+        internal ReplayTestHold? PublicationTest { get; set; }
+#endif
         internal bool StatPrepared { get; set; }
         internal ProjectionApplicationContext Context { get; } = context;
         internal Guid ReplayId { get; } = replayId;

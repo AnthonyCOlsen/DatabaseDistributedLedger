@@ -8,7 +8,7 @@ namespace UserDimensions.Ledger;
 // persisted replay. Only confirmed new admission can bind a target to its arm.
 internal sealed class ReplayTestHold : IDisposable
 {
-    private enum Phase { Waiting, Armed, Held, Finishing, Closed }
+    private enum Phase { Waiting, Armed, Held, Building, Publishing, Finishing, Closed }
 
     private static readonly TimeSpan Budget = TimeSpan.FromSeconds(120);
     private readonly object gate = new();
@@ -20,8 +20,30 @@ internal sealed class ReplayTestHold : IDisposable
     private Phase phase;
     private long armedAt;
     private bool heldSendStarted;
+    private string? boundary;
     private Guid run, replay;
     private MutationDatabaseTarget? destination;
+
+    // The owner holds the writer fence. Only the private channel can advance
+    // this test, never a queued service call. Share the original arm deadline.
+    [System.Runtime.Versioning.SupportedOSPlatform("linux")]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    internal void AtPublication(string point, Guid id, MutationDatabaseTarget target,
+        ProjectionStagingWriter.Stage stage, ProjectionInstallEvidence? prior,
+        EventDiagnosticObligation? checkpoint, CancellationToken stop)
+    {
+        lock (gate)
+        {
+            if (phase != Phase.Building || boundary != point || replay != id || destination is null ||
+                !MutationCallBinding.SameTarget(target, destination) || prior is null || checkpoint is null ||
+                EventDiagnostics.Current is not { } log || !InTime() || stop.IsCancellationRequested) return;
+            phase = Phase.Publishing;
+            Send($"{point} {id:D} {stage.Generation:D} {stage.Checkpoint:D} {checkpoint.RecordId:D} " +
+                $"{log.Writer.WriterId:D} {Path.GetFileName(stage.Path)} {prior.ImageHash} {stage.ImageHash}");
+            while (phase == Phase.Publishing && InTime() && !stop.IsCancellationRequested)
+                Monitor.Wait(gate, 100);
+        }
+    }
 
     internal ReplayTestHold(Stream stream)
     {
@@ -49,7 +71,7 @@ internal sealed class ReplayTestHold : IDisposable
     {
         lock (gate)
             if (destination is null || !MutationCallBinding.SameTarget(target, destination) || replay != id ||
-                phase is not (Phase.Armed or Phase.Held)) return;
+                phase is not (Phase.Armed or Phase.Held or Phase.Building)) return;
         Dispose();
     }
 
@@ -142,9 +164,17 @@ internal sealed class ReplayTestHold : IDisposable
             }
             if (fields.Length != 2 || Id(fields[1]) != run || !InTime())
                 throw new InvalidDataException("Unbound test control command.");
+            if (OperatingSystem.IsLinux() && phase == Phase.Held && heldSendStarted &&
+                fields[0] is "BEFORE" or "AFTER")
+            {
+                boundary = fields[0];
+                phase = Phase.Building;
+                released.TrySetResult();
+                return false;
+            }
             string reply = (fields[0], phase) switch
             {
-                ("CANCEL", Phase.Armed or Phase.Held) => "CANCELED",
+                ("CANCEL", Phase.Armed or Phase.Held or Phase.Building or Phase.Publishing) => "CANCELED",
                 ("RELEASE", Phase.Held) when heldSendStarted => "RELEASED",
                 _ => throw new InvalidDataException("Out-of-order test control command.")
             };

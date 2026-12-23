@@ -253,8 +253,7 @@ internal sealed class PilotReceiver(Guid target, Guid epoch)
     }
 }
 
-#if UDDL_WAL_PILOT
-// The pilot hosts one fixed target. This is an immutable join of an original
+// Shared with the registered reader. This is an immutable join of an original
 // prepared obligation and its independent pending install, never an SQL lease.
 internal sealed class PilotCheckpoint
 {
@@ -280,6 +279,9 @@ internal sealed class PilotCheckpoint
             entry is { State:"pending", Automatic:false } &&
             state is { PendingWitness:true, CandidatePresent:true });
         var e = state!.Evidence;
+#if UDDL_WAL_TARGET_READER
+        Require(e.WalReplacement && !e.WalCommit);
+#endif
         var t = debts[0];
         Require(t is { Event:"PROJECTION_CHECKPOINT_COMMITTED", Sequence:0 } &&
             t.Writer != Guid.Empty && t.Record != Guid.Empty &&
@@ -301,13 +303,28 @@ internal sealed class PilotCheckpoint
         Require(Volatile.Read(ref settling) == 0 && MutationCallBinding.SameTarget(Target,b.Target));
         switch (b.Operation)
         {
+#if UDDL_WAL_TARGET_READER
+            // LedgerInstance.Open first locates this exact registered target.
+            // Locate only reads the catalog. ReadReplay proves its ID separately.
+            case MutationCallOperation.Route:
+#endif
             case MutationCallOperation.Identity:
             case MutationCallOperation.WaitProjectionHint:
             case MutationCallOperation.DiscoverProjectionWork:
                 break;
             case MutationCallOperation.AcquireProjectionRead:
+#if UDDL_WAL_TARGET_READER
+                // The publisher can already hold the exclusive file fence.
+                // Neither form of this diagnostic may issue a reader lease.
+                Require(generation is null && b.Position is
+                    MutationCallBinding.SubscribePinned or MutationCallBinding.UnpinnedOpenDiagnostic);
+#else
                 Require(b.Position == MutationCallBinding.SubscribePinned && generation is null);
+#endif
                 break;
+#if UDDL_WAL_TARGET_READER
+            case MutationCallOperation.ReadReplay:
+#endif
             case MutationCallOperation.ClaimProjection:
             case MutationCallOperation.ExecuteProjection:
                 Require(replay == Evidence.ReplayId);
@@ -325,6 +342,9 @@ internal sealed class PilotCheckpoint
             c.LocationId != Ticket.Correlation.LocationId || c.RequestId is not null ||
             (c.ReplayId is {} r && r != Evidence.ReplayId) ||
             (c.GenerationId is {} g && g != Evidence.Generation)) return false;
+#if UDDL_WAL_TARGET_READER
+        if (permit.Operation == MutationCallOperation.Route) return !probe && name == "REQUEST_REJECTED";
+#endif
         if (probe) return name == "COMPONENT_READY" && Volatile.Read(ref settling) == 0;
         return name switch {
             "ELIGIBILITY_SCAN_STATE" => permit.Operation == MutationCallOperation.DiscoverProjectionWork,
@@ -343,7 +363,12 @@ internal sealed class PilotCheckpoint
 
     internal bool OnlyDebt(IReadOnlyList<EventLogSchema.Correlation> unresolved,
         IReadOnlyDictionary<Guid,EventLogCustody.Ticket> historical) =>
+#if UDDL_WAL_PILOT
         unresolved.Count == 1 && unresolved[0] == Ticket.Correlation && historical.Count == 1 &&
+#else
+        unresolved.Count(c => c.DatabaseId == Ticket.Correlation.DatabaseId &&
+            c.LocationId == Ticket.Correlation.LocationId) == 1 && unresolved.Contains(Ticket.Correlation) &&
+#endif
         historical.TryGetValue(Ticket.Record,out var original) && original == Ticket;
 
     // A failed or uncertain settlement consumes this attempt. Only the existing
@@ -357,7 +382,26 @@ internal sealed class PilotCheckpoint
 
 internal sealed partial class EventLogWriter
 {
+#if UDDL_WAL_PILOT
     internal volatile PilotCheckpoint? PilotPending;
+#else
+    // Mutations under the serialized append. Authentication reads by exact
+    // service route without waiting for the writer or holding a host lock.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<(Guid?, Guid?), PilotCheckpoint> replacements = new();
+    internal PilotCheckpoint? Replacement(EventLogSchema.Correlation c) =>
+        replacements.TryGetValue((c.DatabaseId, c.LocationId), out var match) ? match : null;
+
+    internal void BindReplacement(PilotCheckpoint p)
+    {
+        if (!append.Wait(MaximumWaitMilliseconds)) throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
+        try
+        {
+            var c = p.Ticket.Correlation;
+            if (PilotExact(p)) replacements.TryAdd((c.DatabaseId, c.LocationId), p);
+        }
+        finally { append.Release(); }
+    }
+#endif
     internal Guid PilotDiagnostic(PilotCheckpoint.Permit p, string name, object? details,
         EventDiagnosticContext context, EventLogSchema.Correlation correlation) =>
         Submit(name, details, correlation, context.Root, context.Sink, context.FallbackRoot,
@@ -367,12 +411,24 @@ internal sealed partial class EventLogWriter
     // second obligation, a different prior writer or an actual write failure.
     private bool PilotExact(PilotCheckpoint p) =>
         component == "LEDGER_SERVICE" && p.OnlyDebt(unresolved,historical) &&
+#if UDDL_WAL_PILOT
         failedTargets.Count == 0 && !Flush.Failed;
+#else
+        !failedTargets.Contains((p.Ticket.Correlation.DatabaseId, p.Ticket.Correlation.LocationId)) &&
+        !unclassifiedFailures.Contains((p.Ticket.Correlation.DatabaseId, p.Ticket.Correlation.LocationId)) &&
+        !failedTargets.Contains((null, null)) && !Flush.Failed;
+#endif
 
     private bool PilotAllows(Job job) =>
-        PilotPending is {} p && PilotExact(p) && job.Prepared is null && !job.ReserveOnly &&
+#if UDDL_WAL_PILOT
+        PilotPending is {} p &&
+#else
+        Replacement(job.Correlation) is {} p &&
+#endif
+        PilotExact(p) && job.Prepared is null && !job.ReserveOnly &&
         p.Allows(job.Pilot,job.Correlation,job.Name,job.Probe);
 
+#if UDDL_WAL_PILOT
     internal void ArmPilot(PilotCheckpoint p)
     {
         if (!append.Wait(0)) throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
@@ -383,7 +439,6 @@ internal sealed partial class EventLogWriter
         }
         finally { append.Release(); }
     }
-}
 #endif
-
+}
 #endif

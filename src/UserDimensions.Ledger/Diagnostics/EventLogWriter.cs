@@ -54,7 +54,7 @@ internal sealed partial class EventLogWriter : IDisposable
     private sealed record Job(string Name, JsonElement Details, EventLogSchema.Correlation Correlation,
         string Root, string Sink, string? FallbackRoot, long Timestamp, long Elapsed, long Deadline,
         bool ReserveOnly = false, EventLogCustody.Ticket? Prepared = null, bool BindRequestOnly = false, bool ResolveUnusedOverride = false, bool Probe = false, ServiceRecoveryProof? Recovery=null, EventLogCustody.Ticket? Historical=null,bool ValidationCompletion=false
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
         ,PilotCheckpoint.Permit? Pilot=null
 #endif
         );
@@ -96,7 +96,7 @@ internal sealed partial class EventLogWriter : IDisposable
         Submit(ticket.Event,details,ticket.Correlation,root,sink,fallbackRoot,prepared:ticket,deadline:deadline,cancellation:cancellation);
     private EventLogCustody.Ticket Submit(string name,object? details,EventLogSchema.Correlation correlation,
         string root,string sink,string? fallbackRoot,bool reserveOnly=false,EventLogCustody.Ticket? prepared=null,bool bindRequestOnly=false,bool resolveUnusedOverride=false,bool probe=false,long? deadline=null,CancellationToken cancellation=default,ServiceRecoveryProof? recovery=null,EventLogCustody.Ticket? historicalTicket=null,bool validationCompletion=false
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
         ,PilotCheckpoint.Permit? pilot=null
 #endif
         )
@@ -134,7 +134,7 @@ internal sealed partial class EventLogWriter : IDisposable
             var job=new Job(name,captured,correlation,root,sink,fallbackRoot,
                 utc().ToUnixTimeMilliseconds(),RawElapsed,expires,reserveOnly,prepared,
                 bindRequestOnly,resolveUnusedOverride,probe,recovery,historicalTicket,validationCompletion);
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
             if (pilot is not null) job=job with {Pilot=pilot};
 #endif
             var result=Execute(job,cancellation);
@@ -291,6 +291,9 @@ internal sealed partial class EventLogWriter : IDisposable
         old.RetireReadable();
         lock(gate)historical.Remove(ticket.Record);
         unresolved.Remove(ticket.Correlation);
+#if UDDL_WAL_TARGET_READER
+        replacements.TryRemove((ticket.Correlation.DatabaseId, ticket.Correlation.LocationId), out _);
+#endif
         resumePending=true;
         return pending;
     }
@@ -412,13 +415,17 @@ internal sealed partial class EventLogWriter : IDisposable
         if(job.Historical is {} retained && PilotPending is {} pendingPilot)
             PilotCheckpoint.Require(retained == pendingPilot.Ticket && PilotExact(pendingPilot) &&
                 pendingPilot.SettlementStarted);
+#elif UDDL_WAL_TARGET_READER
+        if (job.Historical is {} retained && Replacement(retained.Correlation) is {} replacement)
+            PilotCheckpoint.Require(retained == replacement.Ticket && PilotExact(replacement) &&
+                replacement.SettlementStarted);
 #endif
         if(job.Historical is {} originalTicket)return RecoverEstablished(job,originalTicket);
         // Recovery has to authenticate the original block bytes. Its read-only
         // validation records still require full custody, deadlines and readability.
         // This exception grants no admission or publication capability.
         if (unresolved.Any(c => SameTarget(c, job.Correlation)) && !IsValidationObservation(job)
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
             && !PilotAllows(job)
 #endif
             )

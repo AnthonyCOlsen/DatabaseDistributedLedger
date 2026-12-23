@@ -59,12 +59,21 @@ internal sealed partial class MutationService
             if (position == MutationCallBinding.SubscribePinned && generation is { } original)
                 reconstruction.RequireSameGeneration(original);
             var (progress, ready) = reconstruction.Observe();
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
             if (call.Diagnostic?.Pilot is {} recovery)
             {
+#if UDDL_WAL_TARGET_READER
+                // A request authenticated during recovery cannot turn into
+                // a lease if settlement finishes while it waits in the queue.
+                if (ready || recovery.Owner != call.Diagnostic.Writer.Replacement(call.Diagnostic.Correlation))
+                    throw new LedgerException("REPLAY_IN_PROGRESS", 4, "A fresh projection open is required.");
+                PilotCheckpoint.Require(recovery.Operation == MutationCallOperation.AcquireProjectionRead &&
+                    generation is null && position is MutationCallBinding.SubscribePinned or MutationCallBinding.UnpinnedOpenDiagnostic);
+#else
                 PilotCheckpoint.Require(!ready && recovery.Operation == MutationCallOperation.AcquireProjectionRead &&
                     recovery.Owner == call.Diagnostic.Writer.PilotPending && generation is null &&
                     position == MutationCallBinding.SubscribePinned);
+#endif
             }
 #endif
             (long Latest, long Until) horizon = default;
@@ -90,7 +99,7 @@ internal sealed partial class MutationService
                 {
                     var latest = new ProjectionReplayJournal(serviceRoot, databaseTarget, checkpoints, serviceFiles)
                         .ReadLatestForOwner(reconcile: false);
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
                     if (call.Diagnostic?.Pilot is {} denied)
                         PilotCheckpoint.Require(latest is { State:"pending", Automatic:false } &&
                             latest.ReplayId == denied.Owner.Evidence.ReplayId);

@@ -911,12 +911,25 @@ internal sealed partial class MutationService : IDisposable
         try
         {
             _ = DatabaseBinding();
-            // Historical inspection only. Require an existing original fence and
-            // qualified engine. Read a closed image into memory. Do not install,
-            // recover an unfinished image, run replay, or open ordinary SQL access.
+            // Inspect existing evidence only. Binding a pending replacement
+            // neither installs its stage nor opens SQL admission.
             using var engine=ProjectionNativeImage.OpenInstalled(serviceRoot);
             using var fence=ProjectionReadFence.AcquireWriter(databaseTarget,serviceFiles,requireExisting:true);
             var receipts=new ProjectionInstallReceipt(serviceRoot,databaseTarget,checkpoints,serviceFiles,engine);
+#if UDDL_WAL_TARGET_READER
+            // A reserved replacement cannot be confirmed from a closed predecessor.
+            // Retain its original ticket for the authenticated projector only.
+            if (OperatingSystem.IsLinux() && outstanding.Length == 1 && !sqlEngine.HasWriter &&
+                !reconstruction.Observe().Ready && checkpointsToVerify[0].Correlation.ReplayId is Guid id &&
+                receipts.ReadRecovery(id) is { PendingWitness:true, CandidatePresent:true } pending)
+            {
+                var entry = new ProjectionReplayJournal(serviceRoot, databaseTarget, checkpoints, serviceFiles)
+                    .ReadLatestForOwner(reconcile:false);
+                context.Writer.BindReplacement(PilotCheckpoint.Bind(databaseTarget,
+                    context.Correlation.LocationId, entry, pending, outstanding));
+                return;
+            }
+#endif
             confirmed=receipts.ReadConfirmedEvidence();
             if (!checkpointsToVerify.Any(t=>((CheckpointLogRecovery)t.Recovery!).Matches(confirmed))) return;
 #if UDDL_WAL_TARGET_READER
@@ -926,7 +939,8 @@ internal sealed partial class MutationService : IDisposable
 #endif
             verified=receipts.VerifyCommitted();
         }
-        catch(Exception error) when(error is LedgerException or IOException or UnauthorizedAccessException)
+        catch(Exception error) when(error is not EventLogFailure &&
+            error is LedgerException or IOException or UnauthorizedAccessException)
         {
             // Missing/replaced images, an active reader, or conflicting witnesses
             // cannot establish the original obligation. Preserve the debt.
