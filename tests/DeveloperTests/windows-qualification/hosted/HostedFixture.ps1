@@ -26,6 +26,7 @@ $setupRequested=$false
 $barrierStep='ENTER'
 $setupExit=$null
 $provisionDetail=$null
+$projectorSample=0
 $setupRemoved=$false
 $stopIssued=$false
 $scPending=$false
@@ -45,6 +46,13 @@ function Inspect-Service {
     Get-CimInstance Win32_Service -Filter "Name='UDDLLedgerService'" -OperationTimeoutSec 8 -ErrorAction Stop
 }
 function Provision-Label([uint32]$detail) {
+    $script:projectorSample=0
+    if ($detail -ge 10000000 -and $detail -lt 10002187) {
+        $sample=$detail-10000000
+        if ([Math]::Floor($sample/27)%3 -eq 0) { return } # a verified sample always knows read-only
+        $script:projectorSample=$sample
+        return 'EXIT_6 POSSIBLE_EFFECT IO_ERROR RENAME_PROJECTOR WIN32_5'
+    }
     if ($detail -ge 0x100000 -and $detail -lt 0x290000) {
         $prefix='EXIT_6 POSSIBLE_EFFECT IO_ERROR '
         if ($detail -eq 0x100000) { return ($prefix+'UNKNOWN') }
@@ -128,6 +136,20 @@ function Report-Provision {
         (!$provisionDetail.EndsWith(' ADMINISTRATION_FAILED',[StringComparison]::Ordinal) -and
          $provisionDetail -cnotmatch '^EXIT_6 POSSIBLE_EFFECT IO_ERROR( |$)')) { return }
     Assert-Owner
+    if ($provisionDetail -ceq 'EXIT_6 POSSIBLE_EFFECT IO_ERROR RENAME_PROJECTOR WIN32_5') {
+        # Mirror ProjectorEvidence.Encode. A missing observation proves nothing.
+        $fields=@('PARENT_ADD_FILE','PARENT_DELETE_CHILD','FILE_DELETE','FILE_READONLY',
+                  'PARENT_PROTECTED','FILE_PROTECTED','FILE_INHERITED_ACE')
+        $states=@('UNKNOWN','FALSE','TRUE')
+        $n=$script:projectorSample
+        for ($i=$fields.Count-1; $i -ge 0; $i--) {
+            Status ('SETUP_ACCESS '+$fields[$i]+' '+$states[$n%3])
+            $n=[int][Math]::Floor($n/3)
+        }
+        $reparse=if ($script:projectorSample) { 'FALSE' } else { 'UNKNOWN' }
+        Status ('SETUP_ACCESS REPARSE '+$reparse)
+        Status 'SETUP_ACCESS ENFORCEMENT UNKNOWN'
+    }
     $markers=[ordered]@{
         SERVICE_ROOT='work\service\instance'
         CHECKPOINT_ROOT='work\checkpoints\instance'
