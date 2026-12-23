@@ -194,6 +194,142 @@ static class OfflineSetup
             && (dir.Attributes & FileAttributes.ReparsePoint) == 0 && !dir.EnumerateFileSystemInfos().Any());
     }
 
+    // Diagnostic only. No file data, policy queries, retry or access changes.
+    // Keep the original RENAME_PROJECTOR / ERROR_ACCESS_DENIED on any uncertainty.
+    static class ProjectorEvidence
+    {
+        internal const int Original = 0x160005;
+
+        internal static string Anchor(string work)
+        {
+            try { return Identity(work, true) + ":" + Identity(Path.Combine(work, "service"), true); }
+            catch { return null; }
+        }
+
+        static string OnlyTemporary(string storage)
+        {
+            // The projector is the first file published in this fresh root.
+            string path = Entries(storage).Take(2).Single();
+            string leaf = Path.GetFileName(path);
+            Require(leaf.Length == 42 && Guid.TryParseExact(leaf.Substring(6,32), "N", out Guid id)
+                && id != Guid.Empty && path == Path.Combine(storage, ".uddl-" + id.ToString("N") + ".tmp"));
+            return path;
+        }
+
+        internal static int Capture(string work, string storage, string anchor, WindowsIdentity current)
+        {
+            try
+            {
+                Require(anchor != null && storage == Path.Combine(work, "service", "instance"));
+                using var workPin = Pin(work);
+                Require(Anchor(work) == anchor);
+                using var parentPin = Pin(Path.Combine(work, "service"));
+                Require(Anchor(work) == anchor);
+                using var rootPin = Pin(storage);
+                string rootId = Identity(storage, true);
+                string file = OnlyTemporary(storage);
+                using var filePin = Pin(file);
+                string fileId = Identity(file, false); // regular single link, never a reparse point
+                var attributes = Attributes(file);
+                Require((attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory |
+                    FileAttributes.Device | FileAttributes.Offline)) == 0);
+                var parent = Descriptor(storage, true);
+                var child = Descriptor(file, false);
+                int result = Encode(current, parent, child, (attributes & FileAttributes.ReadOnly) != 0);
+                Require(Anchor(work) == anchor && rootId == Identity(storage, true)
+                    && file == OnlyTemporary(storage) && fileId == Identity(file, false)
+                    && attributes == Attributes(file)
+                    && Same(parent, Descriptor(storage, true)) && Same(child, Descriptor(file, false)));
+                return result;
+            }
+            catch { return Original; }
+        }
+
+        static bool Same(byte[] a, byte[] b) => a == null ? b == null : b != null && a.SequenceEqual(b);
+
+        // Seven base-3 digits in controller order. 0 unknown, 1 false, 2 true.
+        static int Encode(WindowsIdentity current, byte[] parent, byte[] child, bool readOnly)
+        {
+            RawSecurityDescriptor Parse(byte[] bytes) => bytes == null ? null : new RawSecurityDescriptor(bytes, 0);
+            var root = Parse(parent);
+            var temp = Parse(child);
+            bool? Protected(RawSecurityDescriptor d) => d == null ? null :
+                (d.ControlFlags & ControlFlags.DiscretionaryAclProtected) != 0;
+            bool? inherited = temp?.DiscretionaryAcl?.Cast<GenericAce>().Any(a => a.IsInherited);
+            int n = 0;
+            void Add(bool? value) => n = 3 * n + (value == null ? 0 : value.Value ? 2 : 1);
+            Add(Check(current, parent, 0x2));     // FILE_ADD_FILE
+            Add(Check(current, parent, 0x40));    // FILE_DELETE_CHILD
+            Add(Check(current, child, 0x10000));  // DELETE
+            Add(readOnly);
+            Add(Protected(root));
+            Add(Protected(temp));
+            Add(inherited);
+            return 10000000 + n;
+        }
+
+        static string Identity(string path, bool directory) => ReceiptNative.Identity(path, directory);
+        static System.Collections.Generic.IEnumerable<string> Entries(string path) =>
+            Directory.EnumerateFileSystemEntries(path);
+        static FileAttributes Attributes(string path) => File.GetAttributes(path);
+
+        // Hold names stable only while sampling. OPEN_EXISTING, zero desired
+        // access, share read/write, BACKUP_SEMANTICS for directories, no following links.
+        static Microsoft.Win32.SafeHandles.SafeFileHandle Pin(string path)
+        {
+            var handle = CreateFileW(path, 0, 3, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
+            if (!handle.IsInvalid) return handle;
+            handle.Dispose();
+            throw new IOException();
+        }
+
+        static byte[] Descriptor(string path, bool directory)
+        {
+            try
+            {
+                const AccessControlSections sections = AccessControlSections.Owner |
+                    AccessControlSections.Group | AccessControlSections.Access;
+                FileSystemSecurity security = directory ? new DirectoryInfo(path).GetAccessControl(sections)
+                    : new FileInfo(path).GetAccessControl(sections);
+                return security.GetSecurityDescriptorBinaryForm();
+            }
+            catch { return null; }
+        }
+
+        // AccessCheck models discretionary access only. Use an identification
+        // copy of the existing setup token, never impersonate or open for DELETE.
+        static bool? Check(WindowsIdentity current, byte[] descriptor, uint mask)
+        {
+            if (descriptor == null) return null;
+            try
+            {
+                if (!DuplicateToken(current.AccessToken, 1, out var token)) return null;
+                using (token)
+                {
+                    var mapping = new Mapping { Read=0x120089, Write=0x120116, Execute=0x1200a0, All=0x1f01ff };
+                    byte[] privileges = new byte[1024];
+                    uint length = (uint)privileges.Length;
+                    if (!AccessCheck(descriptor, token, mask, ref mapping, privileges, ref length,
+                        out uint granted, out bool allowed)) return null;
+                    return allowed && (granted & mask) == mask;
+                }
+            }
+            catch { return null; }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct Mapping { internal uint Read, Write, Execute, All; }
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+        static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string path, uint access,
+            uint share, IntPtr security, uint creation, uint flags, IntPtr template);
+        [DllImport("advapi32.dll")]
+        static extern bool DuplicateToken(Microsoft.Win32.SafeHandles.SafeAccessTokenHandle original,
+            int level, out Microsoft.Win32.SafeHandles.SafeAccessTokenHandle token);
+        [DllImport("advapi32.dll")]
+        static extern bool AccessCheck(byte[] descriptor, Microsoft.Win32.SafeHandles.SafeAccessTokenHandle token,
+            uint mask, ref Mapping mapping, [Out] byte[] privileges, ref uint length, out uint granted, out bool allowed);
+    }
+
     static void Provision(string root, Guid id, string sid)
     {
         phase = Phase.Identity;
@@ -227,6 +363,7 @@ static class OfflineSetup
             f.Flush(true);
         }
         Report(StartPending);
+        string serviceAnchor = ProjectorEvidence.Anchor(root);
         phase = Phase.Provision;
         provisionFailure = 80001;
         var observer = new ProvisionIo();
@@ -240,6 +377,8 @@ static class OfflineSetup
             if (provisionFailure == 86213)
                 provisionFailure = observer.Detail(support, storage, checkpoint, target.instance_id,
                     signer, target.genesis_hash!);
+            if (provisionFailure == ProjectorEvidence.Original)
+                provisionFailure = ProjectorEvidence.Capture(root, storage, serviceAnchor, current);
         }
         provisionFailure = 80004;
         Require(provision.GetProperty("operation").GetString() == "service.provision" &&
