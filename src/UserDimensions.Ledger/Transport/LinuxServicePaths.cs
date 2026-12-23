@@ -1,3 +1,4 @@
+using Microsoft.Win32.SafeHandles;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 
@@ -55,6 +56,59 @@ internal static class LinuxServicePaths
         held.MountId == named.MountId && held.Inode == named.Inode &&
         original.MountId == named.MountId && original.Inode == named.Inode &&
         held.Links == 1 && held.Mode == named.Mode && held.Owner == named.Owner;
+
+    // Metadata only. Holding the reference prevents inode reuse while observed.
+    // This does not keep a listener accepting or prove abandonment after a crash.
+    internal static SafeFileHandle Pin(string path)
+    {
+        const int pathOnly = 0x200000, noFollow = 0x20000, closeOnExec = 0x80000;
+        int fd = Open(path, pathOnly | noFollow | closeOnExec);
+        if (fd < 0) throw ObservationError(Marshal.GetLastPInvokeError());
+        return new SafeFileHandle((nint)fd, ownsHandle: true);
+    }
+
+    private static Exception ObservationError(int error) => error is 1 or 13
+        ? new UnauthorizedAccessException("Access denied observing the local listener.")
+        : new IOException("Cannot observe the local listener.", new System.ComponentModel.Win32Exception(error));
+
+    internal static void RequirePinned(SafeFileHandle pin, Node named, bool directory)
+    {
+        var held = ObserveHandle(pin);
+        Require(MatchesBinding(held, named, directory));
+    }
+
+    internal static Node ObserveHandle(SafeFileHandle pin)
+    {
+        const uint fields = 0x110f;
+        if (StatHandle(pin, "", 0x1000, fields, out var held) != 0)
+            throw ObservationError(Marshal.GetLastPInvokeError());
+        Require((held.Mask & fields) == fields);
+        return held;
+    }
+
+    // The kernel socket inode in /proc/net/unix is distinct from the
+    // filesystem entry. The launcher must observe both while pinned.
+    internal static ulong ListenerInode(System.Net.Sockets.SafeSocketHandle socket)
+    {
+        const uint inode = 0x100;
+        if (StatSocket(socket, "", 0x1000, inode, out var node) != 0)
+            throw ObservationError(Marshal.GetLastPInvokeError());
+        Require((node.Mask & inode) != 0 && node.Inode != 0);
+        return node.Inode;
+    }
+
+    [DllImport("libc", EntryPoint = "statx", SetLastError = true)]
+    private static extern int StatSocket(System.Net.Sockets.SafeSocketHandle socket,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags, uint mask, out Node node);
+
+    internal static bool MatchesBinding(Node held, Node named, bool directory) =>
+        (held.Mode & 0xf000) == (directory ? 0x4000 : 0xc000) &&
+        (named.Mode & 0xf000) == (held.Mode & 0xf000) &&
+        held.MountId == named.MountId && held.Inode == named.Inode &&
+        (directory || (held.Links == 1 && named.Links == 1));
+
+    [DllImport("libc", EntryPoint = "open", SetLastError = true)]
+    private static extern int Open([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
 
     private static void Require(bool valid) => Errors.Require(valid, "SERVICE_CONFIGURATION_UNAVAILABLE", 4,
         "The local service path owner, type or permissions could not be verified.");

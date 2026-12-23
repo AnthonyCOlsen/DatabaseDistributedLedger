@@ -55,7 +55,7 @@ def main():
     print("test_launch_sha256=" + hashlib.sha256(installer["encode"](launch_input)).hexdigest(),
           file=sys.stderr, flush=True)
     print(digest, flush=True)
-    installer["launch"](settings)
+    installer["launch"](settings, keep)
 
 if __name__ == "__main__":
     main()

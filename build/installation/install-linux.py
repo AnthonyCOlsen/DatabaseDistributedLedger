@@ -439,11 +439,13 @@ def effective(args, isolated=False):
         require(set(profile) == {"version", "service_uid", "socket_path"} and
                 type(profile["version"]) is int and profile["version"] == 1 and
                 type(profile["service_uid"]) is int and profile["service_uid"] == uid, "installed service UID mismatch")
+    args.listener_path = profile["socket_path"]
     account = pwd.getpwuid(uid)
     require(valid_id(account.pw_gid), "invalid service GID")
     with protected_dir(state, {0, uid}, uid, {0o700}) as root:
         local_ext4(root)
         registry_bytes = read_at(root, os.path.basename(registry), uid, {0o600}, 2 * 1024 * 1024)
+        args.registry_digest = hashlib.sha256(registry_bytes).hexdigest()
         reg = decode(registry_bytes)
         if isolated:
             require(os.path.basename(registry) == "registry.json" and
@@ -614,8 +616,6 @@ def isolated_receipt(args, deploy, gid):
     require(deployment_evidence(deploy, NAME) == (raw, identity), "isolated receipt changed")
     confirm_deployment(args.deployment, deploy)
     settings["launch_sha256"] = launch_digest
-    if args.action == "isolated-launch":
-        launch(settings)
     return received["configuration_id"], settings
 
 
@@ -671,8 +671,9 @@ def configure(args):
                                        installation, str(rev)), "effective launch differs from receipt")
                 if args.action == "prepare-reader":
                     prepare_reader(args, settings)
-                if args.action == "launch":
-                    launch(settings)
+                # Runtime observation only, outside the persisted launch association.
+                settings.update(socket_path=args.listener_path, registry=args.registry,
+                                registry_sha256=args.registry_digest)
                 return old["configuration_id"], settings
             old_uid = int(old["service_account"]["value"])
             with protected_dir(old["service_state_root"], {0, old_uid}, old_uid, {0o700}) as old_state:
@@ -702,13 +703,18 @@ def configure(args):
         return digest, settings
 
 
-def launch(settings):
+def launch(settings, control=None):
+    from linux_supervisor import supervise
     os.chdir("/")
     os.setgroups([])
     os.setresgid(settings["gid"], settings["gid"], settings["gid"])
     os.setresuid(settings["uid"], settings["uid"], settings["uid"])
     require(os.getresuid() == (settings["uid"],) * 3 and os.getresgid() == (settings["gid"],) * 3,
             "effective service identity mismatch")
+    if "socket_path" in settings:
+        raise SystemExit(supervise(settings, control))
+    # The offline launch-boundary probe uses an inert command without a registry.
+    require("registry_id" not in settings, "missing installed listener path")
     os.execve(settings["argv"][0], settings["argv"], settings["env"])
 
 
@@ -733,6 +739,9 @@ if __name__ == "__main__":
             (args.package, args.inventory_sha256, args.cli_sha256, args.sqlite_sha256, args.dotnet_sha256)):
         parser.error("isolated provisioning requires the protected package and sealed artifact hashes")
     digest, settings = configure(args)
+    # Release the provisioning directory lock before waiting for the service.
+    if args.action in ("launch", "isolated-launch"):
+        launch(settings)
     if args.action.startswith("isolated-"):
         print(encode({"configuration_id": digest, "launch": settings}).decode("utf-8"), end="")
     else:
