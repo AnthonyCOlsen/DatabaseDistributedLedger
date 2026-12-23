@@ -1,6 +1,12 @@
 #!/bin/bash
 # From the repository root: bash tests/DeveloperTests/installed/run-linux.sh IMAGE startup|publication|replay|replay-interrupted|replay-before|replay-after|optional0|optional1|optional2|shared
 set -euo pipefail
+# Opt in with: bash tests/DeveloperTests/installed/run-linux.sh IMAGE publication /absolute/nuget/packages
+cache=
+if [[ $# == 3 && $2 == publication && $3 == /* ]]; then
+    cache=$3
+    set -- "$1" "$2"
+fi
 if [[ $# != 2 || ( "$2" != startup && "$2" != publication && "$2" != replay && "$2" != replay-interrupted && "$2" != replay-before && "$2" != replay-after && "$2" != shared && "$2" != optional[012] ) ]]; then
     echo "Usage: bash $0 CACHED_IMAGE startup|publication|replay|replay-interrupted|replay-before|replay-after|optional0|optional1|optional2|shared" >&2
     exit 2
@@ -9,9 +15,24 @@ test -f UserDimensions.Ledger.slnx
 image=$(docker image inspect --format '{{.Id}}' -- "$1")
 revision=$(git rev-parse HEAD)
 echo "BUILD $2 $revision $image"
-# Use only tracked inputs from this tree. Never mount the host checkout or a
-# Docker socket. The anonymous volumes belong to this one disposable run.
-git archive "$revision" -- src build scripts docs/architecture tests/DeveloperTests/installed \
+# Only the five pinned signed archives may supplement the tracked inputs.
+extra=()
+sources=()
+if [[ -n $cache ]]; then
+    pins=$(git show "$revision:tests/DeveloperTests/installed/mcp.sha512")
+    while read -r digest file; do
+        [[ $file =~ ^([a-z0-9.]+)\.([0-9]+\.[0-9]+\.[0-9]+)\.nupkg$ ]] || exit 2
+        path="$cache/${BASH_REMATCH[1]}/${BASH_REMATCH[2]}/$file"
+        [[ -f $path && ! -L $path ]] || exit 2
+        actual=$(sha512sum < "$path")
+        [[ ${actual%% *} == "$digest" ]] || { echo "Archive mismatch: $file" >&2; exit 2; }
+        extra+=("--add-file=$path")
+    done <<< "$pins"
+    [[ ${#extra[@]} == 5 ]] || exit 2
+    sources=(tools/ai/uddl-mcp)
+fi
+# Never mount the host checkout or a Docker socket. Volumes are disposable.
+git archive "${extra[@]}" "$revision" -- "${sources[@]}" src build scripts docs/architecture tests/DeveloperTests/installed \
     Directory.Build.props global.json UserDimensions.Ledger.slnx LICENSE THIRD_PARTY_NOTICES.txt \
     uddl-installation.json uddl-projector-setup.json |
     docker run --rm --init --network=none --pull=never -i \
@@ -56,6 +77,32 @@ git archive "$revision" -- src build scripts docs/architecture tests/DeveloperTe
         as_app gcc-13 -Wall -Wextra -Werror -I/data/package tests/DeveloperTests/installed/client.c \
             -L/data/package -Wl,-rpath,/data/package -l:libsqlite3-uddl.so -o client
         install -m 0755 client /data/client
+        unset UDDL_TEST_MCP
+        if [[ "$2" == 5 ]]; then
+            mkdir feed
+            mv ./*.nupkg feed/
+            (cd feed && sha512sum --strict --check ../tests/DeveloperTests/installed/mcp.sha512)
+            m=tools/ai/uddl-mcp
+            (
+                # The package builder exports its CLI environment only in its own process.
+                export HOME=/data/src/mcp-home DOTNET_CLI_HOME=/data/src/mcp-home
+                export NUGET_PACKAGES=/data/src/mcp-cache DOTNET_NOLOGO=1 DOTNET_CLI_TELEMETRY_OPTOUT=1
+                as_app mkdir -m 0700 "$DOTNET_CLI_HOME" "$NUGET_PACKAGES"
+                as_app test -w "$DOTNET_CLI_HOME"
+                as_app test -w "$NUGET_PACKAGES"
+                for archive in feed/*.nupkg; do
+                    as_app dotnet nuget verify --all "$archive"
+                done
+                as_app dotnet restore "$m/Uddl.Mcp.csproj" --locked-mode --source "$PWD/feed" --packages /data/src/mcp-cache
+                as_app dotnet publish "$m/Uddl.Mcp.csproj" --no-restore -c Release -o /data/src/mcp-out
+            )
+            as_app gcc-13 -Wall -Wextra -Werror -I/data/package "$m/read.c" -ldl -o mcp-out/uddl-read
+            install -d -m 0755 /data/mcp
+            cp -R mcp-out/. /data/mcp/
+            install -m 0644 "$m/tests/stdio.py" /data/mcp/stdio.py
+            sha256sum /data/mcp/Uddl.Mcp.dll /data/mcp/uddl-read /data/mcp/stdio.py
+            export UDDL_TEST_MCP=1
+        fi
         echo "SETUP $1"
         exec python3 -Iu tests/DeveloperTests/installed/scenario.py "$1"
-    ' test "$2"
+    ' test "$2" "${#extra[@]}"
