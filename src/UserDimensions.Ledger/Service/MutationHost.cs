@@ -596,6 +596,9 @@ internal sealed class MutationHost : IDisposable
 #if UDDL_WAL_PILOT
             if (LastDiagnostic?.Writer.PilotPending is {} pending)
                 LastDiagnostic.Pilot = pending.Authorize(result,replayId,projectionGeneration);
+#elif UDDL_WAL_TARGET_READER
+            if (LastDiagnostic is {} log && log.Writer.Replacement(log.Correlation) is {} pending)
+                log.Pilot = pending.Authorize(result, replayId, projectionGeneration);
 #endif
             if(LastDiagnostic is { Correlation.RequestId: not null } diagnostic)
             diagnostic.Emit("SERVICE_REQUEST_STATE", new {

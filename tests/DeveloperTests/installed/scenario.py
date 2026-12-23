@@ -409,7 +409,50 @@ def watch_replay_stage(rid):
         os.close(fd)
 
 
-def replay_test(client, channel, target, interruption):
+def inspect_publication(cut):
+    point, generation, checkpoint, record, writer, leaf, old, new = cut
+    stages = ROOT / ".uddl-wal-stages"
+    before = point == "BEFORE"
+    check_layout(ROOT, live=False)
+    check(set(stages.iterdir()) == ({stages / leaf} if before else set()), "publication stage set")
+    for suffix in ("-wal", "-shm", "-journal"):
+        check(not os.path.lexists(ROOT / (DB.name + suffix)), "closed image companion")
+    for path, digest in [(DB, old if before else new)] + ([(stages / leaf, new)] if before else []):
+        info = path.lstat()
+        check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == UID and
+              info.st_dev == DB.stat().st_dev, "publication image identity")
+        with path.open("rb") as image:
+            check(os.path.samestat(info, os.fstat(image.fileno())) and
+                  hashlib.file_digest(image, "sha512").hexdigest() == digest, "publication bytes")
+    print(point, "reserved generation", generation, "checkpoint", checkpoint, "record", record, writer)
+
+
+def settled(service, target, rid, cut, current):
+    _, generation, checkpoint, record, writer, *_ = cut
+    check((current["generation"], current["id"]) == (generation, checkpoint), "replacement changed")
+    matches = []
+    for path in service.glob("*.jsonl"):
+        check(stat.S_ISREG(path.lstat().st_mode), "unexpected checkpoint log")
+        data = path.read_bytes()
+        check(not data or data.endswith(b"\n"), "incomplete checkpoint log")
+        for line in data.splitlines():
+            row = json.loads(line)
+            if row["record_id"] == record or (row["event"] == "PROJECTION_CHECKPOINT_COMMITTED" and
+                    (row["replay_id"] == rid or row["details"]["checkpoint_id"] == checkpoint)):
+                matches.append(row)
+    check(len(matches) == 1, "expected one original checkpoint settlement")
+    row = matches[0]
+    check(row["event"] == "PROJECTION_CHECKPOINT_COMMITTED" and row["evidence_origin"] == "RECOVERED" and
+          row["component"] == "LEDGER_SERVICE" and row["sink"] == "SERVICE" and
+          row["database_id"] == target["instance_guid"] and row["replay_id"] == rid and
+          row["writer_id"] == writer and row["record_id"] == record and row["generation_id"] == generation and
+          row["details"]["checkpoint_id"] == checkpoint and
+          current.get("history_revision") and row["details"].get("history_revision") == current["history_revision"] and
+          int(row["details"]["applied_event_count"]) == current["applied_event_count"],
+          "wrong recovered checkpoint attribution")
+
+
+def replay_test(client, channel, target, interruption, point):
     original, history = seed(client, target, publication=False)
 
     run, rid = str(uuid4()), str(uuid4())
@@ -421,13 +464,25 @@ def replay_test(client, channel, target, interruption):
             channel.settimeout(remaining(hold))
             channel.sendall((command + "\n").encode("ascii"))
         data = bytearray()
-        while len(data) < 128:
+        while len(data) < (640 if expected in ("BEFORE", "AFTER") else 128):
             channel.settimeout(remaining(hold))
             b = channel.recv(1)
             check(b, "replay channel closed")
             data += b
             if b == b"\n":
                 break
+        if expected in ("BEFORE", "AFTER"):
+            check(data.endswith(b"\n"), "short publication frame")
+            phase, replay, generation, checkpoint, record, writer, leaf, old, new, token = (
+                data[:-1].decode("ascii").split(" "))
+            check((phase, replay, token) == (expected, rid, run) and
+                  all(UUID(v).int and str(UUID(v)) == v for v in (generation, checkpoint, record, writer)) and
+                  generation != original["generation"] and checkpoint != original["id"] and
+                  re.fullmatch(r"[.]uddl-projection-[0-9a-f]{32}[.]stage", leaf) and
+                  old != new and all(re.fullmatch("[0-9a-f]{128}", v) for v in (old, new)),
+                  "invalid publication frame")
+            remaining(hold)
+            return phase, generation, checkpoint, record, writer, leaf, old, new
         check(data == f"{expected} {run}\n".encode("ascii"), f"expected {expected}")
         remaining(hold)
 
@@ -458,6 +513,9 @@ def replay_test(client, channel, target, interruption):
               "checkpoint", hashlib.sha256(json.dumps(original, sort_keys=True).encode()).hexdigest(),
               "history", hashlib.sha256(b"".join(sorted(history.values()))).hexdigest())
         startup_receipt(output, receipt)
+        cut = frame(point, f"{point} {run}") if point else None
+        if cut:
+            inspect_publication(cut)
         continuity()
         pid, descriptor = ledger
         require(ledger_pid(host, launch) == pid and socket_id(launch) == endpoint
@@ -493,13 +551,15 @@ def replay_test(client, channel, target, interruption):
                 raise
         try:
             check_layout(ROOT, live=False)
+            if cut:
+                inspect_publication(cut)
             print("Post-exit staging entries", len(list((ROOT / ".uddl-wal-stages").iterdir())))
         except Exception as exc:
             print("INCOMPLETE post-exit inventory", type(exc).__name__, file=sys.stderr)
             if retained is None:
                 raise
         require(retained is None, "HOLD no endpoint remediation")
-        return original, history, rid, identity
+        return original, history, rid, identity, cut
     with watch_replay_stage(rid):
         frame("RELEASED", f"RELEASE {run}")
         print("RELEASED", rid)
@@ -618,7 +678,7 @@ def publication_test(target, service, effects):
     print("Substituted ACK ID rejected")
 
 
-def exercise(target, channel, mode, interruption=None):
+def exercise(target, channel, mode, interruption=None, point=None):
     print("SETUP authenticated client")
     receipt = run_json([DOTNET, CLI, "service", "client-provision", "--database", DB], **CLIENT)
     check(receipt["operation"] == "service.client-provision" and
@@ -643,7 +703,7 @@ def exercise(target, channel, mode, interruption=None):
         if mode == "publication":
             effects = seed(client, target, publication=True)
         elif mode == "replay" or interruption:
-            effects = replay_test(client, channel, target, interruption)
+            effects = replay_test(client, channel, target, interruption, point)
             if interruption:
                 effects = (*effects, location)
         else:
@@ -742,7 +802,7 @@ def previous_logs(directory):
 
 
 def read_recovered(target, effects, prior, end):
-    original, history, rid, identity, location = effects
+    original, history, rid, identity, cut, location = effects
     state = manage("status", "--replay-id", rid, timeout=min(40, remaining(end)))
     check(state["target"] == target, "different restart target")
     p, item = state["projection"], state["replay_lookup"]["replay"]
@@ -783,6 +843,7 @@ def read_recovered(target, effects, prior, end):
         check((ROOT / "instance.identity.json").read_bytes() == identity and
               signed_history(target) == history, "restart changed identity or signed history")
         print("Recovered", rid, current["generation"], "three typed rows and unchanged signed originals")
+        return current
     finally:
         client.stdin.close()
         if client.poll() is None:
@@ -796,7 +857,11 @@ def restart(command, launch, target, receipt, verify, effects, continuity, origi
         print("Post-exit endpoint", endpoint)
         require(endpoint is None, "HOLD endpoint retained; no remediation or restart")
         check_layout(ROOT, live=False)
-        require(not any((ROOT / ".uddl-wal-stages").iterdir()), "HOLD unexpected stage")
+        cut = effects[4]
+        if cut:
+            inspect_publication(cut)
+        else:
+            require(not any((ROOT / ".uddl-wal-stages").iterdir()), "HOLD unexpected stage")
         require(run_json(verify) == receipt, "HOLD installation changed")
         service = Path(launch["service_eventlog"])
         old_service = previous_logs(service)
@@ -822,7 +887,7 @@ def restart(command, launch, target, receipt, verify, effects, continuity, origi
             require(endpoint is not None and endpoint != (os.fstat(original_socket).st_dev,
                                                          os.fstat(original_socket).st_ino),
                     "HOLD missing fresh restart socket")
-            read_recovered(target, effects, old_database, time.monotonic() + 300)
+            current = read_recovered(target, effects, old_database, time.monotonic() + 300)
             startup_receipt(output, receipt)
             require(socket_id(launch) == endpoint and host.poll() is None, "HOLD restarted host changed")
         finally:
@@ -837,6 +902,8 @@ def restart(command, launch, target, receipt, verify, effects, continuity, origi
                        receipt_row.get("registry_id") == launch["registry_id"])
             print("Restart shutdown", host.returncode, bool(stopped))
             check(stopped and socket_id(launch) is None, "restart shutdown")
+    if cut:
+        settled(service, target, effects[2], cut, current)
     check_layout(ROOT, live=False)
     check(not any((ROOT / ".uddl-wal-stages").iterdir()), "residual stopped staging")
     continuity()
@@ -845,7 +912,8 @@ def restart(command, launch, target, receipt, verify, effects, continuity, origi
 
 
 def main(mode):
-    interrupted = mode == "replay-interrupted"
+    point = {"replay-before": "BEFORE", "replay-after": "AFTER"}.get(mode)
+    interrupted = point is not None or mode == "replay-interrupted"
     check(interrupted or mode in ("startup", "publication", "replay"), "unknown scenario")
     if interrupted:
         require(hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"),
@@ -886,7 +954,8 @@ def main(mode):
                     stack.callback(os.close, descriptor)
                     require(ledger_pid(host, launch) == pid, "HOLD child changed while pinning")
                     print("Pinned Ledger child", pid, "launcher", host.pid)
-                    effects = exercise(target, parent, mode, (host, launch, endpoint, continuity, (pid, descriptor), output, receipt))
+                    effects = exercise(target, parent, "replay-interrupted",
+                                       (host, launch, endpoint, continuity, (pid, descriptor), output, receipt), point)
                 else:
                     effects = exercise(target, parent, mode)
                     check(host.poll() is None, "premature host exit")

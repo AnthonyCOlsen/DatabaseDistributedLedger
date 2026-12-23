@@ -32,14 +32,14 @@ internal sealed record EventDiagnosticContext(EventLogWriter Writer,string Root,
     private readonly FaultState fault=new();
     private sealed class FaultState { internal EventLogFailure? Failure; }
     internal EventLogFailure? Failure=>fault.Failure;
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
     internal PilotCheckpoint.Permit? Pilot { get; set; }
 #endif
     internal void Check()
     {
         RequireHealthy();
         try{
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
             if (Pilot is {} p) Writer.PilotDiagnostic(p,"COMPONENT_READY",null,this,Correlation);
             else
 #endif
@@ -66,7 +66,7 @@ internal sealed record EventDiagnosticContext(EventLogWriter Writer,string Root,
             GenerationId=generation??Correlation.GenerationId
         };
         try {
-#if UDDL_WAL_PILOT
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
             if (Pilot is {} p) return Writer.PilotDiagnostic(p,name,details,this,c);
 #endif
             return Writer.Emit(name,details,c,Root,Sink,FallbackRoot,LoggingDeadline,LoggingCancellation);

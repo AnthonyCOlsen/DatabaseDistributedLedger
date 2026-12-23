@@ -172,7 +172,17 @@ internal sealed partial class MutationService
                     receipts.ReadRecovery(replayId) is { PendingWitness: true, CandidatePresent: true },
                     "PROJECTION_RECOVERY_REQUIRED", 4, "Expected one witnessed interrupted replacement.");
 #endif
-            if (receipts.ReadRecovery(replayId) is not { } recovery)
+            var installation = receipts.ReadRecovery(replayId);
+#if UDDL_WAL_TARGET_READER
+            var permit = call.Diagnostic?.Pilot;
+            if (permit is not null)
+                PilotCheckpoint.Require(permit.Operation == MutationCallOperation.ExecuteProjection &&
+                    permit.Owner == call.Diagnostic!.Writer.Replacement(call.Diagnostic.Correlation) &&
+                    latest is { State:"pending", Automatic:false } && owner.Connected &&
+                    installation is { PendingWitness:true, CandidatePresent:true } &&
+                    installation.Evidence == permit.Owner.Evidence && !reconstruction.Observe().Ready);
+#endif
+            if (installation is not { } recovery)
             {
                 reconstruction.ReconcileUnreserved(replayId, () =>
                 {
@@ -248,7 +258,8 @@ internal sealed partial class MutationService
                     progress = sqlEngine.OpenVerified(recovery.Evidence, engine);
                 else
                 {
-                    _ = CheckWalDebt(recovery.Evidence, owner, pending: true);
+                    var original = CheckWalDebt(recovery.Evidence, owner, pending: true);
+                    if (permit is not null) PilotCheckpoint.Require(original == permit.Owner.Ticket);
                     progress = sqlEngine.ReconcileReplay(recovery, receipts, engine,
                         candidate => nowCutoff >= candidate.CutoffUtcMs && RemainsCanonical(candidate));
                 }
@@ -281,6 +292,16 @@ internal sealed partial class MutationService
                         pilotWriter = replacement;
                     }
                     catch { replacement.Dispose(); throw; }
+                }
+#endif
+#if UDDL_WAL_TARGET_READER
+                // A recovery-only call cannot fall through to building another image.
+                if (permit is not null)
+                {
+                    EventDiagnostics.RequireHealthy();
+                    PilotCheckpoint.Require(progress is not null && owner.Connected &&
+                        nowCutoff >= progress.CutoffUtcMs && RemainsCanonical(progress));
+                    permit.Owner.BeginSettlement(permit, receipts.ReadConfirmedEvidence());
                 }
 #endif
                 if (progress is null)

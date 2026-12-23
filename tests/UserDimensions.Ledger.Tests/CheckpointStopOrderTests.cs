@@ -8,6 +8,9 @@ internal static partial class Tests
     [SupportedOSPlatform("windows")]
     internal static void CheckCheckpointStopOrder()
     {
+#if UDDL_WAL_TARGET_READER
+        Check("registered replay settles only the matching historical checkpoint", RegisteredCheckpointRecovery);
+#endif
         Check("held physical reader refuses install without a checkpoint debt", () => CheckInstallRefusal(heldReader: true));
         foreach (var suffix in new[] { "-wal", "-shm", "-journal" })
         {
