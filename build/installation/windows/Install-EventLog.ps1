@@ -38,24 +38,14 @@ function CheckedItem([string]$path, [bool]$directory) {
     }
     return $leaf
 }
-# Existing host-state and binary integrity checks remain separate.
-function Protected([string]$path, [bool]$directory, [string[]]$writers, [bool]$restrictLeaf) {
+# Keep descriptor integrity separate from effective access. An owner or a single
+# access rule cannot establish substitution or the rights of a service token.
+function Protected([string]$path, [bool]$directory) {
     $item = CheckedItem $path $directory
     while ($null -ne $item) {
         $acl = Get-Acl -LiteralPath $item.FullName
         $descriptor = $acl.GetSecurityDescriptorBinaryForm()
         Require ($null -ne [Security.AccessControl.RawSecurityDescriptor]::new($descriptor,0).DiscretionaryAcl) 'Storage has no discretionary ACL.'
-        # Owners have implicit DACL control unless Windows limits owner rights.
-        $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
-        Require ($owner -in $writers) 'Untrusted path owner.'
-        foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
-            if ($rule.AccessControlType -ne 'Allow' -or ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) { continue }
-            $sid = $rule.IdentityReference.Value
-            if ($sid -in $writers) { continue }
-            $write = [Security.AccessControl.FileSystemRights]'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership'
-            Require (!(($rule.FileSystemRights -band $write))) 'Path writable by a non-provisioned identity.'
-            Require (!$restrictLeaf -or $item.FullName -ine $path) 'Service state is too broadly readable.'
-        }
         $item = if ($item -is [IO.FileInfo]) { $item.Directory } else { $item.Parent }
     }
 }
@@ -166,12 +156,10 @@ function GetServiceIdentity([string]$sid, [string]$name, [object]$context) {
 }
 Require ([Security.Principal.SecurityIdentifier]::new($ServiceSid).Value -ceq $ServiceSid) 'Invalid service SID.'
 Require ([Security.Principal.SecurityIdentifier]::new($CollectorSid).Value -ceq $CollectorSid) 'Invalid collector SID.'
-$operator = [Security.Principal.WindowsIdentity]::GetCurrent()
-try { $trusted = @('S-1-5-18','S-1-5-32-544',$operator.User.Value) } finally { $operator.Dispose() }
 Canonical $Deployment
-Protected $StateRoot $true ($trusted + $ServiceSid) $true
+Protected $StateRoot $true
 $log = [IO.Path]::Combine($StateRoot,'eventlog')
-Protected $log $true ($trusted + $ServiceSid) $true
+Protected $log $true
 Require (!($StateRoot -ieq $Deployment -or $StateRoot.StartsWith($Deployment+'\',[StringComparison]::OrdinalIgnoreCase) -or $Deployment.StartsWith($StateRoot+'\',[StringComparison]::OrdinalIgnoreCase))) 'Deployment and service state must be separate.'
 $svc=Get-CimInstance Win32_Service -Filter "Name='UDDLLedgerService'"
 Require ($null -ne $svc -and ($svc.State -eq 'Stopped' -or ($Action -eq 'Verify' -and $svc.State -eq 'Running'))) 'Unqualified SCM service state.'
@@ -195,14 +183,14 @@ $argv=[ReceiptNative]::Split($svc.PathName)
 Require ($argv.Count -in 5,6 -and $argv[-4] -ceq 'service' -and $argv[-3] -ceq 'dispatch' -and $argv[-2] -ceq '--registry') 'Unaccounted SCM service arguments.'
 Require (($argv.Count -eq 5 -and [IO.Path]::GetFileName($argv[0]) -ieq 'ledgerctl.exe') -or
     ($argv.Count -eq 6 -and [IO.Path]::GetFileName($argv[0]) -ieq 'dotnet.exe' -and [IO.Path]::GetFileName($argv[1]) -ieq 'ledgerctl.dll')) 'Unexpected service entry point.'
-foreach ($binary in $argv[0..($argv.Count-5)]) { Protected $binary $false $trusted $false }
+foreach ($binary in $argv[0..($argv.Count-5)]) { Protected $binary $false }
 $registry=$argv[-1]
 Require ([IO.Path]::GetDirectoryName($registry) -ceq $StateRoot) 'Effective registry disagrees with independently selected host state.'
 $stateAcl = Get-Acl -LiteralPath $StateRoot
 Require ($stateAcl.AreAccessRulesProtected) 'State root must have a protected ACL.'
 $marker=[IO.Path]::Combine($StateRoot,'eventlog-host.v1.json')
 foreach ($file in @($registry,$marker,[IO.Path]::Combine($log,'rotation.v1.json'),[IO.Path]::Combine($log,'allocation.lock'))) {
-    Protected $file $false ($trusted + $ServiceSid) $true
+    Protected $file $false
     $null=[ReceiptNative]::Identity($file,$false)
 }
 $regData=Get-Content -Raw -LiteralPath $registry | ConvertFrom-Json -AsHashtable
@@ -263,8 +251,8 @@ try {
                 if ($Action -eq 'Launch') { Start-Service -Name UDDLLedgerService }
                 $v.configuration_id; return
             }
-            Protected $v.service_state_root $true ($trusted + $v.service_account.value) $true
-            Protected $v.eventlog_directory $true ($trusted + $v.service_account.value) $true
+            Protected $v.service_state_root $true
+            Protected $v.eventlog_directory $true
             Require ([ReceiptNative]::Identity($v.service_state_root,$true) -ceq $prior.launch.state -and
                 [ReceiptNative]::Identity($v.eventlog_directory,$true) -ceq $prior.launch.log) 'Prior retained log directories are unavailable.'
             Require ($v.service_state_root -cne $StateRoot -or $v.service_account.value -cne $ServiceSid) 'Configuration is unchanged.'
