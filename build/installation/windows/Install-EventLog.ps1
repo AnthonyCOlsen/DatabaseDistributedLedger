@@ -52,6 +52,7 @@ Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using Microsoft.Win32.SafeHandles;
 public static class ReceiptNative {
     [DllImport("shell32", CharSet=CharSet.Unicode, SetLastError=true)] static extern IntPtr CommandLineToArgvW(string s,out int n);
@@ -60,6 +61,23 @@ public static class ReceiptNative {
     [DllImport("kernel32", CharSet=CharSet.Unicode, SetLastError=true)] static extern SafeFileHandle CreateFileW(string p,uint a,uint sh,IntPtr sa,uint d,uint f,IntPtr t);
     [StructLayout(LayoutKind.Sequential)] struct Info { public uint attr,cl,ch,al,ah,wl,wh,vol,szH,szL,links,idxH,idxL; }
     [DllImport("kernel32", SetLastError=true)] static extern bool GetFileInformationByHandle(SafeFileHandle h,out Info i);
+    [DllImport("advapi32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+    static extern bool LogonUserW(string name, string domain, IntPtr password, int type, int provider, out SafeAccessTokenHandle token);
+
+    public static WindowsIdentity LocalServiceIdentity() {
+        // The built-in LocalService account has no domain UPN. Use the documented LogonUserW service logon.
+        const int LOGON32_LOGON_SERVICE = 5, LOGON32_PROVIDER_DEFAULT = 0;
+        bool ok = LogonUserW("LocalService", "NT AUTHORITY", IntPtr.Zero,
+            LOGON32_LOGON_SERVICE, LOGON32_PROVIDER_DEFAULT, out var token);
+        int error = Marshal.GetLastWin32Error();
+        using (token) {
+            if (!ok) throw new Win32Exception(error);
+            if (token == null || token.IsInvalid || token.IsClosed)
+                throw new InvalidOperationException("Invalid LocalService token.");
+            // WindowsIdentity duplicates the handle before the logon token is disposed.
+            return new WindowsIdentity(token.DangerousGetHandle());
+        }
+    }
     public static string[] Split(string s){int n;IntPtr p=CommandLineToArgvW(s,out n);if(p==IntPtr.Zero)throw new Win32Exception();try{
         var a=new string[n];for(int i=0;i<n;i++)a[i]=Marshal.PtrToStringUni(Marshal.ReadIntPtr(p,i*IntPtr.Size));return a;
     }finally{LocalFree(p);}}
@@ -160,7 +178,11 @@ $mark=Get-Content -Raw -LiteralPath $marker | ConvertFrom-Json -AsHashtable
 Require ($regData.format -ceq 'UDDL-SERVICE-REGISTRY' -and $mark.format -ceq 'UDDL-EVENTLOG-HOST' -and $mark.version -eq 1 -and
     $mark.service_principal -ceq $ServiceSid -and $regData.service_principal -ceq $ServiceSid -and $regData.registry_id -ceq $mark.registry_id) 'Service provisioning mismatch.'
 # Fail closed if the OS cannot build an account token for the effective-access check.
-$identity=[Security.Principal.WindowsIdentity]::new($svc.StartName)
+if ($ServiceSid -ceq 'S-1-5-19') {
+    $identity=[ReceiptNative]::LocalServiceIdentity()
+} else {
+    $identity=[Security.Principal.WindowsIdentity]::new($svc.StartName)
+}
 try {
     Require ($identity.User.Value -ceq $ServiceSid -and !([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) 'Unqualified service account token.'
     [Security.Principal.WindowsIdentity]::RunImpersonated($identity.AccessToken,[Action]{
