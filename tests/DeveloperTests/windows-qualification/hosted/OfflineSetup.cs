@@ -88,6 +88,95 @@ static class OfflineSetup
         catch (Exception) { return prefix + 302; }
     }
 
+    // Observe only the synchronous service.provision call. Never inspect payloads
+    // or call diagnostics on the first-chance exception path.
+    sealed class ProvisionIo
+    {
+        readonly int thread = Environment.CurrentManagedThreadId;
+        LedgerException first = null!;
+        bool ambiguous;
+        bool observing;
+
+        public void Observe(object sender, System.Runtime.ExceptionServices.FirstChanceExceptionEventArgs args)
+        {
+            if (thread != Environment.CurrentManagedThreadId || observing) return;
+            observing = true;
+            try
+            {
+                if (args.Exception is LedgerException { Code: "IO_ERROR", ExitCode: 6 } e)
+                {
+                    if (first is null) first = e;
+                    else if (!ReferenceEquals(first, e)) ambiguous = true;
+                }
+            }
+            finally { observing = false; }
+        }
+
+        // 0x10..0x28 in the high word, Win32 error in the low word.
+        // Unrecognized evidence must never obscure the original failure.
+        public int Detail(string support, string service, string checkpoint, Guid instance,
+            string signer, string genesis)
+        {
+            const int unknown = 0x100000;
+            if (ambiguous) return 0x110000;
+            try
+            {
+                if (first is null || first.TargetSite?.DeclaringType != typeof(DurableFiles)) return unknown;
+                var data = first.Details;
+                var type = data.GetType();
+                if (type.Assembly != typeof(LedgerException).Assembly ||
+                    type.GetProperty("native_error")?.GetValue(data) is not int native ||
+                    native is <= 0 or > 65535 or 80 or 183 ||
+                    type.GetProperty("path")?.GetValue(data) is not string path) return unknown;
+                string stage = Path.Combine(support, ".uddl-wal-stages");
+                if (first.TargetSite.Name == "EnsureStageDirectory" && path == stage)
+                    return 0x120000 | native;
+                if (first.TargetSite.Name != "MoveCore") return unknown;
+
+                string slot = Path.Combine(checkpoint, "history", instance.ToString("N"));
+                string[] destinations = {
+                    service, checkpoint, stage, Path.Combine(service, "sqlite3.projector.dll"),
+                    Path.Combine(service, "projection-engine.v1.json"), Path.Combine(service, "journal-credential.v1"),
+                    Path.Combine(checkpoint, "identity"), Path.Combine(checkpoint, "requests"),
+                    Path.Combine(checkpoint, "registrations"), Path.Combine(checkpoint, "history"),
+                    Path.Combine(service, "requests"), Path.Combine(service, "registrations"),
+                    Path.Combine(service, "history"), Path.Combine(service, "history", "candidates"),
+                    slot, Path.Combine(slot, "0000.checkpoint"), Path.Combine(service, "history", "state"),
+                    Path.Combine(slot, ".confirm-0000.checkpoint"), Path.Combine(slot, "0001.checkpoint"),
+                    Binding(support, instance, signer, genesis)
+                };
+                int index = Array.IndexOf(destinations, path);
+                if (index < 0) return unknown;
+                if (index == 15)
+                {
+                    var frames = new StackTrace(first, false).GetFrames();
+                    bool Has(string name) => frames.Any(f => f.GetMethod()?.DeclaringType == typeof(DurableFiles)
+                        && f.GetMethod()?.Name == name);
+                    if (Has("ConfirmNamespace")) return 0x270000 | native;
+                    if (!Has("PublishCore")) return 0x280000 | native;
+                }
+                return ((0x13 + index) << 16) | native;
+            }
+            catch { return unknown; }
+        }
+
+        // Mirror MutationCallBinding.TargetDigest for this single synthetic target.
+        static string Binding(string support, Guid instance, string signer, string genesis)
+        {
+            using var bytes = new MemoryStream();
+            using var writer = new BinaryWriter(bytes);
+            writer.Write("UDDL-DATABASE-BINDING-v1"u8);
+            writer.Write(support + ".DLDB");
+            writer.Write(support);
+            writer.Write(instance.ToByteArray(bigEndian: true));
+            writer.Write(Convert.FromHexString(signer));
+            writer.Write(Convert.FromHexString(signer));
+            writer.Write(Convert.FromHexString(genesis));
+            string digest = Convert.ToHexStringLower(SHA256.HashData(bytes.ToArray()));
+            return Path.Combine(support, "mutation-service." + digest + ".binding.v2.json");
+        }
+    }
+
     static void Fresh(string path, string sid)
     {
         // Only under the freshly allocated, protected fixture parent.
@@ -140,7 +229,18 @@ static class OfflineSetup
         Report(StartPending);
         phase = Phase.Provision;
         provisionFailure = 80001;
-        var provision = Call(true, "service","provision","--registry",input);
+        var observer = new ProvisionIo();
+        JsonElement provision;
+        AppDomain.CurrentDomain.FirstChanceException += observer.Observe;
+        try { provision = Call(true, "service","provision","--registry",input); }
+        finally
+        {
+            AppDomain.CurrentDomain.FirstChanceException -= observer.Observe;
+            // Only EXIT_6 POSSIBLE_EFFECT IO_ERROR corroborates this observation.
+            if (provisionFailure == 86213)
+                provisionFailure = observer.Detail(support, storage, checkpoint, target.instance_id,
+                    signer, target.genesis_hash!);
+        }
         provisionFailure = 80004;
         Require(provision.GetProperty("operation").GetString() == "service.provision" &&
             provision.GetProperty("registry_id").GetGuid() == id && provision.GetProperty("outcome").GetString() == "provisioned" &&

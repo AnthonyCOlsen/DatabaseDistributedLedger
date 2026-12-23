@@ -45,6 +45,25 @@ function Inspect-Service {
     Get-CimInstance Win32_Service -Filter "Name='UDDLLedgerService'" -OperationTimeoutSec 8 -ErrorAction Stop
 }
 function Provision-Label([uint32]$detail) {
+    if ($detail -ge 0x100000 -and $detail -lt 0x290000) {
+        $prefix='EXIT_6 POSSIBLE_EFFECT IO_ERROR '
+        if ($detail -eq 0x100000) { return ($prefix+'UNKNOWN') }
+        if ($detail -eq 0x110000) { return ($prefix+'AMBIGUOUS') }
+        $native=$detail -band 65535
+        $slot=($detail -shr 16)-0x12
+        $operations=@(
+            'CREATE_STAGE','RENAME_SERVICE_ROOT','RENAME_CHECKPOINT_ROOT','RENAME_STAGE',
+            'RENAME_PROJECTOR','RENAME_DESCRIPTOR','RENAME_CREDENTIAL','RENAME_CHECKPOINT_IDENTITY',
+            'RENAME_CHECKPOINT_REQUESTS','RENAME_CHECKPOINT_REGISTRATIONS','RENAME_CHECKPOINT_HISTORY',
+            'RENAME_SERVICE_REQUESTS','RENAME_SERVICE_REGISTRATIONS','RENAME_SERVICE_HISTORY',
+            'RENAME_CANDIDATES','RENAME_SLOT','RENAME_PENDING','RENAME_STATE','RENAME_CONFIRM',
+            'RENAME_COMMIT','RENAME_BINDING','RENAME_RESTORE','RENAME_PENDING_OR_RESTORE'
+        )
+        if ($native -notin 0,80,183 -and $slot -ge 0 -and $slot -lt $operations.Count) {
+            return ($prefix+$operations[$slot]+' WIN32_'+$native)
+        }
+        return
+    }
     # Mirror OfflineSetup.ProvisionError. Decode only assigned combinations.
     $local=@('','CALL_EXCEPTION','UNEXPECTED_STDERR','SUCCESS_RECEIPT_INVALID','SUCCESS_CONTRACT','SCM_PROGRESS')
     if ($detail -ge 80001 -and $detail -le 80005) { return $local[$detail-80000] }
@@ -106,7 +125,8 @@ function Report-Provision {
     if (!$provisionDetail) { return }
     Status ('SETUP_PROVISION '+$provisionDetail)
     if (!$setupRemoved -or !$setupRequested -or $requested -or
-        !$provisionDetail.EndsWith(' ADMINISTRATION_FAILED',[StringComparison]::Ordinal)) { return }
+        (!$provisionDetail.EndsWith(' ADMINISTRATION_FAILED',[StringComparison]::Ordinal) -and
+         $provisionDetail -cnotmatch '^EXIT_6 POSSIBLE_EFFECT IO_ERROR( |$)')) { return }
     Assert-Owner
     $markers=[ordered]@{
         SERVICE_ROOT='work\service\instance'
