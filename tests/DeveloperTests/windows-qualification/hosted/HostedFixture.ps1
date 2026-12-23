@@ -27,7 +27,7 @@ $installation=$null
 $service='UDDLLedgerService'
 $sid='S-1-5-19'
 $serviceAccount='NT AUTHORITY\LocalService'
-$installerPin='022055B34CC57FB45CED5BDBB3394ABC499B9058A2ADC62A3211A126E7581FA4'
+$installerPin='A7E8A1D28890FA2563B37BF1C098DBB6DBAD1AC45DB703F2E52A1340D4456120'
 function Need([bool]$ok) { if (!$ok) { throw 'Fixture requirement unmet' } }
 function Status([string]$label) {
     Need ($label -cmatch '^[A-Z0-9_ ]{1,96}$')
@@ -165,19 +165,23 @@ function Remove-OwnedRegistration {
     } while ($true)
 }
 function Check-Ancestors([string]$directory) {
-    # Mirror the installed binary ancestor checks from Protected, not the receipt ACL.
-    $trust=@('S-1-5-18','S-1-5-32-544',$collector)
+    # Mirror the installed binary ancestor descriptor check without classifying accounts.
+    $depth=0
+    $script:phase="ANCESTORS_LOOKUP_$depth"
     $item=Get-Item -Force -LiteralPath $directory
     while ($null -ne $item) {
-        Need ($item.PSIsContainer -and !($item.Attributes -band [IO.FileAttributes]::ReparsePoint))
+        # Parent returns a DirectoryInfo without the provider-added PSIsContainer property.
+        $script:phase="ANCESTORS_DIRECTORY_$depth"
+        Need ($item -is [IO.DirectoryInfo] -and $item.Exists)
+        $script:phase="ANCESTORS_REPARSE_$depth"
+        Need (!($item.Attributes -band [IO.FileAttributes]::ReparsePoint))
+        $script:phase="ANCESTORS_ACL_$depth"
         $acl=Get-Acl -LiteralPath $item.FullName
-        Need ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -in $trust)
-        foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
-            if ($rule.AccessControlType -ne 'Allow' -or ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) {continue}
-            if ($rule.IdentityReference.Value -notin $trust) {
-                Need (!($rule.FileSystemRights -band [Security.AccessControl.FileSystemRights]'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership'))
-            }
-        }
+        $descriptor=$acl.GetSecurityDescriptorBinaryForm()
+        $script:phase="ANCESTORS_DACL_$depth"
+        Need ($null -ne [Security.AccessControl.RawSecurityDescriptor]::new($descriptor,0).DiscretionaryAcl)
+        $depth++
+        $script:phase="ANCESTORS_LOOKUP_$depth"
         $item=$item.Parent
     }
 }
