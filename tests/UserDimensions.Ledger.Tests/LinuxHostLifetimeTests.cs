@@ -30,6 +30,7 @@ internal static class LinuxHostLifetimeTests
 
     internal static void Run()
     {
+        if (OperatingSystem.IsLinux()) BindingEvidence();
         var early = new Claim();
         using (new ServiceLogLifetime(early)) { }
         early.Verify("startup refusal releases without a writer");
@@ -46,6 +47,24 @@ internal static class LinuxHostLifetimeTests
         DelayedFlush(false);
         DelayedFlush(true);
         RefusedClose();
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("linux")]
+    private static void BindingEvidence()
+    {
+        static LinuxServicePaths.Node Node(ushort mode, ulong mount = 4, ulong inode = 8, uint links = 1) =>
+            new() { Mode = mode, MountId = mount, Inode = inode, Links = links };
+
+        var socket = Node(0xc1b6);
+        var parent = Node(0x41ed, links: 2);
+        Check(LinuxServicePaths.MatchesBinding(socket, Node(0xc180), false) &&
+              LinuxServicePaths.MatchesBinding(parent, parent, true), "same directory and socket across mode change");
+        Check(!LinuxServicePaths.MatchesBinding(parent, Node(0x41ed, inode: 9), true) &&
+              !LinuxServicePaths.MatchesBinding(parent, Node(0x41ed, mount: 5), true), "replaced parent");
+        foreach (var other in new[] { Node(0xc1b6, inode: 9), Node(0xc1b6, mount: 5),
+            Node(0x8180), Node(0xa1ff), Node(0xc1b6, links: 0), Node(0xc1b6, links: 2) })
+            Check(!LinuxServicePaths.MatchesBinding(socket, other, false) &&
+                  !LinuxServicePaths.MatchesBinding(other, socket, false), "changed or ambiguous listener entry");
     }
 
     private sealed class Minute : TimeProvider, ITimer

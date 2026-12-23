@@ -1,3 +1,4 @@
+using Microsoft.Win32.SafeHandles;
 using System.Net.Sockets;
 using System.Runtime.Versioning;
 using System.Text;
@@ -53,7 +54,71 @@ internal sealed class LinuxMutationEndpoint
         public override System.Net.EndPoint Create(System.Net.SocketAddress value) => address.Create(value);
     }
 
-    internal sealed class Listener(Socket socket, FileStream? hostLock, string path, LinuxServicePaths.Node bound) : IDisposable
+    // The installed owner retains the exclusive lock through terminal logging.
+    // Borrow it for comparisons only. Never acquire a second ownership claim.
+    internal sealed class Binding(LinuxMutationEndpoint endpoint, FileStream ownership) : IDisposable
+    {
+        private readonly string parent = Path.GetDirectoryName(endpoint.path)!;
+        private readonly SafeFileHandle directory = LinuxServicePaths.Pin(Path.GetDirectoryName(endpoint.path)!);
+        private SafeFileHandle? entry;
+
+        internal void Observe(LinuxServicePaths.Node bound)
+        {
+            entry = LinuxServicePaths.Pin(endpoint.path);
+            LinuxServicePaths.RequirePinned(entry, bound, directory: false);
+            Confirm();
+        }
+
+        internal void Confirm()
+        {
+            LinuxServicePaths.RequireHostIdentity(endpoint.hostLockPath, ownership);
+            LinuxServicePaths.RequireParents(endpoint.path, endpoint.serviceUid);
+            LinuxServicePaths.RequirePinned(directory, LinuxServicePaths.Inspect(parent), directory: true);
+            if (entry is not null)
+                LinuxServicePaths.RequirePinned(entry, endpoint.RequireSocket(), directory: false);
+        }
+
+        // The launcher's matching O_PATH references must overlap these pins.
+        // Never transfer the listener or the locked file description.
+        internal void HandOff(Socket listener)
+        {
+            const string key = "UDDL_LINUX_BINDING_FD";
+            var value = Environment.GetEnvironmentVariable(key);
+            if (value is null) return;
+            Environment.SetEnvironmentVariable(key, null);
+            Require(int.TryParse(value, System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out int fd) && fd >= 3);
+            using var channel = new Socket(new SafeSocketHandle((nint)fd, ownsHandle: true));
+            Require(channel.AddressFamily == AddressFamily.Unix && channel.SocketType == SocketType.Stream);
+            channel.SendTimeout = channel.ReceiveTimeout = 10000;
+            using var stream = new NetworkStream(channel);
+            using var report = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
+            void Write(SafeFileHandle handle)
+            {
+                var node = LinuxServicePaths.ObserveHandle(handle);
+                report.Write(node.MountId);
+                report.Write(node.Inode);
+            }
+            Confirm();
+            Write(ownership.SafeFileHandle);
+            Write(directory);
+            Write(entry!);
+            report.Write(LinuxServicePaths.ListenerInode(listener.SafeHandle));
+            report.Flush();
+            Require(stream.ReadByte() == 1);
+            Confirm();
+            stream.WriteByte(2);
+        }
+
+        public void Dispose()
+        {
+            entry?.Dispose();
+            directory.Dispose();
+        }
+    }
+
+    internal sealed class Listener(Socket socket, FileStream? hostLock, string path,
+        LinuxServicePaths.Node bound, Binding? binding) : IDisposable
     {
         private int disposed;
         internal Task<NetworkStream> Accept(CancellationToken stop) => AcceptPeer(socket, stop);
@@ -67,9 +132,10 @@ internal sealed class LinuxMutationEndpoint
                 var current = LinuxServicePaths.Inspect(path);
                 Require((current.Mode & 0xf000) == 0xc000 && current.Owner == bound.Owner &&
                     current.MountId == bound.MountId && current.Inode == bound.Inode);
+                binding?.Confirm();
                 File.Delete(path);
             }
-            finally { hostLock?.Dispose(); }
+            finally { binding?.Dispose(); hostLock?.Dispose(); }
         }
     }
 
@@ -146,7 +212,7 @@ internal sealed class LinuxMutationEndpoint
             if (bound) throw new InvalidOperationException();
             bound = true;
             LinuxServicePaths.RequireHostIdentity(endpoint.hostLockPath, file);
-            return endpoint.BindCore(null);
+            return endpoint.BindCore(null, file);
         }
 
         public void Dispose()
@@ -159,23 +225,32 @@ internal sealed class LinuxMutationEndpoint
     // Standalone listeners still transfer their lock to the listener.
     internal Listener Bind() => BindCore(AcquireOwnership());
 
-    private Listener BindCore(FileStream? hostLock)
+    private Listener BindCore(FileStream? hostLock, FileStream? serviceLock = null)
     {
+        Binding? binding = null;
         Socket? listener = null;
         try
         {
             LinuxServicePaths.RequireParents(path, serviceUid);
+            if (serviceLock is not null)
+            {
+                binding = new Binding(this, serviceLock);
+                binding.Confirm();
+            }
             listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
             listener.Bind(new BoundAddress(path));
             var bound = RequireSocket();
+            binding?.Observe(bound);
             // Ordinary local users may connect. Only the service controls the
             // containing directory, and database proof still gates dispatch.
             File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite |
                 UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.OtherRead | UnixFileMode.OtherWrite);
             listener.Listen(32);
-            return new Listener(listener, hostLock, path, bound);
+            binding?.Confirm();
+            binding?.HandOff(listener);
+            return new Listener(listener, hostLock, path, bound, binding);
         }
-        catch { listener?.Dispose(); hostLock?.Dispose(); throw; }
+        catch { listener?.Dispose(); binding?.Dispose(); hostLock?.Dispose(); throw; }
     }
 
     internal async Task<NetworkStream> Connect(CancellationToken stop)

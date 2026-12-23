@@ -22,9 +22,17 @@ static void result(sqlite3 *db, int rc, int wanted, const char *token) {
     if (token) CHECK(strstr(message, token));
 }
 
-static sqlite3 *open_db(const char *path, int allow_busy) {
+static sqlite3 *open_mode(const char *path, int allow_busy, int create, int initial) {
     sqlite3 *db = NULL;
-    int rc = sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
+    int rc = sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | (create ? SQLITE_OPEN_CREATE : 0), NULL);
+    if (initial && rc == SQLITE_CANTOPEN) {
+        result(db, rc, SQLITE_CANTOPEN, "PROJECTOR_UNAVAILABLE");
+        CHECK(strstr(sqlite3_errmsg(db), "Close the failed handle"));
+        CHECK(strstr(sqlite3_errmsg(db), "open a fresh connection"));
+        CHECK(strstr(sqlite3_errmsg(db), "projection is ready"));
+        CHECK(sqlite3_close(db) == SQLITE_OK);
+        return NULL;
+    }
     if (allow_busy && rc == SQLITE_BUSY) {
         result(db, rc, SQLITE_BUSY, "REPLAY_IN_PROGRESS");
         CHECK(sqlite3_close(db) == SQLITE_OK);
@@ -32,6 +40,10 @@ static sqlite3 *open_db(const char *path, int allow_busy) {
     }
     result(db, rc, SQLITE_OK, NULL);
     return db;
+}
+
+static sqlite3 *open_db(const char *path, int allow_busy) {
+    return open_mode(path, allow_busy, 1, 0);
 }
 
 static void sql(sqlite3 *db, const char *text) {
@@ -96,7 +108,7 @@ static void seed(const char *path) {
     puts("inserted");
 }
 
-static void replay(const char *path, sqlite3 *reader) {
+static void replay(const char *path, sqlite3 *reader, int interrupt) {
     expect("read\n");
     read_rows(reader);
     sqlite3_stmt *old = prepare(reader); /* Deliberately never stepped before replay. */
@@ -112,6 +124,14 @@ static void replay(const char *path, sqlite3 *reader) {
     expect("probe\n");
     CHECK(open_db(path, 1) == NULL);
     puts("busy");
+    if (interrupt) {
+        expect("abandon\n");
+        int closed = sqlite3_finalize(old);
+        CHECK(closed == SQLITE_OK || closed == SQLITE_ABORT);
+        CHECK(sqlite3_close(reader) == SQLITE_OK);
+        puts("abandoned");
+        return;
+    }
 
     expect("recovered\n");
     int rc = sqlite3_step(old);
@@ -128,18 +148,25 @@ static void replay(const char *path, sqlite3 *reader) {
 int main(int argc, char **argv) {
     CHECK(argc == 3);
     setvbuf(stdout, NULL, _IOLBF, 0);
-    sqlite3 *db = open_db(argv[1], 1);
+    int interrupt = strcmp(argv[2], "replay-interrupted") == 0;
+    int recover = strcmp(argv[2], "recover") == 0;
+    sqlite3 *db = open_mode(argv[1], 1, !recover, interrupt || recover);
     if (!db) {
         puts("reconstruct");
         expect("ready\n");
-        db = open_db(argv[1], 0);
+        db = open_mode(argv[1], 0, !recover, 0);
     }
     puts("opened");
-    if (strcmp(argv[2], "replay") == 0 || strcmp(argv[2], "publication") == 0) {
+    if (recover) {
+        expect("verify\n");
+        read_rows(db);
+        CHECK(sqlite3_close(db) == SQLITE_OK);
+        puts("verified");
+    } else if (interrupt || strcmp(argv[2], "replay") == 0 || strcmp(argv[2], "publication") == 0) {
         expect("seed\n");
         seed(argv[1]);
-        if (strcmp(argv[2], "replay") == 0) {
-            replay(argv[1], db);
+        if (interrupt || strcmp(argv[2], "replay") == 0) {
+            replay(argv[1], db, interrupt);
         } else {
             expect("read\n");
             sqlite3 *fresh = open_db(argv[1], 0);

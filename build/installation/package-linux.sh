@@ -43,7 +43,7 @@ else
     cp artifacts/bin/UserDimensions.Ledger/release/UserDimensions.Ledger.{runtimeconfig,deps}.json "$managed/"
 fi
 cp LICENSE THIRD_PARTY_NOTICES.txt "$managed/"
-install -m 0644 build/installation/receipt.py "$P/installation/"
+install -m 0644 build/installation/receipt.py build/installation/linux_supervisor.py "$P/installation/"
 install -m 0755 build/installation/install-linux.py "$P/installation/"
 install -m 0644 docs/architecture/UDDL_EVENT_LOG_CONTRACT.md "$P/receipts/"
 dotnet --version > "$P/receipts/sdk.txt"

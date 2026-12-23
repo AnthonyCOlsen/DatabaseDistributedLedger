@@ -1,5 +1,5 @@
 """Installed Linux scenario. Run only inside the disposable run-linux.sh container."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import ctypes
 import hashlib
 import json
@@ -10,6 +10,7 @@ import pwd
 import re
 import runpy
 import select
+import signal
 import socket
 import stat
 import struct
@@ -160,20 +161,33 @@ def provision(replay):
     hook = INSTALL / "launch-replay-test.py"
     check(hook.is_file() == replay, "wrong package variant")
     command = [sys.executable, "-IB", hook] if replay else [*installer, "isolated-launch"]
-    return command + flags, launch, target
+    return command + flags, launch, target, receipt, [*installer, "isolated-verify", *flags]
 
 
-def readiness(directory, scope, end, process, target=None, generation=None):
+def readiness(directory, scope, end, process, target=None, generation=None, prior=None, location=None):
     component = "SQLITE_FORK" if target else "LEDGER_SERVICE"
     sink = "DATABASE" if target else "SERVICE"
     while remaining(end):
         check(process.poll() is None, f"{component} exited during startup")
         started = {}
         ready = []
-        for path in directory.glob("*.jsonl"):
+        paths = set(directory.glob("*.jsonl"))
+        if prior:
+            previous, writers = prior
+            require(previous.keys() <= paths, "INCOMPLETE rotated log")
+        for path in paths:
             # A concurrently appended tail is not a record until the LF arrives.
-            for line in path.read_bytes().split(b"\n")[:-1]:
+            if prior:
+                require(stat.S_ISREG(path.lstat().st_mode), "HOLD unexpected restart log")
+            data = path.read_bytes()
+            if prior:
+                prefix = previous.get(path, b"")
+                require(data.startswith(prefix), "INCOMPLETE changed log prefix")
+                data = data[len(prefix):]
+            for line in data.split(b"\n")[:-1]:
                 row = json.loads(line)
+                if prior and row["writer_id"] in writers:
+                    continue
                 if (row["component"] != component or row["sink"] != sink or
                         row["evidence_origin"] != "OBSERVED" or not row["writer_id"]):
                     continue
@@ -181,7 +195,8 @@ def readiness(directory, scope, end, process, target=None, generation=None):
                     started[row["writer_id"]] = row
                 if row["event"] == "COMPONENT_READY" and row["details"]["ready_scope"] == scope:
                     if target and (row["database_id"] != target["instance_guid"] or
-                                   not row["location_id"] or row["generation_id"] != generation):
+                                   not row["location_id"] or row["generation_id"] != generation or
+                                   (location is not None and row["location_id"] != location)):
                         continue
                     ready.append(row)
         for row in ready:
@@ -190,7 +205,7 @@ def readiness(directory, scope, end, process, target=None, generation=None):
                 remaining(end)
                 print(json.dumps(start))
                 print(json.dumps(row))
-                return
+                return row.get("location_id")
         time.sleep(min(0.1, remaining(end)))
 
 
@@ -394,7 +409,7 @@ def watch_replay_stage(rid):
         os.close(fd)
 
 
-def replay_test(client, channel, target):
+def replay_test(client, channel, target, interruption):
     original, history = seed(client, target, publication=False)
 
     run, rid = str(uuid4()), str(uuid4())
@@ -436,6 +451,55 @@ def replay_test(client, channel, target):
     check_layout(ROOT)
     check(not any((ROOT / ".uddl-wal-stages").iterdir()), "unexpected stage before replay build")
     print("HELD layout", rid, "WAL and SHM under support root, empty staging, no extra siblings")
+    if interruption:
+        host, launch, endpoint, continuity, ledger, output, receipt = interruption
+        identity = (ROOT / "instance.identity.json").read_bytes()
+        print("Before interruption", rid, "identity", hashlib.sha256(identity).hexdigest(),
+              "checkpoint", hashlib.sha256(json.dumps(original, sort_keys=True).encode()).hexdigest(),
+              "history", hashlib.sha256(b"".join(sorted(history.values()))).hexdigest())
+        startup_receipt(output, receipt)
+        continuity()
+        pid, descriptor = ledger
+        require(ledger_pid(host, launch) == pid and socket_id(launch) == endpoint
+                and not select.select([channel, descriptor], [], [], 0)[0],
+                "HOLD child, endpoint or control channel changed")
+        # Only the pinned direct Ledger child in this disposable run. Keep
+        # the original installer alive to observe and retire its own binding.
+        remaining(hold)
+        signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+        try:
+            require(select.select([descriptor], [], [], min(30, remaining(hold)))[0],
+                    "INCOMPLETE child exit unconfirmed")
+            code = host.wait(timeout=min(30, remaining(hold)))
+        except (sp.TimeoutExpired, TimeoutError):
+            require(False, "INCOMPLETE no confirmed supervisor exit by hold deadline")
+        in_time = time.monotonic() < hold
+        try:
+            retained = socket_id(launch)
+        except OSError:
+            require(False, "HOLD endpoint inspection failed")
+        print("Immediate endpoint", retained, "exit", code, "within hold", in_time, rid, flush=True)
+        if retained is not None:
+            print("HOLD retained socket; no restart", file=sys.stderr, flush=True)
+        try:
+            require(code == 128 + signal.SIGKILL and in_time, "INCOMPLETE unexpected or late supervisor exit")
+            continuity()
+            channel.close()
+            exchange(client, "abandon", "abandoned", time.monotonic() + 30)
+            check(client.wait(timeout=30) == 0, "interrupted client exit")
+        except (Exception, SystemExit) as exc:
+            print("INCOMPLETE exit or client abandonment", type(exc).__name__, file=sys.stderr)
+            if retained is None:
+                raise
+        try:
+            check_layout(ROOT, live=False)
+            print("Post-exit staging entries", len(list((ROOT / ".uddl-wal-stages").iterdir())))
+        except Exception as exc:
+            print("INCOMPLETE post-exit inventory", type(exc).__name__, file=sys.stderr)
+            if retained is None:
+                raise
+        require(retained is None, "HOLD no endpoint remediation")
+        return original, history, rid, identity
     with watch_replay_stage(rid):
         frame("RELEASED", f"RELEASE {run}")
         print("RELEASED", rid)
@@ -554,7 +618,7 @@ def publication_test(target, service, effects):
     print("Substituted ACK ID rejected")
 
 
-def exercise(target, channel, mode):
+def exercise(target, channel, mode, interruption=None):
     print("SETUP authenticated client")
     receipt = run_json([DOTNET, CLI, "service", "client-provision", "--database", DB], **CLIENT)
     check(receipt["operation"] == "service.client-provision" and
@@ -572,14 +636,16 @@ def exercise(target, channel, mode):
         else:
             check(opened == "opened", "authenticated OPEN failed")
         first = projected(target, 0, end)
-        readiness(ROOT / "eventlog", "DATABASE", end, client, target, first["generation"])
+        location = readiness(ROOT / "eventlog", "DATABASE", end, client, target, first["generation"])
         check_layout(ROOT)
         print("DATABASE ready")
         effects = None
         if mode == "publication":
             effects = seed(client, target, publication=True)
-        elif mode == "replay":
-            replay_test(client, channel, target)
+        elif mode == "replay" or interruption:
+            effects = replay_test(client, channel, target, interruption)
+            if interruption:
+                effects = (*effects, location)
         else:
             client.stdin.write(b"close\n")
         check(client.wait(timeout=30) == 0, "native shutdown")
@@ -591,13 +657,206 @@ def exercise(target, channel, mode):
             client.wait(timeout=30)
 
 
+def require(condition, reason):
+    if not condition:
+        print(reason, file=sys.stderr)
+        raise SystemExit(2)
+
+
+def ledger_pid(host, launch):
+    require(Path("/.dockerenv").is_file() and host.poll() is None and launch["uid"] == UID,
+            "HOLD missing fixture launcher")
+    def verify_process(pid, parent, argv):
+        proc = Path("/proc") / str(pid)
+        fields = dict(row.split(":", 1) for row in (proc / "status").read_text().splitlines())
+        require(int(fields["PPid"]) == parent and fields["Uid"].split() == [str(UID)] * 4 and
+                (proc / "cmdline").read_bytes().split(b"\0") == [*map(os.fsencode, argv), b""],
+                "HOLD process identity uncertain")
+    verify_process(host.pid, os.getpid(), host.args)
+    children = Path(f"/proc/{host.pid}/task/{host.pid}/children").read_text().split()
+    require(len(children) == 1 and children[0].isdecimal(), "HOLD ambiguous launcher child")
+    pid = int(children[0])
+    verify_process(pid, host.pid, launch["argv"])
+    require(host.poll() is None, "HOLD launcher exited")
+    return pid
+
+
+def pin(stack, path):
+    fd = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+    stack.callback(os.close, fd)
+    return fd
+
+
+def fixture_binding(stack, launch):
+    fixed = {Path("/run/uddl/private/normal-host.lock"): stat.S_ISREG,
+             Path("/run/uddl"): stat.S_ISDIR,
+             Path(launch["registry"]): stat.S_ISREG, Path(launch["receipt"]): stat.S_ISREG}
+    pins = [(path, pin(stack, path), kind) for path, kind in fixed.items()]
+
+    def confirm():
+        for path, fd, kind in pins:
+            held = os.fstat(fd)
+            require(kind(held.st_mode) and os.path.samestat(held, path.lstat()),
+                    "HOLD fixture binding changed")
+        for key in ("receipt", "registry"):
+            require(hashlib.sha256(Path(launch[key]).read_bytes()).hexdigest() == launch[key+"_sha256"],
+                    "HOLD installation evidence changed")
+    confirm()
+    return confirm
+
+
+def startup_receipt(output, receipt):
+    rows = os.pread(output.fileno(), 65536, 0).splitlines()
+    require(len(rows) >= 2 and rows[0] == receipt["configuration_id"].encode(), "HOLD launch mapping")
+    row = json.loads(rows[1])
+    require(row.get("ok") is True and row.get("operation") == "service.host_created" and
+            row.get("registry_id") == receipt["launch"]["registry_id"] and row.get("degraded") is False,
+            "HOLD missing healthy original registry")
+
+
+def socket_id(launch):
+    path = Path(launch["socket_path"])
+    require(path == Path("/run/uddl/ledger.sock") and stat.S_ISDIR(path.parent.lstat().st_mode),
+            "HOLD unexpected socket route")
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        require(path not in set(path.parent.iterdir()), "HOLD ambiguous endpoint")
+        return None
+    require(stat.S_ISSOCK(info.st_mode) and info.st_uid == UID, "HOLD unexpected endpoint")
+    return info.st_dev, info.st_ino
+
+
+def previous_logs(directory):
+    files, writers = {}, set()
+    for path in directory.iterdir():
+        if path.suffix != ".jsonl":
+            continue
+        require(stat.S_ISREG(path.lstat().st_mode), "HOLD unexpected log")
+        data = files[path] = path.read_bytes()
+        require(not data or data.endswith(b"\n"), "INCOMPLETE partial log")
+        for row in data.splitlines():
+            writers.add(json.loads(row)["writer_id"])
+    require(files and writers, "INCOMPLETE missing prior logs")
+    return files, writers
+
+
+def read_recovered(target, effects, prior, end):
+    original, history, rid, identity, location = effects
+    state = manage("status", "--replay-id", rid, timeout=min(40, remaining(end)))
+    check(state["target"] == target, "different restart target")
+    p, item = state["projection"], state["replay_lookup"]["replay"]
+    require(item and item["replay_id"] == rid, "HOLD original replay unavailable")
+    require(item["state"] in ("running", "completed", "pending"),
+            f"HOLD original replay state {item['state']}")
+    print("Pre-OPEN", rid, item["state"], p["state"], p["read_gate"])
+    completed = item["state"] == "completed"
+    if completed:
+        check(item["result_generation"] and item["result_generation"] != original["generation"],
+              "invalid completed replay generation")
+        require(p["state"] == "ready" and p["read_gate"]["state"] == "open",
+                "INCOMPLETE completed replay without observable admission")
+        check(item["result_generation"] == p["generation"], "contradictory completed replay")
+    else:
+        check(p["read_gate"]["state"] == "blocked" and p["generation"] is None and
+              p["state"] != "ready" and item["result_generation"] is None,
+              "admission or result before replay completion")
+    client = sp.Popen(["/data/client", DB, "recover"], stdin=sp.PIPE, stdout=sp.PIPE,
+                      bufsize=0, **CLIENT)
+    try:
+        opened = line(client.stdout, end)
+        check(opened in ("opened", "reconstruct"), "unexpected recovery OPEN")
+        require(opened == "reconstruct" or completed, "INCOMPLETE admission ordering")
+        current = projected(target, original["applied_event_count"], end, rid)
+        check(current["generation"] != original["generation"] and current["id"] and
+              current["applied_event_count"] == original["applied_event_count"] and
+              current["history_revision"] == original["history_revision"], "restart checkpoint")
+        if opened == "reconstruct":
+            exchange(client, "ready", "opened", end)
+        else:
+            check(p["generation"] == current["generation"], "admitted generation changed")
+        readiness(ROOT / "eventlog", "DATABASE", end, client, target, current["generation"], prior, location)
+        check_layout(ROOT)
+        check(not any((ROOT / ".uddl-wal-stages").iterdir()), "residual restart staging")
+        exchange(client, "verify", "verified", end)
+        check(client.wait(timeout=30) == 0, "recovery client exit")
+        check((ROOT / "instance.identity.json").read_bytes() == identity and
+              signed_history(target) == history, "restart changed identity or signed history")
+        print("Recovered", rid, current["generation"], "three typed rows and unchanged signed originals")
+    finally:
+        client.stdin.close()
+        if client.poll() is None:
+            client.terminate()
+            client.wait(timeout=30)
+
+
+def restart(command, launch, target, receipt, verify, effects, continuity, original_socket):
+    try:
+        endpoint = socket_id(launch)
+        print("Post-exit endpoint", endpoint)
+        require(endpoint is None, "HOLD endpoint retained; no remediation or restart")
+        check_layout(ROOT, live=False)
+        require(not any((ROOT / ".uddl-wal-stages").iterdir()), "HOLD unexpected stage")
+        require(run_json(verify) == receipt, "HOLD installation changed")
+        service = Path(launch["service_eventlog"])
+        old_service = previous_logs(service)
+        old_database = previous_logs(ROOT / "eventlog")
+        prior_ids = old_service[1] | old_database[1]
+        old_service = old_service[0], prior_ids
+        old_database = old_database[0], prior_ids
+        require(not {"UDDL_TEST_CONFIG", "UDDL_TEST_CONTROL"}.intersection(launch["env"])
+                and socket_id(launch) is None, "HOLD unsafe launch")
+    except (OSError, ValueError, sp.SubprocessError, RuntimeError) as exc:
+        require(False, f"HOLD restart prerequisites {type(exc).__name__}")
+    continuity()
+    require(os.fstat(original_socket).st_nlink == 0, "HOLD original endpoint still linked")
+    print("Single unarmed restart", launch["launch_sha256"])
+    with tempfile.TemporaryFile() as output:
+        end = time.monotonic() + 300
+        host = sp.Popen(command, env=launch["env"], stdout=output, stdin=sp.DEVNULL)
+        try:
+            readiness(service, "HOST", end, host, prior=old_service)
+            continuity()
+            ledger_pid(host, launch)
+            endpoint = socket_id(launch)
+            require(endpoint is not None and endpoint != (os.fstat(original_socket).st_dev,
+                                                         os.fstat(original_socket).st_ino),
+                    "HOLD missing fresh restart socket")
+            read_recovered(target, effects, old_database, time.monotonic() + 300)
+            startup_receipt(output, receipt)
+            require(socket_id(launch) == endpoint and host.poll() is None, "HOLD restarted host changed")
+        finally:
+            if host.poll() is None:
+                host.terminate()
+            host.wait(timeout=45)
+            output.seek(0)
+            rows = output.readlines()
+            receipt_row = json.loads(rows[-1]) if rows else {}
+            stopped = (host.returncode == 0 and receipt_row.get("ok") is True and
+                       receipt_row.get("operation") == "service.stopped" and
+                       receipt_row.get("registry_id") == launch["registry_id"])
+            print("Restart shutdown", host.returncode, bool(stopped))
+            check(stopped and socket_id(launch) is None, "restart shutdown")
+    check_layout(ROOT, live=False)
+    check(not any((ROOT / ".uddl-wal-stages").iterdir()), "residual stopped staging")
+    continuity()
+    require(run_json(verify) == receipt, "HOLD final launch mapping changed")
+    print("Unattended recovery verified in fixture. External disposal confirmation pending")
+
+
 def main(mode):
-    check(mode in ("startup", "publication", "replay"), "unknown scenario")
-    replay = mode == "replay"
-    command, launch, target = provision(replay)
+    interrupted = mode == "replay-interrupted"
+    check(interrupted or mode in ("startup", "publication", "replay"), "unknown scenario")
+    if interrupted:
+        require(hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"),
+                "HOLD no descriptor-based child control")
+    replay = interrupted or mode == "replay"
+    command, launch, target, receipt, verify = provision(replay)
     check(not any((ROOT / "eventlog").glob("*.jsonl")) and
           not any(Path(launch["service_eventlog"]).glob("*.jsonl")), "expected empty log routes")
-    with tempfile.TemporaryFile() as output:
+    with ExitStack() as stack, tempfile.TemporaryFile() as output:
+        if interrupted:
+            continuity = fixture_binding(stack, launch)
         env = dict(launch["env"])
         parent, child = socket.socketpair()
         with parent, child:
@@ -615,13 +874,30 @@ def main(mode):
                 readiness(Path(launch["service_eventlog"]), "HOST", end, host)
                 check(Path(launch["socket_path"]).is_socket(), "missing HOST socket")
                 print("HOST ready")
-                effects = exercise(target, parent, mode)
-                check(host.poll() is None, "premature host exit")
+                if interrupted:
+                    endpoint = socket_id(launch)
+                    require(endpoint is not None, "HOLD missing original socket")
+                    print("Original endpoint", endpoint)
+                    original_socket = pin(stack, launch["socket_path"])
+                    require(os.path.samestat(os.fstat(original_socket), Path(launch["socket_path"]).lstat()),
+                            "HOLD endpoint changed while pinning")
+                    pid = ledger_pid(host, launch)
+                    descriptor = os.pidfd_open(pid)
+                    stack.callback(os.close, descriptor)
+                    require(ledger_pid(host, launch) == pid, "HOLD child changed while pinning")
+                    print("Pinned Ledger child", pid, "launcher", host.pid)
+                    effects = exercise(target, parent, mode, (host, launch, endpoint, continuity, (pid, descriptor), output, receipt))
+                else:
+                    effects = exercise(target, parent, mode)
+                    check(host.poll() is None, "premature host exit")
             finally:
                 parent.close()
                 if host.poll() is None:
                     host.terminate()
                 host.wait(timeout=45)
+            if interrupted:
+                restart(command, launch, target, receipt, verify, effects, continuity, original_socket)
+                return
             output.seek(0)
             check(host.returncode == 0 and json.loads(output.readlines()[-1])["operation"] == "service.stopped"
                   and not Path(launch["socket_path"]).exists(), "service shutdown")
