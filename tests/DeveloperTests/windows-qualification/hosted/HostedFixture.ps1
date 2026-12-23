@@ -25,6 +25,8 @@ $launchUtc=0L
 $setupRequested=$false
 $barrierStep='ENTER'
 $setupExit=$null
+$provisionDetail=$null
+$setupRemoved=$false
 $stopIssued=$false
 $scPending=$false
 $seenActor=0
@@ -42,6 +44,85 @@ function Status([string]$label) {
 function Inspect-Service {
     Get-CimInstance Win32_Service -Filter "Name='UDDLLedgerService'" -OperationTimeoutSec 8 -ErrorAction Stop
 }
+function Provision-Label([uint32]$detail) {
+    # Mirror OfflineSetup.ProvisionError. Decode only assigned combinations.
+    $local=@('','CALL_EXCEPTION','UNEXPECTED_STDERR','SUCCESS_RECEIPT_INVALID','SUCCESS_CONTRACT','SCM_PROGRESS')
+    if ($detail -ge 80001 -and $detail -le 80005) { return $local[$detail-80000] }
+    if ($detail -lt 81000 -or $detail -ge 90000) { return }
+    $exitGroup=[int][Math]::Floor(($detail-80000)/1000)
+    if ($exitGroup -notin 1,2,3,4,5,6,9) { return }
+    $exitLabel=if ($exitGroup -eq 9) { 'OTHER' } else { [string]$exitGroup }
+    $outcome=[int][Math]::Floor(($detail%1000)/100)
+    $index=$detail%100
+    if ($outcome -eq 3) {
+        $errors=@('','OVERSIZED','INVALID_FIELDS','INVALID_JSON')
+        if ($index -in 1,2,3) { return ('EXIT_'+$exitLabel+' RECEIPT_'+$errors[$index]) }
+        return
+    }
+    $outcomes=@('OUTCOME_MISSING','NOT_STARTED','POSSIBLE_EFFECT','','OUTCOME_INVALID')
+    $codes=@(
+        'OTHER', 'ADMINISTRATION_FAILED', 'INVALID_ARGUMENT', 'SERVICE_CONFIGURATION_UNAVAILABLE',
+        'SERVICE_IDENTITY_REQUIRED', 'SERVICE_REGISTRY_INVALID', 'SERVICE_BINDING_MISMATCH',
+        'SERVICE_STORAGE_UNTRUSTED', 'DUPLICATE_INSTANCE', 'IDENTITY_MISMATCH', 'GENESIS_CONFLICT',
+        'RESOURCE_LIMIT', 'INTERRUPTED', 'IO_ERROR', 'INTERNAL_ERROR', 'ACCESS_DENIED', 'OUTPUT_EXISTS',
+        'DURABILITY_UNCERTAIN', 'RECOVERY_REQUIRED', 'SERVICE_SETUP_RECOVERY_REQUIRED',
+        'PROJECTOR_NOT_INSTALLED', 'PROJECTION_ENGINE_MISMATCH', 'PROJECTION_STAGE_INVALID',
+        'PROJECTION_RECOVERY_REQUIRED', 'JOURNAL_CREDENTIAL_UNAVAILABLE', 'CHECKPOINT_CONFLICT',
+        'CHECKPOINT_IDENTITY_MISMATCH', 'CHECKPOINT_INVALID', 'CHECKPOINT_MISSING',
+        'CHECKPOINT_ROLLBACK', 'CHECKPOINT_UNKNOWN', 'LEDGER_HISTORY_INCOMPLETE',
+        'LEDGER_IDENTITY_MISMATCH', 'HISTORY_EVIDENCE_UNAVAILABLE', 'CONFIG_CORRUPT',
+        'UNSUPPORTED_PLATFORM', 'EVENT_LOG_PERSISTENCE_FAILED', 'REQUEST_CONFLICT',
+        'REQUEST_EVIDENCE_INVALID', 'REQUEST_EVIDENCE_UNAVAILABLE', 'REQUEST_RECOVERY_REQUIRED',
+        'BLOCK_GUID_CONFLICT', 'DEPENDENCY_UNRESOLVED', 'CONFIG_IDENTITY_MISMATCH', 'CONFIG_LOAD_FAILED',
+        'CONFIG_PUBLICATION_UNCERTAIN', 'LOCATION_UNAVAILABLE', 'LOCATION_IDENTITY_UNAVAILABLE',
+        'UNSUPPORTED_VERSION', 'GENESIS_MISMATCH', 'GENESIS_BINDING_INCOMPLETE', 'HASH_MISMATCH',
+        'LEDGER_HISTORY_CORRUPT', 'HISTORY_CHECKPOINT_UNKNOWN', 'BAD_SIGNATURE', 'BAD_FRAME',
+        'NOT_AUTHORIZED', 'AUTHORITY_UNRESOLVED', 'RECOVERY_UNCERTAIN', 'DATABASE_PROOF_INVALID',
+        'DATABASE_PROOF_REQUIRED', 'SERVICE_OPERATION_REQUIRED', 'SERVICE_ROUTING_REQUIRED'
+    )
+    if ($outcome -lt $outcomes.Count -and $index -lt $codes.Count) {
+        return ('EXIT_'+$exitLabel+' '+$outcomes[$outcome]+' '+$codes[$index])
+    }
+}
+
+function Provision-Presence([string]$relative,[bool]$directory) {
+    # Walk fixed fixture leaves only. Never follow a reparse point or read contents.
+    $path=$root
+    $parts=$relative.Split('\')
+    for ($i=0; $i -lt $parts.Count; $i++) {
+        $path=[IO.Path]::Combine($path,$parts[$i])
+        try { $attr=[IO.File]::GetAttributes($path) }
+        catch [IO.FileNotFoundException] { return 'ABSENT' }
+        catch [IO.DirectoryNotFoundException] { return 'ABSENT' }
+        catch { return 'UNKNOWN' }
+        if ($attr -band [IO.FileAttributes]::ReparsePoint) { return 'UNKNOWN' }
+        try { $null=Resource-Id $path ($directory -or $i -lt $parts.Count-1) }
+        catch { return 'UNKNOWN' }
+    }
+    return 'PRESENT'
+}
+
+function Report-Provision {
+    if (!$provisionDetail) { return }
+    Status ('SETUP_PROVISION '+$provisionDetail)
+    if (!$setupRemoved -or !$setupRequested -or $requested -or
+        !$provisionDetail.EndsWith(' ADMINISTRATION_FAILED',[StringComparison]::Ordinal)) { return }
+    Assert-Owner
+    $markers=[ordered]@{
+        SERVICE_ROOT='work\service\instance'
+        CHECKPOINT_ROOT='work\checkpoints\instance'
+        STAGE='work\data\ABC\.uddl-wal-stages'
+        PROJECTOR='work\service\instance\sqlite3.projector.dll'
+        DESCRIPTOR='work\service\instance\projection-engine.v1.json'
+        CREDENTIAL='work\service\instance\journal-credential.v1'
+        CHECKPOINT_IDENTITY='work\checkpoints\instance\identity'
+    }
+    foreach ($key in $markers.Keys) {
+        $state=Provision-Presence $markers[$key] ($key -in 'SERVICE_ROOT','CHECKPOINT_ROOT','STAGE')
+        Status ('SETUP_MARKER '+$key+' '+$state)
+    }
+}
+
 function Setup-ExitLabel($record) {
     # CIM exposes both as uint32. Only ERROR_SERVICE_SPECIFIC_ERROR gives
     # meaning to the second code. Phase numbers follow OfflineSetup.Phase.
@@ -56,6 +137,8 @@ function Setup-ExitLabel($record) {
             $names=@('UNKNOWN','DISPATCH','ADMISSION','IDENTITY','FRESH_ROOTS','INSTANCE','GENESIS',
                 'REGISTRY_INPUT','PROVISION','REGISTRY_PUBLISH','SERVICE_LOG','ACCESS','STOP')
             $name=if ($detail -lt $names.Count) { $names[$detail] } else { 'UNKNOWN' }
+            $script:provisionDetail=Provision-Label $detail
+            if ($provisionDetail) { $name='PROVISION' }
             return ($label+' SPECIFIC_'+$detail+' '+$name)
         }
     } catch { if ($code -isnot [uint32]) { return 'WIN32_UNKNOWN' } }
@@ -620,6 +703,7 @@ try {
             }
             $phase='UNREGISTER'
             Remove-OwnedRegistration
+            $setupRemoved=$setupRequested
             Status 'REMOVAL_VERIFIED'
         }
         # Job-local storage is destroyed with the disposable VM. Never walk
@@ -634,6 +718,7 @@ if ($first -eq 'SETUP_BARRIER') {
         Status ('SETUP_BARRIER_CHECK '+$barrierStep)
         if ($setupExit) { Status ('SETUP_SCM_STOPPED '+$setupExit) }
         else { Status 'SETUP_SCM_STOPPED_UNOBSERVED' }
+        Report-Provision
     } catch { } # Supplemental reporting must not replace the primary failure.
 }
 if ($first -or $cleanup -or !$registered -or !$requested -or !$graded) { exit 1 }
