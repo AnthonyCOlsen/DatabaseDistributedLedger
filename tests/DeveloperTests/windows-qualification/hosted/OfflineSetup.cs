@@ -195,7 +195,7 @@ static class OfflineSetup
     }
 
     // Diagnostic only. No file data, policy queries, retry or access changes.
-    // Keep the original RENAME_PROJECTOR / ERROR_ACCESS_DENIED on any uncertainty.
+    // Stage codes always decode to the original projector rename denial.
     static class ProjectorEvidence
     {
         internal const int Original = 0x160005;
@@ -206,43 +206,123 @@ static class OfflineSetup
             catch { return null; }
         }
 
-        static string OnlyTemporary(string storage)
+        // Preserve the original denial; encode only a bounded observation stage
+        // and the native error from a failed pin or identity call, if available.
+        internal enum Step { Input,
+            Anchor,
+            WorkPin,
+            WorkIdentity,
+            ParentPin,
+            ParentIdentity,
+            RootPin,
+            RootIdentity,
+            Enumerate,
+            Empty,
+            Multiple,
+            Name,
+            FilePin,
+            FileIdentity,
+            Attributes,
+            UnsafeAttributes,
+            ParentDescriptor,
+            FileDescriptor,
+            Encode,
+            AnchorChanged,
+            RootChanged,
+            EnumerateAgain,
+            NameChanged,
+            FileChanged,
+            AttributesChanged,
+            ParentDescriptorChanged,
+            FileDescriptorChanged,
+            TempRoot,
+            Media,
+            Layout,
+            Token,
+            Publish,
+            Callback,
+            MissingCallback,
+            PublishedIdentity,
+            Cleanup }
+
+        internal static int Failure(Step step, Exception error = null)
         {
-            // The projector is the first file published in this fresh root.
-            string path = Entries(storage).Take(2).Single();
+            int native = error is System.ComponentModel.Win32Exception e ? e.NativeErrorCode : 0;
+            return 0x3000000 + ((int)step << 16) + (native is > 0 and <= 65535 ? native : 0);
+        }
+
+        static string OnlyTemporary(string storage, ref Step step)
+        {
+            var entries = Entries(storage).Take(2).ToArray();
+            if (entries.Length == 0) { step = Step.Empty; throw new IOException(); }
+            if (entries.Length != 1) { step = Step.Multiple; throw new IOException(); }
+            step = Step.Name;
+            string path = entries[0];
             string leaf = Path.GetFileName(path);
             Require(leaf.Length == 42 && Guid.TryParseExact(leaf.Substring(6,32), "N", out Guid id)
                 && id != Guid.Empty && path == Path.Combine(storage, ".uddl-" + id.ToString("N") + ".tmp"));
             return path;
         }
 
-        internal static int Capture(string work, string storage, string anchor, WindowsIdentity current)
+        internal static int Capture(string work, string storage, string anchor, WindowsIdentity current,
+            out string retained)
         {
+            retained = null;
+            Step step = Step.Input;
             try
             {
-                Require(anchor != null && storage == Path.Combine(work, "service", "instance"));
+                Require(storage == Path.Combine(work, "service", "instance"));
+                step = Step.Anchor;
+                Require(anchor != null);
+                step = Step.WorkPin;
                 using var workPin = Pin(work);
+                step = Step.WorkIdentity;
                 Require(Anchor(work) == anchor);
+                step = Step.ParentPin;
                 using var parentPin = Pin(Path.Combine(work, "service"));
+                step = Step.ParentIdentity;
                 Require(Anchor(work) == anchor);
+                step = Step.RootPin;
                 using var rootPin = Pin(storage);
+                step = Step.RootIdentity;
                 string rootId = Identity(storage, true);
-                string file = OnlyTemporary(storage);
+                step = Step.Enumerate;
+                string file = OnlyTemporary(storage, ref step);
+                step = Step.FilePin;
                 using var filePin = Pin(file);
-                string fileId = Identity(file, false); // regular single link, never a reparse point
+                step = Step.FileIdentity;
+                string fileId = Identity(file, false);
+                step = Step.Attributes;
                 var attributes = Attributes(file);
+                step = Step.UnsafeAttributes;
                 Require((attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory |
                     FileAttributes.Device | FileAttributes.Offline)) == 0);
+                step = Step.ParentDescriptor;
                 var parent = Descriptor(storage, true);
+                step = Step.FileDescriptor;
                 var child = Descriptor(file, false);
+                step = Step.Encode;
                 int result = Encode(current, parent, child, (attributes & FileAttributes.ReadOnly) != 0);
-                Require(Anchor(work) == anchor && rootId == Identity(storage, true)
-                    && file == OnlyTemporary(storage) && fileId == Identity(file, false)
-                    && attributes == Attributes(file)
-                    && Same(parent, Descriptor(storage, true)) && Same(child, Descriptor(file, false)));
+                step = Step.AnchorChanged;
+                Require(Anchor(work) == anchor);
+                step = Step.RootChanged;
+                Require(rootId == Identity(storage, true));
+                step = Step.EnumerateAgain;
+                string second = OnlyTemporary(storage, ref step);
+                step = Step.NameChanged;
+                Require(file == second);
+                step = Step.FileChanged;
+                Require(fileId == Identity(file, false));
+                step = Step.AttributesChanged;
+                Require(attributes == Attributes(file));
+                step = Step.ParentDescriptorChanged;
+                Require(Same(parent, Descriptor(storage, true)));
+                step = Step.FileDescriptorChanged;
+                Require(Same(child, Descriptor(file, false)));
+                retained = fileId;
                 return result;
             }
-            catch { return Original; }
+            catch (Exception error) { return Failure(step, error); }
         }
 
         static bool Same(byte[] a, byte[] b) => a == null ? b == null : b != null && a.SequenceEqual(b);
@@ -279,8 +359,9 @@ static class OfflineSetup
         {
             var handle = CreateFileW(path, 0, 3, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
             if (!handle.IsInvalid) return handle;
+            int error = Marshal.GetLastPInvokeError();
             handle.Dispose();
-            throw new IOException();
+            throw new System.ComponentModel.Win32Exception(error, "Metadata pin failed");
         }
 
         static byte[] Descriptor(string path, bool directory)
@@ -319,7 +400,7 @@ static class OfflineSetup
 
         [StructLayout(LayoutKind.Sequential)]
         struct Mapping { internal uint Read, Write, Execute, All; }
-        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
         static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string path, uint access,
             uint share, IntPtr security, uint creation, uint flags, IntPtr template);
         [DllImport("advapi32.dll")]
@@ -378,7 +459,7 @@ static class OfflineSetup
                 provisionFailure = observer.Detail(support, storage, checkpoint, target.instance_id,
                     signer, target.genesis_hash!);
             if (provisionFailure == ProjectorEvidence.Original)
-                provisionFailure = ProjectorEvidence.Capture(root, storage, serviceAnchor, current);
+                provisionFailure = ProjectorEvidence.Capture(root, storage, serviceAnchor, current, out _);
         }
         provisionFailure = 80004;
         Require(provision.GetProperty("operation").GetString() == "service.provision" &&
@@ -520,9 +601,67 @@ static class OfflineSetup
         }
     }
 
+    // Non-service mode. No registry, installer, service dispatch or product data.
+    static int EvidenceSelfTest()
+    {
+        var step = ProjectorEvidence.Step.TempRoot;
+        int sample = 0;
+        try
+        {
+            string work = Directory.CreateTempSubdirectory("UDDL-sample-").FullName;
+            step = ProjectorEvidence.Step.Media;
+            var drive = new DriveInfo(Path.GetPathRoot(work)!);
+            Require(drive.DriveType == DriveType.Fixed && drive.DriveFormat == "NTFS");
+            step = ProjectorEvidence.Step.Layout;
+            string parent = Path.Combine(work, "service");
+            string storage = Path.Combine(parent, "instance");
+            string path = Path.Combine(storage, "synthetic.bin");
+            string workId = ReceiptNative.Identity(work, true);
+            Require(!Directory.EnumerateFileSystemEntries(work).Any());
+            Directory.CreateDirectory(parent);
+            string anchor = ProjectorEvidence.Anchor(work);
+            Require(anchor != null && ReceiptNative.Identity(work, true) == workId);
+            Directory.CreateDirectory(storage);
+            string rootId = ReceiptNative.Identity(storage, true);
+            Require(!Directory.EnumerateFileSystemEntries(storage).Any());
+            step = ProjectorEvidence.Step.Token;
+            using var current = WindowsIdentity.GetCurrent();
+            int count = 0;
+            string retained = null;
+            step = ProjectorEvidence.Step.Publish;
+            new DurableFiles(name =>
+            {
+                if (name != "before-rename:synthetic.bin") return;
+                step = ProjectorEvidence.Step.Callback;
+                Require(++count == 1);
+                sample = ProjectorEvidence.Capture(work, storage, anchor, current, out retained);
+                step = ProjectorEvidence.Step.Publish;
+            }).Publish(path, "UDDL synthetic"u8.ToArray());
+            if (sample >= 0x3000000) return sample;
+            step = ProjectorEvidence.Step.MissingCallback;
+            Require(count == 1 && retained != null);
+            step = ProjectorEvidence.Step.PublishedIdentity;
+            Require(ProjectorEvidence.Anchor(work) == anchor && ReceiptNative.Identity(storage, true) == rootId &&
+                Directory.EnumerateFileSystemEntries(storage).Take(2).Single() == path &&
+                ReceiptNative.Identity(path, false) == retained);
+            step = ProjectorEvidence.Step.Cleanup;
+            File.Delete(path);
+            Directory.Delete(storage);
+            Directory.Delete(parent);
+            Directory.Delete(work);
+            return sample;
+        }
+        catch (Exception error)
+        {
+            // Preserve first failure. Uncertain remnants retire with the disposable VM.
+            return sample >= 0x3000000 ? sample : ProjectorEvidence.Failure(step, error);
+        }
+    }
+
     public static int Main(string[] args)
     {
         if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess) return (int)Phase.Admission;
+        if (args.Length == 1 && args[0] == "--evidence-self-test") return EvidenceSelfTest();
         inputs = args;
         var table = new[] { new ServiceEntry { Name = ServiceName, Main = Entry }, default };
         return StartServiceCtrlDispatcherW(table) ? result : (int)Phase.Dispatch;
