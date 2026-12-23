@@ -275,7 +275,11 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $python = (Get-Command python.exe -CommandType Application -ErrorAction Stop).Source
+          $pythonPattern = '^' + [regex]::Escape((Join-Path $env:RUNNER_TOOL_CACHE 'Python')) + '\\3\.\d+\.\d+\\x64\\python\.exe$'
+          $python = Get-Command python.exe -CommandType Application -ErrorAction Stop |
+            Where-Object { $_.Source -match $pythonPattern } |
+            Select-Object -First 1 -ExpandProperty Source
+          if (!$python -or !(Test-Path -LiteralPath $python -PathType Leaf)) { throw 'Expected hosted x64 Python 3' }
           $diagnostics = & .\artifacts\mcp-native\diagnostics.exe
           if ($LASTEXITCODE -ne 0 -or $diagnostics -cne 'PASS native diagnostic controls') {
             throw 'Synthetic MCP policy diagnostics failed'
