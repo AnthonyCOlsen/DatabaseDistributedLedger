@@ -45,8 +45,90 @@ function Status([string]$label) {
 function Inspect-Service {
     Get-CimInstance Win32_Service -Filter "Name='UDDLLedgerService'" -OperationTimeoutSec 8 -ErrorAction Stop
 }
+function Evidence-Reason([int]$number) {
+    if ($number -lt 0x3000000 -or $number -ge 0x4000000) {return}
+    $names=@(
+        'INPUT','ANCHOR','WORK_PIN','WORK_IDENTITY','PARENT_PIN',
+        'PARENT_IDENTITY','ROOT_PIN','ROOT_IDENTITY','ENUMERATE','EMPTY',
+        'MULTIPLE','NAME','FILE_PIN','FILE_IDENTITY','ATTRIBUTES',
+        'UNSAFE_ATTRIBUTES','PARENT_DESCRIPTOR','FILE_DESCRIPTOR','ENCODE','ANCHOR_CHANGED',
+        'ROOT_CHANGED','ENUMERATE_AGAIN','NAME_CHANGED','FILE_CHANGED','ATTRIBUTES_CHANGED',
+        'PARENT_DESCRIPTOR_CHANGED','FILE_DESCRIPTOR_CHANGED','TEMP_ROOT','MEDIA','LAYOUT',
+        'TOKEN','PUBLISH','CALLBACK','MISSING_CALLBACK','PUBLISHED_IDENTITY',
+        'CLEANUP'
+    )
+    $i=($number-0x3000000) -shr 16
+    if ($i -ge $names.Count) {return}
+    $reason=$names[$i]
+    $native=$number -band 65535
+    if ($native) {$reason+='_WIN32_'+$native}
+    return $reason
+}
+function Assert-EvidenceSample([int]$number) {
+    $reason=Evidence-Reason $number
+    if ($reason) { Status ('SELFTEST_HOLD '+$reason); throw 'Evidence collection failed' }
+    if ($number -lt 10000000 -or $number -ge 10002187) {
+        Status 'SELFTEST_HOLD INVALID_RESULT'
+        throw 'Missing self-test receipt'
+    }
+    $n=$number-10000000
+    foreach ($key in 'INHERITED_ACE','FILE_PROTECTED','PARENT_PROTECTED','READONLY','DELETE','DELETE_CHILD','ADD_FILE') {
+        $digit=$n%3
+        if (!$digit) {Status ('SELFTEST_HOLD UNKNOWN_'+$key); throw 'Incomplete evidence'}
+        if ($key -eq 'READONLY' -and $digit -ne 1) {Status 'SELFTEST_HOLD READONLY'; throw 'Unexpected attributes'}
+        $n=[int][Math]::Floor($n/3)
+    }
+}
+function Invoke-EvidenceSelfTest {
+    Assert-Owner
+    $info=[Diagnostics.ProcessStartInfo]::new()
+    $info.FileName=$dotnet
+    $info.UseShellExecute=$false
+    $info.CreateNoWindow=$true
+    $info.RedirectStandardOutput=$true
+    $info.RedirectStandardError=$true
+    foreach ($arg in @('exec','--depsfile',"$setup\ledgerctl.deps.json",'--runtimeconfig',
+                       "$setup\ledgerctl.runtimeconfig.json","$setup\OfflineSetup.dll",'--evidence-self-test')) {
+        $info.ArgumentList.Add($arg)
+    }
+    $exited=$false
+    $childHandle=$null
+    $probe=[Diagnostics.Process]::Start($info)
+    try {
+        $childHandle=$probe.SafeHandle
+        Need ($null -ne $childHandle -and !$childHandle.IsInvalid -and !$childHandle.IsClosed)
+        $out=$probe.StandardOutput.ReadToEndAsync()
+        $err=$probe.StandardError.ReadToEndAsync()
+        $exited=$probe.WaitForExit(30000)
+        if (!$exited) { Status 'SELFTEST_HOLD TIMEOUT'; throw 'Self-test timeout' }
+        Need ($out.Wait(2000) -and $err.Wait(2000) -and !$out.Result.Length -and !$err.Result.Length)
+        Assert-EvidenceSample $probe.ExitCode
+        Status 'NON_SERVICE_EVIDENCE_VERIFIED'
+    } finally {
+        if (!$exited) {
+            # Only the original Process and its retained handle. Never reopen by PID.
+            try {
+                Need ($null -ne $childHandle -and !$childHandle.IsInvalid -and !$childHandle.IsClosed -and
+                    [object]::ReferenceEquals($probe.SafeHandle,$childHandle))
+                $exited=$probe.WaitForExit(0)
+                if (!$exited) {
+                    try { $probe.Kill() } catch { } # It may have exited between checks.
+                    $exited=$probe.WaitForExit(5000)
+                }
+            } catch { $exited=$false }
+            if (!$exited) { $script:cleanup='SELFTEST_EXIT_UNCONFIRMED' }
+            try { $probe.Dispose() } catch { } # Preserve the first failure.
+        } else { $probe.Dispose() }
+    }
+}
 function Provision-Label([uint32]$detail) {
     $script:projectorSample=0
+    $script:projectorReason=$null
+    if ($detail -ge 0x3000000 -and $detail -lt 0x4000000) {
+        $script:projectorReason=Evidence-Reason $detail
+        if ($script:projectorReason) { return 'EXIT_6 POSSIBLE_EFFECT IO_ERROR RENAME_PROJECTOR WIN32_5' }
+        return
+    }
     if ($detail -ge 10000000 -and $detail -lt 10002187) {
         $sample=$detail-10000000
         if ([Math]::Floor($sample/27)%3 -eq 0) { return } # a verified sample always knows read-only
@@ -137,6 +219,7 @@ function Report-Provision {
          $provisionDetail -cnotmatch '^EXIT_6 POSSIBLE_EFFECT IO_ERROR( |$)')) { return }
     Assert-Owner
     if ($provisionDetail -ceq 'EXIT_6 POSSIBLE_EFFECT IO_ERROR RENAME_PROJECTOR WIN32_5') {
+        if ($script:projectorReason) { Status ('SETUP_EVIDENCE_HOLD '+$script:projectorReason) }
         # Mirror ProjectorEvidence.Encode. A missing observation proves nothing.
         $fields=@('PARENT_ADD_FILE','PARENT_DELETE_CHILD','FILE_DELETE','FILE_READONLY',
                   'PARENT_PROTECTED','FILE_PROTECTED','FILE_INHERITED_ACE')
@@ -606,6 +689,9 @@ try {
     [IO.File]::Copy($client,"$root\client\snapshot.exe",$false)
     Invoke-Observer 'preflight' 120
     Status 'NON_SERVICE_PREFLIGHT_VERIFIED'
+    $phase='EVIDENCE_SELFTEST'
+    Check-SetupInputs
+    Invoke-EvidenceSelfTest
     $phase='SETUP_INPUTS'
     Check-SetupInputs
     $actorPath=$dotnet
