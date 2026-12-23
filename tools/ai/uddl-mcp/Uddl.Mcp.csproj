@@ -8,4 +8,8 @@
   <ItemGroup>
     <PackageReference Include="ModelContextProtocol.Core" Version="[2.5.0]" />
   </ItemGroup>
+  <ItemGroup Condition="'$(UddlMcpHelper)' != '' and '$(UddlMcpReader)' != ''">
+    <AssemblyMetadata Include="UddlMcpHelper" Value="$(UddlMcpHelper)" />
+    <AssemblyMetadata Include="UddlMcpReader" Value="$(UddlMcpReader)" />
+  </ItemGroup>
 </Project>

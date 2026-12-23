@@ -3,7 +3,7 @@
 ** Caller owns a verified, open UddlWinModule and its package pin for the
 ** full binding lifetime. Clear the API after all SQLite use, before unload. */
 #if !defined(UDDL_MCP_WIN_COMPONENT_ONLY) || !defined(_WIN64) || !defined(_M_X64)
-#error This component is restricted to the isolated Win64 x64 build check
+#error This component is restricted to the Win64 x64 package
 #endif
 #include <string.h>
 
