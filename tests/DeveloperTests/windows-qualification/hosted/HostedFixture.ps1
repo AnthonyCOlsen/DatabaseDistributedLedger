@@ -267,11 +267,28 @@ function Assert-HostEvent([string]$event,[string]$writer) {
     return $rows[0]
 }
 try {
-    Need ($release -and $fixtureStorageApproved -and $qualificationApproved)
-    Need ($IsWindows -and [Environment]::Is64BitProcess -and $env:RUNNER_ENVIRONMENT -ceq 'github-hosted' -and
-        $env:GITHUB_REPOSITORY -ceq 'AnthonyCOlsen/DatabaseDistributedLedger' -and
-        $env:GITHUB_EVENT_NAME -ceq 'workflow_dispatch' -and $env:GITHUB_RUN_ATTEMPT -ceq '1' -and
-        $env:GITHUB_REF -ceq 'refs/heads/main' -and $env:ImageOS -eq 'win25')
+    $phase='ADMISSION_RELEASE'
+    Need $release
+    $phase='ADMISSION_STORAGE'
+    Need $fixtureStorageApproved
+    $phase='ADMISSION_QUALIFICATION'
+    Need $qualificationApproved
+    $phase='ADMISSION_WINDOWS'
+    Need $IsWindows
+    $phase='ADMISSION_X64'
+    Need ([Environment]::Is64BitProcess)
+    $phase='ADMISSION_RUNNER'
+    Need ($env:RUNNER_ENVIRONMENT -ceq 'github-hosted')
+    $phase='ADMISSION_REPOSITORY'
+    Need ($env:GITHUB_REPOSITORY -ceq 'AnthonyCOlsen/DatabaseDistributedLedger')
+    $phase='ADMISSION_EVENT'
+    Need ($env:GITHUB_EVENT_NAME -ceq 'workflow_dispatch')
+    $phase='ADMISSION_ATTEMPT'
+    Need ($env:GITHUB_RUN_ATTEMPT -ceq '1')
+    $phase='ADMISSION_REF'
+    Need ($env:GITHUB_REF -ceq 'refs/heads/main')
+    $phase='ADMISSION_IMAGE'
+    Need ($env:ImageOS -cin 'win25','win25-vs2026')
     $phase='PREREQUISITES'
     $me=[Security.Principal.WindowsIdentity]::GetCurrent()
     $collector=$me.User.Value
