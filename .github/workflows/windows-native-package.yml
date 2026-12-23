@@ -1,6 +1,9 @@
 name: Windows x64 WAL package pilot
 
 on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review]
   workflow_dispatch:
     inputs:
       offline_mcp:
@@ -13,15 +16,45 @@ permissions:
 
 jobs:
   package:
+    # Pilot enrollment is by trusted same-repository branch, not by a fork label.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' &&
+       github.repository == 'AnthonyCOlsen/DatabaseDistributedLedger' &&
+       github.event.pull_request.head.repo.id == github.event.repository.id &&
+       !github.event.pull_request.draft &&
+       startsWith(github.head_ref, 'ci/mcp/') &&
+       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))
+    concurrency:
+      group: windows-offline-mcp-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: windows-2025
     timeout-minutes: 30
     env:
+      MCP_ROOT: ${{ github.event_name == 'pull_request' && 'candidate' || '.' }}
+      PR_HEAD: ${{ github.event.pull_request.head.sha }}
       SOURCE_SHA: fdad7d37e0e53c0a9f4e8647d058ce72b4531c54
     steps:
+      - name: Require exact lowercase MCP branch prefix
+        if: github.event_name == 'pull_request'
+        shell: pwsh
+        run: |
+          if (-not ([string]$env:GITHUB_HEAD_REF).StartsWith('ci/mcp/', [StringComparison]::Ordinal)) {
+            throw 'Expected the exact lowercase ci/mcp/ branch prefix'
+          }
+
       - name: Check out reviewed WAL source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+
+      - name: Check out the exact MCP workstream head
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: candidate
           persist-credentials: false
 
       - name: Verify source before setup
@@ -29,6 +62,25 @@ jobs:
         run: |
           $head = git rev-parse HEAD
           if ($LASTEXITCODE -ne 0 -or $head -cne $env:SOURCE_SHA) { throw 'Wrong WAL source' }
+          if ($env:MCP_ROOT -eq 'candidate') {
+            $candidate = git -C candidate rev-parse HEAD
+            if ($LASTEXITCODE -ne 0 -or $candidate -cne $env:PR_HEAD) { throw 'Wrong MCP head' }
+            if (!(Test-Path candidate\Directory.Build.props -PathType Leaf) -or
+                (Get-FileHash candidate\global.json -ErrorAction Stop).Hash -ne (Get-FileHash global.json).Hash) {
+              throw 'Review MCP build inputs or SDK selection'
+            }
+            foreach ($test in 'windows-native.ps1','stdio.py','diagnostics.c') {
+              $file = "tools\ai\uddl-mcp\tests\$test"
+              if ((Get-FileHash -LiteralPath "candidate\$file" -ErrorAction Stop).Hash -ne
+                  (Get-FileHash -LiteralPath $file -ErrorAction Stop).Hash) {
+                throw "Review updated offline test entry point: $test"
+              }
+            }
+          } else {
+            $candidate = $head
+          }
+          "MCP_SHA=$candidate" >> $env:GITHUB_ENV
+          Write-Host "MCP source $candidate / WAL fixture $head"
 
       - name: Select repository SDK
         uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
@@ -64,7 +116,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Registered package build failed' }
 
           # Use this job's package and developer shell. Never load the reader.
-          $mcp = Join-Path $PWD 'tools\ai\uddl-mcp'
+          $mcp = Join-Path $PWD $env:MCP_ROOT 'tools\ai\uddl-mcp'
           $pkg = Join-Path $PWD 'artifacts\wal-pilot\package'
           & "$mcp\tests\windows-native.ps1" -BuildOnly -SqliteInclude $pkg -OutputRoot "$PWD\artifacts\mcp-native"
           if ($LASTEXITCODE -ne 0) { throw 'MCP native build failed' }
@@ -172,7 +224,8 @@ jobs:
           $digest = (Get-FileHash $receipt).Hash
           @(
             '## Windows x64 WAL compile and link passed'
-            "- Source $env:SOURCE_SHA"
+            "- WAL fixture $env:SOURCE_SHA"
+            "- MCP source $env:MCP_SHA"
             "- Verified $total files, distinct role exports and projector binding"
             "- Manifest SHA-256 $digest"
             '- No installation, service startup or runtime tests'
@@ -185,6 +238,8 @@ jobs:
           $project = 'tools\ai\uddl-mcp\Uddl.Mcp.csproj'
           $out = Join-Path $PWD 'artifacts\mcp-managed'
           $items = Join-Path $PWD 'artifacts\mcp-analyzers.json'
+          $readerPath = Join-Path $PWD 'artifacts\wal-pilot\package\sqlite3.dll'
+          Set-Location -LiteralPath $env:MCP_ROOT
           dotnet restore $project --locked-mode --verbosity quiet
           if ($LASTEXITCODE -ne 0) { throw 'Locked MCP restore failed' }
           # Publish to local disk only. Record the analyzer items from this same build.
@@ -202,11 +257,12 @@ jobs:
           foreach ($file in 'Uddl.Mcp.dll','Uddl.Mcp.deps.json','Uddl.Mcp.runtimeconfig.json','ModelContextProtocol.Core.dll') {
             if (!(Test-Path -LiteralPath (Join-Path $out $file) -PathType Leaf)) { throw "Missing $file" }
           }
-          $reader = (Get-FileHash 'artifacts\wal-pilot\package\sqlite3.dll').Hash.ToLowerInvariant()
+          $reader = (Get-FileHash $readerPath).Hash.ToLowerInvariant()
           if ($reader -cne $env:MCP_CHECKED_READER) { throw 'Reader changed after inspection' }
           @(
             '## MCP compile-only checks passed'
-            "- Source $env:SOURCE_SHA"
+            "- WAL fixture $env:SOURCE_SHA"
+            "- MCP source $env:MCP_SHA"
             "- Managed SHA-256 $((Get-FileHash "$out\Uddl.Mcp.dll").Hash)"
             "- Analyzer SHA-256 $((Get-FileHash $pinned[0].FullPath).Hash)"
             "- Reader SHA-256 $reader"
@@ -214,7 +270,7 @@ jobs:
           ) >> $env:GITHUB_STEP_SUMMARY
 
       - name: Check MCP diagnostics and offline stdio without a database
-        if: inputs.offline_mcp
+        if: github.event_name == 'pull_request' || inputs.offline_mcp
         timeout-minutes: 3
         shell: pwsh
         run: |
@@ -224,7 +280,7 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $diagnostics -cne 'PASS native diagnostic controls') {
             throw 'Synthetic MCP policy diagnostics failed'
           }
-          $client = 'tools\ai\uddl-mcp\tests\stdio.py'
+          $client = Join-Path $PWD $env:MCP_ROOT 'tools\ai\uddl-mcp\tests\stdio.py'
           $server = 'artifacts\mcp-managed\Uddl.Mcp.dll'
           $result = & $python -IBu $client offline $server
           if ($LASTEXITCODE -ne 0 -or $result -cnotcontains 'PASS offline 18 requests') {
@@ -232,7 +288,8 @@ jobs:
           }
           @(
             '## Offline MCP checks passed'
-            "- Source $env:SOURCE_SHA"
+            "- WAL fixture $env:SOURCE_SHA"
+            "- MCP source $env:MCP_SHA"
             '- Synthetic policy diagnostics and 18 stdio requests, including clean shutdown'
             '- No installed dispatch, database access, service operations or live SQL qualification'
           ) >> $env:GITHUB_STEP_SUMMARY
