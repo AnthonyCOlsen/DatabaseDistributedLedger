@@ -11,8 +11,11 @@ from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import scenario as s
-from scenario import (ACCOUNT, APP, CLIENT, UID, READER, DOTNET, check, exchange, line, run_json)
+from scenario import (ACCOUNT, APP, UID, DOTNET, check, exchange, line, run_json)
 
+# Opt in only through the disposable runner. Keep separate application processes.
+shared = sys.argv[1:] == ["shared"]
+READER, CLIENT = (ACCOUNT, APP) if shared else (s.READER, s.CLIENT)
 pkg = Path("/data/package")
 cli = s.CLI = pkg / "managed/ledgerctl.dll"
 installer = [sys.executable, "-IB", pkg / "installation/install-linux.py"]
@@ -26,7 +29,7 @@ out = state / "registry.json"
 flags = ["--deployment", "/data/deployment", "--state", state, "--uid", str(UID),
          "--reader-uid", str(READER.pw_uid), "--collector-gid", "0",
          "--registry", out, "--dotnet", DOTNET, "--cli", cli]
-paths = [root / name for name in ("North", "South")]
+paths = [root / name for name in (("North",) if shared else ("North", "South"))]
 
 
 def invoke(action, *more):
@@ -54,12 +57,13 @@ def new(name):
     genesis = run_json([*base, "ledger", "init"], **APP)["data"]
     check(identity["durable"] and genesis["binding_durable"] and genesis["durable"] and
           identity["public_key_hex"] == genesis["ledger_id_hex"], "independent signed binding")
-    acl = runpy.run_path(str(installer[-1]))["wal_acl"]
-    for directory in (root, path):
-        os.setxattr(directory, "system.posix_acl_access", acl(READER.pw_uid, 5, 7), follow_symlinks=False)
-        os.setxattr(directory, "system.posix_acl_default", acl(READER.pw_uid, 4, 7), follow_symlinks=False)
-    for leaf in ("instance.identity.json", "signing-key.v1.json"):
-        os.setxattr(path / leaf, "system.posix_acl_access", acl(READER.pw_uid, 4, 6), follow_symlinks=False)
+    if not shared:
+        acl = runpy.run_path(str(installer[-1]))["wal_acl"]
+        for directory in (root, path):
+            os.setxattr(directory, "system.posix_acl_access", acl(READER.pw_uid, 5, 7), follow_symlinks=False)
+            os.setxattr(directory, "system.posix_acl_default", acl(READER.pw_uid, 4, 7), follow_symlinks=False)
+        for leaf in ("instance.identity.json", "signing-key.v1.json"):
+            os.setxattr(path / leaf, "system.posix_acl_access", acl(READER.pw_uid, 4, 6), follow_symlinks=False)
     return dict(instance_root=str(path), database_path=str(path)+".DLDB",
                 instance_id=identity["instance_guid"], signer=identity["public_key_hex"],
                 ledger_id=genesis["ledger_id_hex"], genesis_hash=genesis["genesis_sha512"])
@@ -67,7 +71,7 @@ def new(name):
 
 def install(count):
     check(Path("/.dockerenv").exists() and os.getuid() == 0 and UID and
-          READER.pw_uid not in (0, UID) and READER.pw_gid > 0, "disposable container roles")
+          READER.pw_gid > 0 and (READER.pw_uid == UID if shared else READER.pw_uid not in (0, UID)), "disposable container roles")
     os.umask(0o077)
     sp.run(["install", "-d", "-o", "app", "-g", "app", "-m", "0755", "/run/uddl", listener_dir], check=True)
     for directory in (root, "/data/service", "/data/checkpoints", state, "/data/auto", catalog.parent,
@@ -165,31 +169,48 @@ def exercise(host, client, reg, digest, targets, count, again, snapshots, rid):
                 check(len(locations()) == i-count, "unexpected pre-open catalog registration")
                 print("DIRECT FIRST OPEN no client-provision",path.name)
         target = expect_database(targets[i])
-        expected = snapshots[i][0]["applied_event_count"] if again else 0
+        expected_event_count = snapshots[i][0]["applied_event_count"] if again else 0
         client.stdin.write(b"open\n")
         opened = line(client.stdout,end)
         if opened == "reconstruct":
-            s.projected(target,expected,end)
+            s.projected(target,expected_event_count,end)
             exchange(client,"ready","opened",end)
         else:
             check(opened == "opened","authenticated open")
         # Reconcile the original completed North request without resubmission.
-        cp = s.projected(target, expected, end, rid if again and i == 0 else None)
-        print('PASS projected', path.name, expected)
+        cp = s.projected(target, expected_event_count, end, rid if again and i == 0 else None)
+        print('PASS projected', path.name, expected_event_count)
         if again:
             check(cp == snapshots[i][0] and s.signed_history(target) == snapshots[i][1], "restart continuity")
         else:
             database_ready(path,target,cp,client,end)
-        check(len(locations()) == (2-count if again else max(0,i+1-count)) and host.poll() is None,
+        check(len(locations()) == (len(paths)-count if again else max(0,i+1-count)) and host.poll() is None,
               "registration count")
         print("PASS authenticated", path.name,"retained" if again else "new")
     s.check_layout(*paths)
-    expected = [t for t in targets[count:]]
+    catalog_targets = [t for t in targets[count:]]
     records = [json.loads(entry.read_bytes()) for entry in locations()]
     check(all(record["registry_id"] == reg["registry_id"] for record in records) and
-          all(sum(record["target"] == t for record in records) == 1 for t in expected) and
-          len({record["service_root"] for record in records}) == len(expected) and
-          len({record["checkpoint_root"] for record in records}) == len(expected), "independent catalog records")
+          all(sum(record["target"] == t for record in records) == 1 for t in catalog_targets) and
+          len({record["service_root"] for record in records}) == len(catalog_targets) and
+          len({record["checkpoint_root"] for record in records}) == len(catalog_targets), "independent catalog records")
+    if shared:
+        check(json.loads(out.read_bytes()) == reg, "registry changed")
+        for process in (host, client):
+            fields = Path(f"/proc/{process.pid}/status").read_text().splitlines()
+            effective, = [int(row.split()[2]) for row in fields if row.startswith("Uid:")]
+            check(process.poll() is None and effective == UID, "unexpected effective UID")
+        check(host.pid != client.pid, "expected separate processes")
+        if not again:
+            effects = s.seed(client, target, publication=True)
+            history = s.signed_history(target)
+            snapshots.append((s.projected(target, len(history)-1, end), history, effects))
+        else:
+            exchange(client, "read", "verified", end)
+            check(s.signed_history(target) == snapshots[0][1] and
+                  s.projected(target, expected_event_count, end) == snapshots[0][0], "read changed durable state")
+        print("PASS shared effective UID, distinct processes and read-only typed rows", again)
+        return
     if again:
         exchange(client,"read","verified",end)
         return
@@ -258,6 +279,43 @@ def observe_runtime(lock_fd, listening):
         check(stat.S_ISSOCK(endpoint.lstat().st_mode), "configured socket missing")
 
 
+def attribution(digest):
+    path = Path("/data/deployment/uddl-eventlog-installation.v1.json")
+    info = path.lstat()
+    check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "receipt type")
+    raw = path.read_bytes()
+    row = json.loads(raw)
+    check(row["service_account"] == {"kind": "POSIX_UID", "value": str(UID)} and
+          row["configuration_id"] == digest and row["eventlog_directory"] == str(state/"eventlog"),
+          "receipt attribution")
+    return info.st_dev, info.st_ino, info.st_ctime_ns, raw
+
+
+def new_writer(directory, component, sink, scope, previous, target=None):
+    starts, ready = {}, []
+    for path in directory.glob("*.jsonl"):
+        raw = path.read_bytes()
+        check(not raw or raw.endswith(b"\n"), "incomplete terminal event")
+        for line in raw.split(b"\n")[:-1]:
+            row = json.loads(line)
+            if row["component"] != component or row["writer_id"] in previous:
+                continue
+            check(row["sink"] == sink and row["writer_id"], "writer route")
+            if row["evidence_origin"] != "OBSERVED":
+                continue
+            if row["event"] == "COMPONENT_STARTED":
+                starts[row["writer_id"]] = int(row["sequence"])
+            if row["event"] == "COMPONENT_READY" and row["details"]["ready_scope"] == scope:
+                if target:
+                    check(row["database_id"] == target["instance_id"] and row["location_id"], "reader attribution")
+                ready.append(row)
+    matched = {r["writer_id"] for r in ready if r["writer_id"] in starts and
+               int(r["sequence"]) > starts[r["writer_id"]]}
+    check(len(matched) == 1, "missing or ambiguous fresh startup sequence")
+    writer, = matched
+    return writer
+
+
 def main(count):
     reg,digest = install(count)
     lock_fd = os.open(host_lock, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -268,9 +326,12 @@ def main(count):
 
 
 def clean_restart(count, reg, digest, lock_fd):
-    rid = str(uuid4())
+    rid = None if shared else str(uuid4())
     targets = [r["target"] for r in reg["databases"]]
     snapshots = []
+    if shared:
+        binding = attribution(digest)
+        writers = set()
     for again in (False, True):
         check(invoke("verify") == digest, "protected installation changed")
         observe_runtime(lock_fd, False)
@@ -279,7 +340,7 @@ def clean_restart(count, reg, digest, lock_fd):
             receipt = json.loads(line(host.stdout,time.monotonic()+90))
             check(receipt["ok"] and receipt["operation"] == "service.host_created" and
                   receipt["registry_id"] == reg["registry_id"] and not receipt["degraded"] and
-                  receipt["configured_contexts"] == count and receipt["contexts"] == (2 if again else count),
+                  receipt["configured_contexts"] == count and receipt["contexts"] == (len(paths) if again else count),
                   "healthy host")
             observe_runtime(lock_fd, True)
             print("PASS HOST contexts",receipt["contexts"])
@@ -306,14 +367,27 @@ def clean_restart(count, reg, digest, lock_fd):
             observe_runtime(lock_fd, False)
             s.check_layout(*paths, live=False)
             print("PASS stopped", "retained" if again else "initial")
+        if shared:
+            check(invoke("verify") == digest and attribution(digest) == binding, "receipt changed")
+            service = new_writer(state/"eventlog", "LEDGER_SERVICE", "SERVICE", "HOST", writers)
+            reader = new_writer(paths[0]/"eventlog", "SQLITE_FORK", "DATABASE", "DATABASE", writers, targets[0])
+            check(service != reader, "shared writer identity")
+            if not again:
+                for directory, sink, component, event, writer in (
+                        (state, "SERVICE", "LEDGER_SERVICE", "PUBLICATION_ACK_SENT", service),
+                        (paths[0], "DATABASE", "SQLITE_FORK", "PUBLICATION_ACK_RECEIVED", reader)):
+                    rows = list(s.publication_records(directory/"eventlog", sink, component, {event}))
+                    check(rows and all(r["writer_id"] == writer for r in rows), "ACK writer attribution")
+            writers.update((service, reader))
+            print("PASS distinct service and database writers", service, reader)
     for t,(_,_,effects) in zip(targets,snapshots):
         target = expect_database(t)
         s.publication_test(target,state/"eventlog",effects)
         for record in s.publication_records(s.ROOT/"eventlog","DATABASE","SQLITE_FORK",
                                             {"COMPONENT_READY","MUTATION_FROZEN","PUBLICATION_ACK_RECEIVED"}):
             check(record["database_id"] == t["instance_id"],"log cross-routing")
-    print("PASS restart retained both, independent publication ACK and log custody", count)
+    print("PASS shared restart" if shared else "PASS restart retained both", "independent publication ACK and log custody", count)
 
 
 if __name__ == "__main__":
-    main(int(sys.argv[1]))
+    main(1 if shared else int(sys.argv[1]))
