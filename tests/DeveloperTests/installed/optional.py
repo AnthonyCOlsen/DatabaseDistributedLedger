@@ -1,4 +1,5 @@
 """Fresh installed Linux optional catalog test, invoked only by the offline runner."""
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -242,19 +243,21 @@ def exercise(host, client, reg, digest, targets, count, again, snapshots, rid):
     s.check_layout(*paths)
     print("PASS concurrent COMMIT independent signed effects and distinct typed reads")
     north = expect_database(targets[0])
-    ack = s.manage("instance","replay","--replay-id",rid)
-    check(ack["target"] == north and ack["request_durable"] and ack["replay_id"] == rid,"replay ACK")
-    exchange(client,"blocked","isolated",end)
-    p,item = s.status(north,end,rid)
-    check(item["state"] != "completed" and p["read_gate"] ==
-          {"state":"blocked","reason":"REPLAY_IN_PROGRESS"}, "replay guard")
-    south = expect_database(targets[1])
-    check(s.status(south,end)[0]["applied_checkpoint"] == snapshots[1][0],"south disrupted")
-    print("PASS North blocked and retired, South fresh and existing read with unchanged checkpoint")
-    exchange(client,"release","released",end)
-    expect_database(targets[0])
-    cp = snapshots[0][0]
-    fresh = s.projected(north,cp["applied_event_count"],end,rid)
+    watch = s.watch_replay_stage(rid, paths[0].with_suffix(".DLDB"), paths[1]) if count == 2 else nullcontext()
+    with watch:
+        ack = s.manage("instance","replay","--replay-id",rid)
+        check(ack["target"] == north and ack["request_durable"] and ack["replay_id"] == rid,"replay ACK")
+        exchange(client,"blocked","isolated",end)
+        p,item = s.status(north,end,rid)
+        check(item["state"] != "completed" and p["read_gate"] ==
+              {"state":"blocked","reason":"REPLAY_IN_PROGRESS"}, "replay guard")
+        south = expect_database(targets[1])
+        check(s.status(south,end)[0]["applied_checkpoint"] == snapshots[1][0],"south disrupted")
+        print("PASS North blocked and retired, South fresh and existing read with unchanged checkpoint")
+        exchange(client,"release","released",end)
+        expect_database(targets[0])
+        cp = snapshots[0][0]
+        fresh = s.projected(north,cp["applied_event_count"],end,rid)
     check(fresh["generation"] != cp["generation"] and fresh["history_revision"] == cp["history_revision"],
           "replay continuity")
     snapshots[0][0] = fresh
@@ -316,11 +319,33 @@ def new_writer(directory, component, sink, scope, previous, target=None):
     return writer
 
 
+def check_inventory(events, watches):
+    images = {wd: p.name + ".DLDB" for wd, p in zip(watches[1:], paths)}
+    published = False
+    for wd, mask, _, name in events:
+        if wd == watches[0]:
+            check(name in images.values() and mask in (s.CREATE, s.MOVED_TO), "transient sibling")
+            if name == images[watches[1]] and mask == s.MOVED_TO:
+                published = True
+        else:
+            check(not any(name.startswith(other) for key, other in images.items() if key != wd),
+                  "cross-target companion")
+    check(published, "missing North publication in continuous inventory")
+
+
 def main(count):
     reg,digest = install(count)
     lock_fd = os.open(host_lock, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
-        clean_restart(count, reg, digest, lock_fd)
+        if count == 2:
+            # Both support roots exist before first launch. Watch through
+            # first open, concurrent writes, checkpoint, replay and restart.
+            with s.watch_directories(root, *paths) as (fd, watches):
+                clean_restart(count, reg, digest, lock_fd)
+                check_inventory(s.replay_events(fd, watches[1:]), watches)
+                print("PASS continuous two-target parent and support directory inventory")
+        else:
+            clean_restart(count, reg, digest, lock_fd)
     finally:
         os.close(lock_fd)
 

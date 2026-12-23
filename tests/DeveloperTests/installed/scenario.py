@@ -330,7 +330,7 @@ MOVED_FROM, MOVED_TO = 0x40, 0x80
 EVENT = struct.Struct("=iIII")
 
 
-def replay_events(fd):
+def replay_events(fd, support=()):
     while True:
         try:
             data = os.read(fd, 65536)
@@ -341,6 +341,9 @@ def replay_events(fd):
         while offset < len(data):
             watch, mask, cookie, size = EVENT.unpack_from(data, offset)
             offset += EVENT.size
+            # Support roots also see ordinary subdirectory lifecycle (STAT rotation).
+            if watch in support:
+                mask &= ~0x40000000  # IN_ISDIR
             # Overflow, lost watches, directory changes and self events fail closed.
             check(mask in (CREATE, DELETE, MOVED_FROM, MOVED_TO) and
                   0 < size <= len(data) - offset, f"invalid replay event {mask:#x}")
@@ -349,7 +352,7 @@ def replay_events(fd):
             yield watch, mask, cookie, name
 
 
-def check_replay_events(events, private, parent):
+def check_replay_events(events, private, parent, image):
     stage = None
     active, observed = set(), set()
     move = None
@@ -357,7 +360,7 @@ def check_replay_events(events, private, parent):
     for watch, mask, cookie, name in events:
         if watch == parent:
             check(not published and move and mask == MOVED_TO and cookie == move and
-                  name == DB.name, "unexpected database sibling event")
+                  name == image.name, "unexpected database sibling event")
             published = True
         elif watch == private and not move:
             if stage is None:
@@ -383,11 +386,8 @@ def check_replay_events(events, private, parent):
 
 
 @contextmanager
-def watch_replay_stage(rid):
-    # Arm before RELEASE. Drain after the matching completed replay, without
-    # polling, opening a database file or altering service-owned resources.
+def watch_directories(*directories):
     libc = ctypes.CDLL(None, use_errno=True)
-    stage = ROOT / ".uddl-wal-stages"
     fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
     if fd < 0:
         raise OSError(ctypes.get_errno(), "inotify_init1")
@@ -395,18 +395,27 @@ def watch_replay_stage(rid):
         # IN_ONLYDIR | IN_DONT_FOLLOW | IN_DELETE_SELF | IN_MOVE_SELF
         mask = 0x03000c00 | CREATE | DELETE | MOVED_FROM | MOVED_TO
         watches = []
-        for directory in (stage, ROOT.parent):
+        for directory in directories:
             wd = libc.inotify_add_watch(fd, os.fsencode(directory), mask)
             if wd < 0:
                 raise OSError(ctypes.get_errno(), "inotify_add_watch", directory)
             watches.append(wd)
-        check(watches[0] != watches[1], "aliased replay directories")
-        yield
-        check_replay_events(replay_events(fd), *watches)
-        check(not any(stage.iterdir()), "residual replay stage")
-        print("STAGED", rid, "private WAL and SHM removed, matched database rename, no extra siblings")
+        check(len(set(watches)) == len(watches), "aliased watch directories")
+        yield fd, watches
     finally:
         os.close(fd)
+
+
+@contextmanager
+def watch_replay_stage(rid, image, *idle):
+    # Any event in another target's staging area is an unexpected watch.
+    stages = [p / ".uddl-wal-stages" for p in (image.with_suffix(""), *idle)]
+    with watch_directories(stages[0], image.parent, *stages[1:]) as (fd, watches):
+        check(all(not any(p.iterdir()) for p in stages), "pre-existing replay stage")
+        yield
+        check_replay_events(replay_events(fd), *watches[:2], image)
+        check(all(not any(p.iterdir()) for p in stages), "residual replay stage")
+        print("STAGED", rid, image.name, "private WAL and SHM removed, matched rename, no extra siblings")
 
 
 def inspect_publication(cut):
@@ -560,7 +569,7 @@ def replay_test(client, channel, target, interruption, point):
                 raise
         require(retained is None, "HOLD no endpoint remediation")
         return original, history, rid, identity, cut
-    with watch_replay_stage(rid):
+    with watch_replay_stage(rid, DB):
         frame("RELEASED", f"RELEASE {run}")
         print("RELEASED", rid)
 
@@ -572,6 +581,7 @@ def replay_test(client, channel, target, interruption, point):
     exchange(client, "recovered", "verified", end)
     check(signed_history(target) == history, "replay changed signed originals")
     print("Reconstructed generation", current["generation"], "three typed rows, signed history unchanged")
+    return rid, original["generation"], current["generation"]
 
 
 def publication_records(directory, sink, component, events):
@@ -583,6 +593,50 @@ def publication_records(directory, sink, component, events):
                 if row["event"] in events:
                     check(row["sink"] == sink and row["component"] == component, "wrong publication route")
                     yield row
+
+
+def replay_admissions(target, rid, old, fresh, location):
+    # One serial client, one held replay. Ignore any bootstrap OPEN refusal
+    # before retirement. Fork decisions carry attempt IDs, not replay IDs.
+    rows = list(publication_records(ROOT / "eventlog", "DATABASE", "SQLITE_FORK",
+                                    {"SQL_ADMISSION_DECIDED", "COMPONENT_READY"}))
+    ready = [r for r in rows if r["event"] == "COMPONENT_READY" and r["location_id"] == location
+             and r["database_id"] == target["instance_guid"] and r["evidence_origin"] == "OBSERVED"]
+    writers = {r["writer_id"] for r in ready}
+    check(len(writers) == 1, "missing or ambiguous fork writer")
+    writer, = writers
+    check(writer and location, "missing fork binding")
+    decisions = sorted((r for r in rows if r["event"] == "SQL_ADMISSION_DECIDED" and
+                        r["writer_id"] == writer), key=lambda r: int(r["sequence"]))
+    retired = [r for r in decisions if r["details"]["disposition"] == "REFUSE_RETIRED"]
+    check(len(retired) == 2, "missing or ambiguous retired decisions")
+    prepare, step = retired
+    i, j = decisions.index(prepare), decisions.index(step)
+    check(i > 0 and j == i + 2 and j + 1 < len(decisions), "unexpected replay admission order")
+    prior, busy, reopened = decisions[i-1], decisions[i+1], decisions[j+1]
+    window = decisions[i-1:j+2]
+    check(len({int(r["sequence"]) for r in window}) == 5 and
+          all(r["evidence_origin"] == "OBSERVED" and r["database_id"] == target["instance_guid"]
+              and r["connection_id"] and r["attempt_id"] for r in window) and
+          len({r["attempt_id"] for r in window}) == 5, "ambiguous fork decisions")
+    check(prior["connection_id"] == prepare["connection_id"] == step["connection_id"] and
+          len({r["connection_id"] for r in (prepare, busy, reopened)}) == 3 and step["statement_id"],
+          "wrong retained reader, probe or fresh connection")
+    for r, op, generation in ((prior, "PREPARE", old), (reopened, "OPEN", fresh)):
+        d = r["details"]
+        check(r["location_id"] == location and r["generation_id"] == generation and
+              d["operation"] == op and d["disposition"] == "ADMIT" and d["gate_state"] == "OPEN" and
+              d["generation_available"] is True, "wrong admission generation")
+    for r, op, code, reason, diagnostic in (
+            (prepare, "PREPARE", 4, "REFUSE_RETIRED", "REPLAY_CONNECTION_RETIRED"),
+            (busy, "OPEN", 5, "REFUSE_REPLAY", "REPLAY_IN_PROGRESS"),
+            (step, "FIRST_STEP", 4, "REFUSE_RETIRED", "REPLAY_CONNECTION_RETIRED")):
+        check(r["details"]["generation_available"] is False and r["generation_id"] is None and
+              (r["location_id"] == location or
+              (r is busy and r["location_id"] is None)) and r["details"] == dict(
+                  operation=op, disposition=reason, gate_state="BLOCKED", generation_available=False,
+                  native_primary=code, native_extended=code, diagnostic=diagnostic), "native refusal mismatch")
+        print("ADMISSION", rid, writer, r["sequence"], r["connection_id"], r["attempt_id"], op, code, diagnostic)
 
 
 def envelopes(records, manifest):
@@ -704,8 +758,7 @@ def exercise(target, channel, mode, interruption=None, point=None):
             effects = seed(client, target, publication=True)
         elif mode == "replay" or interruption:
             effects = replay_test(client, channel, target, interruption, point)
-            if interruption:
-                effects = (*effects, location)
+            effects = (*effects, location)
         else:
             client.stdin.write(b"close\n")
         check(client.wait(timeout=30) == 0, "native shutdown")
@@ -975,6 +1028,8 @@ def main(mode):
         # ACK_SENT can be appended after the fork returns. Inspect both drained
         # writers, never compare clocks or assume delivery from a send alone.
         publication_test(target, Path(launch["service_eventlog"]), effects)
+    if mode == "replay":
+        replay_admissions(target, *effects)
     print("PASS", mode)
 
 
