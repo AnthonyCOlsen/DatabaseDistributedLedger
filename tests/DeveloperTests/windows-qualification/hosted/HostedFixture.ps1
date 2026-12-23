@@ -372,9 +372,37 @@ try {
     [FreshDirectory]::Create("$root\client",'Operator')
     [IO.File]::Copy($client,"$root\client\snapshot.exe",$false)
     Invoke-Observer 'preflight' 120
-    $phase='SERVICE_CONTEXT'
-    $probe=[ReceiptNative]::LocalServiceIdentity()
-    try { Need ($probe.User.Value -ceq $sid) } finally { $probe.Dispose() }
+    $phase='SERVICE_CONTEXT_ACQUIRE'
+    try { $probe=[ReceiptNative]::LocalServiceIdentity() }
+    catch {
+        # Report only the pinned helper's failure category and bounded native error.
+        $cause=$_.Exception
+        while (($cause -is [Management.Automation.MethodInvocationException] -or
+                $cause -is [Reflection.TargetInvocationException]) -and $null -ne $cause.InnerException) {
+            $cause=$cause.InnerException
+        }
+        if ($cause.GetType() -eq [ComponentModel.Win32Exception]) {
+            $phase='SERVICE_CONTEXT_LOGON'
+            $native=$cause.NativeErrorCode
+            if ($native -ge 1 -and $native -le 65535) { $phase+='_WIN32_'+$native }
+        } elseif ($cause -is [InvalidOperationException] -and $cause.Message -ceq 'Invalid LocalService token.') {
+            $phase='SERVICE_CONTEXT_INVALID_TOKEN'
+        } elseif ($cause -is [ArgumentException] -or $cause -is [Security.SecurityException]) {
+            $phase='SERVICE_CONTEXT_IDENTITY'
+        } elseif ($cause -is [DllNotFoundException] -or $cause -is [EntryPointNotFoundException] -or
+                  $cause -is [BadImageFormatException] -or $cause -is [Runtime.InteropServices.MarshalDirectiveException]) {
+            $phase='SERVICE_CONTEXT_INTEROP'
+        }
+        throw
+    }
+    $phase='SERVICE_CONTEXT_SID_READ'
+    try {
+        $observedSid=$probe.User.Value
+        $phase='SERVICE_CONTEXT_SID_MISMATCH'
+        Need ($observedSid -ceq $sid)
+        $phase='SERVICE_CONTEXT_DISPOSE'
+    } finally { $probe.Dispose() }
+    $phase='SERVICE_CONTEXT_STATUS'
     Status 'NON_SERVICE_PREFLIGHT_VERIFIED'
     $phase='REGISTER'
     Assert-Owner

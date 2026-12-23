@@ -80,7 +80,7 @@ jobs:
             'controller.py' = '3E1EF1EE79ED093FB54D6B541DB279227C9B020DC8CC31CDE54A007A315C7740'
             'evidence.py' = '49AAE2D73A69D6E2145B797691D84AD8224B7451E58CEE5EAB6DE58726E6407B'
             'FreshDirectory.cs' = '3DB817EFCA1C039F490A824ED8B8CACE1C5BD18E8C21E91C399D25790E097E2D'
-            'HostedFixture.ps1' = 'C962002744900D66EE9BA1B61855A60D8D32B1780484AA11CEC08C37C700ADA2'
+            'HostedFixture.ps1' = '692A874E7426856BB66C4AA52EB054E7E9B4263E5D7309BC3BD96F24091503E9'
             'Observe.ps1' = '8E2E4037586739099627333A4975A26FEDC066F0BA5290E6E72FA86C8E3BA7A4'
             'OfflineSetup.cs' = 'E838BDD06EDF711417F01AB3E888A5BBFC751145C3149BFA75DD79C669E48EE4'
             'owner_preflight.py' = 'DB5E3E682FCDA752A52658FA2B9120873F75A12CE08DD7D7586F7684F43BD9A8'
@@ -282,6 +282,6 @@ jobs:
         run: |
           $ErrorActionPreference='Stop'
           $controller=Join-Path $env:GITHUB_WORKSPACE 'testsuite\tests\DeveloperTests\windows-qualification\hosted\HostedFixture.ps1'
-          if ((Get-FileHash -LiteralPath $controller).Hash -cne 'C962002744900D66EE9BA1B61855A60D8D32B1780484AA11CEC08C37C700ADA2') { throw 'Controller drift' }
+          if ((Get-FileHash -LiteralPath $controller).Hash -cne '692A874E7426856BB66C4AA52EB054E7E9B4263E5D7309BC3BD96F24091503E9') { throw 'Controller drift' }
           & $controller -Package (Join-Path $PWD 'artifacts\wal-pilot\package') -ManifestSha $env:MANIFEST_PIN -ClientSha $env:CLIENT_PIN
           if ($LASTEXITCODE -ne 0) { throw 'HOLD lifecycle' }
