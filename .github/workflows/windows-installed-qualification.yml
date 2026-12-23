@@ -80,9 +80,9 @@ jobs:
             'controller.py' = '3E1EF1EE79ED093FB54D6B541DB279227C9B020DC8CC31CDE54A007A315C7740'
             'evidence.py' = '49AAE2D73A69D6E2145B797691D84AD8224B7451E58CEE5EAB6DE58726E6407B'
             'FreshDirectory.cs' = '3DB817EFCA1C039F490A824ED8B8CACE1C5BD18E8C21E91C399D25790E097E2D'
-            'HostedFixture.ps1' = '7D4CB80500D2DB288A810D1CA5E426E0B6999707C6E65940FFD54B5A1DA1A5BD'
+            'HostedFixture.ps1' = '4FF8438A782752D044259140FF4D10F0A4F4771CD47E54B5CAFF5B27FC427AB3'
             'Observe.ps1' = '8E2E4037586739099627333A4975A26FEDC066F0BA5290E6E72FA86C8E3BA7A4'
-            'OfflineSetup.cs' = 'A2024975131ABFD0775CAC61A77160879F78049A85246A153E09CA97B8928794'
+            'OfflineSetup.cs' = 'EFFC8C46284909B93F8A157DA65D44D9E9943C503336EC6DABE9D086C9299C6A'
             'owner_preflight.py' = '28F3455A19EEE422BE9793757675993FA12CFECE2CC05E7E02E957AB004D8ED4'
             'runner.py' = 'E33DE2076322C5A32637BA0B3B8553E177384A043F48CDD255FC80565C95009E'
           }
@@ -282,6 +282,6 @@ jobs:
         run: |
           $ErrorActionPreference='Stop'
           $controller=Join-Path $env:GITHUB_WORKSPACE 'testsuite\tests\DeveloperTests\windows-qualification\hosted\HostedFixture.ps1'
-          if ((Get-FileHash -LiteralPath $controller).Hash -cne '7D4CB80500D2DB288A810D1CA5E426E0B6999707C6E65940FFD54B5A1DA1A5BD') { throw 'Controller drift' }
+          if ((Get-FileHash -LiteralPath $controller).Hash -cne '4FF8438A782752D044259140FF4D10F0A4F4771CD47E54B5CAFF5B27FC427AB3') { throw 'Controller drift' }
           & $controller -Package (Join-Path $PWD 'artifacts\wal-pilot\package') -ManifestSha $env:MANIFEST_PIN -ClientSha $env:CLIENT_PIN
           if ($LASTEXITCODE -ne 0) { throw 'HOLD lifecycle' }

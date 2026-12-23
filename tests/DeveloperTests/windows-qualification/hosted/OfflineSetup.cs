@@ -21,6 +21,8 @@ static class OfflineSetup
     static Phase phase = Phase.Dispatch;
     static void Require(bool ok) { if (!ok) throw new InvalidOperationException(); }
 
+    static int provisionFailure = (int)Phase.Provision;
+
     static JsonElement Call(bool service, params string[] args)
     {
         using var output = new StringWriter();
@@ -28,10 +30,62 @@ static class OfflineSetup
         int exit = service
             ? LedgerServiceManagement.Run(args, output, error, CancellationToken.None)
             : Management.Run(args, output, error);
+        if (phase == Phase.Provision)
+        {
+            if (exit != 0)
+                provisionFailure = ProvisionError(exit, output);
+            else
+                provisionFailure = error.GetStringBuilder().Length != 0 ? 80002 : 80003;
+        }
         Require(exit == 0 && error.ToString().Length == 0);
         var result = JsonSerializer.Deserialize<JsonElement>(output.ToString());
         Require(result.GetProperty("ok").GetBoolean());
         return service ? result : result.GetProperty("data");
+    }
+
+    // Phase 8 only. SCM 8EOCC carries exit category E, outcome O and a
+    // closed code index CC. No error text or receipt values leave this process.
+    static readonly string[] ProvisionCodes = {
+        "OTHER", "ADMINISTRATION_FAILED", "INVALID_ARGUMENT", "SERVICE_CONFIGURATION_UNAVAILABLE",
+        "SERVICE_IDENTITY_REQUIRED", "SERVICE_REGISTRY_INVALID", "SERVICE_BINDING_MISMATCH",
+        "SERVICE_STORAGE_UNTRUSTED", "DUPLICATE_INSTANCE", "IDENTITY_MISMATCH", "GENESIS_CONFLICT",
+        "RESOURCE_LIMIT", "INTERRUPTED", "IO_ERROR", "INTERNAL_ERROR", "ACCESS_DENIED", "OUTPUT_EXISTS",
+        "DURABILITY_UNCERTAIN", "RECOVERY_REQUIRED", "SERVICE_SETUP_RECOVERY_REQUIRED",
+        "PROJECTOR_NOT_INSTALLED", "PROJECTION_ENGINE_MISMATCH", "PROJECTION_STAGE_INVALID",
+        "PROJECTION_RECOVERY_REQUIRED", "JOURNAL_CREDENTIAL_UNAVAILABLE", "CHECKPOINT_CONFLICT",
+        "CHECKPOINT_IDENTITY_MISMATCH", "CHECKPOINT_INVALID", "CHECKPOINT_MISSING",
+        "CHECKPOINT_ROLLBACK", "CHECKPOINT_UNKNOWN", "LEDGER_HISTORY_INCOMPLETE",
+        "LEDGER_IDENTITY_MISMATCH", "HISTORY_EVIDENCE_UNAVAILABLE", "CONFIG_CORRUPT",
+        "UNSUPPORTED_PLATFORM", "EVENT_LOG_PERSISTENCE_FAILED", "REQUEST_CONFLICT",
+        "REQUEST_EVIDENCE_INVALID", "REQUEST_EVIDENCE_UNAVAILABLE", "REQUEST_RECOVERY_REQUIRED",
+        "BLOCK_GUID_CONFLICT", "DEPENDENCY_UNRESOLVED", "CONFIG_IDENTITY_MISMATCH", "CONFIG_LOAD_FAILED",
+        "CONFIG_PUBLICATION_UNCERTAIN", "LOCATION_UNAVAILABLE", "LOCATION_IDENTITY_UNAVAILABLE",
+        "UNSUPPORTED_VERSION", "GENESIS_MISMATCH", "GENESIS_BINDING_INCOMPLETE", "HASH_MISMATCH",
+        "LEDGER_HISTORY_CORRUPT", "HISTORY_CHECKPOINT_UNKNOWN", "BAD_SIGNATURE", "BAD_FRAME",
+        "NOT_AUTHORIZED", "AUTHORITY_UNRESOLVED", "RECOVERY_UNCERTAIN", "DATABASE_PROOF_INVALID",
+        "DATABASE_PROOF_REQUIRED", "SERVICE_OPERATION_REQUIRED", "SERVICE_ROUTING_REQUIRED"
+    };
+
+    static int ProvisionError(int exit, StringWriter output)
+    {
+        int prefix = 80000 + (exit is >= 1 and <= 6 ? exit : 9) * 1000;
+        try
+        {
+            if (output.GetStringBuilder().Length > 4096) return prefix + 301;
+            using var doc = JsonDocument.Parse(output.ToString(), new JsonDocumentOptions { MaxDepth = 4 });
+            var row = doc.RootElement;
+            if (row.ValueKind != JsonValueKind.Object ||
+                row.EnumerateObject().Select(p => p.Name).Distinct().Count() != row.EnumerateObject().Count() ||
+                row.GetProperty("operation").GetString() != "service.provision" ||
+                row.GetProperty("ok").GetBoolean() || row.GetProperty("code").GetString() is not { Length: > 0 } code)
+                return prefix + 302;
+            int outcome = !row.TryGetProperty("outcome", out var value) ? 0 :
+                value.ValueKind != JsonValueKind.String ? 4 :
+                value.GetString() switch { "not_started" => 1, "possible_effect" => 2, _ => 4 };
+            return prefix + outcome * 100 + Math.Max(0, Array.IndexOf(ProvisionCodes, code));
+        }
+        catch (JsonException) { return prefix + 303; }
+        catch (Exception) { return prefix + 302; }
     }
 
     static void Fresh(string path, string sid)
@@ -85,10 +139,13 @@ static class OfflineSetup
         }
         Report(StartPending);
         phase = Phase.Provision;
+        provisionFailure = 80001;
         var provision = Call(true, "service","provision","--registry",input);
+        provisionFailure = 80004;
         Require(provision.GetProperty("operation").GetString() == "service.provision" &&
             provision.GetProperty("registry_id").GetGuid() == id && provision.GetProperty("outcome").GetString() == "provisioned" &&
             provision.GetProperty("activation").GetString() == "not_started" && provision.GetProperty("publication").GetString() == "not_implied");
+        provisionFailure = 80005;
         Report(StartPending);
         phase = Phase.RegistryPublish;
         var result = Call(true, "service","registry-publish","--input",input,"--output",registry);
@@ -213,7 +270,7 @@ static class OfflineSetup
             Require(Stop.Wait(TimeSpan.FromSeconds(120)) && stopReported);
             result = 0;
         }
-        catch { result = (int)phase; }
+        catch { result = phase == Phase.Provision ? provisionFailure : (int)phase; }
         finally
         {
             if (handle != IntPtr.Zero)
