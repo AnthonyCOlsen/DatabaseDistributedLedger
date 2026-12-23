@@ -1,4 +1,4 @@
-/* Private, build-only Windows module component. Caller must already have
+/* Windows module component. Caller must already have
 ** verified the operator-selected canonical non-link package path and pin.
 ** This does not supply package selection, digest verification or admission. */
 #include <windows.h>

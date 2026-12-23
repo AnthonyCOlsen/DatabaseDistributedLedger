@@ -1,15 +1,18 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Reflection;
 using System.Text;
 
-// Private one-request candidate only. No configuration can enable the Windows path.
 sealed partial record Query
 {
-    private static bool WindowsDispatchEnabled => false;
-    // No Windows package is approved here. Empty build pins always refuse.
-    private const string HelperSha256 = "";
-    private const string LibrarySha256 = "";
+    // Pins are emitted by the package build, never supplied by a request.
+    private static string PackagePin(string key) =>
+        typeof(Query).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
+            .SingleOrDefault(item => item.Key == key)?.Value ?? "";
+
+    private static readonly string HelperSha256 = PackagePin("UddlMcpHelper");
+    private static readonly string LibrarySha256 = PackagePin("UddlMcpReader");
 
     private static void RequireLocalFile(string path)
     {
@@ -74,32 +77,41 @@ sealed partial record Query
 
     private async Task<string> ExecuteWindows(Target target, CancellationToken cancel)
     {
-        if (!WindowsDispatchEnabled || HelperSha256.Length != 64 || LibrarySha256.Length != 64)
+        if (HelperSha256.Length != 64 || LibrarySha256.Length != 64)
             throw new Rejected("UNAVAILABLE");
         RequireHealthyLauncher();
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         deadline.CancelAfter(TimeSpan.FromSeconds(15));
-        string helper = Path.Combine(AppContext.BaseDirectory, "uddl-read.exe");
-        var command = WindowsCommand(target, helper);
-        var child = new OwnedChild(new Process { StartInfo = command });
+        var child = StartWindows(target, deadline.Token, cancel);
+        var result = await Exchange(child, deadline.Token, cancel);
+        cancel.ThrowIfCancellationRequested();
+        if (deadline.IsCancellationRequested) throw new Rejected("LIMIT");
+        return result;
+    }
+
+    private static OwnedChild StartWindows(Target target, CancellationToken deadline, CancellationToken cancel)
+    {
+        OwnedChild? child = null;
         try
         {
+            string helper = Path.Combine(AppContext.BaseDirectory, "uddl-read.exe");
+            child = new OwnedChild(new Process { StartInfo = WindowsCommand(target, helper) });
             child.Image = Pin(helper, HelperSha256);
             child.Library = Pin(target.Library, LibrarySha256);
             cancel.ThrowIfCancellationRequested();
             if (deadline.IsCancellationRequested) throw new Rejected("LIMIT");
             RequireHealthyLauncher();
             if (!child.Start()) throw new Rejected("UNAVAILABLE");
+            return child;
         }
-        catch
+        catch (Exception error)
         {
-            child.Dispose(); // No successful Start. Exchange owns every started child.
+            child?.Dispose(); // Exchange owns every successfully started child.
+            if (error is IOException or UnauthorizedAccessException or ArgumentException or
+                NotSupportedException or System.ComponentModel.Win32Exception)
+                throw new Rejected("UNAVAILABLE");
             throw;
         }
-        var result = await Exchange(child, deadline.Token, cancel);
-        cancel.ThrowIfCancellationRequested();
-        if (deadline.IsCancellationRequested) throw new Rejected("LIMIT");
-        return result;
     }
 
     private interface IChild : IDisposable

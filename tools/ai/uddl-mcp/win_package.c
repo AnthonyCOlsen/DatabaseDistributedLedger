@@ -1,4 +1,4 @@
-/* Isolated x64 package review. Windows request dispatch is disabled.
+/* One request per x64 process with a build-pinned registered reader.
 ** The operator must still protect and validate the canonical paths and
 ** their parents. Pin the file before loading it and keep its handle open. */
 #define WIN32_LEAN_AND_MEAN
@@ -42,7 +42,7 @@ done:
 
 #include "read.c"
 
-/* Compile-only interface for a future single-request process. The module
+/* Single-request process. The module
 ** and pin handle stay valid until process exit, including failure to close
 ** a SQLite handle. Never use this in a persistent or concurrent caller. */
 static int uddlPackagedRead(const WCHAR *library, const char *database){
@@ -101,10 +101,6 @@ static int uddlWindowsRequest(int argc, WCHAR **argv){
     return result;
 }
 
-/* The build and its environment cannot enable dispatch. */
-static BOOL uddlWindowsDispatchEnabled(void){ return FALSE; }
-
 int wmain(int argc, WCHAR **argv){
-    if (!uddlWindowsDispatchEnabled()) return 4;
     return uddlWindowsRequest(argc,argv);
 }

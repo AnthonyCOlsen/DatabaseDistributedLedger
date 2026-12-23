@@ -1,12 +1,12 @@
 # UDDL read-only MCP proof
 
-Private Linux x64 stdio adapter for an already provisioned, healthy, authenticated
+Private x64 stdio adapter for an already provisioned, healthy, authenticated
 UDDL projection. It does not provision a database, expose a network listener or
 change clients' settings. Run only as the ordinary authorized application user
 with a trusted package and a trusted local MCP client. A query can read all
 accessible main tables. Do not send results to an external model without approval.
 
-## Build and run
+## Linux build and run
 
 From this directory in the pinned checkout, set WORK to a fresh private build
 directory and PACKAGE to the trusted installed UDDL package directory. Use .NET
@@ -83,12 +83,19 @@ The client receives fixed error codes. Native diagnostic text stays private.
 - LIMIT covers the execution budget and oversized results. Native interruption
   without a local progress cutoff maps to INTERRUPTED.
 
-## Windows x64 component checks
+## Windows x64 package and component checks
 
-Both Windows dispatch gates remain closed pending qualification against a
-real Windows WAL database and approved package hashes. The managed launcher
-returns UNAVAILABLE. The native package entry exits with code 4 before loading
-a DLL. Neither gate can be enabled by configuration.
+Windows runtime qualification is pending. In the same x64 developer shell
+as the verified registered WAL build, run
+`./build-windows-package.ps1 -WalRoot <build-root> -ReaderSha256 <verified-reader-digest> -OutputRoot <fresh-absolute-directory>`.
+Use the independently verified registered pair and its original build receipt.
+Keep the resulting server folder separate from the WAL package. Independently
+retain the SHA-256 of `mcp-package.json` and verify its complete file inventory
+before launching `dotnet <server>/Uddl.Mcp.dll`. Protect the package and its
+parent directories. Set UDDL_LIBRARY to the installed sqlite3.dll,
+UDDL_LIBRARY_SHA256 to its approved digest and UDDL_DATABASE to the absolute
+local .DLDB path. The helper and reader digests are embedded in the managed
+assembly. A build without these pins returns UNAVAILABLE for Windows queries.
 
 From an x64 Visual Studio developer PowerShell, run
 `./tests/windows-native.ps1 -SqliteInclude <absolute-header-directory> -OutputRoot <fresh-absolute-directory>`
@@ -96,7 +103,7 @@ to build native policy diagnostics and a test package with an impossible
 library size pin. Add `-BuildOnly` to compile and link both targets without
 running them. The default also runs diagnostics and expects exit code 4
 from the package with no arguments. Missing arguments alone would produce
-the same code, so this smoke test cannot establish gate enforcement or live
+the same code, so this smoke test cannot establish package identity or live
 query support. Neither mode needs a database or loads a SQLite module.
 The separate `build-windows-components.ps1` check requires the locked managed
 packages and their analyzers.

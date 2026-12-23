@@ -1,9 +1,9 @@
-// One request, one native UDDL runtime, no SQL writes. Linux x64, little endian.
+// One request, one native UDDL runtime, no SQL writes. Linux and Windows x64, little endian.
 // Exit 2 = refused, 3 = budget, 4 = unavailable. 5 = interrupted, 6 = busy, 7 = query failed.
 // Partial output is never returned.
 #if defined(_WIN32)
 #if !defined(UDDL_MCP_WIN_COMPONENT_ONLY)
-#error Windows UDDL MCP runtime is unavailable
+#error Use the pinned Windows package entry point
 #endif
 #define WIN32_LEAN_AND_MEAN
 #include "win_module.inc"
@@ -150,7 +150,7 @@ static int run_readonly(const char *database) {
 }
 
 #if defined(_WIN32)
-/* Non-serving compile contract only. The one-request owner must supply
+/* The one-request owner must supply
 ** the pinned, identity-checked module and canonical operator-selected UTF-8
 ** database path. It must retain the module through process exit, including
 ** when SQLite cannot confirm close or shutdown. No Windows main here. */
