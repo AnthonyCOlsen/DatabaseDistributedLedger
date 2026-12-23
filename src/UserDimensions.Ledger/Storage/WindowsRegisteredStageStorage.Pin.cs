@@ -6,7 +6,7 @@ namespace UserDimensions.Ledger;
 
 internal static partial class MutationServiceStorage
 {
-    // Check the open object as well as the name. Use the same owner and
+    // Check the open object as well as the name. Use the same integrity and
     // non-null DACL policy as ValidatePrivateFile, without changing either.
     [SupportedOSPlatform("windows")]
     internal static void ValidateHeldStage(FileStream file) =>

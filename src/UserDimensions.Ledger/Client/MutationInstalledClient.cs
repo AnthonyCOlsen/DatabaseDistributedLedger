@@ -142,6 +142,8 @@ internal static class MutationInstalledClient
         try
         {
             if (account.Equals("LocalSystem", StringComparison.OrdinalIgnoreCase)) return "S-1-5-18";
+            if (account.StartsWith(@".\", StringComparison.Ordinal))
+                account = Environment.MachineName + account[1..];
             // LocalService, NetworkService, virtual service accounts and explicitly
             // configured accounts resolve to their actual Windows SID.
             var sid = (SecurityIdentifier)new NTAccount(account).Translate(typeof(SecurityIdentifier));

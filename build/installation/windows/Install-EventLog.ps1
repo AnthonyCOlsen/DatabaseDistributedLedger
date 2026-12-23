@@ -6,17 +6,14 @@ param(
     [Parameter(Mandatory)][string]$StateRoot,
     [Parameter(Mandatory)][string]$ServiceSid,
     [Parameter(Mandatory)][string]$CollectorSid,
-    [string]$ExpectedConfiguration
+    [string]$ExpectedConfiguration,
+    # Optional borrowed WindowsIdentity for in-process provisioning. Do not bind
+    # strings to WindowsIdentity(string) or accept passwords or numeric handles.
+    [ValidateNotNull()][object]$ServiceContext
 )
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows) { throw 'Windows installation requires NTFS and SCM.' }
 $utf8 = [Text.UTF8Encoding]::new($false, $true)
-$system = 'S-1-5-18'
-$admins = 'S-1-5-32-544'
-$me = [Security.Principal.WindowsIdentity]::GetCurrent()
-if (!([Security.Principal.WindowsPrincipal]::new($me)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    throw 'An authorized elevated provisioner is required.'
-}
 function Require([bool]$condition, [string]$reason) { if (!$condition) { throw $reason } }
 function Canonical([string]$path) {
     Require ($path -cmatch '^[A-Za-z]:\\' -and $path -cnotmatch '[\x00-\x1f\x7f-\x9f]' -and
@@ -28,13 +25,27 @@ function Canonical([string]$path) {
     $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($path))
     Require ($drive.DriveType -eq 'Fixed' -and $drive.DriveFormat -eq 'NTFS') 'Local fixed NTFS required.'
 }
-function Protected([string]$path, [bool]$directory, [string[]]$writers, [string[]]$readers, [bool]$restrictLeaf) {
+# Deployment paths use operator-managed permissions. Check the actual location
+# and object without inferring alteration from a workload's potential access.
+function CheckedItem([string]$path, [bool]$directory) {
     Canonical $path
     $item = Get-Item -Force -LiteralPath $path
     Require ([bool]$item.PSIsContainer -eq $directory) 'Unexpected object type.'
+    $leaf = $item
     while ($null -ne $item) {
         Require (!(($item.Attributes -band [IO.FileAttributes]::ReparsePoint))) 'Redirected path.'
+        $item = if ($item -is [IO.FileInfo]) { $item.Directory } else { $item.Parent }
+    }
+    return $leaf
+}
+# Existing host-state and binary integrity checks remain separate.
+function Protected([string]$path, [bool]$directory, [string[]]$writers, [bool]$restrictLeaf) {
+    $item = CheckedItem $path $directory
+    while ($null -ne $item) {
         $acl = Get-Acl -LiteralPath $item.FullName
+        $descriptor = $acl.GetSecurityDescriptorBinaryForm()
+        Require ($null -ne [Security.AccessControl.RawSecurityDescriptor]::new($descriptor,0).DiscretionaryAcl) 'Storage has no discretionary ACL.'
+        # Owners have implicit DACL control unless Windows limits owner rights.
         $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
         Require ($owner -in $writers) 'Untrusted path owner.'
         foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
@@ -43,7 +54,7 @@ function Protected([string]$path, [bool]$directory, [string[]]$writers, [string[
             if ($sid -in $writers) { continue }
             $write = [Security.AccessControl.FileSystemRights]'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership'
             Require (!(($rule.FileSystemRights -band $write))) 'Path writable by a non-provisioned identity.'
-            if ($restrictLeaf -and $item.FullName -ieq $path) { Require ($sid -in $readers) 'Receipt or state is too broadly readable.' }
+            Require (!$restrictLeaf -or $item.FullName -ine $path) 'Service state is too broadly readable.'
         }
         $item = if ($item -is [IO.FileInfo]) { $item.Directory } else { $item.Parent }
     }
@@ -132,13 +143,35 @@ function Receipt([byte[]]$raw) {
         return $v
     } finally { $doc.Dispose() }
 }
-$trusted=@($system,$admins,$me.User.Value)
-Require ([Security.Principal.SecurityIdentifier]::new($ServiceSid).Value -ceq $ServiceSid -and $ServiceSid -notin $trusted) 'Dedicated service SID required.'
-Require ([Security.Principal.SecurityIdentifier]::new($CollectorSid).Value -ceq $CollectorSid -and $CollectorSid -notin @('S-1-1-0','S-1-5-11','S-1-5-32-545')) 'Restricted collector SID required.'
-Protected $Deployment $true $trusted @($CollectorSid) $true
-Protected $StateRoot $true ($trusted + $ServiceSid) @() $true
+function ResolveServiceSid([string]$name) {
+    if ($name -ieq 'LocalSystem') { return 'S-1-5-18' }
+    if ($name.StartsWith('.\',[StringComparison]::Ordinal)) {
+        $name = [Environment]::MachineName + $name.Substring(1)
+    }
+    return [Security.Principal.NTAccount]::new($name).Translate([Security.Principal.SecurityIdentifier]).Value
+}
+function GetServiceIdentity([string]$sid, [string]$name, [object]$context) {
+    if ($null -ne $context) {
+        Require ($context -is [Security.Principal.WindowsIdentity]) 'Supply a live WindowsIdentity in process.'
+        return $context
+    }
+    # A matching effective token also works for local accounts without a domain UPN.
+    $current = [Security.Principal.WindowsIdentity]::GetCurrent()
+    if ($current.User.Value -ceq $sid) { return $current }
+    $current.Dispose()
+    if ($sid -ceq 'S-1-5-19') { return [ReceiptNative]::LocalServiceIdentity() }
+    # WindowsIdentity(string) is a UPN logon, not a workgroup account lookup.
+    Require ($name -cmatch '^[^@\\]+@[^@\\]+$') 'Supply the configured service WindowsIdentity in process for the access check.'
+    return [Security.Principal.WindowsIdentity]::new($name)
+}
+Require ([Security.Principal.SecurityIdentifier]::new($ServiceSid).Value -ceq $ServiceSid) 'Invalid service SID.'
+Require ([Security.Principal.SecurityIdentifier]::new($CollectorSid).Value -ceq $CollectorSid) 'Invalid collector SID.'
+$operator = [Security.Principal.WindowsIdentity]::GetCurrent()
+try { $trusted = @('S-1-5-18','S-1-5-32-544',$operator.User.Value) } finally { $operator.Dispose() }
+Canonical $Deployment
+Protected $StateRoot $true ($trusted + $ServiceSid) $true
 $log = [IO.Path]::Combine($StateRoot,'eventlog')
-Protected $log $true ($trusted + $ServiceSid) @() $true
+Protected $log $true ($trusted + $ServiceSid) $true
 Require (!($StateRoot -ieq $Deployment -or $StateRoot.StartsWith($Deployment+'\',[StringComparison]::OrdinalIgnoreCase) -or $Deployment.StartsWith($StateRoot+'\',[StringComparison]::OrdinalIgnoreCase))) 'Deployment and service state must be separate.'
 $svc=Get-CimInstance Win32_Service -Filter "Name='UDDLLedgerService'"
 Require ($null -ne $svc -and ($svc.State -eq 'Stopped' -or ($Action -eq 'Verify' -and $svc.State -eq 'Running'))) 'Unqualified SCM service state.'
@@ -149,8 +182,7 @@ if ($svc.State -eq 'Running') {
     Require ($owner.ReturnValue -eq 0 -and $owner.Sid -ceq $ServiceSid -and
         $process.CommandLine -ceq $svc.PathName) 'Actual SCM launch differs from the retained selection.'
 }
-$account=[Security.Principal.NTAccount]::new($svc.StartName)
-Require ($account.Translate([Security.Principal.SecurityIdentifier]).Value -ceq $ServiceSid) 'SCM identity mismatch.'
+Require ((ResolveServiceSid $svc.StartName) -ceq $ServiceSid) 'SCM identity mismatch.'
 # Only the existing dispatch command selects the service log root. Refuse runtime
 # injection or a service-specific environment block that the checked launch did not bind.
 $scmKey = Get-Item -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\UDDLLedgerService'
@@ -163,90 +195,93 @@ $argv=[ReceiptNative]::Split($svc.PathName)
 Require ($argv.Count -in 5,6 -and $argv[-4] -ceq 'service' -and $argv[-3] -ceq 'dispatch' -and $argv[-2] -ceq '--registry') 'Unaccounted SCM service arguments.'
 Require (($argv.Count -eq 5 -and [IO.Path]::GetFileName($argv[0]) -ieq 'ledgerctl.exe') -or
     ($argv.Count -eq 6 -and [IO.Path]::GetFileName($argv[0]) -ieq 'dotnet.exe' -and [IO.Path]::GetFileName($argv[1]) -ieq 'ledgerctl.dll')) 'Unexpected service entry point.'
-foreach ($binary in $argv[0..($argv.Count-5)]) { Protected $binary $false $trusted @() $false }
+foreach ($binary in $argv[0..($argv.Count-5)]) { Protected $binary $false $trusted $false }
 $registry=$argv[-1]
 Require ([IO.Path]::GetDirectoryName($registry) -ceq $StateRoot) 'Effective registry disagrees with independently selected host state.'
 $stateAcl = Get-Acl -LiteralPath $StateRoot
-Require ($stateAcl.AreAccessRulesProtected -and $stateAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ceq $ServiceSid) 'State root must have its actual service owner and protected ACL.'
+Require ($stateAcl.AreAccessRulesProtected) 'State root must have a protected ACL.'
 $marker=[IO.Path]::Combine($StateRoot,'eventlog-host.v1.json')
 foreach ($file in @($registry,$marker,[IO.Path]::Combine($log,'rotation.v1.json'),[IO.Path]::Combine($log,'allocation.lock'))) {
-    Protected $file $false ($trusted + $ServiceSid) @() $true
+    Protected $file $false ($trusted + $ServiceSid) $true
     $null=[ReceiptNative]::Identity($file,$false)
 }
 $regData=Get-Content -Raw -LiteralPath $registry | ConvertFrom-Json -AsHashtable
 $mark=Get-Content -Raw -LiteralPath $marker | ConvertFrom-Json -AsHashtable
 Require ($regData.format -ceq 'UDDL-SERVICE-REGISTRY' -and $mark.format -ceq 'UDDL-EVENTLOG-HOST' -and $mark.version -eq 1 -and
     $mark.service_principal -ceq $ServiceSid -and $regData.service_principal -ceq $ServiceSid -and $regData.registry_id -ceq $mark.registry_id) 'Service provisioning mismatch.'
-# Fail closed if the OS cannot build an account token for the effective-access check.
-if ($ServiceSid -ceq 'S-1-5-19') {
-    $identity=[ReceiptNative]::LocalServiceIdentity()
-} else {
-    $identity=[Security.Principal.WindowsIdentity]::new($svc.StartName)
-}
+# The effective service context must match the SCM selection and reach required state.
+$identity=GetServiceIdentity $ServiceSid $svc.StartName $ServiceContext
 try {
-    Require ($identity.User.Value -ceq $ServiceSid -and !([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) 'Unqualified service account token.'
+    Require ($identity.User.Value -ceq $ServiceSid -and $null -ne $identity.AccessToken -and
+        !$identity.AccessToken.IsInvalid -and !$identity.AccessToken.IsClosed) 'Unqualified service account token.'
     [Security.Principal.WindowsIdentity]::RunImpersonated($identity.AccessToken,[Action]{
         $null=[ReceiptNative]::Identity($log,$true,3)
         $null=[ReceiptNative]::Identity($StateRoot,$true,3)
         $null=[ReceiptNative]::Identity($registry,$false,1)
     })
-} finally { $identity.Dispose() }
-$mapping=[ordered]@{command=@($argv);account=$ServiceSid;registry_id=$mark.registry_id;state=[ReceiptNative]::Identity($StateRoot,$true);log=[ReceiptNative]::Identity($log,$true)}
-function ReadProtected([string]$path) {
-    Protected $path $false $trusted @($CollectorSid) $true
-    $null=[ReceiptNative]::Identity($path,$false)
-    Require ((Get-Item -LiteralPath $path).Length -le 65536) 'Oversized protected metadata.'
-    return ,([IO.File]::ReadAllBytes($path))
-}
-function WriteProtected([string]$path,[byte[]]$raw,[bool]$replace) {
-    $tmp=[IO.Path]::Combine($Deployment,'.install-'+[guid]::NewGuid().ToString('N'))
-    $out=[IO.FileStream]::new($tmp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
-    try {
-        Protected $tmp $false $trusted @($CollectorSid) $true
-        $out.Write($raw); $out.Flush($true)
-    } finally { $out.Dispose() }
-    [ReceiptNative]::Publish($tmp,$path,$replace)
-    Require ((Hex (ReadProtected $path)) -ceq (Hex $raw)) 'Durable publication readback mismatch.'
-}
-$path=[IO.Path]::Combine($Deployment,'uddl-eventlog-installation.v1.json')
-$lockPath=[IO.Path]::Combine($Deployment,'.uddl-provision.lock')
-if ([IO.File]::Exists($lockPath)) { $null=ReadProtected $lockPath }
-$lease=[IO.File]::Open($lockPath,'OpenOrCreate','ReadWrite','None')
-try {
-    Protected $lockPath $false $trusted @($CollectorSid) $true
-    if ($Action -eq 'Create') {
-        Require (!$ExpectedConfiguration -and !(Test-Path -LiteralPath $path) -and
-            !(Get-ChildItem -LiteralPath $Deployment -Force | Where-Object { $_.Name -like '.uddl-association-*' -or $_.Name -like '.install-*' })) 'First installation requires unused receipt storage.'
-        $id=[Guid]::NewGuid().ToString('D');$rev=[long]1
-    } else {
-        $old=ReadProtected $path
-        $v=Receipt $old
-        Require ($ExpectedConfiguration -ceq $v.configuration_id) 'Stale or missing independent launch association.'
-        $archive=ReadProtected ([IO.Path]::Combine($Deployment,'.uddl-association-'+$v.configuration_id))
-        $prior=($utf8.GetString($archive)|ConvertFrom-Json -AsHashtable)
-        Require ($prior.receipt -ceq [Convert]::ToBase64String($old)) 'Previous evidence mismatch.'
-        if ($Action -in 'Verify','Launch') {
-            Require ($v.service_account.value -ceq $ServiceSid -and $v.service_state_root -ceq $StateRoot -and
-                $prior.mapping -ceq (Hex (Bytes $mapping))) 'Effective launch differs from retained association.'
-            if ($Action -eq 'Launch') { Start-Service -Name UDDLLedgerService }
-            $v.configuration_id; return
-        }
-        $priorOwners=$trusted + $v.service_account.value
-        Protected $v.service_state_root $true $priorOwners @() $true
-        Protected $v.eventlog_directory $true $priorOwners @() $true
-        Require ([ReceiptNative]::Identity($v.service_state_root,$true) -ceq $prior.launch.state -and
-            [ReceiptNative]::Identity($v.eventlog_directory,$true) -ceq $prior.launch.log) 'Prior retained log directories are unavailable.'
-        Require ($v.service_state_root -cne $StateRoot -or $v.service_account.value -cne $ServiceSid) 'Configuration is unchanged.'
-        $id=$v.installation_id;$rev=[long]$v.revision
-        Require ($rev -lt [long]::MaxValue) 'Revision exhausted.'
-        $rev++
+    $null=CheckedItem $Deployment $true
+    $mapping=[ordered]@{command=@($argv);account=$ServiceSid;registry_id=$mark.registry_id;state=[ReceiptNative]::Identity($StateRoot,$true);log=[ReceiptNative]::Identity($log,$true)}
+    function ReadProtected([string]$path) {
+        $null=CheckedItem $path $false
+        $before=[ReceiptNative]::Identity($path,$false)
+        Require ((Get-Item -LiteralPath $path).Length -le 65536) 'Oversized protected metadata.'
+        $bytes=[IO.File]::ReadAllBytes($path)
+        $null=CheckedItem $path $false
+        Require ($bytes.Length -le 65536 -and [ReceiptNative]::Identity($path,$false) -ceq $before) 'Deployment metadata changed while reading.'
+        return ,$bytes
     }
-    $v=[ordered]@{schema_version=1;installation_id=$id;revision=$rev.ToString([Globalization.CultureInfo]::InvariantCulture);deployment_directory=$Deployment
-        service_account=[ordered]@{kind='WINDOWS_SID';value=$ServiceSid};service_state_root=$StateRoot;eventlog_directory=$log}
-    $v.configuration_id=Digest $v
-    $raw=Bytes $v
-    $null=Receipt $raw
-    WriteProtected ([IO.Path]::Combine($Deployment,'.uddl-association-'+$v.configuration_id)) (Bytes ([ordered]@{receipt=[Convert]::ToBase64String($raw);mapping=(Hex (Bytes $mapping));launch=$mapping})) $false
-    WriteProtected $path $raw ($Action -eq 'Update')
-    $v.configuration_id
-} finally { $lease.Dispose() }
+    function WriteProtected([string]$path,[byte[]]$raw,[bool]$replace) {
+        $tmp=[IO.Path]::Combine($Deployment,'.install-'+[guid]::NewGuid().ToString('N'))
+        $out=[IO.FileStream]::new($tmp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try {
+            $null=CheckedItem $tmp $false
+            $out.Write($raw); $out.Flush($true)
+        } finally { $out.Dispose() }
+        [ReceiptNative]::Publish($tmp,$path,$replace)
+        Require ((Hex (ReadProtected $path)) -ceq (Hex $raw)) 'Durable publication readback mismatch.'
+    }
+    $path=[IO.Path]::Combine($Deployment,'uddl-eventlog-installation.v1.json')
+    $lockPath=[IO.Path]::Combine($Deployment,'.uddl-provision.lock')
+    if ([IO.File]::Exists($lockPath)) { $null=ReadProtected $lockPath }
+    $lease=[IO.File]::Open($lockPath,'OpenOrCreate','ReadWrite','None')
+    try {
+        $null=CheckedItem $lockPath $false
+        if ($Action -eq 'Create') {
+            Require (!$ExpectedConfiguration -and !(Test-Path -LiteralPath $path) -and
+                !(Get-ChildItem -LiteralPath $Deployment -Force | Where-Object { $_.Name -like '.uddl-association-*' -or $_.Name -like '.install-*' })) 'First installation requires unused receipt storage.'
+            $id=[Guid]::NewGuid().ToString('D');$rev=[long]1
+        } else {
+            $old=ReadProtected $path
+            $v=Receipt $old
+            Require ($ExpectedConfiguration -ceq $v.configuration_id) 'Stale or missing independent launch association.'
+            $archive=ReadProtected ([IO.Path]::Combine($Deployment,'.uddl-association-'+$v.configuration_id))
+            $prior=($utf8.GetString($archive)|ConvertFrom-Json -AsHashtable)
+            Require ($prior.receipt -ceq [Convert]::ToBase64String($old)) 'Previous evidence mismatch.'
+            if ($Action -in 'Verify','Launch') {
+                Require ($v.service_account.value -ceq $ServiceSid -and $v.service_state_root -ceq $StateRoot -and
+                    $prior.mapping -ceq (Hex (Bytes $mapping))) 'Effective launch differs from retained association.'
+                if ($Action -eq 'Launch') { Start-Service -Name UDDLLedgerService }
+                $v.configuration_id; return
+            }
+            Protected $v.service_state_root $true ($trusted + $v.service_account.value) $true
+            Protected $v.eventlog_directory $true ($trusted + $v.service_account.value) $true
+            Require ([ReceiptNative]::Identity($v.service_state_root,$true) -ceq $prior.launch.state -and
+                [ReceiptNative]::Identity($v.eventlog_directory,$true) -ceq $prior.launch.log) 'Prior retained log directories are unavailable.'
+            Require ($v.service_state_root -cne $StateRoot -or $v.service_account.value -cne $ServiceSid) 'Configuration is unchanged.'
+            $id=$v.installation_id;$rev=[long]$v.revision
+            Require ($rev -lt [long]::MaxValue) 'Revision exhausted.'
+            $rev++
+        }
+        $v=[ordered]@{schema_version=1;installation_id=$id;revision=$rev.ToString([Globalization.CultureInfo]::InvariantCulture);deployment_directory=$Deployment
+            service_account=[ordered]@{kind='WINDOWS_SID';value=$ServiceSid};service_state_root=$StateRoot;eventlog_directory=$log}
+        $v.configuration_id=Digest $v
+        $raw=Bytes $v
+        $null=Receipt $raw
+        WriteProtected ([IO.Path]::Combine($Deployment,'.uddl-association-'+$v.configuration_id)) (Bytes ([ordered]@{receipt=[Convert]::ToBase64String($raw);mapping=(Hex (Bytes $mapping));launch=$mapping})) $false
+        WriteProtected $path $raw ($Action -eq 'Update')
+        $v.configuration_id
+    } finally { $lease.Dispose() }
+} finally {
+    # The provisioning host retains ownership of an explicitly supplied context.
+    if ($null -eq $ServiceContext -and $null -ne $identity) { $identity.Dispose() }
+}

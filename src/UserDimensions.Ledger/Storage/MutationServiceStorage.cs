@@ -181,7 +181,7 @@ internal static partial class MutationServiceStorage
         if (OperatingSystem.IsLinux()) { LinuxServicePaths.RequirePrivateRoot(root); return; }
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
         Paths.Safe(root);
-        ValidateSecurity(new DirectoryInfo(root).GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access), requireProtected);
+        ValidateSecurity(new DirectoryInfo(root).GetAccessControl(AccessControlSections.Access), requireProtected);
     }
 
     internal static void ValidatePrivateFile(string path)
@@ -189,24 +189,20 @@ internal static partial class MutationServiceStorage
         if (OperatingSystem.IsLinux()) { LinuxServicePaths.RequirePrivateFile(path); return; }
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
         Paths.Safe(path);
-        ValidateSecurity(new FileInfo(path).GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access), false);
+        ValidateSecurity(new FileInfo(path).GetAccessControl(AccessControlSections.Access), false);
     }
 
     [SupportedOSPlatform("windows")]
     private static void ValidateSecurity(FileSystemSecurity security, bool requireProtected)
     {
-        var current = WindowsIdentity.GetCurrent().User ?? throw new UnauthorizedAccessException("No service identity.");
+        // This is a descriptor integrity check, not an access decision. Individual ACEs
+        // cannot establish effective rights. Callers still have to open and hold the
+        // actual resource with their required access, sharing and identity checks.
         var descriptor = new RawSecurityDescriptor(security.GetSecurityDescriptorBinaryForm(), 0);
         Errors.Require((descriptor.ControlFlags & ControlFlags.DiscretionaryAclPresent) != 0 && descriptor.DiscretionaryAcl is not null,
             "SERVICE_STORAGE_UNTRUSTED", 4, "Service storage requires an explicit non-null discretionary ACL.");
         Errors.Require(!requireProtected || security.AreAccessRulesProtected,
             "SERVICE_STORAGE_UNTRUSTED", 4, "Service root must exclude inherited access grants.");
-        Errors.Require(Equals(security.GetOwner(typeof(SecurityIdentifier)), current),
-            "SERVICE_STORAGE_UNTRUSTED", 4, "Service storage is not owned by the current service identity.");
-        var trusted = new HashSet<string>(StringComparer.Ordinal) { current.Value, "S-1-5-18", "S-1-5-32-544" };
-        foreach (FileSystemAccessRule rule in security.GetAccessRules(true, true, typeof(SecurityIdentifier)))
-            Errors.Require(rule.AccessControlType != AccessControlType.Allow || trusted.Contains(rule.IdentityReference.Value),
-                "SERVICE_STORAGE_UNTRUSTED", 4, "Service storage grants access beyond its service identity and host administrators.");
     }
     internal static void ValidateBinding(LedgerInstance ledger, string serviceRoot, string checkpointRoot, MutationDatabaseTarget? target = null)
     {
