@@ -17,6 +17,7 @@ int wmain(int argc, WCHAR **argv){
         if (sprintf_s(name,sizeof(name),"sqlite3_%s",names[i])<0 ||
             !uddlWinModuleExport(&lib,name)){
             uddlCloseWinModule(&lib);
+            fprintf(stderr,"FAIL required export check for sqlite3_%s\n",names[i]);
             return 2;
         }
     }
