@@ -66,8 +66,8 @@ jobs:
             $dir = 'tests/DeveloperTests/windows-qualification'
             $expected = @{
               'windows_metadata.ps1' = @('db373ed232595d52755c779b7b25851ce6948950','5b5e0ba61c57250d4dbec68def9611ba6690afd6ba4c7fd4a401d0225e445cf9')
-              'openssl_verifier.py' = @('2503cd5bf7a68631e1ff3df8c693b6ada7ae6071','a499c8d3aad74b3a31c743d111591739c3f51b5bd8cffe40937360afc7440c05')
-              'test_negative_diagnostic.py' = @('00eac1b8101f3e55673da34672853cde12661445','17aeb794903ce0b132909571fbb6d0b6cc64bf841018cf97c195787dc9778079')
+              'openssl_verifier.py' = @('a3100db7a1696d43cfb1d64cd37f3cecc0a6ab8f','bc30526f13c327198d97cd2773e23bb58547c3d6ea80c7cd40afacaf6d859238')
+              'test_negative_diagnostic.py' = @('c3cda8bb54f68ac5a2d82b6e20c9fc7793576978','a09fa3ebbaf877b9c6e5992c922ce874418771fdbc95a8342ed96f17d812d7cc')
             }
             foreach ($name in $expected.Keys) {
               $file = "$dir/$name"
