@@ -12,9 +12,9 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 55
     env:
-      BASE_SHA: 738633522efc19edab09e60cec5ce2ae5f751fb2
-      SOURCE_TREE: a200dc69ede1853e1dd1551aab35f1d5f53be298
-      SOURCE_SHA: 530fb75dad01285f2ea5f977bd310ae4cf4daa72
+      BASE_SHA: 0619923bd0e3bf8e95b7e81c3dc9b0c4162e5657
+      SOURCE_TREE: 437f1797f5f002c1b6bbc4f9d2488798f0da3662
+      SOURCE_SHA: c558c58f33c9c0946e8d239791001ca0f2a9eb69
       HARNESS_SHA: c77e39e949549d529bc6f7440bef700207f31efa
     defaults:
       run:
@@ -66,12 +66,12 @@ jobs:
           $path='build/installation/windows/Install-EventLog.ps1'
           if ((git rev-parse 'HEAD^{tree}') -cne $env:SOURCE_TREE -or
               (git rev-parse 'HEAD^1') -cne $env:BASE_SHA -or
-              (git rev-parse 'HEAD^1^{tree}') -cne 'f532f4d464ce3d278c4ef186c0dfa4959028a5ff' -or
-              (git rev-parse "HEAD:$path") -cne '2fee33e23d187033401f9e3f232e46e4b7ded0de' -or
+              (git rev-parse 'HEAD^1^{tree}') -cne '5e2dbad9a4bbacebd952f376a27c815d01403710' -or
+              (git rev-parse "HEAD:$path") -cne '83f8c77676a44720b93c6d27d91e031dcf4f3ff5' -or
               (git rev-parse 'HEAD:tests/DeveloperTests/windows-qualification/openssl_verifier.py') -cne 'a3100db7a1696d43cfb1d64cd37f3cecc0a6ab8f' -or
               (git rev-parse 'HEAD:tools/ai/uddl-mcp/tests/windows-live.py') -cne 'ccee94749c3b40bee56077d5c492195c50e08f3a') { throw 'Combined source pin' }
           git cat-file blob "HEAD:$path" > $path
-          if ($LASTEXITCODE -or (Get-FileHash $path).Hash -cne 'A7E8A1D28890FA2563B37BF1C098DBB6DBAD1AC45DB703F2E52A1340D4456120') { throw 'Installer bytes' }
+          if ($LASTEXITCODE -or (Get-FileHash $path).Hash -cne '2CE29D8FA6767D1BEF3FC59C1B521A90525401FF66091B802EB680692D4AE663') { throw 'Installer bytes' }
           git diff --quiet HEAD
           if ($LASTEXITCODE) { throw 'Modified source' }
           $tests=Join-Path $env:GITHUB_WORKSPACE 'testsuite\tests\DeveloperTests\windows-qualification\hosted'
@@ -80,10 +80,10 @@ jobs:
             'controller.py' = '3E1EF1EE79ED093FB54D6B541DB279227C9B020DC8CC31CDE54A007A315C7740'
             'evidence.py' = '49AAE2D73A69D6E2145B797691D84AD8224B7451E58CEE5EAB6DE58726E6407B'
             'FreshDirectory.cs' = '3DB817EFCA1C039F490A824ED8B8CACE1C5BD18E8C21E91C399D25790E097E2D'
-            'HostedFixture.ps1' = '692A874E7426856BB66C4AA52EB054E7E9B4263E5D7309BC3BD96F24091503E9'
+            'HostedFixture.ps1' = '3F367FFCB1B27674041C7A996750D52ACB877998A5C2B8BFF6A5E83EF326585E'
             'Observe.ps1' = '8E2E4037586739099627333A4975A26FEDC066F0BA5290E6E72FA86C8E3BA7A4'
-            'OfflineSetup.cs' = 'E838BDD06EDF711417F01AB3E888A5BBFC751145C3149BFA75DD79C669E48EE4'
-            'owner_preflight.py' = 'DB5E3E682FCDA752A52658FA2B9120873F75A12CE08DD7D7586F7684F43BD9A8'
+            'OfflineSetup.cs' = 'A2024975131ABFD0775CAC61A77160879F78049A85246A153E09CA97B8928794'
+            'owner_preflight.py' = '28F3455A19EEE422BE9793757675993FA12CFECE2CC05E7E02E957AB004D8ED4'
             'runner.py' = 'E33DE2076322C5A32637BA0B3B8553E177384A043F48CDD255FC80565C95009E'
           }
           foreach ($leaf in $pins.Keys) {
@@ -282,6 +282,6 @@ jobs:
         run: |
           $ErrorActionPreference='Stop'
           $controller=Join-Path $env:GITHUB_WORKSPACE 'testsuite\tests\DeveloperTests\windows-qualification\hosted\HostedFixture.ps1'
-          if ((Get-FileHash -LiteralPath $controller).Hash -cne '692A874E7426856BB66C4AA52EB054E7E9B4263E5D7309BC3BD96F24091503E9') { throw 'Controller drift' }
+          if ((Get-FileHash -LiteralPath $controller).Hash -cne '3F367FFCB1B27674041C7A996750D52ACB877998A5C2B8BFF6A5E83EF326585E') { throw 'Controller drift' }
           & $controller -Package (Join-Path $PWD 'artifacts\wal-pilot\package') -ManifestSha $env:MANIFEST_PIN -ClientSha $env:CLIENT_PIN
           if ($LASTEXITCODE -ne 0) { throw 'HOLD lifecycle' }

@@ -1,7 +1,10 @@
 // Private Windows hosted fixture only. Compile with the exact installer ReceiptNative
 // declaration and the SAME-JOB UserDimensions.Ledger.dll. No service or ACL edits.
 using System;
+using System.Diagnostics;
+using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Linq;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
@@ -12,8 +15,10 @@ using UserDimensions.Ledger;
 
 static class OfflineSetup
 {
-    const string Sid = "S-1-5-19";
-    static string phase = "ADMISSION";
+    // Report bounded failure stages via the SCM service-specific exit code.
+    enum Phase { Dispatch = 1, Admission, Identity, FreshRoots, Instance, Genesis,
+        RegistryInput, Provision, RegistryPublish, ServiceLog, Access, Stop }
+    static Phase phase = Phase.Dispatch;
     static void Require(bool ok) { if (!ok) throw new InvalidOperationException(); }
 
     static JsonElement Call(bool service, params string[] args)
@@ -29,13 +34,13 @@ static class OfflineSetup
         return service ? result : result.GetProperty("data");
     }
 
-    static void Fresh(string path)
+    static void Fresh(string path, string sid)
     {
         // Only under the freshly allocated, protected fixture parent.
         Require(!Directory.Exists(path) && !File.Exists(path));
         var acl = new DirectorySecurity();
         acl.SetAccessRuleProtection(true, false);
-        foreach (string principal in new[]{Sid, "S-1-5-18", "S-1-5-32-544"})
+        foreach (string principal in new[]{sid, "S-1-5-18", "S-1-5-32-544"})
             acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(principal),
                 FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
                 PropagationFlags.None, AccessControlType.Allow));
@@ -46,22 +51,23 @@ static class OfflineSetup
             && (dir.Attributes & FileAttributes.ReparsePoint) == 0 && !dir.EnumerateFileSystemInfos().Any());
     }
 
-    static void Provision(string root, Guid id)
+    static void Provision(string root, Guid id, string sid)
     {
+        phase = Phase.Identity;
         using var current = WindowsIdentity.GetCurrent();
-        Require(current.User?.Value == Sid);
-        phase = "FRESH_ROOTS";
+        Require(current.User?.Value == sid);
+        phase = Phase.FreshRoots;
         foreach (var leaf in new[]{"state","data","service","checkpoints"})
-            Fresh(Path.Combine(root, leaf));
+            Fresh(Path.Combine(root, leaf), sid);
         string support = Path.Combine(root, "data", "ABC");
         string storage = Path.Combine(root, "service", "instance");
         string checkpoint = Path.Combine(root, "checkpoints", "instance");
         string input = Path.Combine(root, "state", "input.json");
         string registry = Path.Combine(root, "state", "registry.json");
-        phase = "INSTANCE";
+        phase = Phase.Instance;
         var identity = Call(false, "--instance-root", support, "instance", "init");
         Require(identity.GetProperty("durable").GetBoolean() && identity.GetProperty("instance_root").GetString() == support);
-        phase = "GENESIS";
+        phase = Phase.Genesis;
         var genesis = Call(false, "--instance-root", support, "ledger", "init");
         Require(genesis.GetProperty("binding_durable").GetBoolean() && genesis.GetProperty("durable").GetBoolean());
         string signer = identity.GetProperty("public_key_hex").GetString()!;
@@ -70,29 +76,31 @@ static class OfflineSetup
             instance_id = identity.GetProperty("instance_guid").GetGuid(), signer, ledger_id = signer,
             genesis_hash = genesis.GetProperty("genesis_sha512").GetString()};
         var source = new {format = "UDDL-SERVICE-REGISTRY", version = 1, registry_id = id,
-            service_principal = Sid, databases = new[]{new {target, service_root = storage, checkpoint_root = checkpoint}}};
-        phase = "REGISTRY_INPUT";
+            service_principal = sid, databases = new[]{new {target, service_root = storage, checkpoint_root = checkpoint}}};
+        phase = Phase.RegistryInput;
         using (var f = new FileStream(input, FileMode.CreateNew, FileAccess.Write, FileShare.None))
         {
             JsonSerializer.Serialize(f, source);
             f.Flush(true);
         }
-        phase = "PROVISION";
+        Report(StartPending);
+        phase = Phase.Provision;
         var provision = Call(true, "service","provision","--registry",input);
         Require(provision.GetProperty("operation").GetString() == "service.provision" &&
             provision.GetProperty("registry_id").GetGuid() == id && provision.GetProperty("outcome").GetString() == "provisioned" &&
             provision.GetProperty("activation").GetString() == "not_started" && provision.GetProperty("publication").GetString() == "not_implied");
-        phase = "REGISTRY_PUBLISH";
+        Report(StartPending);
+        phase = Phase.RegistryPublish;
         var result = Call(true, "service","registry-publish","--input",input,"--output",registry);
         Require(result.GetProperty("operation").GetString() == "service.registry-publish" &&
             result.GetProperty("registry_id").GetGuid() == id && result.GetProperty("contexts").GetInt32() == 1 &&
             result.GetProperty("outcome").GetString() == "published_and_read_back" &&
             result.GetProperty("activation").GetString() == "not_started" && result.GetProperty("publication").GetString() == "not_implied" &&
             result.GetProperty("sha256").GetString() == Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(registry))).ToLowerInvariant());
-        phase = "SERVICE_LOG";
+        phase = Phase.ServiceLog;
         var host = JsonSerializer.Deserialize<JsonElement>(File.ReadAllBytes(Path.Combine(root,"state","eventlog-host.v1.json")));
         var locations = host.GetProperty("locations");
-        Require(host.GetProperty("registry_id").GetGuid() == id && host.GetProperty("service_principal").GetString() == Sid &&
+        Require(host.GetProperty("registry_id").GetGuid() == id && host.GetProperty("service_principal").GetString() == sid &&
             locations.GetArrayLength() == 1 && locations[0].GetProperty("location_id").GetGuid() != Guid.Empty &&
             locations[0].GetProperty("target_digest").GetString() == provision.GetProperty("target_digest").GetString());
         foreach (var leaf in new[]{"rotation.v1.json","allocation.lock"})
@@ -104,27 +112,149 @@ static class OfflineSetup
         evidence.Flush(true);
     }
 
-    public static int Main(string[] args)
+    // Evidence for the trusted provisioning controller only. This is neither
+    // a deployment receipt nor a substitute for observing the SCM process.
+    static void RecordAccess(string root, Guid id, string sid)
     {
+        phase = Phase.Access;
+        string state = Path.Combine(root, "state");
+        string log = Path.Combine(state, "eventlog");
+        string registry = Path.Combine(state, "registry.json");
+        using var process = Process.GetCurrentProcess();
+        string access = ReceiptNative.AccessFingerprint(state, log, registry);
+        var observed = new {
+            format = "UDDL-SCM-PROVISION", version = 1, registry_id = id,
+            service_sid = sid, process_id = process.Id,
+            start_ticks = process.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture),
+            state_id = ReceiptNative.Identity(state, true, 3),
+            log_id = ReceiptNative.Identity(log, true, 3),
+            registry_file_id = ReceiptNative.Identity(registry, false, 1),
+            registry_sha256 = Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(registry))),
+            access_sha256 = access
+        };
+        Require(access == ReceiptNative.AccessFingerprint(state, log, registry));
+        using var file = new FileStream(Path.Combine(state, "scm-provision.v1.json"),
+            FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        JsonSerializer.Serialize(file, observed);
+        file.Flush(true);
+    }
+
+    // A finite SCM job. RUNNING means ready for the controller to inspect
+    // and stop the job. There is no listener, projector, or HOST readiness.
+    const string ServiceName = "UDDLLedgerService";
+    const uint Stopped = 1, StartPending = 2, StopPending = 3, Running = 4;
+    static readonly object Gate = new();
+    static readonly ManualResetEventSlim Stop = new(false);
+    static readonly ServiceMain Entry = Service;
+    static readonly Handler HandlerRoot = Control;
+    static IntPtr handle;
+    static ServiceStatus status = new() { ServiceType = 0x10 };
+    static int entered, result = (int)Phase.Dispatch;
+    static bool stopReported;
+    static string[] inputs = Array.Empty<string>();
+
+    static void Report(uint state, int error = 0)
+    {
+        lock (Gate)
+        {
+            status.CurrentState = state;
+            status.ControlsAccepted = state == Running ? 1u : 0;
+            status.Win32ExitCode = error == 0 ? 0u : 1066u;
+            status.ServiceSpecificExitCode = (uint)error;
+            status.CheckPoint = state is StartPending or StopPending ? status.CheckPoint + 1 : 0;
+            status.WaitHint = state is StartPending or StopPending ? 120000u : 0;
+            Require(SetServiceStatus(handle, ref status));
+        }
+    }
+
+    static uint Control(uint code, uint eventType, IntPtr data, IntPtr context)
+    {
+        if (code == 4) return 0;
+        if (code != 1) return 120;
+        lock (Gate)
+        {
+            if (status.CurrentState != Running) return 1061;
+            try
+            {
+                Report(StopPending);
+                stopReported = true;
+                return 0;
+            }
+            catch { return 1064; }
+            finally { Stop.Set(); }
+        }
+    }
+
+    static void Service(uint count, IntPtr args)
+    {
+        if (Interlocked.Exchange(ref entered, 1) != 0) return;
         try
         {
-            Require(OperatingSystem.IsWindows() && Environment.Is64BitProcess && args.Length == 1 &&
-                Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted" &&
-                Environment.GetEnvironmentVariable("UDDL_TEST_RELEASE") == "REVIEWED_LOCAL_SERVICE_ONCE");
-            var id = Guid.ParseExact(args[0],"N");
-            string root = Path.Combine(Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory))!, "work");
-            Require(id != Guid.Empty && Path.GetFileName(Path.GetDirectoryName(root)) == "UDDL-" + id.ToString("N") &&
-                !Directory.EnumerateFileSystemEntries(root).Any());
-            phase = "SERVICE_TOKEN";
-            using var original = WindowsIdentity.GetCurrent();
-            using var account = ReceiptNative.LocalServiceIdentity();
-            Require(account.User?.Value == Sid);
-            WindowsIdentity.RunImpersonated(account.AccessToken, () => Provision(root, id));
-            using var restored = WindowsIdentity.GetCurrent();
-            Require(restored.User == original.User);
-            Console.WriteLine("OFFLINE_PROVISION_VERIFIED");
-            return 0;
+            handle = RegisterServiceCtrlHandlerExW(ServiceName, HandlerRoot, IntPtr.Zero);
+            Require(handle != IntPtr.Zero);
+            Report(StartPending);
+            phase = Phase.Admission;
+            Require(count == 1 && args != IntPtr.Zero &&
+                Marshal.PtrToStringUni(Marshal.ReadIntPtr(args)) == ServiceName);
+            Require(inputs.Length == 2);
+            var id = Guid.ParseExact(inputs[0], "N");
+            string sid = new SecurityIdentifier(inputs[1]).Value;
+            string setup = Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory);
+            string outer = Path.GetDirectoryName(setup)!;
+            string root = Path.Combine(outer, "work");
+            Require(id != Guid.Empty && Path.GetFileName(setup) == "setup" &&
+                Path.GetFileName(outer) == "UDDL-" + id.ToString("N"));
+            foreach (string dir in new[]{outer, setup, root}) ReceiptNative.Identity(dir, true);
+            Require(!Directory.EnumerateFileSystemEntries(root).Any());
+            Provision(root, id, sid);
+            RecordAccess(root, id, sid);
+            phase = Phase.Stop;
+            Report(Running);
+            Require(Stop.Wait(TimeSpan.FromSeconds(120)) && stopReported);
+            result = 0;
         }
-        catch (Exception) { Console.Error.WriteLine("HOLD " + phase); return 1; }
+        catch { result = (int)phase; }
+        finally
+        {
+            if (handle != IntPtr.Zero)
+            {
+                try { Report(Stopped, result); }
+                catch { result = (int)Phase.Stop; }
+            }
+        }
     }
+
+    public static int Main(string[] args)
+    {
+        if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess) return (int)Phase.Admission;
+        inputs = args;
+        var table = new[] { new ServiceEntry { Name = ServiceName, Main = Entry }, default };
+        return StartServiceCtrlDispatcherW(table) ? result : (int)Phase.Dispatch;
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate void ServiceMain(uint count, IntPtr arguments);
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate uint Handler(uint control, uint eventType, IntPtr eventData, IntPtr context);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct ServiceEntry
+    {
+        [MarshalAs(UnmanagedType.LPWStr)] internal string Name;
+        [MarshalAs(UnmanagedType.FunctionPtr)] internal ServiceMain Main;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ServiceStatus
+    {
+        internal uint ServiceType, CurrentState, ControlsAccepted, Win32ExitCode,
+            ServiceSpecificExitCode, CheckPoint, WaitHint;
+    }
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool StartServiceCtrlDispatcherW([In] ServiceEntry[] services);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern IntPtr RegisterServiceCtrlHandlerExW(string name, Handler handler, IntPtr context);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetServiceStatus(IntPtr handle, ref ServiceStatus status);
 }
