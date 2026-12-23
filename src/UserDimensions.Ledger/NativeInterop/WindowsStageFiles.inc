@@ -22,13 +22,24 @@ static int uddlBindStageFiles(UddlStageMain *s,const UddlStageRoute *r){
   int limit=s->vfs->mxPathname;
   if( limit<=0 || (size_t)limit>=SQLITE_MAX_ALLOCATION_SIZE ||
       !uddlWinBytes(r->registeredMain,limit) || !uddlWinBytes(r->supportRoot,limit) ||
-      !uddlWinEqual(s->path,r->stem,limit) || uddlWinEqual(s->path,r->registeredMain,limit) ||
+      !uddlWinBytes(r->stem,limit) ||
       !uddlWinBytes(r->wal,limit) || !uddlWinBytes(r->shm,limit) ||
       !uddlWinBytes(r->journal,limit) ) return SQLITE_CANTOPEN;
+#ifdef UDDL_WIN_REGISTERED_WAL
+  if( f->live ){
+    if( r->leaf || !uddlWinEqual(s->path,r->registeredMain,limit) ||
+        uddlWinEqual(s->path,r->stem,limit) ) return SQLITE_CANTOPEN;
+  }else
+#endif
+  if( !uddlWinEqual(s->path,r->stem,limit) ||
+      uddlWinEqual(s->path,r->registeredMain,limit) ) return SQLITE_CANTOPEN;
   f->cap=(size_t)limit+1;
   f->vfs=s->vfs;
   f->original=s->original;
   v->purpose=UDDL_WIN_STAGE;
+#ifdef UDDL_WIN_REGISTERED_WAL
+  if( f->live ) v->purpose=UDDL_WIN_LIVE;
+#endif
   v->mainName=s->path;
   v->registeredMain=sqlite3_mprintf("%s",r->registeredMain);
   v->supportRoot=sqlite3_mprintf("%s",r->supportRoot);
@@ -90,17 +101,29 @@ static int uddlStageOpenPlan(sqlite3_vfs *vfs,const char *path,int flags,DWORD *
   }
   if( !t->opened || !t->slot || t->slot->h!=t->handle ) return uddlStageRefuse();
   if( flags==(SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_MAIN_JOURNAL)
-      && !f->journal.opened && !f->wal.opened ) kind=UDDL_IMAGE_JOURNAL;
+      && f->view.purpose==UDDL_WIN_STAGE && !f->journal.opened &&
+      !f->wal.opened ) kind=UDDL_IMAGE_JOURNAL;
   else if( flags==(SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_WAL)
            && !f->wal.opened && f->journal.opened==f->journal.closed ) kind=UDDL_IMAGE_WAL;
   else return uddlStageRefuse();
-  if( uddlWinMatchesCompanion(&f->view,t->slot,UDDL_WIN_STAGE,kind,
+  if( uddlWinMatchesCompanion(&f->view,t->slot,f->view.purpose,kind,
                               path,f->scratch,f->cap) ) return uddlStageRefuse();
   *mode=CREATE_NEW;
+#ifdef UDDL_WIN_REGISTERED_WAL
+  if( f->live && f->reopen ) *mode=OPEN_EXISTING;
+#endif
   return SQLITE_OK;
 }
 
-static int uddlFreshPart(const UddlStageFiles *f,HANDLE h,UddlWinFileFacts *now){
+static int uddlWriterPart(const UddlStageFiles *f,HANDLE h,UddlWinFileFacts *now,int shm){
+#ifdef UDDL_WIN_REGISTERED_WAL
+  if( f->live && f->reopen ){
+    return uddlWinObserveFile(h,now) && uddlWinWalFileFactsUsable(now) &&
+           uddlWinSameObject(now,shm ? &f->priorShm : &f->priorWal);
+  }
+#else
+  UNUSED_PARAMETER(shm);
+#endif
   return uddlWinObserveFile(h,now) && uddlWinWalFileFactsUsable(now) &&
          now->length==0 && now->volume==f->original.volume &&
          !uddlWinSameObject(now,&f->original);
@@ -115,7 +138,7 @@ static int uddlRecordMainOpen(winFile *file,int flags){
       (file->ctrlFlags & WINFILE_RDONLY) ) return uddlStageRefuse();
   if( flags & SQLITE_OPEN_MAIN_DB ){
     if( t->opened || !uddlWinObserveFile(file->h,&now) ||
-        !uddlWinWalFileFactsUsable(&now) || now.length!=0 ||
+        !uddlWinWalFileFactsUsable(&now) || now.length!=f->original.length ||
         !uddlWinSameObject(&now,&f->original) ) return uddlStageRefuse();
     t->opened=1;
     t->slot=file;
@@ -126,7 +149,7 @@ static int uddlRecordMainOpen(winFile *file,int flags){
     return SQLITE_OK;
   }
   slot=(flags&SQLITE_OPEN_WAL) ? &f->wal : &f->journal;
-  if( slot->opened || !uddlFreshPart(f,file->h,&now) ||
+  if( slot->opened || !uddlWriterPart(f,file->h,&now,0) ||
       (f->mapping && uddlWinSameObject(&now,&f->pin.file)) ) return uddlStageRefuse();
 #ifdef UDDL_WIN_ISSUED_STAGE_COMPONENT
   if( !uddlAnchor(slot==&f->wal ? &f->walRemoval : &f->journalRemoval,
@@ -162,15 +185,21 @@ static int uddlStageAcquireShm(winFile *file,winShmNode **out){
   if( !t->opened || t->closed || t->uncertain || file!=t->slot ||
       file->h!=t->handle || file->pUddlShm!=&f->shm || f->mapping ||
       f->life.phase!=UDDL_SHM_EMPTY || f->operation ) return uddlStageRefuse();
-  return uddlWinNewShmName(&f->view,file,UDDL_WIN_STAGE,out);
+  return uddlWinNewShmName(&f->view,file,f->view.purpose,out);
 }
 
+#ifdef UDDL_WIN_REGISTERED_WAL
+static DWORD uddlWriterShmDisposition(int locking){
+  UddlStageFiles *f=uddlMainTrace->files;
+  return locking || (f->live && f->reopen) ? OPEN_EXISTING : CREATE_NEW;
+}
+#endif
 static int uddlStageShmPlan(const char *name,int locking,int readonly){
   UddlMainTrace *t=uddlMainTrace;
   UddlStageFiles *f=t->files;
   if( readonly || !t->opened || t->closed || t->uncertain || f->operation ||
       (locking ? (!f->mapping || f->locking) : !!f->mapping) ||
-      uddlWinMatchesCompanion(&f->view,t->slot,UDDL_WIN_STAGE,UDDL_IMAGE_SHM,
+      uddlWinMatchesCompanion(&f->view,t->slot,f->view.purpose,UDDL_IMAGE_SHM,
                               name,f->scratch,f->cap) ) return uddlStageRefuse();
   return SQLITE_OK;
 }
@@ -182,7 +211,7 @@ static int uddlStageShmOpened(HANDLE h,int locking){
     f->locking=h;
   }else{
     UddlWinFileFacts now;
-    if( !uddlFreshPart(f,h,&now) ||
+    if( !uddlWriterPart(f,h,&now,1) ||
         (f->wal.opened && !f->wal.closed && uddlWinSameObject(&f->wal.facts,&now)) )
       return uddlStageRefuse();
 #ifdef UDDL_WIN_ISSUED_STAGE_COMPONENT

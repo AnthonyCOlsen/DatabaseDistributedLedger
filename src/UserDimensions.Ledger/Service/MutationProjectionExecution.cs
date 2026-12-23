@@ -88,7 +88,18 @@ internal sealed partial class ProjectionExecutionWork(ProjectionReconstruction r
         var stagingRoot = Path.GetDirectoryName(target.DatabasePath)!;
 #if UDDL_WAL_TARGET_READER
         if (AppendEvidence is not null) return new(plan, null);
+#if UDDL_WIN_REGISTERED_WAL
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+        var closed = CheckStageMain(plan, stop);
+        Errors.Require(closed.Replay == ReplayId && closed.Generation == Attempt!.Generation &&
+            ProjectionImageInstaller.MatchesClosedImage(closed.Issued.Path, closed.ImageHash),
+            "PROJECTION_STAGE_INVALID", 4, "The verified Windows stage no longer matches its attempt.");
+        var stage = new ProjectionStagingWriter.Stage(closed.Issued.Path, closed.Generation,
+            closed.Checkpoint, closed.ImageHash, closed.MapHash, closed.ProgressHash);
+        _ = ProjectionStagingWriter.VerifyImage(stage.Path, stage, target, Engine);
+#else
         var stage = reconstruction.BuildPrivateStage(Attempt!, Owner, stagingRoot, plan, stop, Engine);
+#endif
 #else
         var stage = AppendEvidence is { } baseline
             ? ProjectionStagingWriter.StageAppend(stagingRoot, plan, baseline, Engine, stop)

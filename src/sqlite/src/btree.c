@@ -3393,6 +3393,9 @@ static int lockBtree(BtShared *pBt){
 #endif
 #ifdef UDDL_WIN_ISSUED_STAGE_COMPONENT
     if( !sqlite3PagerIsMemdb(pBt->pPager) ){
+#ifdef UDDL_WIN_REGISTERED_WAL
+      if( uddlIssuedLive() && (page1[18]!=2 || page1[19]!=2) ) goto page1_init_failed;
+#endif
       if( !uddlIssuedPager(pBt->pPager) || memcmp(page1,"UDDL database 1",16) )
         goto page1_init_failed;
     }else
@@ -3615,6 +3618,9 @@ static int newDatabase(BtShared *pBt){
 #endif
 #ifdef UDDL_WIN_ISSUED_STAGE_COMPONENT
   if( !sqlite3PagerIsMemdb(pBt->pPager) ){
+#ifdef UDDL_WIN_REGISTERED_WAL
+    if( uddlIssuedLive() ) return SQLITE_CANTOPEN;
+#endif
     if( !uddlIssuedPager(pBt->pPager) ) return SQLITE_CANTOPEN;
     memcpy(data,"UDDL database 1",16);
   }else

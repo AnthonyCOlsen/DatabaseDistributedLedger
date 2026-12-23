@@ -27,10 +27,19 @@ static const char *uddlIssuedAux(sqlite3_vfs *vfs,const char *input,const char *
   UddlMainTrace *t=uddlMainTrace;
   if( !t || !t->files || !t->opening || t->opened || t->uncertain ||
       t->filename!=input || t->files->vfs!=vfs ||
+#ifdef UDDL_WIN_REGISTERED_WAL
+      t->files->view.purpose!=(t->files->live ? UDDL_WIN_LIVE : UDDL_WIN_STAGE) ||
+#else
       t->files->view.purpose!=UDDL_WIN_STAGE ||
+#endif
       !full || strcmp(full,t->files->view.mainName) ) return 0;
   return t->files->view.auxStem;
 }
+#ifdef UDDL_WIN_REGISTERED_WAL
+static int uddlIssuedLive(void){
+  return uddlMainTrace && uddlMainTrace->files->live;
+}
+#endif
 static int uddlIssuedPager(Pager *p){
   UddlMainTrace *t=uddlMainTrace;
   return t && t->opened && !t->closed && !t->uncertain &&
@@ -103,7 +112,7 @@ static int uddlIssuedAbsent(const char *name){
   return gone;
 }
 
-/* Use only the already owned CREATE_NEW sidecar. Take disposition on the
+/* Use only a sidecar held by this writer since creation or verified reopen. Take disposition on the
 ** very handle compared with its acquisition facts. Never delete by name
 ** after closing the comparison handle. No sweep, retry or main removal. */
 static int uddlRemoveIssued(sqlite3_vfs *v,const char *name,int syncDir){
@@ -141,7 +150,7 @@ static int uddlRemoveIssued(sqlite3_vfs *v,const char *name,int syncDir){
     owned=&f->wal.facts;
   }
   if( r->attempted || !r->anchor ||
-      uddlWinMatchesCompanion(&f->view,t->slot,UDDL_WIN_STAGE,kind,
+      uddlWinMatchesCompanion(&f->view,t->slot,f->view.purpose,kind,
                               name,f->scratch,f->cap) ) goto refused;
   r->attempted=1;
   z=winConvertFromUtf8Filename(name);

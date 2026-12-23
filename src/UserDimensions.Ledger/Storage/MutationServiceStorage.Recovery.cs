@@ -49,6 +49,12 @@ internal static partial class MutationServiceStorage
         ValidatePrivateFile(source);
         var bytes = Paths.ReadBounded(source, 8192);
         ValidateBindingBytes(ledger, serviceRoot, checkpointRoot, bytes, target);
+#if UDDL_WIN_REGISTERED_WAL
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+        // Interrupted first setup may finish the exact retained binding only.
+        PrepareWindowsStage(target, create: false);
+        ProjectionNativeImage.VerifyWindowsProvision(serviceRoot);
+#endif
         // Old retained v1 bytes finish at their original v1 name. New v2 bytes
         // finish only at the name derived from their verified original target.
         using var retainedDocument = StrictJson.Parse(bytes, 8192);

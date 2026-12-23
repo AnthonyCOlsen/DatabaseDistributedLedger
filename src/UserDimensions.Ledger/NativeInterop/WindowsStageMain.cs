@@ -1,5 +1,5 @@
 #if UDDL_WIN_OWNER_COMPONENT
-#if !UDDL_WIN_STAGE_INGRESS_COMPONENT || UDDL_WAL_TARGET_READER || UDDL_WAL_PILOT
+#if !UDDL_WIN_STAGE_INGRESS_COMPONENT || (UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL) || UDDL_WAL_PILOT
 #error Isolated Windows writer component only
 #endif
 using Microsoft.Win32.SafeHandles;
@@ -22,7 +22,7 @@ internal sealed partial class ProjectionNativeImage
     {
         [MarshalAs(UnmanagedType.LPUTF8Str)] internal required string Target;
         [MarshalAs(UnmanagedType.LPUTF8Str)] internal required string Root;
-        [MarshalAs(UnmanagedType.LPUTF8Str)] internal required string Leaf;
+        [MarshalAs(UnmanagedType.LPUTF8Str)] internal required string? Leaf;
         [MarshalAs(UnmanagedType.LPUTF8Str)] internal required string Stem;
         [MarshalAs(UnmanagedType.LPUTF8Str)] internal required string Wal;
         [MarshalAs(UnmanagedType.LPUTF8Str)] internal required string Shm;
@@ -80,10 +80,15 @@ internal sealed partial class ProjectionExecutionWork
 {
     private int privateStageStarted;
 
-    // Component only, never dispatched by Build. Use the same authenticated
-    // work, history and private-stage admission as the normal replay path.
+    // Keep the component entry for the isolated stage harness. Integrated
+    // work must reuse Build's exact plan, including its original time cut.
+#if !UDDL_WIN_REGISTERED_WAL
     [SupportedOSPlatform("windows")]
-    private ClosedStageObservation CheckStageMain(CancellationToken stop)
+    private ClosedStageObservation CheckStageMain(CancellationToken stop) =>
+        CheckStageMain(PlanForBuild(stop), stop);
+#endif
+    [SupportedOSPlatform("windows")]
+    private ClosedStageObservation CheckStageMain(ProjectionReplayPlan cut, CancellationToken stop)
     {
         var original = Attempt ?? throw new LedgerException(
             "PROJECTOR_OWNERSHIP_UNRESOLVED", 4, "A replacement attempt is required.");
@@ -92,13 +97,16 @@ internal sealed partial class ProjectionExecutionWork
             Interlocked.Exchange(ref privateStageStarted, 1) == 0,
             "PROJECTOR_OWNERSHIP_UNRESOLVED", 4, "Original prepared replay work required.");
         stop.ThrowIfCancellationRequested();
-        var cut = PlanForBuild(stop);
         var protectedStageRoot = RegisteredImagePaths.Live(target).StageRoot;
         var lifetime = new StageMainLifetime(this);
         var root = GCHandle.Alloc(lifetime);
         try
         {
             lifetime.Admission = reconstruction.EnterPrivateStage(original, Owner, cut);
+#if UDDL_WIN_REGISTERED_WAL
+            Errors.Require(ProjectionStagingWriter.StageDirectory(target) == protectedStageRoot,
+                "PROJECTION_STAGE_INVALID", 4, "The private Windows stage root must already be provisioned.");
+#endif
             lifetime.Call = Engine.RetainStageEntry();
             stop.ThrowIfCancellationRequested();
             var issued = lifetime.Issued = WindowsRegisteredStageStorage.CreateEmpty(protectedStageRoot);

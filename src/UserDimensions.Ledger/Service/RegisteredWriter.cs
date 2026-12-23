@@ -21,7 +21,14 @@ internal static partial class ProjectionStagingWriter
         private readonly WindowsStageIngress? ingress;
         private readonly IntPtr session;
         private readonly ProjectionNativeImage.InspectStage? inspect;
+#if UDDL_WIN_REGISTERED_WAL
+        private readonly WindowsLiveConnection? live;
+        internal Database(ProjectionSqliteApi api, WindowsLiveConnection live, IntPtr db)
+            => (this.api, this.live, handle) = (api, live, db);
+        internal bool Borrowed => live is not null || ingress is not null;
+#else
         internal bool Borrowed => ingress is not null;
+#endif
         internal bool Drained => drained;
 
         internal Database(ProjectionSqliteApi api, WindowsStageIngress ingress, IntPtr session,
@@ -37,6 +44,7 @@ internal static partial class ProjectionStagingWriter
 
         internal byte[] ObserveStage(int phase)
         {
+            if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
             IntPtr memory = IntPtr.Zero;
             long size = 0;
             try
@@ -58,6 +66,10 @@ internal static partial class ProjectionStagingWriter
 
         internal byte[] Pages(bool preview)
         {
+#if UDDL_WIN_REGISTERED_WAL
+            if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+            if (live is not null) return live.Pages(handle, preview);
+#endif
             RequireWal(!preview);
             return ObserveStage(2);
         }
@@ -80,7 +92,7 @@ internal static partial class ProjectionStagingWriter
                 Integer("PRAGMA busy_timeout") == 0);
         }
 
-#if UDDL_WAL_TARGET_READER
+#if UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
         internal byte[] Pages(bool preview)
         {
             Verify(api.LedgerPages(handle, preview ? 1 : 0, out var memory, out long size));
@@ -201,6 +213,9 @@ internal static partial class ProjectionStagingWriter
         return result;
     }
 
+#endif
+
+#if UDDL_WAL_TARGET_READER
     internal static void RequireSuccessor(MutationDatabaseTarget target, ProjectionInstallEvidence original,
         VerifiedProgress prior, ProjectionReplayPlan cut, Guid next)
     {
@@ -210,13 +225,29 @@ internal static partial class ProjectionStagingWriter
             cut.OrderedOriginals().Take(prior.Applied.Count).SequenceEqual(prior.Applied.Select(x => (x.Key, x.Value))));
     }
 
+#if UDDL_WIN_REGISTERED_WAL
+    [SupportedOSPlatform("windows")]
+#else
     [SupportedOSPlatform("linux")]
+#endif
     internal sealed class RegisteredWriter : IDisposable
     {
         private readonly MutationDatabaseTarget target;
         private readonly ProjectionNativeImage engine;
+#if UDDL_WIN_REGISTERED_WAL
+        private readonly WindowsLiveConnection live;
+        private Database db => live.Current;
+
+        internal string ObjectsFor(VerifiedProgress progress)
+        {
+            Named();
+            RequireWal(ReferenceEquals(progress, Current));
+            return live.Objects;
+        }
+#else
         private readonly Database db;
         private readonly WalReaderFiles files;
+#endif
         private readonly RegisteredImagePaths paths;
         private bool failed, disposed;
 
@@ -229,6 +260,19 @@ internal static partial class ProjectionStagingWriter
         {
             this.target = target;
             paths = RegisteredImagePaths.Live(target);
+#if UDDL_WIN_REGISTERED_WAL
+            live = new WindowsLiveConnection(target, root, confirmed, moduleHash);
+            engine = live.Engine;
+            try
+            {
+                Current = live.Invoke(() =>
+                {
+                    db.RequireWalMode();
+                    return Read(confirmed);
+                });
+            }
+            catch { live.Dispose(); throw; }
+#else
             string path = paths.Main;
             RequireAbsentCompanions(path); // Quarantine unresolved adjacent legacy evidence.
             uint service = LinuxServicePaths.EffectiveUid();
@@ -264,11 +308,20 @@ internal static partial class ProjectionStagingWriter
                 catch { db.Dispose(); throw; }
             }
             catch { engine.Dispose(); throw; }
+#endif
         }
 
+#if UDDL_WIN_REGISTERED_WAL
+        private void Named()
+        {
+            RequireWal(!disposed && !failed);
+            live.Named();
+        }
+#else
         private void Named() => RequireWal(!disposed && !failed &&
             !Paths.ExistsOrRefuse(paths.Journal) &&
             WalReaderFiles.ObserveWriter(target.DatabasePath) == files);
+#endif
 
         private VerifiedProgress Read(ProjectionInstallEvidence confirmed)
         {
@@ -294,6 +347,24 @@ internal static partial class ProjectionStagingWriter
             ProjectionInstallReceipt receipts, ProjectionInstallEvidence original, ProjectionReplayPlan plan,
             VerifiedProgress previous, CancellationToken stop)
         {
+#if UDDL_WIN_REGISTERED_WAL
+            try
+            {
+                return live.Invoke(() => AppendCore(reconstruction, owner, receipts, original, plan, previous, stop));
+            }
+            catch
+            {
+                failed = true;
+                reconstruction.RequireReconciliation();
+                throw;
+            }
+        }
+
+        private VerifiedProgress AppendCore(ProjectionReconstruction reconstruction, ProjectionApplicationContext owner,
+            ProjectionInstallReceipt receipts, ProjectionInstallEvidence original, ProjectionReplayPlan plan,
+            VerifiedProgress previous, CancellationToken stop)
+        {
+#endif
             var checkpoint = Guid.NewGuid();
             RequireSuccessor(target, original, previous, plan, checkpoint);
             RequireWal(ReferenceEquals(Check(original), previous) && receipts.ReadConfirmedEvidence() == original &&
@@ -330,8 +401,10 @@ internal static partial class ProjectionStagingWriter
                     committing = true;
                     db.Execute("COMMIT");
                     transaction = false;
+#if !UDDL_WIN_REGISTERED_WAL
                     LinuxDurableFiles.ConfirmWalParent(target.DatabasePath);
                     LinuxDurableFiles.ConfirmWalParent(paths.Wal);
+#endif
                     var observed = Read(next);
                     Current = receipts.ConfirmReserved(next.ReplayId, observed);
                     return Current;
@@ -352,10 +425,25 @@ internal static partial class ProjectionStagingWriter
         internal void Retire(ProjectionInstallEvidence confirmed)
         {
             Check(confirmed);
+#if UDDL_WIN_REGISTERED_WAL
+            try
+            {
+                RequireWal(live.Invoke(() =>
+                {
+                    _ = Read(confirmed);
+                    db.Drain();
+                    return db.Drained;
+                }));
+                disposed = true;
+                live.Close(drained: true);
+            }
+            catch { failed = true; throw; }
+#else
             _ = Read(confirmed);
             db.Drain();
             Dispose();
             LinuxDurableFiles.ConfirmWalParent(paths.Wal);
+#endif
             RequireWal(ProjectionImageInstaller.MatchesClosedImage(target.DatabasePath, confirmed.ImageHash));
         }
 
@@ -363,8 +451,12 @@ internal static partial class ProjectionStagingWriter
         {
             if (disposed) return;
             disposed = true;
+#if UDDL_WIN_REGISTERED_WAL
+            live.Dispose();
+#else
             db.Dispose();
             engine.Dispose();
+#endif
         }
     }
 #endif

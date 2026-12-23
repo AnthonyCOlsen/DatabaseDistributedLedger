@@ -321,7 +321,7 @@ internal static partial class ProjectionStagingWriter
 
     internal static string StageDirectory(MutationDatabaseTarget target, bool create = false)
     {
-#if UDDL_WAL_TARGET_READER
+#if UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
         return WalStageRoot(target, create);
 #elif UDDL_WAL_PILOT
         return Path.GetDirectoryName(target.DatabasePath)!;

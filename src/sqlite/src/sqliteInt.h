@@ -1702,6 +1702,16 @@ typedef int (*sqlite3_xauth)(void*,int,const char*,const char*,const char*,
 # define UDDL_WAL_TARGET_READER 1
 #endif
 
+/* Only the private x64 registered reader includes this adapter. */
+#if defined(UDDL_WIN_REGISTERED_WAL) && defined(UDDL_WAL_TARGET_READER)
+# if !defined(_M_X64) || !defined(_WIN64) || defined(UDDL_WIN_OWNER_COMPONENT) \
+  || defined(UDDL_WAL_TARGET_WRITER) || defined(SQLITE_ENABLE_8_3_NAMES)
+#  error "Separate Win64 registered WAL reader required"
+# endif
+# define UDDL_WIN_LIVE_READER 1
+# define UDDL_WIN_READER_SHM_SOURCECHECK 1
+#endif
+
 /* Part of sqliteInt.h so every supported amalgamation has the same
 ** checked companion renderer, including private Win32 component builds. */
 #if defined(UDDL_WAL_TARGET_WRITER) || defined(UDDL_WAL_TARGET_READER) \
@@ -1739,10 +1749,15 @@ static int sqlite3UddlSidecarPath(const char *stem, UddlImageCompanion kind,
 #endif
 
 #if defined(UDDL_WAL_TARGET_WRITER) || defined(UDDL_WAL_TARGET_READER)
-# define UDDL_REGISTERED_UNIX 1
+# ifndef UDDL_WIN_LIVE_READER
+#  define UDDL_REGISTERED_UNIX 1
+# endif
 /* Only the authorized physical open/close owns this borrowed stem. Never
 ** infer registration from a URI parameter or a caller-supplied file name.
 ** Private stages already have a unique issued name inside the support tree. */
+#ifdef UDDL_WIN_LIVE_READER
+static __declspec(thread) const char *uddlAuxStem;
+#else
 static _Thread_local const char *uddlAuxStem;
 static char *uddlImageStem(const char *path){
   const char *leaf;
@@ -1757,6 +1772,7 @@ static char *uddlImageStem(const char *path){
    || (n==7+(size_t)(leaf-path) && leaf[0]=='.' && leaf[1]=='.') ) return 0;
   return sqlite3_mprintf("%.*s/%s",(int)n-5,path,leaf);
 }
+#endif
 static int uddlImageName(const char *mainPath, const char *name, const char *suffix){
   const char *base = suffix[0] ? uddlAuxStem : mainPath;
   return mainPath && name && base && !strncmp(name,base,strlen(base))
@@ -1799,23 +1815,28 @@ static int uddlWriterDelete(const char *path){
 #endif
 
 #ifdef UDDL_WAL_TARGET_READER
-# if !defined(__linux__) || !defined(__x86_64__) || !defined(SQLITE_AMALGAMATION) \
+# if (!defined(UDDL_WIN_LIVE_READER) && (!defined(__linux__) || !defined(__x86_64__))) || !defined(SQLITE_AMALGAMATION) \
   || !defined(SQLITE_ENABLE_UDDL_NATIVE) || !defined(SQLITE_ENABLE_UDDL_STEP2A) \
   || defined(SQLITE_OMIT_WAL) || defined(SQLITE_OMIT_DESERIALIZE) \
   || defined(UDDL_WAL_READER) || defined(UDDL_WAL_PROJECTOR) || !SQLITE_THREADSAFE
-#  error "The registered WAL reader requires a separate Linux x64 native UDDL amalgamation"
+#  error "The registered WAL reader requires a separate supported x64 native UDDL amalgamation"
 # endif
 /* Only the synchronous authenticated B-tree open scopes physical VFS access.
 ** Do not store this authority on a reusable VFS or inherit it on a new thread. */
+#ifdef UDDL_WIN_LIVE_READER
+static __declspec(thread) const char *uddlWalOpening;
+static int uddlWinReadDispatch(sqlite3_vfs*,const char*,sqlite3_file*,int,int*);
+#else
 static _Thread_local const char *uddlWalOpening;
-static sqlite3_vfs *uddlWalUnix;
+#endif
+static sqlite3_vfs *uddlWalVfs;
 static int uddlWalName(const char *name, const char *suffix){
   return uddlImageName(uddlWalOpening,name,suffix);
 }
 static int uddlWalAllowed(sqlite3_vfs *vfs, const char *name, int flags){
   int kind = flags & (SQLITE_OPEN_MAIN_DB | SQLITE_OPEN_WAL);
   int permitted = kind | SQLITE_OPEN_READONLY | SQLITE_OPEN_PRIVATECACHE | SQLITE_OPEN_NOFOLLOW;
-  if( !vfs || vfs!=uddlWalUnix || !(flags & SQLITE_OPEN_READONLY) || (flags & ~permitted) ){
+  if( !vfs || vfs!=uddlWalVfs || !(flags & SQLITE_OPEN_READONLY) || (flags & ~permitted) ){
     return 0;
   }
   return (kind==SQLITE_OPEN_MAIN_DB && uddlWalName(name,""))
@@ -2053,6 +2074,11 @@ struct sqlite3 {
   i64 uddlConnection; /* Private installed-service owner; no signing capability. */
   i64 uddlRequest;    /* Same-request owner, never a SQL retry token. */
   u8 uddlIdentity[144]; /* Original instance/signer/ledger/full genesis only. */
+#ifdef UDDL_WIN_LIVE_READER
+  u8 uddlWalObjects[60]; /* Service-issued main, WAL and SHM identity keys. */
+  u8 uddlWalGeneration[16];
+  int uddlWalBound;
+#endif
   u8 uddlProjectionGeneration[16]; /* Witnessed generation of the private copy. */
   u8 uddlProjectionHash[64]; /* Exact bytes acquired while the open lease lived. */
   u8 uddlProjectionLease[32]; /* Pins evaluation, cursors and private transactions. */
