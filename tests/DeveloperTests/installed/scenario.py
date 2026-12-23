@@ -318,6 +318,28 @@ def seed(client, target, publication):
     original = projected(target, schema_count + len(effects), end)
     check_layout(ROOT)
     if publication:
+        if os.environ.get("UDDL_TEST_MCP") == "1":
+            check(client.poll() is None, "native client exited before MCP")
+            history = signed_history(target)
+            count = len(history) - 1
+            checkpoint = projected(target, count, end)
+            library = PKG / "libsqlite3-uddl.so"
+            pin = hashlib.sha256(library.read_bytes()).hexdigest()
+            env = dict(CLIENT["env"], UDDL_LIBRARY=str(library), UDDL_DATABASE=str(DB),
+                       UDDL_LIBRARY_SHA256=pin)
+            print("MCP installed reader SHA256", pin)
+            result = sp.run(["/usr/bin/python3", "-IBu", "/data/mcp/stdio.py", "fixture",
+                             "/data/mcp/Uddl.Mcp.dll"], **dict(CLIENT, env=env),
+                            capture_output=True, text=True, timeout=min(180, remaining(end)))
+            print(result.stdout, end="")
+            check(result.returncode == 0 and not result.stderr and
+                  "direct native parity: 3 rows" in result.stdout.splitlines() and
+                  result.stdout.splitlines()[-1].startswith("PASS fixture "), "MCP fixture")
+            check(signed_history(target) == history and projected(target, count, end) == checkpoint,
+                  "MCP changed history or checkpoint")
+            check(hashlib.sha256(library.read_bytes()).hexdigest() == pin, "reader changed")
+            print("PASS MCP checkpoint and signed history unchanged")
+            check(client.poll() is None, "native client exited during MCP")
         exchange(client, "read", "verified", end)
         return effects
     exchange(client, "read", "prepared", end)
