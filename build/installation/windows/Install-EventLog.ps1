@@ -9,7 +9,9 @@ param(
     [string]$ExpectedConfiguration,
     # Optional borrowed WindowsIdentity for in-process provisioning. Do not bind
     # strings to WindowsIdentity(string) or accept passwords or numeric handles.
-    [ValidateNotNull()][object]$ServiceContext
+    [ValidateNotNull()][object]$ServiceContext,
+    # Optional independent pin from the trusted SCM provisioning controller.
+    [ValidateNotNullOrEmpty()][string]$ScmProvisioningSha256
 )
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows) { throw 'Windows installation requires NTFS and SCM.' }
@@ -52,6 +54,9 @@ function Protected([string]$path, [bool]$directory) {
 Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
+using System.IO;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using Microsoft.Win32.SafeHandles;
@@ -83,6 +88,21 @@ public static class ReceiptNative {
         var a=new string[n];for(int i=0;i<n;i++)a[i]=Marshal.PtrToStringUni(Marshal.ReadIntPtr(p,i*IntPtr.Size));return a;
     }finally{LocalFree(p);}}
     public static void Publish(string a,string b,bool replace){if(!MoveFileExW(a,b,8u|(replace?1u:0u)))throw new Win32Exception();}
+    // Compare observed access descriptors across the provisioning/launch
+    // boundary. No owner or ACL template is prescribed by this comparison.
+    public static string AccessFingerprint(string state, string log, string registry) {
+        using (var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256)) {
+            foreach (string path in new[]{state,log,registry}) {
+                FileSystemSecurity descriptor = path == registry
+                    ? (FileSystemSecurity)new FileInfo(path).GetAccessControl()
+                    : new DirectoryInfo(path).GetAccessControl();
+                var data = descriptor.GetSecurityDescriptorBinaryForm();
+                hash.AppendData(BitConverter.GetBytes(data.Length));
+                hash.AppendData(data);
+            }
+            return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
+        }
+    }
     public static string Identity(string p,bool dir,uint access=0){
         using(var h=CreateFileW(p,access,7,IntPtr.Zero,3,0x02200000,IntPtr.Zero)){
             if(h.IsInvalid || !GetFileInformationByHandle(h,out var i))throw new Win32Exception();
@@ -131,6 +151,26 @@ function Receipt([byte[]]$raw) {
             [Security.Principal.SecurityIdentifier]::new($v.service_account.value).Value -ceq $v.service_account.value) 'Invalid service SID.'
         Require ($v.configuration_id -ceq (Digest $v)) 'Invalid receipt hash.'
         return $v
+    } finally { $doc.Dispose() }
+}
+# The trusted provisioner pins these bytes independently, while it observes
+# the SCM setup process, its configured command, account, PID and start time.
+# A result read from service storage alone is not a trusted launch binding.
+function ConfirmScmAccess([byte[]]$raw, [string]$pin, $binding) {
+    Require ($pin -cmatch '\A[0-9a-f]{64}\z' -and (Hex $raw) -ceq $pin) 'SCM observation mismatch.'
+    $doc=[Text.Json.JsonDocument]::Parse($utf8.GetString($raw))
+    try {
+        $el=$doc.RootElement
+        Fields $el @('format','version','service_sid','registry_id','process_id','start_ticks',
+            'state_id','log_id','registry_file_id','registry_sha256','access_sha256')
+        Require ($el.GetProperty('format').GetString() -ceq 'UDDL-SCM-PROVISION' -and
+            $el.GetProperty('version').GetRawText() -ceq '1') 'Unexpected SCM provisioning record.'
+        $ticks=$el.GetProperty('start_ticks').GetString()
+        Require ($el.GetProperty('process_id').GetInt32() -gt 0 -and
+            $ticks -cmatch '\A[1-9][0-9]{0,18}\z' -and [long]$ticks -le [DateTime]::MaxValue.Ticks) 'Invalid SCM process evidence.'
+        foreach ($field in $binding.Keys) {
+            Require ($el.GetProperty($field).GetString() -ceq $binding[$field]) 'SCM provisioning binding changed.'
+        }
     } finally { $doc.Dispose() }
 }
 function ResolveServiceSid([string]$name) {
@@ -197,16 +237,21 @@ $regData=Get-Content -Raw -LiteralPath $registry | ConvertFrom-Json -AsHashtable
 $mark=Get-Content -Raw -LiteralPath $marker | ConvertFrom-Json -AsHashtable
 Require ($regData.format -ceq 'UDDL-SERVICE-REGISTRY' -and $mark.format -ceq 'UDDL-EVENTLOG-HOST' -and $mark.version -eq 1 -and
     $mark.service_principal -ceq $ServiceSid -and $regData.service_principal -ceq $ServiceSid -and $regData.registry_id -ceq $mark.registry_id) 'Service provisioning mismatch.'
-# The effective service context must match the SCM selection and reach required state.
-$identity=GetServiceIdentity $ServiceSid $svc.StartName $ServiceContext
+# Never fall back to a second logon after an SCM proof failure.
+$fromScm=$PSBoundParameters.ContainsKey('ScmProvisioningSha256')
+Require (!$fromScm -or ($null -eq $ServiceContext -and $Action -ne 'Update')) 'Conflicting or unsupported SCM provisioning mode.'
+$identity=$null
 try {
-    Require ($identity.User.Value -ceq $ServiceSid -and $null -ne $identity.AccessToken -and
-        !$identity.AccessToken.IsInvalid -and !$identity.AccessToken.IsClosed) 'Unqualified service account token.'
-    [Security.Principal.WindowsIdentity]::RunImpersonated($identity.AccessToken,[Action]{
-        $null=[ReceiptNative]::Identity($log,$true,3)
-        $null=[ReceiptNative]::Identity($StateRoot,$true,3)
-        $null=[ReceiptNative]::Identity($registry,$false,1)
-    })
+    if (!$fromScm) {
+        $identity=GetServiceIdentity $ServiceSid $svc.StartName $ServiceContext
+        Require ($identity.User.Value -ceq $ServiceSid -and $null -ne $identity.AccessToken -and
+            !$identity.AccessToken.IsInvalid -and !$identity.AccessToken.IsClosed) 'Unqualified service account token.'
+        [Security.Principal.WindowsIdentity]::RunImpersonated($identity.AccessToken,[Action]{
+            $null=[ReceiptNative]::Identity($log,$true,3)
+            $null=[ReceiptNative]::Identity($StateRoot,$true,3)
+            $null=[ReceiptNative]::Identity($registry,$false,1)
+        })
+    }
     $null=CheckedItem $Deployment $true
     $mapping=[ordered]@{command=@($argv);account=$ServiceSid;registry_id=$mark.registry_id;state=[ReceiptNative]::Identity($StateRoot,$true);log=[ReceiptNative]::Identity($log,$true)}
     function ReadProtected([string]$path) {
@@ -234,6 +279,25 @@ try {
     $lease=[IO.File]::Open($lockPath,'OpenOrCreate','ReadWrite','None')
     try {
         $null=CheckedItem $lockPath $false
+        if ($fromScm) {
+            $proofPath=[IO.Path]::Combine($StateRoot,'scm-provision.v1.json')
+            Protected $proofPath $false
+            $proof=ReadProtected $proofPath
+            $binding=[ordered]@{
+                service_sid=$ServiceSid
+                registry_id=$mark.registry_id
+                state_id=$mapping.state
+                log_id=$mapping.log
+                registry_file_id=[ReceiptNative]::Identity($registry,$false)
+                registry_sha256=(Get-FileHash -LiteralPath $registry -Algorithm SHA256).Hash.ToLowerInvariant()
+                access_sha256=[ReceiptNative]::AccessFingerprint($StateRoot,$log,$registry)
+            }
+            ConfirmScmAccess $proof $ScmProvisioningSha256 $binding
+            Require ($binding.registry_file_id -ceq [ReceiptNative]::Identity($registry,$false) -and
+                $mapping.state -ceq [ReceiptNative]::Identity($StateRoot,$true) -and
+                $mapping.log -ceq [ReceiptNative]::Identity($log,$true)) 'SCM resource changed during verification.'
+            $mapping.scm_provisioning_sha256=$ScmProvisioningSha256
+        }
         if ($Action -eq 'Create') {
             Require (!$ExpectedConfiguration -and !(Test-Path -LiteralPath $path) -and
                 !(Get-ChildItem -LiteralPath $Deployment -Force | Where-Object { $_.Name -like '.uddl-association-*' -or $_.Name -like '.install-*' })) 'First installation requires unused receipt storage.'

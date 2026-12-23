@@ -22,12 +22,15 @@ $readyRow=$null
 $active=$null
 $hostStamp=0L
 $launchUtc=0L
-$offline=$null
+$setupRequested=$false
+$stopIssued=$false
+$scPending=$false
+$seenActor=0
 $installation=$null
 $service='UDDLLedgerService'
 $sid='S-1-5-19'
 $serviceAccount='NT AUTHORITY\LocalService'
-$installerPin='A7E8A1D28890FA2563B37BF1C098DBB6DBAD1AC45DB703F2E52A1340D4456120'
+$installerPin='2CE29D8FA6767D1BEF3FC59C1B521A90525401FF66091B802EB680692D4AE663'
 function Need([bool]$ok) { if (!$ok) { throw 'Fixture requirement unmet' } }
 function Status([string]$label) {
     Need ($label -cmatch '^[A-Z0-9_ ]{1,96}$')
@@ -40,6 +43,7 @@ function Inspect-Service {
 function Bound-Service([string]$state) {
     $record=Inspect-Service
     Need ($null -ne $record -and $record.PathName -ceq $image -and $record.StartMode -eq 'Manual' -and
+        $record.ServiceType -eq 'Own Process' -and
         $record.StartName -ieq $serviceAccount -and ($state -eq '*' -or $record.State -eq $state))
     Need ([Security.Principal.NTAccount]::new($record.StartName).Translate([Security.Principal.SecurityIdentifier]).Value -ceq $sid)
     if ($record.State -eq 'Stopped') { Need ($record.ProcessId -eq 0) }
@@ -50,7 +54,8 @@ function Budget-Left($timer,[int]$cap) {
     Need ($left -gt 0)
     return [int][Math]::Min([long]$cap,[long]$left)
 }
-function Run-OwnedSc([ValidateSet('stop','delete','query')][string]$verb,$timer) {
+function Run-OwnedSc([ValidateSet('create','start','config','stop','delete','query')][string]$verb,$timer) {
+    Need (!$scPending)
     $limit=Budget-Left $timer 12000
     $psi=[Diagnostics.ProcessStartInfo]::new($sc)
     $psi.UseShellExecute=$false
@@ -58,11 +63,22 @@ function Run-OwnedSc([ValidateSet('stop','delete','query')][string]$verb,$timer)
     $psi.RedirectStandardError=$true
     $psi.ArgumentList.Add($verb)
     $psi.ArgumentList.Add($service)
+    if ($verb -eq 'create') {
+        foreach ($arg in @('type=','own','start=','demand','binPath=',$image,'obj=',$serviceAccount)) {
+            $psi.ArgumentList.Add($arg)
+        }
+    } elseif ($verb -eq 'config') {
+        $psi.ArgumentList.Add('binPath=')
+        $psi.ArgumentList.Add($dispatchImage)
+    }
     $op=[Diagnostics.Process]::Start($psi)
+    $script:scPending=$true
     try {
         $out=$op.StandardOutput.ReadToEndAsync()
         $err=$op.StandardError.ReadToEndAsync()
-        Need ($op.WaitForExit($limit) -and $out.Wait((Budget-Left $timer 1000)) -and
+        Need ($op.WaitForExit($limit))
+        $script:scPending=$false
+        Need ($out.Wait((Budget-Left $timer 1000)) -and
               $err.Wait((Budget-Left $timer 1000)))
         return $op.ExitCode
     } finally { $op.Dispose() }
@@ -73,7 +89,7 @@ function Inspect-Actor([int]$actor) {
     try {
         $stamp=$process.StartTime.ToUniversalTime().Ticks
         $retained=[RetainedProcess]::new($actor,$stamp)
-        Need (!$process.HasExited -and $process.MainModule.FileName -ieq "$bin\ledgerctl.exe")
+        Need (!$process.HasExited -and $process.MainModule.FileName -ieq $actorPath)
         $item=Get-CimInstance Win32_Process -Filter ("ProcessId="+$actor) -OperationTimeoutSec 5
         Need ($null -ne $item -and $item.ProcessId -eq $actor -and $item.CommandLine -ceq $image)
         $owner=Invoke-CimMethod -InputObject $item -MethodName GetOwnerSid -OperationTimeoutSec 5
@@ -87,7 +103,9 @@ function Inspect-Actor([int]$actor) {
 }
 function Bind-Running($record) {
     Assert-Owner
-    Need ($registered -and $requested -and $record.ProcessId -gt 0 -and $record.State -eq 'Running')
+    Need ($registered -and ($setupRequested -xor $requested) -and $record.ProcessId -gt 0 -and $record.State -eq 'Running')
+    Need (!$seenActor -or $seenActor -eq $record.ProcessId)
+    $script:seenActor=$record.ProcessId
     $observed=Inspect-Actor $record.ProcessId
     $keep=$false
     try {
@@ -105,10 +123,10 @@ function Bind-Running($record) {
 }
 function Stop-Owned {
     # The launcher must no longer be able to start anything. No blind stop by name.
-    Need ($registered -and $requested -and $null -eq $installation)
+    Need ($registered -and ($setupRequested -xor $requested) -and !$scPending -and $null -eq $installation)
     $timer=[Diagnostics.Stopwatch]::StartNew()
-    $sent=$false
-    $seen=0
+    $sent=$stopIssued
+    $seen=$seenActor
     while ($true) {
         Assert-Owner
         $null=Budget-Left $timer 1000
@@ -138,6 +156,7 @@ function Stop-Owned {
             if (!$sent) {
                 Bind-Running $current
                 Need (!$active.WaitForExit(0))
+                $script:stopIssued=$true
                 Need ((Run-OwnedSc 'stop' $timer) -eq 0)
                 $sent=$true
             } else { Need ($current.ProcessId -eq $active.Id) }
@@ -149,7 +168,7 @@ function Stop-Owned {
 }
 function Remove-OwnedRegistration {
     Assert-Owner
-    Need ($registered -and $null -eq $installation)
+    Need ($registered -and !$scPending -and $null -eq $installation)
     $timer=[Diagnostics.Stopwatch]::StartNew()
     $null=Bound-Service 'Stopped'
     Need ((Run-OwnedSc 'delete' $timer) -eq 0)
@@ -221,9 +240,9 @@ function Invoke-Observer([ValidateSet('preflight','exercise','grade')][string]$m
     if ($line -cmatch '^HOLD (ADMISSION|VERIFIER|PINS|BIND|MODULE_(WRITER|READER|SERVICE)|LOG_(WRITER|READER|SERVICE)|CLIENT_PROVISION|OPEN_(WRITER|READER)|BASE_COMMIT|APPEND_REPLAY|REOPEN|MCP|POST_MCP|CLIENT_CLOSE|DRAINED_EVIDENCE)$') { Status $line }
     Need ($code -eq 0 -and !$stderr.Result -and $line -ceq ('VERIFIED '+$mode.ToUpperInvariant()))
 }
-function Check-Inventory([string]$path) {
+function Check-Inventory([string]$path,[int]$extra=0) {
     Need ((Get-FileHash -LiteralPath $manifest).Hash -eq $ManifestSha)
-    Need (@(Get-ChildItem -LiteralPath $path -File -Force -Recurse).Count -eq $packageInfo.files.Count)
+    Need (@(Get-ChildItem -LiteralPath $path -File -Force -Recurse).Count -eq ($packageInfo.files.Count+$extra))
     foreach ($entry in $packageInfo.files) {
         $p=[IO.Path]::GetFullPath([IO.Path]::Combine($path,$entry.path))
         Need ($p.StartsWith($path+'\',[StringComparison]::OrdinalIgnoreCase))
@@ -233,9 +252,58 @@ function Check-Inventory([string]$path) {
     }
     Need ((Get-FileHash -LiteralPath "$path\installation\Install-EventLog.ps1").Hash -ceq $installerPin)
 }
+function Check-SetupInputs {
+    Check-Inventory $setup 2
+    foreach ($file in $setupPins.Keys) {
+        Need ((Get-FileHash -LiteralPath $file).Hash -ceq $setupPins[$file])
+    }
+}
+function Wait-SetupBarrier($timer) {
+    do {
+        Assert-Owner
+        Need ($timer.ElapsedMilliseconds -lt 120000)
+        $record=Bound-Service '*'
+        Need ($timer.ElapsedMilliseconds -lt 120000)
+        if ($record.ProcessId -gt 0) {
+            Need (!$seenActor -or $seenActor -eq $record.ProcessId)
+            $script:seenActor=$record.ProcessId
+        }
+        if ($record.State -eq 'Running') {
+            Bind-Running $record
+            Need ($timer.ElapsedMilliseconds -lt 120000)
+            return
+        }
+        Need ($record.State -eq 'Start Pending')
+        Start-Sleep -Milliseconds 250
+    } while ($true)
+}
+function Resource-Id([string]$path,[bool]$directory) {
+    return [ReceiptNative]::Identity($path,$directory)
+}
+function Check-SetupProof {
+    Assert-Owner
+    Need ((Resource-Id $proof $false) -ceq $proofId)
+    Need ([IO.FileInfo]::new($proof).Length -le 65536)
+    $bytes=[IO.File]::ReadAllBytes($proof)
+    Need ($bytes.Length -le 65536 -and
+        [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant() -ceq $proofHash)
+    $row=[Text.UTF8Encoding]::new($false,$true).GetString($bytes) | ConvertFrom-Json -AsHashtable
+    Need ($row -is [Collections.IDictionary] -and $row.format -ceq 'UDDL-SCM-PROVISION' -and
+        $row.version -is [long] -and $row.version -eq 1 -and $row.process_id -is [long] -and
+        $row.start_ticks -is [string] -and $row.access_sha256 -is [string] -and
+        $row.access_sha256 -cmatch '\A[0-9a-f]{64}\z' -and
+        $row.registry_id -ceq ([guid]$id).ToString('D') -and $row.service_sid -ceq $sid -and
+        $row.process_id -eq $active.Id -and $row.start_ticks -ceq $hostStamp.ToString() -and
+        $row.state_id -ceq (Resource-Id $stateRoot $true) -and
+        $row.log_id -ceq (Resource-Id "$stateRoot\eventlog" $true) -and
+        $row.registry_file_id -ceq (Resource-Id $registry $false) -and
+        $row.registry_sha256 -ceq (Get-FileHash -LiteralPath $registry).Hash.ToLowerInvariant() -and
+        (Resource-Id $proof $false) -ceq $proofId)
+}
 function Installer([string]$action,[string]$expected) {
     $argsList=@('-NoLogo','-NoProfile','-NonInteractive','-File',$installer,'-Action',$action,
-        '-Deployment',$deployment,'-StateRoot',$stateRoot,'-ServiceSid',$sid,'-CollectorSid',$collector)
+        '-Deployment',$deployment,'-StateRoot',$stateRoot,'-ServiceSid',$sid,'-CollectorSid',$collector,
+        '-ScmProvisioningSha256',$proofHash)
     if ($expected) { $argsList+=@('-ExpectedConfiguration',$expected) }
     $start=[Diagnostics.ProcessStartInfo]::new("$PSHOME\pwsh.exe")
     $start.UseShellExecute=$false
@@ -329,7 +397,7 @@ try {
     $setup="$root\setup"
     $stateRoot="$work\state"
     $registry="$stateRoot\registry.json"
-    $image='"'+$bin+'\ledgerctl.exe" service dispatch --registry "'+$registry+'"'
+    $dispatchImage='"'+$bin+'\ledgerctl.exe" service dispatch --registry "'+$registry+'"'
     [FreshDirectory]::Create($root,'Traverse')
     $fileId=[ReceiptNative]::Identity($root,$true)
     $owned=$true
@@ -356,6 +424,10 @@ try {
     [IO.File]::WriteAllText("$setup\ReceiptNative.cs",$defs[0].Value)
     $build=@(& $dotnet $csc /nologo /target:exe /nostdlib+ /platform:x64 /warnaserror+ @refs "/r:$setup\UserDimensions.Ledger.dll" "/out:$setup\OfflineSetup.dll" "$setup\ReceiptNative.cs" "$PSScriptRoot\OfflineSetup.cs" 2>&1)
     Need ($LASTEXITCODE -eq 0)
+    $setupPins=@{}
+    foreach ($file in @($dotnet,"$setup\ReceiptNative.cs","$setup\OfflineSetup.dll")) {
+        $setupPins[$file]=(Get-FileHash -LiteralPath $file).Hash
+    }
     $phase='RUNTIME'
     $installedRoot=Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\WOW6432Node\dotnet\Setup\InstalledVersions\x64' -Name InstallLocation
     Need ([IO.Path]::IsPathFullyQualified($installedRoot))
@@ -372,64 +444,42 @@ try {
     [FreshDirectory]::Create("$root\client",'Operator')
     [IO.File]::Copy($client,"$root\client\snapshot.exe",$false)
     Invoke-Observer 'preflight' 120
-    $phase='SERVICE_CONTEXT_ACQUIRE'
-    try { $probe=[ReceiptNative]::LocalServiceIdentity() }
-    catch {
-        # Report only the pinned helper's failure category and bounded native error.
-        $cause=$_.Exception
-        while (($cause -is [Management.Automation.MethodInvocationException] -or
-                $cause -is [Reflection.TargetInvocationException]) -and $null -ne $cause.InnerException) {
-            $cause=$cause.InnerException
-        }
-        if ($cause.GetType() -eq [ComponentModel.Win32Exception]) {
-            $phase='SERVICE_CONTEXT_LOGON'
-            $native=$cause.NativeErrorCode
-            if ($native -ge 1 -and $native -le 65535) { $phase+='_WIN32_'+$native }
-        } elseif ($cause -is [InvalidOperationException] -and $cause.Message -ceq 'Invalid LocalService token.') {
-            $phase='SERVICE_CONTEXT_INVALID_TOKEN'
-        } elseif ($cause -is [ArgumentException] -or $cause -is [Security.SecurityException]) {
-            $phase='SERVICE_CONTEXT_IDENTITY'
-        } elseif ($cause -is [DllNotFoundException] -or $cause -is [EntryPointNotFoundException] -or
-                  $cause -is [BadImageFormatException] -or $cause -is [Runtime.InteropServices.MarshalDirectiveException]) {
-            $phase='SERVICE_CONTEXT_INTEROP'
-        }
-        throw
-    }
-    $phase='SERVICE_CONTEXT_SID_READ'
-    try {
-        $observedSid=$probe.User.Value
-        $phase='SERVICE_CONTEXT_SID_MISMATCH'
-        Need ($observedSid -ceq $sid)
-        $phase='SERVICE_CONTEXT_DISPOSE'
-    } finally { $probe.Dispose() }
-    $phase='SERVICE_CONTEXT_STATUS'
     Status 'NON_SERVICE_PREFLIGHT_VERIFIED'
+    $phase='SETUP_INPUTS'
+    Check-SetupInputs
+    $actorPath=$dotnet
+    $image='"'+$dotnet+'" exec --depsfile "'+$setup+'\ledgerctl.deps.json" --runtimeconfig "'+
+        $setup+'\ledgerctl.runtimeconfig.json" "'+$setup+'\OfflineSetup.dll" '+$id+' '+$sid
     $phase='REGISTER'
     Assert-Owner
     Need ($null -eq (Inspect-Service))
-    $null=& $sc create $service type= own start= demand binPath= $image obj= $serviceAccount 2>&1
-    Need ($LASTEXITCODE -eq 0)
+    Need ((Run-OwnedSc 'create' ([Diagnostics.Stopwatch]::StartNew())) -eq 0)
     $registered=$true
     $null=Bound-Service 'Stopped'
-    $phase='OFFLINE'
-    $psi=[Diagnostics.ProcessStartInfo]::new($dotnet)
-    $psi.UseShellExecute=$false
-    $psi.WorkingDirectory=$setup
-    $psi.RedirectStandardError=$true
-    $psi.RedirectStandardOutput=$true
-    $psi.Environment['UDDL_TEST_RELEASE']='REVIEWED_LOCAL_SERVICE_ONCE'
-    foreach($arg in @('exec','--depsfile',"$setup\ledgerctl.deps.json",'--runtimeconfig',"$setup\ledgerctl.runtimeconfig.json","$setup\OfflineSetup.dll",$id)) {
-        $psi.ArgumentList.Add($arg)
-    }
-    $offline=[Diagnostics.Process]::Start($psi)
-    $out=$offline.StandardOutput.ReadToEndAsync()
-    $err=$offline.StandardError.ReadToEndAsync()
-    Need ($offline.WaitForExit(120000) -and $out.Wait(3000) -and $err.Wait(3000))
-    if ($err.Result.Trim() -cmatch '^HOLD (SERVICE_TOKEN|FRESH_ROOTS|INSTANCE|GENESIS|REGISTRY_INPUT|PROVISION|REGISTRY_PUBLISH|SERVICE_LOG)$') {
-        Status ($err.Result.Trim())
-    }
-    Need ($offline.ExitCode -eq 0 -and $out.Result.Trim() -ceq 'OFFLINE_PROVISION_VERIFIED' -and !$err.Result)
-    $null=Bound-Service 'Stopped'
+    $phase='SETUP_START'
+    Assert-Owner
+    $setupClock=[Diagnostics.Stopwatch]::StartNew()
+    $launchUtc=[DateTime]::UtcNow.Ticks
+    $setupRequested=$true
+    Need ((Run-OwnedSc 'start' $setupClock) -eq 0)
+    $phase='SETUP_BARRIER'
+    Wait-SetupBarrier $setupClock
+    # RUNNING here is a finite setup barrier only. No serving readiness.
+    $phase='SETUP_PROOF'
+    $proof="$stateRoot\scm-provision.v1.json"
+    $proofId=Resource-Id $proof $false
+    $proofHash=(Get-FileHash -LiteralPath $proof).Hash.ToLowerInvariant()
+    Check-SetupProof
+    Check-SetupInputs
+    Bind-Running (Bound-Service 'Running')
+    $phase='SETUP_STOP'
+    Need (Stop-Owned)
+    $stoppedSetup=Bound-Service 'Stopped'
+    Need ($null -ne $stoppedSetup.ExitCode -and $stoppedSetup.ExitCode -eq 0)
+    $phase='SETUP_CONTINUITY'
+    Check-SetupProof
+    Check-SetupInputs
+    Status 'SCM_PROVISION_EXIT_VERIFIED'
     $phase='READBACK'
     $inputData=Get-Content -LiteralPath "$stateRoot\input.json" -Raw | ConvertFrom-Json -AsHashtable
     $finalData=Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json -AsHashtable
@@ -441,6 +491,20 @@ try {
     }
     Need (Test-Path -LiteralPath "$work\data\ABC\.uddl-wal-stages" -PathType Container)
     Status 'PROVISION_AND_REGISTRY_VERIFIED'
+    $phase='DISPATCH_BINDING'
+    Check-SetupProof
+    $null=Bound-Service 'Stopped'
+    Need ((Run-OwnedSc 'config' ([Diagnostics.Stopwatch]::StartNew())) -eq 0)
+    $image=$dispatchImage
+    $actorPath="$bin\ledgerctl.exe"
+    $null=Bound-Service 'Stopped'
+    Check-SetupProof
+    $active.Dispose()
+    $active=$null
+    $setupRequested=$false
+    $stopIssued=$false
+    $seenActor=0
+    $hostStamp=0L
     $phase='INSTALLER'
     $installer="$bin\installation\Install-EventLog.ps1"
     Check-Inventory $bin
@@ -487,7 +551,14 @@ try {
             $installation.Dispose()
             $installation=$null
         }
-        if ($null -ne $offline) { Need ($offline.HasExited); $offline.Dispose() }
+        Need (!$scPending)
+        if ($setupRequested) {
+            $phase='SETUP_CLEANUP'
+            # No repeated stop. Retain ambiguous state on any actor mismatch.
+            if (!(Stop-Owned)) { $cleanup='SETUP_EXIT_UNCONFIRMED' }
+            $null=Bound-Service 'Stopped'
+            if ($null -ne $active) { Need ($active.WaitForExit(0)) }
+        }
         if ($registered) {
             if ($requested) {
                 $phase='STOP'
