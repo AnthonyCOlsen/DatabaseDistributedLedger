@@ -26,7 +26,7 @@ internal static class WalReaderLog
     internal static void Validate(uint service, uint reader, MutationDatabaseTarget target,
         Evidence e, ReadOnlyMemory<byte> bytes)
     {
-        Require(service is > 0 and < uint.MaxValue && reader is > 0 and < uint.MaxValue && service != reader);
+        Require(service != uint.MaxValue && reader != uint.MaxValue);
         Require(e.Receipt is { Owner: 0, Mode: 0x8124, Links: 1, Inode: > 0, Mount: > 0 }); // root, 0444
         Require(e.Support.Owner == service && e.Support.Mount != 0 && e.Support.Inode != 0 &&
             (e.Support.Mode & 0xf012) == 0x4000);
@@ -85,7 +85,7 @@ internal static class WalReaderLog
         var id = StrictJson.Uuid(StrictJson.Text(v,"registry_id"));
         var role = StrictJson.Integer(v,"reader_uid");
         Require(version == 2 && (registry is null || registry == id) && id != Guid.Empty &&
-            StrictJson.Integer(v,"service_uid") == service && role is > 0 and < uint.MaxValue && role != service);
+            StrictJson.Integer(v,"service_uid") == service && role is >= 0 and < uint.MaxValue);
         uint reader = (uint)role;
         bool automatic = v.GetProperty("automatic").GetBoolean();
         var entries = v.GetProperty("targets");

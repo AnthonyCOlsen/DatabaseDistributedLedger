@@ -73,7 +73,7 @@ internal static class WalMaintenanceProbe
         var registration = original.Registration;
         if (original.Installation == Guid.Empty || original.Registry == Guid.Empty ||
             original.Generation == Guid.Empty || original.Checkpoint == Guid.Empty ||
-            original.ServiceUid is 0 or uint.MaxValue || registration.Target.InstanceId == Guid.Empty ||
+            original.ServiceUid == uint.MaxValue || registration.Target.InstanceId == Guid.Empty ||
             registration.AllowFirstSetup || registration.RecoveryAnchor is not null ||
             registration.RecoveryGenerations is not null ||
             string.IsNullOrEmpty(original.DeploymentIdentity) || string.IsNullOrEmpty(original.HostLockIdentity) ||

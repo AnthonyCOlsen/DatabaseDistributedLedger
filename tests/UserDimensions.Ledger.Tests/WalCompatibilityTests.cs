@@ -128,7 +128,9 @@ internal static class WalCompatibilityTests
                 support=target.InstanceRoot,instance=target.InstanceId,signer=target.Signer,ledger=target.LedgerId,
                 genesis=target.GenesisHash,support_inode="8",leaf_inode="9",lock_inode="10",health_inode="12" }));
         Check("existing matching binding", current with { Profile = profile }, layout: Layout.BindingMatches);
-        Check("same account still refused", current with { Profile = profile with { Reader = 31 } },
+        Check("inconsistent reader evidence", current with { Profile = profile with { Reader = 31 } },
+            layout: Layout.InvalidBinding);
+        Check("invalid reader UID", current with { Profile = profile with { Reader = uint.MaxValue } },
             layout: Layout.UnsupportedIdentity);
         Check("redirected log leaf", current with { Profile = profile with
         { Nodes = profile.Nodes with { Leaf = profile.Nodes.Leaf with { Inode = 20 } } } }, layout: Layout.InvalidBinding);

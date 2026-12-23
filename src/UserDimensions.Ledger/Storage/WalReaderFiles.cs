@@ -18,13 +18,13 @@ internal readonly record struct WalReaderFiles(uint Owner, ulong Mount, ulong Ma
 
     internal static WalReaderFiles Validate(uint client, uint service, ulong mount, File main, File wal, File shm)
     {
-        Errors.Require(mount != 0 && client is > 0 and < uint.MaxValue && client != service, "PROJECTION_RECOVERY_REQUIRED", 4, "A distinct unprivileged reader is required.");
+        Errors.Require(mount != 0 && client != uint.MaxValue, "PROJECTION_RECOVERY_REQUIRED", 4, "Invalid WAL mount or reader UID.");
         return ProtectedSet(service, mount, main, wal, shm);
     }
 
     internal static WalReaderFiles ProtectedSet(uint service, ulong mount, File main, File wal, File shm)
     {
-        Errors.Require(service is > 0 and < uint.MaxValue && mount != 0 &&
+        Errors.Require(service != uint.MaxValue && mount != 0 &&
             Valid(main) && Valid(wal) && Valid(shm) &&
             main.Inode != wal.Inode && main.Inode != shm.Inode && wal.Inode != shm.Inode,
             "PROJECTION_RECOVERY_REQUIRED", 4, "The protected WAL file set is unavailable.");

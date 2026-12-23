@@ -53,7 +53,7 @@ internal static partial class LinuxDurableFiles
         var path = registered.DatabasePath;
         if (RuntimeInformation.ProcessArchitecture != Architecture.X64 ||
             !MutationCallBinding.SameTarget(anchor.Target, registered) ||
-            anchor.Service is 0 or uint.MaxValue || LinuxServicePaths.EffectiveUid() != anchor.Service ||
+            anchor.Service == uint.MaxValue || LinuxServicePaths.EffectiveUid() != anchor.Service ||
             anchor.Mount == 0 || string.IsNullOrEmpty(anchor.ParentIdentity) ||
             string.IsNullOrEmpty(path) || path.Length > 4096 || path.Contains('\0') ||
             !Path.IsPathFullyQualified(path) || Path.GetFullPath(path) != path ||

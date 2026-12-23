@@ -17,8 +17,8 @@ internal sealed class LinuxMutationEndpoint
     {
         Errors.Require(Path.IsPathFullyQualified(socketPath) && socketPath == Path.GetFullPath(socketPath) &&
             Path.GetFileName(socketPath).Length > 0 && !socketPath.Contains('\0') &&
-            Encoding.UTF8.GetByteCount(socketPath) <= 107 && provisionedUid != 0 && provisionedUid != uint.MaxValue,
-            "SERVICE_CONFIGURATION_UNAVAILABLE", 4, "A canonical local socket path and dedicated service UID are required.");
+            Encoding.UTF8.GetByteCount(socketPath) <= 107 && provisionedUid != uint.MaxValue,
+            "SERVICE_CONFIGURATION_UNAVAILABLE", 4, "A canonical local socket path and valid service UID are required.");
         path = socketPath;
         serviceUid = provisionedUid;
         this.hostLockPath = hostLockPath;
@@ -39,7 +39,7 @@ internal sealed class LinuxMutationEndpoint
         var json = document.RootElement;
         StrictJson.Fields(json, "version", "service_uid", "socket_path");
         var uid = StrictJson.Integer(json, "service_uid");
-        Require(StrictJson.Integer(json, "version") == 1 && uid is > 0 and < uint.MaxValue);
+        Require(StrictJson.Integer(json, "version") == 1 && uid is >= 0 and < uint.MaxValue);
         return new(StrictJson.Text(json, "socket_path"), (uint)uid, "/run/uddl/private/normal-host.lock");
     }
 

@@ -232,7 +232,7 @@ internal static partial class ProjectionStagingWriter
             string path = paths.Main;
             RequireAbsentCompanions(path); // Quarantine unresolved adjacent legacy evidence.
             uint service = LinuxServicePaths.EffectiveUid();
-            RequireWal(service is > 0 and < uint.MaxValue && Paths.Absolute(path) == path &&
+            RequireWal(service != uint.MaxValue && Paths.Absolute(path) == path &&
                 !Paths.ExistsOrRefuse(paths.Journal));
             LinuxServicePaths.RequireParents(path, service);
             LinuxServicePaths.RequireParents(paths.Wal, service);

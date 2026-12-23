@@ -11,9 +11,16 @@ internal static class WalReaderLogTests
             Guid.Parse("aa2678a4-a712-4139-87bb-145d97cdd403"), new('a',64),new('a',64),new('b',128));
         var e = new WalReaderLog.Evidence(new Node(0,1,7,1,0x8124),new(31,2,8,3,0x41e8),
             new(32,2,9,3,0x41c0),new(32,2,10,1,0x8180),new(32,2,11,1,0x8180),new(32,2,12,2,0x41c0));
-        var receipt = JsonSerializer.SerializeToUtf8Bytes(new { version=1,service_uid=31,reader_uid=32,
+        byte[] Receipt(uint service, uint reader) => JsonSerializer.SerializeToUtf8Bytes(new { version=1,service_uid=service,reader_uid=reader,
             database=t.DatabasePath,support=t.InstanceRoot,instance=t.InstanceId,signer=t.Signer,
             ledger=t.LedgerId,genesis=t.GenesisHash,support_inode="8",leaf_inode="9",lock_inode="10",health_inode="12" });
+        var receipt = Receipt(31, 32);
+        foreach (uint uid in new uint[] { 31, 0 })
+        {
+            var shared = e with { Support=e.Support with { Owner=uid }, Leaf=e.Leaf with { Owner=uid },
+                Health=e.Health with { Owner=uid }, Lock=e.Lock with { Owner=uid }, Rotation=e.Rotation with { Owner=uid } };
+            WalReaderLog.Validate(uid,uid,t,shared,Receipt(uid,uid));
+        }
         void Refuse(string name, Action check)
         {
             try { check(); }
@@ -26,7 +33,7 @@ internal static class WalReaderLogTests
         Verify(e with {Rotation=e.Rotation with {Inode=13}});
         Console.WriteLine("PASS provisioned reader and reopen after atomic rotation");
         Refuse("wrong reader",()=>WalReaderLog.Validate(31,33,t,e,receipt));
-        Refuse("shared role",()=>WalReaderLog.Validate(31,31,t,e,receipt));
+        Refuse("reader receipt mismatch",()=>WalReaderLog.Validate(31,31,t,e,receipt));
         Refuse("wrong target",()=>WalReaderLog.Validate(31,32,t with {InstanceId=Guid.NewGuid()},e,receipt));
         Refuse("changed history",()=>WalReaderLog.Validate(31,32,t with {GenesisHash=new('c',128)},e,receipt));
         Refuse("redirected support",()=>Verify(e with {Support=e.Support with {Mode=0xa1ff}}));

@@ -63,8 +63,7 @@ internal static partial class ProjectionStagingWriter
         private static Layout Reader(Anchor original, ReaderProfile? profile)
         {
             if (profile is null) return Layout.MissingBinding;
-            if (profile.Service == profile.Reader || profile.Service is 0 or uint.MaxValue ||
-                profile.Reader is 0 or uint.MaxValue) return Layout.UnsupportedIdentity;
+            if (profile.Service == uint.MaxValue || profile.Reader == uint.MaxValue) return Layout.UnsupportedIdentity;
             if (profile.Service != original.Service || profile.Nodes.Support.Mount != original.Mount)
                 return Layout.InvalidBinding;
             try
@@ -92,7 +91,7 @@ internal static partial class ProjectionStagingWriter
             if (name.Inaccessible || item.File.After.Inaccessible || item.File.ReadError is 1 or 5 or 13 ||
                 item.Install.Proposal == Lookup.Inaccessible || item.Replay.Proposal == Lookup.Inaccessible)
                 return Projection.Inaccessible;
-            if (item.File.ReadError is not null || prior.Service is 0 or uint.MaxValue || prior.Mount == 0 ||
+            if (item.File.ReadError is not null || prior.Service == uint.MaxValue || prior.Mount == 0 ||
                 string.IsNullOrEmpty(prior.ParentIdentity) || name.ParentIdentity != prior.ParentIdentity ||
                 name != item.File.After) return Projection.Indeterminate;
             if (item.Install.Witness.Pending is not null || item.Replay.Witness.Pending is not null ||

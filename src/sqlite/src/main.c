@@ -6738,7 +6738,7 @@ static int uddlWalReadSet(Btree *bt){
   if( !name || !file || file->pMethod!=&posixIoMethods ||
       !wal || !wal->pMethod || !file->pShm || !(shm=file->pShm->pShmNode) ||
       !shm->isReadonly || shm->isUnlocked || fstat(file->h,&owner)!=0 ||
-      !owner.st_uid || !geteuid() || owner.st_uid==geteuid() ||
+      owner.st_uid==(uid_t)-1 || geteuid()==(uid_t)-1 ||
       !uddlWalReadFd(file->h,name,owner.st_uid,owner.st_dev) ) return 0;
   {
     char *stem = uddlImageStem(name);
