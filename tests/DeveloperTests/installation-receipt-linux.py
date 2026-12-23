@@ -16,6 +16,9 @@ def check(ok, message):
 
 def test(fixture, module):
     fixture = Path(fixture)
+    module = module.absolute()
+    cli = module.parent / "managed" / "ledgerctl.dll"
+    check(cli.is_file(), "pass the standard Linux package installation directory")
     check(os.geteuid() == 0 and fixture == Path("/fixture") and fixture.is_dir() and
           list(fixture.iterdir()) == [], "fresh /fixture volume required")
     profile = Path("/etc/uddl/service.json")
@@ -28,12 +31,16 @@ def test(fixture, module):
     deploy.mkdir(mode=0o700)
     registry_id = str(uuid.uuid4())
 
+    # Both state revisions describe the same empty automatic catalog.
+    catalog = {"service_parent": str(fixture / "locations"),
+               "checkpoint_parent": str(fixture / "checkpoints")}
+
     def state(name):
         root = fixture / name
         root.mkdir(mode=0o700)
         (root / "eventlog").mkdir(mode=0o700)
-        data = {"registry.json": {"format": "UDDL-SERVICE-REGISTRY", "version": 2, "databases": [], "registry_id": registry_id,
-                                  "service_principal": "uid:65534"},
+        data = {"registry.json": {"format": "UDDL-SERVICE-REGISTRY", "version": 3, "databases": [], "registry_id": registry_id,
+                                  "service_principal": "uid:65534", "automatic_locations": catalog},
                 "eventlog-host.v1.json": {"format": "UDDL-EVENTLOG-HOST", "version": 1,
                                           "registry_id": registry_id, "service_principal": "uid:65534", "locations": []},
                 "eventlog/rotation.v1.json": {"Version": 1}, "eventlog/allocation.lock": {}}
@@ -48,16 +55,14 @@ def test(fixture, module):
 
     first = state("host-one")
     second = state("host-two")
-    stub = fixture / "ledgerctl.dll"
-    stub.write_bytes(b"non-executable synthetic launch selection")
-    stub.chmod(0o644)
     runtime = os.path.realpath("/usr/bin/dotnet")
     target = deploy / "uddl-eventlog-installation.v1.json"
 
     def run(action, root, expected=None, uid_value=uid, ok=True):
         cmd = [sys.executable, "-I", "-B", str(module / "install-linux.py"), action,
                "--deployment", str(deploy), "--state", str(root), "--registry", str(root / "registry.json"),
-               "--dotnet", runtime, "--cli", str(stub), "--uid", str(uid_value), "--collector-gid", "0"]
+               "--dotnet", runtime, "--cli", str(cli), "--uid", str(uid_value), "--reader-uid", str(uid),
+               "--collector-gid", "0"]
         if expected is not None:
             cmd += ["--expect", expected]
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
@@ -76,7 +81,7 @@ def test(fixture, module):
     check(digest == independent and obj["configuration_id"] == digest and initial.endswith(b"\n") and
           obj["service_account"]["value"] == str(uid) and uuid.UUID(obj["installation_id"]).int and
           obj["installation_id"] != registry_id, "receipt encoding or identity")
-    check(target.stat().st_mode & 0o777 == 0o640, "receipt too broadly accessible")
+    check(target.stat().st_mode & 0o777 == 0o640, "unexpected provisioner default mode")
     check(run("verify", first, digest) == digest and target.read_bytes() == initial, "restart changed receipt")
     run("create", first, ok=False)
     print("PASS first durable receipt, independent digest, reuse and no overwrite")
@@ -86,7 +91,8 @@ def test(fixture, module):
     print("PASS wrong launch route, UID and revision association refused")
     # Only synthetic evidence owned by this isolated control is changed.
     target.chmod(0o666)
-    run("verify", first, digest, ok=False)
+    check(run("verify", first, digest) == digest and target.read_bytes() == initial,
+          "operator-selected write access changed receipt verification")
     target.chmod(0o640)
     for replacement in (initial.rstrip(), b"\xef\xbb\xbf" + initial,
                         initial.replace(b'"schema_version":1', b'"schema_version":1,"schema_version":1'),
@@ -97,7 +103,7 @@ def test(fixture, module):
         target.write_bytes(replacement)
         run("verify", first, digest, ok=False)
     target.write_bytes(initial)
-    print("PASS unsafe mode, LF/BOM, duplicate/unknown keys, revision, version, digest and size refused")
+    print("PASS writable receipt accepted unchanged. Invalid LF/BOM, duplicate/unknown keys, revision, version, digest and size refused")
     moved = deploy / "held-original"
     target.rename(moved)
     target.symlink_to(moved)
@@ -123,6 +129,6 @@ def test(fixture, module):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("fixture")
-    parser.add_argument("module", type=Path)
+    parser.add_argument("module", type=Path, help="standard Linux package installation directory")
     args = parser.parse_args()
     test(args.fixture, args.module)

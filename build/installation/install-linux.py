@@ -61,18 +61,59 @@ def local_ext4(fd):
     return mount
 
 
-def read_at(directory, name, owner, modes, limit=65536, restricted_group=None):
+def read_at(directory, name, owner, modes, limit=65536):
     fd = os.open(name, READ, dir_fd=directory)
     with os.fdopen(fd, "rb") as source:
         info = os.fstat(fd)
         require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == owner
                 and stat.S_IMODE(info.st_mode) in modes, "unsafe file type, owner or permissions")
-        if restricted_group is not None and info.st_mode & 0o040:
-            require(info.st_gid == restricted_group, "unexpected collector group")
         require(info.st_size <= limit, "oversized input")
         raw = source.read(limit + 1)
         require(len(raw) == info.st_size, "unstable input")
         return raw
+
+
+@contextlib.contextmanager
+def deployment_dir(path):
+    # Traverse operator-managed ancestors without following links or requiring
+    # directory listing access. The leaf supports flock, enumeration and fsync.
+    canonical(path)
+    traverse = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open("/", traverse)
+    try:
+        for component in path.split("/")[1:] + ["."]:
+            if component:
+                flags = DIRECTORY if component == "." else traverse
+                child = os.open(component, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def confirm_deployment(path, directory):
+    with deployment_dir(path) as current:
+        require(os.path.samestat(os.fstat(directory), os.fstat(current)), "deployment directory changed")
+
+
+def deployment_evidence(directory, name):
+    # Read only the named single-link regular file. Recheck both the open
+    # descriptor and its directory entry, including same-size modifications.
+    def identity(info):
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= 65536,
+                "invalid deployment evidence")
+        return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size
+
+    before = identity(os.stat(name, dir_fd=directory, follow_symlinks=False))
+    fd = os.open(name, READ, dir_fd=directory)
+    with os.fdopen(fd, "rb") as source:
+        require(identity(os.fstat(fd)) == before, "deployment evidence replaced")
+        raw = source.read(65537)
+        require(len(raw) == before[-1] and identity(os.fstat(fd)) == before
+                and identity(os.stat(name, dir_fd=directory, follow_symlinks=False)) == before,
+                "deployment evidence changed")
+        return raw, before
 
 
 def write_at(directory, name, raw, gid, replace=False):
@@ -114,10 +155,14 @@ def launch_environment(dotnet, account):
 WAL_PROFILE = "wal-reader-log.v1.json"
 
 
+def valid_id(value):
+    # Linux reserves the all-ones UID/GID sentinel. Zero is a real identifier.
+    return type(value) is int and 0 <= value < 4294967295
+
+
 def wal_binding(reg, service, reader):
     # Construct one strictly bound reader entry at a time.
-    require(type(reader) is int and 0 < reader < 4294967295 and reader != service,
-            "a distinct --reader-uid is required")
+    require(valid_id(service) and valid_id(reader), "invalid WAL UID")
     require(reg["service_principal"] == "uid:" + str(service) and len(reg["databases"]) == 1
             and "automatic_locations" not in reg, "WAL requires one explicit registration")
     entry = reg["databases"][0]
@@ -137,8 +182,7 @@ def wal_binding(reg, service, reader):
 
 
 def wal_bindings(reg, service, reader):
-    require(type(service) is int and 0 < service < 4294967295 and
-            type(reader) is int and 0 < reader < 4294967295 and service != reader and
+    require(valid_id(service) and valid_id(reader) and
             reg["service_principal"] == "uid:" + str(service), "WAL role mismatch")
     rows = reg["databases"]
     automatic = reg.get("version") == 3 and "automatic_locations" in reg
@@ -166,18 +210,16 @@ def wal_bindings(reg, service, reader):
 
 
 def wal_acl(uid, access, owner):
-    # Only the pre-provisioned named reader. No ACL writes or group grants.
+    # Example ACL used by the split-account fixtures only.
     return struct.pack("<I", 2) + b"".join(struct.pack("<HHI", tag, rights, who) for tag, rights, who in (
         (1, owner, 0xffffffff), (2, access, uid), (4, 0, 0xffffffff),
         (16, access, 0xffffffff), (32, 0, 0xffffffff)))
 
 
-def require_wal_acl(fd, reader, directory):
-    require(os.getxattr(fd, "system.posix_acl_access") == wal_acl(reader, 5 if directory else 4,
-            7 if directory else 6), "expected designated read-only WAL access")
-    if directory:
-        require(os.getxattr(fd, "system.posix_acl_default") == wal_acl(reader, 4, 7),
-                "missing protected WAL inheritance")
+def require_wal_integrity(mode):
+    # The group mode bits include the effective POSIX ACL mask. Actual access
+    # is checked by the caller's opens, including on inherited projection files.
+    require(mode & 0o022 == 0, "WAL resource permits non-owner writes")
 
 
 def wal_new_file(parent, name, data, owner, mode):
@@ -196,11 +238,21 @@ def wal_new_directory(parent, name, owner, initialize=None):
     fd = os.open(name, DIRECTORY, dir_fd=parent)
     try:
         st = os.fstat(fd)
-        require(st.st_uid == 0 and stat.S_IMODE(st.st_mode) == 0o700, "unexpected fresh WAL directory")
+        def check_name():
+            named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            require(stat.S_ISDIR(named.st_mode) and stat.S_IMODE(named.st_mode) == 0o700
+                    and os.path.samestat(st, named), "unexpected WAL directory or replacement")
+
+        check_name()
+        require(not os.listdir(fd) and
+                os.access(".", os.R_OK | os.W_OK | os.X_OK, dir_fd=fd, effective_ids=True),
+                "fresh WAL directory unavailable")
         if initialize:
             initialize(fd)
+            check_name()
         os.fchown(fd, owner, -1)
         os.fsync(fd)
+        check_name()
     finally:
         os.close(fd)
     os.fsync(parent)
@@ -249,12 +301,10 @@ def wal_target(args, stamp, *, new_location=False):
     support = stamp["support"]
     parent = os.path.dirname(support)
     fresh = new_location or args.action in ("create", "isolated-create")
-    with protected_dir(parent, {0, service}, service, {0o750}) as data, \
-            protected_dir(support, {0, service}, service, {0o750}) as root:
+    with protected_dir(parent, {0, service}, service) as data, \
+            protected_dir(support, {0, service}, service) as root:
         mount = local_ext4(data)
         require(local_ext4(root) == mount, "adjacent WAL support must share the data mount")
-        for directory in (data, root):
-            require_wal_acl(directory, reader, True)
         for name in ("instance.identity.json", "signing-key.v1.json"):
             # Inspect metadata only, never read or grant access to key bytes.
             fd = os.open(name, READ, dir_fd=root)
@@ -262,7 +312,7 @@ def wal_target(args, stamp, *, new_location=False):
                 info = os.fstat(fd)
                 require(stat.S_ISREG(info.st_mode) and info.st_uid == service and info.st_nlink == 1,
                         "invalid identity file")
-                require_wal_acl(fd, reader, False)
+                require_wal_integrity(info.st_mode)
             finally:
                 os.close(fd)
         stage_path = wal_stage_path(stamp)
@@ -273,9 +323,8 @@ def wal_target(args, stamp, *, new_location=False):
             if stages not in os.listdir(root):
                 wal_new_directory(root, stages, service)
         with protected_dir(stage_path, {0, service}, service, {0o700}) as stage:
-            require(local_ext4(stage) == mount and os.fstat(stage).st_dev == os.fstat(data).st_dev and
-                    os.getxattr(stage, "system.posix_acl_default") == wal_acl(reader, 4, 7),
-                    "private local WAL stage with read-only inheritance required")
+            require(local_ext4(stage) == mount and os.fstat(stage).st_dev == os.fstat(data).st_dev,
+                    "private local WAL stage required")
             stage_id = os.fstat(stage).st_ino
 
         def initialize(leaf):
@@ -350,7 +399,6 @@ def prepare_reader(args, settings):
 
 def wal_resources(args, reg):
     stamps = wal_bindings(reg, args.uid, args.reader_uid)
-    require(pwd.getpwuid(args.reader_uid).pw_gid > 0, "dedicated reader account required")
     modules = wal_modules(args, reg)
     fresh = args.action in ("create", "isolated-create")
     catalog = "automatic_locations" in reg
@@ -385,14 +433,14 @@ def effective(args, isolated=False):
     require(os.path.dirname(registry) == state and
             os.path.commonpath([directory, state]) not in (directory, state), "state/registry/deployment mismatch")
     uid = args.uid
-    require(0 < uid < 4294967295, "dedicated service account required")
+    require(valid_id(uid), "invalid service UID")
     with protected_dir(os.path.dirname(PROFILE), {0}) as p:
         profile = decode(read_at(p, os.path.basename(PROFILE), 0, {0o600, 0o640, 0o644}, 4096))
         require(set(profile) == {"version", "service_uid", "socket_path"} and
                 type(profile["version"]) is int and profile["version"] == 1 and
                 type(profile["service_uid"]) is int and profile["service_uid"] == uid, "installed service UID mismatch")
     account = pwd.getpwuid(uid)
-    require(account.pw_gid != 0, "dedicated service group required")
+    require(valid_id(account.pw_gid), "invalid service GID")
     with protected_dir(state, {0, uid}, uid, {0o700}) as root:
         local_ext4(root)
         registry_bytes = read_at(root, os.path.basename(registry), uid, {0o600}, 2 * 1024 * 1024)
@@ -494,7 +542,7 @@ def verify_isolated_package(args):
 
 def provision_isolated(args):
     account = pwd.getpwuid(args.uid)
-    require(args.uid > 0 and account.pw_gid > 0, "dedicated service identity required")
+    require(valid_id(account.pw_gid), "invalid service GID")
     state = canonical(args.state)
     registry = canonical(args.registry)
     source = canonical(args.input)
@@ -548,8 +596,9 @@ def isolated_receipt(args, deploy, gid):
         installation = str(uuid.uuid4())
         require(installation != settings["registry_id"], "installation identity collision")
         raw = make(args.deployment, args.state, account, installation, "1")
+        confirm_deployment(args.deployment, deploy)
         write_at(deploy, NAME, raw, gid)
-    received_raw = read_at(deploy, NAME, 0, {0o640}, restricted_group=gid)
+    received_raw, identity = deployment_evidence(deploy, NAME)
     if args.action == "isolated-create":
         require(received_raw == raw, "published receipt readback mismatch")
     raw = received_raw
@@ -562,6 +611,8 @@ def isolated_receipt(args, deploy, gid):
     if args.action != "isolated-create":
         require(args.expect_launch_sha256 == launch_digest, "effective launch differs from retained inputs")
         require(args.expect == received["configuration_id"], "installation receipt differs from retained identity")
+    require(deployment_evidence(deploy, NAME) == (raw, identity), "isolated receipt changed")
+    confirm_deployment(args.deployment, deploy)
     settings["launch_sha256"] = launch_digest
     if args.action == "isolated-launch":
         launch(settings)
@@ -569,19 +620,16 @@ def isolated_receipt(args, deploy, gid):
 
 
 def configure(args):
-    require(os.geteuid() == 0, "trusted provisioner identity required")
-    require(0 < args.reader_uid < 4294967295 and args.reader_uid != args.uid and
-            pwd.getpwuid(args.reader_uid).pw_gid > 0, "a distinct WAL reader is required")
+    require(valid_id(args.uid) and valid_id(args.reader_uid), "invalid service or reader UID")
     directory = canonical(args.deployment)
     gid = args.collector_gid
     require(0 <= gid < 4294967295, "invalid authorized collector group")
-    with protected_dir(directory, {0}, 0, {0o700, 0o750}) as deploy:
-        require(os.fstat(deploy).st_gid == gid, "deployment collector group mismatch")
+    with deployment_dir(directory) as deploy:
         local_ext4(deploy)
         fcntl.flock(deploy, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if args.action.startswith("isolated-"):
             return isolated_receipt(args, deploy, gid)
-        read = lambda name: read_at(deploy, name, 0, {0o640}, restricted_group=gid)
+        confirm_deployment(directory, deploy)
         if args.action == "create":
             require(args.expect is None, "first installation has no prior receipt")
             try:
@@ -597,15 +645,26 @@ def configure(args):
             installation, rev = str(uuid.uuid4()), 1
             require(installation != settings["registry_id"], "installation identity must be independently allocated")
         else:
-            oldraw = read(NAME)
+            oldraw, receipt_id = deployment_evidence(deploy, NAME)
             old = validate(oldraw, directory)
             require(args.expect == old["configuration_id"], "stale or mismatched trusted launch association")
             installation, rev = old["installation_id"], int(old["revision"])
-            oldassoc = read(".uddl-association-" + old["configuration_id"])
+            require(oldraw == make(directory, old["service_state_root"], old["service_account"],
+                                   installation, str(rev)), "noncanonical prior receipt")
+            old_name = ".uddl-association-" + old["configuration_id"]
+            oldassoc, association_id = deployment_evidence(deploy, old_name)
+
+            def confirm_prior():
+                require(deployment_evidence(deploy, old_name) == (oldassoc, association_id)
+                        and deployment_evidence(deploy, NAME) == (oldraw, receipt_id), "prior evidence changed")
+                confirm_deployment(directory, deploy)
+
+
             prior = decode(oldassoc)
             require(prior["receipt_utf8"].encode("utf-8") == oldraw and prior["receipt_sha256"] == hashlib.sha256(oldraw).hexdigest(),
                     "incomplete prior mapping")
             settings = effective(args)
+            confirm_prior()
             if args.action != "update":
                 require(prior["launch"] == settings and
                         oldraw == make(directory, args.state, {"kind": "POSIX_UID", "value": str(args.uid)},
@@ -632,9 +691,14 @@ def configure(args):
         digest = value["configuration_id"]
         assoc = encode({"receipt_utf8": raw.decode("utf-8"), "receipt_sha256": hashlib.sha256(raw).hexdigest(), "launch": settings})
         require(len(assoc) <= 65536, "launch association exceeds protected reader limit")
+        confirm_deployment(directory, deploy)
         write_at(deploy, ".uddl-association-" + digest, assoc, gid)
+        if args.action == "update":
+            confirm_prior()
         write_at(deploy, NAME, raw, gid, replace=args.action == "update")
-        require(read(NAME) == raw and read(".uddl-association-" + digest) == assoc, "receipt readback mismatch")
+        require(deployment_evidence(deploy, NAME)[0] == raw and
+                deployment_evidence(deploy, ".uddl-association-" + digest)[0] == assoc, "receipt readback mismatch")
+        confirm_deployment(directory, deploy)
         return digest, settings
 
 
@@ -655,7 +719,7 @@ if __name__ == "__main__":
     for name in ("deployment", "state", "registry", "dotnet", "cli"):
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--uid", type=int, required=True)
-    parser.add_argument("--reader-uid", type=int, required=True, help="pre-authorized, distinct Linux SQL reader")
+    parser.add_argument("--reader-uid", type=int, required=True, help="operator-selected Linux SQL reader UID")
     parser.add_argument("--collector-gid", type=int, required=True)
     parser.add_argument("--expect", help="configuration ID from the retained trusted provisioning association")
     for name in ("package", "inventory-sha256", "cli-sha256", "sqlite-sha256", "dotnet-sha256"):

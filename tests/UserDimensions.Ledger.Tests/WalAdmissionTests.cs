@@ -80,12 +80,14 @@ internal static class WalAdmissionTests
             shm with { Mode = 0xa1a0 }, shm with { Mode = 0x81b0 }, shm with { Mode = 0x81a2 },
             shm with { Owner = 51 }, shm with { Inode = 0 } })
             Refuses(unavailable, () => Inspect(invalid));
-        Refuses(unavailable, () => Inspect(shm, 50));
-        Refuses(unavailable, () => Inspect(shm, 0));
+        Check(Inspect(shm, 50) == Inspect(shm) && Inspect(shm, 0) == Inspect(shm));
+        Check(WalReaderFiles.Validate(0, 0, 2, main with { Owner = 0 }, wal with { Owner = 0 },
+            shm with { Owner = 0 }) == new WalReaderFiles(0, 2, 10, 11, 12));
+        Refuses(unavailable, () => Inspect(shm, uint.MaxValue));
         Refuses(unavailable, () => WalReaderFiles.Validate(51, 50, 0, main, wal, shm));
         Refuses(unavailable, () => WalReaderFiles.Validate(51, 50, 2, main, wal with { Owner = 51 }, shm));
         Refuses(unavailable, () => WalReaderFiles.Validate(51, 50, 2, main with { Mode = 0x81b0 }, wal, shm));
-        Console.WriteLine("PASS WAL protected registered file set and separate reader identity");
+        Console.WriteLine("PASS WAL protected registered file set across account choices");
 
         // Synthetic inputs test witness binding, not the SQLite file format or disk durability.
         var generation = Guid.NewGuid();

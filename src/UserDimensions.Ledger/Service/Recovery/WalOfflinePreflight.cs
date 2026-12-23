@@ -116,7 +116,7 @@ internal static class WalOfflinePreflight
         var args = launch.GetProperty("argv");
         Require(args.GetArrayLength() == 6 && args[2].GetString() == "service" && args[3].GetString() == "run" &&
             args[4].GetString() == "--registry" && args[5].GetString() == pin.RegistryPath &&
-            StrictJson.Integer(launch,"uid") == binding.ServiceUid && StrictJson.Integer(launch,"gid") is > 0 and < uint.MaxValue &&
+            StrictJson.Integer(launch,"uid") == binding.ServiceUid && StrictJson.Integer(launch,"gid") is >= 0 and < uint.MaxValue &&
             StrictJson.Text(launch,"registry_id") == binding.Registry.ToString("D"));
         var dotnet = args[0].GetString() ?? "";
         var cli = args[1].GetString() ?? "";

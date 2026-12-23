@@ -79,7 +79,7 @@ def validate(raw, directory):
             and isinstance(account["value"], str), "service account schema")
     if os.name == "posix":
         uid = account["value"]
-        require(account["kind"] == "POSIX_UID" and re.fullmatch(r"[1-9][0-9]{0,9}", uid)
+        require(account["kind"] == "POSIX_UID" and re.fullmatch(r"0|[1-9][0-9]{0,9}", uid)
                 and int(uid) < 4294967295, "invalid service UID")
     else:
         raise ValueError("unsupported installation account verifier")

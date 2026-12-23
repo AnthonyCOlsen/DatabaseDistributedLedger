@@ -22,7 +22,7 @@ int uddlLedgerWalOpen(const char *path,sqlite3 **out,int seed){
   size_t n;
   char *stem;
   *out=0;
-  if( !path || path[0]!='/' || uddlWriterPath || !geteuid() ||
+  if( !path || path[0]!='/' || uddlWriterPath || geteuid()==(uid_t)-1 ||
       (seed!=0 && seed!=1) ) return SQLITE_CANTOPEN;
   n=strlen(path);
   if( seed ? (n<6 || strcmp(path+n-6,".stage")) :
@@ -83,7 +83,7 @@ int uddlLedgerWalPages(sqlite3 *db,int preview,void **out,sqlite3_int64 *size){
   const char *path;
   char *side;
   *out=0; *size=0;
-  if( !db || !geteuid() || db->nDb!=2 || db->publicationManaged ||
+  if( !db || geteuid()==(uid_t)-1 || db->nDb!=2 || db->publicationManaged ||
       db->pVfs!=uddlWriterUnix || sqlite3_get_autocommit(db) ) return SQLITE_MISUSE;
   sqlite3_mutex_enter(db->mutex);
   bt=db->aDb[0].pBt;

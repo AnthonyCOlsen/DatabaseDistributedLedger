@@ -17,8 +17,8 @@ internal static partial class MutationServiceStorage
         if (OperatingSystem.IsLinux())
         {
             var uid = LinuxServicePaths.EffectiveUid();
-            Errors.Require(uid != 0 && uid != uint.MaxValue, "SERVICE_IDENTITY_REQUIRED", 4,
-                "A dedicated unprivileged Linux service identity is required.");
+            Errors.Require(uid != uint.MaxValue, "SERVICE_IDENTITY_REQUIRED", 4,
+                "Invalid Linux service UID.");
             return "uid:" + uid.ToString(System.Globalization.CultureInfo.InvariantCulture);
         }
         if (OperatingSystem.IsWindows())
