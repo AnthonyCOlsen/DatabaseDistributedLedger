@@ -22,8 +22,8 @@ jobs:
       run:
         shell: pwsh
     env:
-      SOURCE_SHA: 6b01377651bf19841c7115981136ddcfcd56acec
-      SOURCE_PARENT: 5a108fd63e4cc25b0e488e68a0a276ddee9bc732
+      SOURCE_SHA: 8ea581419c43b01f8413d254f6b8cef18ee5444c
+      SOURCE_PARENT: e72cfce3a91239c5c69ad1e563867e208e9ff73b
       B07_SHA: 254cf13d587ac8b8ebf3c3fbf98a21571b700115
       BASE_SHA: c35d43651b3f92b613e7200b8dbe65670721c2b6
       PRODUCT_SHA: 5398f220efcfc7c835929eee133386d16b56e1cc
@@ -65,9 +65,9 @@ jobs:
           Pin "$($env:BASE_SHA)^{tree}" '7f0c75c26c396c2d925796fa1e481269fdc877aa'
           Pin "$($env:B07_SHA)^" $env:BASE_SHA
           Pin "$($env:B07_SHA)^{tree}" '93031018cac146e60acc7b0f3e2714e87d4b4e42'
-          Pin "$($env:SOURCE_PARENT)^{tree}" 'a3ce2bb70f55e81685cee0faa031ee1bff391f32'
+          Pin "$($env:SOURCE_PARENT)^{tree}" 'cbe35bf840279f9f1add0db11ca188149dd1cfd4'
           Pin "$($env:SOURCE_SHA)^1" $env:SOURCE_PARENT
-          Pin "$($env:SOURCE_SHA)^{tree}" 'e317d76087d2c7f7a3c75a076dabcfa0db268bfa'
+          Pin "$($env:SOURCE_SHA)^{tree}" 'ac1222d51625173c72cb3ee0c8a8e69a4cd76202'
           git merge-base --is-ancestor $env:B07_SHA $env:SOURCE_PARENT
           if ($LASTEXITCODE) { throw 'HOLD foreground ancestry' }
           # The seed is the same blob as c77e39e949549d529bc6f7440bef700207f31efa.
@@ -92,7 +92,7 @@ jobs:
           9c11e509c4b762b6177c96fa0ddb9c3e5f90d81e7e9a4ec532d8f36f88e71679  src/UserDimensions.Ledger/Storage/MutationServiceStorage.cs
           c1526937d65a8caa79d40179ba7c09fc6a645048f332602b7746047183a87448  src/UserDimensions.Ledger/TestHooks/ReplayTestConfig.cs
           bc7a04b572eab6f1836145f60b5281f2106ad2edac14739448b63a2c0115429b  src/UserDimensions.Ledger/TestHooks/ReplayTestHold.cs
-          967f201b7fb2c67ac8bd2ff91d7ccafee7bb438349040707110284a3433269e4  src/UserDimensions.Ledger/TestHooks/ReplayTestLaunch.cs
+          d7f8d5902cd22dbbae96f7515d21daa6a367590bd0ad9faaf76c0ca2c6b97838  src/UserDimensions.Ledger/TestHooks/ReplayTestLaunch.cs
           4a733d8620c34ffbf4294bd915ecdc1ffa1a6513431cd36e5bfab1a7e90170e0  src/UserDimensions.Ledger/TestHooks/ReplayWindowsConfig.cs
           3b34de6830af9838c87990b8314e10b7e379d2cfd39be6b78ec82460fcd3fc5d  src/sqlite/src/sqlite.h.in
           5878a1d93f6551c7afc0b10df1de93bc29d73a0361ab8658079eae74604da31c  src/sqlite/tool/mksqlite3h.tcl
