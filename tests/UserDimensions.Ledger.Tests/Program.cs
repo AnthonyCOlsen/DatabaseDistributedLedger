@@ -184,6 +184,11 @@ if(args is ["--event-log-writer-child",var logRoot])
     return 0;
 }
 
+if ((OperatingSystem.IsLinux() || OperatingSystem.IsWindows()) && args is ["--projection-obsolete"])
+{ ProjectionObsoleteTests.Run(false); return 0; }
+if (OperatingSystem.IsLinux() && args is ["--projection-obsolete-store"])
+{ ProjectionObsoleteTests.Run(true); return 0; }
+
 if ((OperatingSystem.IsLinux() || OperatingSystem.IsWindows()) &&
     args is ["--native-batch-deadline", var deadlineMode])
     return NativeBatchDeadlineTests.Run(deadlineMode);
