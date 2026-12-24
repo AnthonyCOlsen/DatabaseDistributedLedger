@@ -256,19 +256,19 @@ internal static partial class ProjectionStagingWriter
         internal (IntPtr Open, IntPtr SourceId) WriterSymbols => engine.WriterSymbols;
 
         internal RegisteredWriter(MutationDatabaseTarget target, string root, ProjectionInstallEvidence confirmed,
-            string moduleHash)
+            string moduleHash, ProjectionInstallEvidence? prior = null)
         {
             this.target = target;
             paths = RegisteredImagePaths.Live(target);
 #if UDDL_WIN_REGISTERED_WAL
-            live = new WindowsLiveConnection(target, root, confirmed, moduleHash);
+            live = new WindowsLiveConnection(target, root, confirmed, moduleHash, requirePair: prior is not null);
             engine = live.Engine;
             try
             {
                 Current = live.Invoke(() =>
                 {
                     db.RequireWalMode();
-                    return Read(confirmed);
+                    return Read(confirmed, prior);
                 });
             }
             catch { live.Dispose(); throw; }
@@ -290,7 +290,7 @@ internal static partial class ProjectionStagingWriter
             bool hasWal = Paths.ExistsOrRefuse(paths.Wal);
             RequireWal(hasWal == Paths.ExistsOrRefuse(paths.Shm));
             WalReaderFiles? before = hasWal ? WalReaderFiles.ObserveWriter(path) : null;
-            if (!hasWal) RequireWal(ProjectionImageInstaller.MatchesClosedImage(path, confirmed.ImageHash));
+            if (!hasWal) RequireWal(prior is null && ProjectionImageInstaller.MatchesClosedImage(path, confirmed.ImageHash));
             engine = ProjectionNativeImage.OpenInstalled(root);
             try
             {
@@ -303,7 +303,7 @@ internal static partial class ProjectionStagingWriter
                     RequireWal(files.Main == main.Inode && (before is null || before == files));
                     LinuxDurableFiles.ConfirmWalParent(path);
                     LinuxDurableFiles.ConfirmWalParent(paths.Wal);
-                    Current = Read(confirmed);
+                    Current = Read(confirmed, prior);
                 }
                 catch { db.Dispose(); throw; }
             }
@@ -323,14 +323,17 @@ internal static partial class ProjectionStagingWriter
             WalReaderFiles.ObserveWriter(target.DatabasePath) == files);
 #endif
 
-        private VerifiedProgress Read(ProjectionInstallEvidence confirmed)
+        private VerifiedProgress Read(ProjectionInstallEvidence confirmed, ProjectionInstallEvidence? prior = null)
         {
             Named();
             db.Execute("BEGIN");
             db.Integrity();
             var map = db.ReadBlob(WalMap);
             var progress = db.ReadBlob(WalProgress);
-            var verified = RegisteredWalSnapshot.Verify(target, confirmed, db.Pages(false), map, progress);
+            // Select from the same transaction, never close and retry a failed verification.
+            var pages = db.Pages(false);
+            if (prior is not null && Binary.Sha512(pages) == prior.ImageHash) confirmed = prior;
+            var verified = RegisteredWalSnapshot.Verify(target, confirmed, pages, map, progress);
             db.Execute("COMMIT");
             Named();
             return verified;

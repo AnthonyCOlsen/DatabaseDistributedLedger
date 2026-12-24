@@ -307,6 +307,19 @@ internal sealed class EventLogCustody : IDisposable
     {
         if(poisoned || ticket.Sequence!=0 || ticket.Event is not ("COMMIT_RETURN_OVERRIDDEN" or "PUBLICATION_ACK_SENT" or "PUBLICATION_DURABLE" or "CONNECTION_CLEANUP" or "PUBLICATION_DEQUEUED"))
             throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
+        RemoveUnobserved(ticket);
+    }
+#if UDDL_WAL_TARGET_READER
+    internal void ResolveAbandonedWal(Ticket ticket, PilotCheckpoint owner)
+    {
+        if (poisoned || !owner.Abandoned || ticket != owner.Ticket || ticket.Sequence != 0 ||
+            ticket.Event != "PROJECTION_CHECKPOINT_COMMITTED")
+            throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
+        RemoveUnobserved(ticket);
+    }
+#endif
+    private void RemoveUnobserved(Ticket ticket)
+    {
         using var held=StateLock();state=Load();
         _=Require(ticket);
         if(Paths.ExistsOrRefuse(Payload(ticket.Record)))

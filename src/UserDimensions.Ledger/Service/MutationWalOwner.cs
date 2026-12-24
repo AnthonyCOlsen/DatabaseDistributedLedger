@@ -44,6 +44,11 @@ internal sealed partial class MutationService
         {
             if (ticket.Recovery is not CheckpointLogRecovery proof ||
                 proof.VerifiedDetail(confirmed, verified) is not { } details) throw WalUnavailable();
+            if (context.Pilot is { Owner.Ordinary:true } permit)
+            {
+                PilotCheckpoint.Require(ticket == permit.Owner.Ticket);
+                permit.Owner.BeginSettlement(permit, confirmed);
+            }
             context.Writer.Establish(ticket, details, context.Root);
             context.RequireHealthy();
             if (!owner.Connected || context.Writer.Outstanding(databaseTarget).Length != 0)
@@ -61,11 +66,32 @@ internal sealed partial class MutationService
     {
         var expected = recovery.Evidence;
         RequireWalRecovery(recovery, owner.Connected);
-        var current = sqlEngine.OpenVerified(expected, engine);
+        var context = EventDiagnostics.Current ?? throw WalUnavailable();
+        var permit = context.Pilot;
+        ProjectionInstallEvidence? prior = null;
+        if (recovery.PendingWitness)
+        {
+            if (permit is not { Owner.Ordinary:true, Operation:MutationCallOperation.ExecuteProjection } ||
+                permit.Owner.Evidence != expected || !recovery.CandidatePresent ||
+                CheckWalDebt(expected, owner, pending:true) != permit.Owner.Ticket)
+                throw WalUnavailable();
+            prior = receipts.WalPredecessor(expected);
+        }
+        var current = sqlEngine.OpenVerified(expected, engine, prior);
         if (!canonical(current) || !owner.Connected) throw WalUnavailable();
         if (recovery.PendingWitness)
         {
-            _ = CheckWalDebt(expected, owner, pending: true);
+            if (CheckWalDebt(expected, owner, pending:true) != permit!.Owner.Ticket ||
+                receipts.WalPredecessor(expected) != prior) throw WalUnavailable();
+            if (current.WalSnapshot?.Confirms(databaseTarget, current, prior!) == true)
+            {
+                permit.Owner.Abandon(permit, receipts, current);
+                context.Writer.ResolveAbandonedWal(permit.Owner, context.Root);
+                context.RequireHealthy();
+                if (!owner.Connected || context.Writer.Outstanding(databaseTarget).Length != 0)
+                    throw WalUnavailable();
+                return current;
+            }
             return receipts.ConfirmReserved(expected.ReplayId, current);
         }
         if (receipts.ReadConfirmedEvidence() != expected) throw WalUnavailable();

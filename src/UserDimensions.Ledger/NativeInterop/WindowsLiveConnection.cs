@@ -91,7 +91,7 @@ internal static partial class ProjectionStagingWriter
         internal Database Current => current ?? throw new InvalidOperationException("No active projection transaction.");
 
         internal WindowsLiveConnection(MutationDatabaseTarget target, string root,
-            ProjectionInstallEvidence confirmed, string moduleHash)
+            ProjectionInstallEvidence confirmed, string moduleHash, bool requirePair = false)
         {
             RequireWal(OperatingSystem.IsWindows() && Environment.Is64BitProcess &&
                 target.InstanceId != Guid.Empty && confirmed.ReplayId != Guid.Empty &&
@@ -117,7 +117,7 @@ internal static partial class ProjectionStagingWriter
             using var wal = paired ? Pin(paths.Wal) : null;
             using var shm = paired ? Pin(paths.Shm) : null;
             var before = paired ? WindowsSet.Observe(paths) : null;
-            if (before is null) RequireWal(ProjectionImageInstaller.MatchesClosedImage(paths.Main, confirmed.ImageHash));
+            if (before is null) RequireWal(!requirePair && ProjectionImageInstaller.MatchesClosedImage(paths.Main, confirmed.ImageHash));
             else RequireWal(before.Main == mainId && before.Parent == parentId && before.Support == supportId &&
                 before.Wal == ProjectionPhysicalStorage.PhysicalFileIdentity(wal!) &&
                 before.Shm == ProjectionPhysicalStorage.PhysicalFileIdentity(shm!));
