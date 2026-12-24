@@ -491,6 +491,9 @@ internal sealed class MutationHost : IDisposable
         }
         // Never hold the registry lock during I/O, draining or thread-affine disposal.
         Task.WhenAll(completions).GetAwaiter().GetResult();
+#if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+        ReplayTest?.ReportCustody();
+#endif
     }
 
     internal sealed class Session : IDisposable
@@ -784,10 +787,61 @@ internal sealed class MutationHost : IDisposable
             var call = Authenticate(supplied, proof, MutationCallOperation.Cancel, intent.Request, intent);
             return Call(call, service => service.CancelUnprepared(call, intent), checked(intent.EncodedSize + 1024));
         }
+#if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+        internal System.Net.Sockets.NetworkStream? TestTransport { get; set; }
+        internal bool LostTestReply { get; private set; }
+
+        private async Task<MutationRoutedObservation> ControlledPrepare(ReplayTestHold hook,
+            MutationAuthenticatedCall call, FrozenIntent intent, Guid location)
+        {
+            try
+            {
+                if (hook.Possible)
+                {
+                    // Real loss of delivery before the original operation is queued.
+                    // No replacement call, new key or fabricated status.
+                    TestTransport!.Socket.Shutdown(System.Net.Sockets.SocketShutdown.Send);
+                    LostTestReply = true;
+                    hook.Mark("POSSIBLE", target, intent, location);
+                    await hook.Released.ConfigureAwait(false);
+                }
+                var result = await Call(call, service => service.Prepare(call, intent),
+                    checked(intent.EncodedSize + 1024)).ConfigureAwait(false);
+                // For PARTIAL the normal background owner advances from P.
+                // This continuation occupies no owner, transaction or queue slot.
+                LostTestReply |= await hook.Reached.ConfigureAwait(false);
+                return result;
+            }
+            catch
+            {
+                hook.Dispose();
+                throw;
+            }
+        }
+
+        private static async Task<MutationRoutedObservation> AfterControl(Task release,
+            Func<Task<MutationRoutedObservation>> submit)
+        {
+            await release.ConfigureAwait(false);
+            return await submit().ConfigureAwait(false);
+        }
+
+#endif
         internal Task<MutationRoutedObservation> Prepare(MutationDatabaseTarget supplied, MutationDatabaseProof proof, FrozenIntent intent)
         {
             ArgumentNullException.ThrowIfNull(intent);
             var call = Authenticate(supplied, proof, MutationCallOperation.Prepare, intent.Request, intent);
+#if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+            if (OperatingSystem.IsLinux() && TestTransport is not null && host.ReplayTest is { } hook &&
+                host.RegisteredContextCount == 1 && LastDiagnostic?.Correlation.LocationId is Guid location)
+            {
+                if (hook.SelectSubmission(target, intent, location))
+                    return ControlledPrepare(hook, call, intent, location);
+                if (hook.Foreground(target, intent.Request) is { } release)
+                    return AfterControl(release, () => Call(call, service => service.Prepare(call, intent),
+                        checked(intent.EncodedSize + 1024)));
+            }
+#endif
             return Call(call, service => service.Prepare(call, intent), checked(intent.EncodedSize + 1024));
         }
         internal Task<MutationRoutedHistoricalPublication> HistoricalPublication(MutationDatabaseTarget supplied,
@@ -809,11 +863,20 @@ internal sealed class MutationHost : IDisposable
         {
             ArgumentNullException.ThrowIfNull(intent);
             var call = Authenticate(supplied, proof, MutationCallOperation.Resume, intent.Request, intent);
+#if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+            if (host.ReplayTest?.Foreground(target, intent.Request) is { } release)
+                return AfterControl(release, () => Call(call, service => service.Resume(call, intent),
+                    checked(intent.EncodedSize + 1024), IsRevocation(intent), resume: intent));
+#endif
             return Call(call, service => service.Resume(call, intent), checked(intent.EncodedSize + 1024), IsRevocation(intent), resume: intent);
         }
         internal Task<MutationRoutedObservation> ResumeRetained(MutationDatabaseTarget supplied, MutationDatabaseProof proof, Guid request)
         {
             var call = Authenticate(supplied, proof, MutationCallOperation.Resume, request);
+#if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+            if (host.ReplayTest?.Foreground(target, request) is { } release)
+                return AfterControl(release, () => Call(call, service => service.ResumeRetained(call, request)));
+#endif
             return Call(call, service => service.ResumeRetained(call, request));
         }
         internal Task<MutationRoutedEvent> ReadPublishedEvent(MutationDatabaseTarget supplied, MutationDatabaseProof proof, Guid request, int position)
@@ -1271,6 +1334,15 @@ internal sealed class MutationHost : IDisposable
                         expectedTarget: Target, identityOwnership: identityOwnership, firstSetupAuthorized: firstSetupAuthorized,
                         registration: registration, projector: projector);
                     service.ValidateTarget(Target);
+#if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+                    if (OperatingSystem.IsLinux() && host.ReplayTest is { } observer)
+                        service.BindCustodyTest(observer);
+#endif
+#if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+                    if (OperatingSystem.IsLinux() && host.ReplayTest is { } walHook &&
+                        background?.Correlation.LocationId is Guid location && location != Guid.Empty)
+                        service.BindWalTest(walHook, location);
+#endif
                     sharedOwnership = shared;
                     service.BindSharedOwnership(shared);
                     sharedHistory = knownHistory;

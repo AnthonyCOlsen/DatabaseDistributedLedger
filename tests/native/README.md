@@ -46,5 +46,11 @@ Check the named results as well as exit codes. An unsupported platform or
 unrecognized selector can run the default suite. The managed runs currently
 report 22 passes each, including `history-retire` and `fresh-replay`. The
 repeat checks the refusal and disconnect ordering again. The native run
-reports seven passes for `idle`, `unstepped`, `cursor`, `lost`, `advance`,
-`deferred` and `history-swap`. Require zero failures on every run.
+reports nine passes for `idle`, `unstepped`, `cursor`, `lost`, `advance`,
+`deferred`, `nomem-reset`, `nomem-finalize` and `history-swap`. Require zero failures on every run.
+
+Each memory case limits only its private SQLite heap during the second step
+of a read. It requires an actual NOMEM before fencing the reader. A separate
+denied prepare must observe retirement before reset or direct finalize returns
+the original NOMEM. Check the transaction, statement and fence through close.
+These cases do not simulate disk errors, capacity loss or a new fault in cleanup.

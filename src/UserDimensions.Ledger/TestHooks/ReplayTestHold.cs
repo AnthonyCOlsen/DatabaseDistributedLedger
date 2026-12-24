@@ -46,6 +46,124 @@ internal sealed class ReplayTestHold : IDisposable
         }
     }
 
+#if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+    private Guid walInstance, walGeneration;
+
+    internal void AtWal(string point, MutationDatabaseTarget target, ProjectionInstallEvidence next,
+        EventDiagnosticObligation obligation, CancellationToken stop)
+    {
+        lock (gate)
+        {
+            if (phase != Phase.Armed || walInstance != target.InstanceId || walGeneration != next.Generation ||
+                boundary != point || !next.WalCommit || !InTime() || stop.IsCancellationRequested) return;
+            var ticket = obligation.WalTestTicket;
+            if (ticket.Event != "PROJECTION_CHECKPOINT_COMMITTED" || ticket.Record == Guid.Empty ||
+                ticket.Writer == Guid.Empty || ticket.Correlation.DatabaseId != walInstance ||
+                ticket.Correlation.GenerationId != walGeneration ||
+                ticket.Recovery is not CheckpointLogRecovery proof || !proof.Matches(next) ||
+                proof.TargetDigest != MutationCallBinding.TargetDigest(target)) return;
+            phase = Phase.Publishing;
+            if (!replies.Writer.TryWrite($"WAL_HELD {run:D} {point} {walGeneration:D} {next.Checkpoint:D} {ticket.Record:D} {ticket.Writer:D}\n"))
+            {
+                CloseSoon();
+                return;
+            }
+            // No queued owner work is needed to disarm. Neither peer I/O nor
+            // the expiry callback can extend this monotonic deadline.
+            while (phase == Phase.Publishing && InTime() && !stop.IsCancellationRequested)
+                Monitor.Wait(gate, 50);
+            if (phase == Phase.Publishing) CloseSoon();
+        }
+    }
+
+#endif
+#if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+    private string? custodyPoint;
+    private FrozenIntent? selected;
+    private Guid selectedLocation;
+    private readonly int[] signing = new int[3];
+    private int unexpected, authenticated;
+    private readonly TaskCompletionSource<bool> reached = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    // Called only after the real proof has been consumed. The original call
+    // stays with its transport until released, never with a blocked owner.
+    internal bool SelectSubmission(MutationDatabaseTarget target, FrozenIntent intent, Guid location)
+    {
+        lock (gate)
+        {
+            if (selected?.Request == intent.Request) authenticated++;
+            if (phase != Phase.Armed || custodyPoint is null || selected is not null ||
+                target.InstanceId != walInstance || intent.Count != 3 || location == Guid.Empty ||
+                !InTime()) return false;
+            selected = intent;
+            selectedLocation = location;
+            destination = target;
+            authenticated = 1;
+            return true;
+        }
+    }
+
+    internal bool Possible { get { lock (gate) return custodyPoint == "POSSIBLE" && phase == Phase.Armed; } }
+
+    internal void Mark(string point, MutationDatabaseTarget target, FrozenIntent intent, Guid location)
+    {
+        lock (gate)
+        {
+            if (phase != Phase.Armed || selected is null || selected.Request != intent.Request ||
+                destination is null || !MutationCallBinding.SameTarget(destination, target) ||
+                location != selectedLocation || point != custodyPoint || !InTime()) return;
+            if (!selected.ManifestCopy().AsSpan().SequenceEqual(intent.ManifestCopy()) ||
+                !selected.PayloadCopy().AsSpan().SequenceEqual(intent.PayloadCopy()))
+            {
+                CloseSoon();
+                return;
+            }
+            phase = Phase.Publishing;
+            if (!replies.Writer.TryWrite($"CUSTODY_HELD {run:D} {point} {intent.Request:D}\n"))
+            {
+                CloseSoon();
+                return;
+            }
+            reached.TrySetResult(true);
+        }
+    }
+
+    internal bool Paused(MutationDatabaseTarget target, Guid request)
+    {
+        lock (gate) return phase == Phase.Publishing && selected?.Request == request &&
+            destination is not null && MutationCallBinding.SameTarget(destination, target) && InTime();
+    }
+
+    internal Task? Foreground(MutationDatabaseTarget target, Guid request)
+    {
+        lock (gate) return selected?.Request == request && destination is not null &&
+            MutationCallBinding.SameTarget(destination, target) && phase is Phase.Armed or Phase.Publishing
+            ? released.Task : null;
+    }
+
+    internal Task<bool> Reached => reached.Task;
+    internal Task Released => released.Task;
+
+    internal void Signing(Guid request, Guid block, int position)
+    {
+        lock (gate)
+        {
+            if (selected is null || request != selected.Request) return;
+            if ((uint)position >= 3 || selected.BlockAt(position) != block || phase == Phase.Publishing)
+                unexpected++;
+            else signing[position]++;
+        }
+    }
+
+    // Only after owner threads have stopped. No I/O on the signing path.
+    internal void ReportCustody()
+    {
+        if (selected is not null)
+            Console.Error.WriteLine($"TEST_CUSTODY {run:D} {selected.Request:D} {authenticated} " +
+                $"{signing[0]} {signing[1]} {signing[2]} {unexpected}");
+    }
+
+#endif
     internal ReplayTestHold(Stream stream, bool windowsForeground = false)
     {
         this.stream = stream;
@@ -158,6 +276,38 @@ internal sealed class ReplayTestHold : IDisposable
         var fields = line.Split(' ');
         lock (gate)
         {
+#if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+            if (OperatingSystem.IsLinux() && phase == Phase.Waiting &&
+                fields is ["ARM_WAL", var token, var instance, var generation, "BEFORE" or "AFTER"])
+            {
+                run = Id(token);
+                walInstance = Id(instance);
+                walGeneration = Id(generation);
+                if (run == walInstance || run == walGeneration || walInstance == walGeneration)
+                    throw new InvalidDataException("Repeated WAL control identity.");
+                boundary = fields[4];
+                armedAt = Clock.GetTimestamp();
+                phase = Phase.Armed;
+                expiry.Change(Budget, Timeout.InfiniteTimeSpan);
+                Send("ARMED");
+                return false;
+            }
+#endif
+#if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+            if (OperatingSystem.IsLinux() && phase == Phase.Waiting &&
+                fields is ["ARM_CUSTODY", var trial, var owner, "POSSIBLE" or "PREPARED" or "PARTIAL"])
+            {
+                run = Id(trial);
+                walInstance = Id(owner);
+                if (run == walInstance) throw new InvalidDataException("Repeated custody identity.");
+                custodyPoint = fields[3];
+                armedAt = Clock.GetTimestamp();
+                phase = Phase.Armed;
+                expiry.Change(Budget, Timeout.InfiniteTimeSpan);
+                Send("ARMED");
+                return false;
+            }
+#endif
             if (phase == Phase.Waiting && fields is ["ARM", var first, var second])
             {
                 run = Id(first); replay = Id(second);
@@ -181,10 +331,16 @@ internal sealed class ReplayTestHold : IDisposable
             string reply = (fields[0], phase) switch
             {
                 ("CANCEL", Phase.Armed or Phase.Held or Phase.Building or Phase.Publishing) => "CANCELED",
+#if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+                ("RELEASE", Phase.Publishing) when custodyPoint is not null && heldSendStarted => "RELEASED",
+#endif
                 ("RELEASE", Phase.Held) when heldSendStarted => "RELEASED",
                 _ => throw new InvalidDataException("Out-of-order test control command.")
             };
             phase = Phase.Finishing;
+#if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+            reached.TrySetResult(false);
+#endif
             released.TrySetResult();
             Send(reply);
             replies.Writer.TryComplete();
@@ -204,6 +360,10 @@ internal sealed class ReplayTestHold : IDisposable
         {
             await foreach (string line in replies.Reader.ReadAllAsync().ConfigureAwait(false))
             {
+#if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+                if (line.StartsWith("CUSTODY_HELD ", StringComparison.Ordinal))
+                    lock (gate) heldSendStarted = true;
+#endif
                 if (line.StartsWith("HELD ", StringComparison.Ordinal))
                 {
                     // ARMED has finished writing. A RELEASE received before we
@@ -226,6 +386,9 @@ internal sealed class ReplayTestHold : IDisposable
         {
             if (phase == Phase.Closed) return;
             phase = Phase.Closed;
+#if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+            reached.TrySetResult(false);
+#endif
             destination = null;
             released.TrySetResult();
             replies.Writer.TryComplete();

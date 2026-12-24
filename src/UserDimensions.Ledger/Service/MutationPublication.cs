@@ -2,6 +2,9 @@ namespace UserDimensions.Ledger;
 
 public sealed partial class LedgerInstance
 {
+#if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+    internal ReplayTestHold? CustodyObserver { get; set; }
+#endif
     private Func<SignedBlock, bool>? mutationConfirmationEvidence;
     private Func<IReadOnlyList<SignedBlock>, IReadOnlyList<SignedBlock>>? mutationKnownHistory;
 
@@ -361,6 +364,9 @@ public sealed partial class LedgerInstance
         // No new signature is made for expired consent or a revoked countersigner.
         MutationPublicationValidation.BeforeSignature(parsed, utc, current, shared, atPosition, sharedAtPosition);
         files.Checkpoint("mutation-before-sign");
+#if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+        CustodyObserver?.Signing(acceptance.Request, blockId, position);
+#endif
         var raw = identity.CreateBlock(binding.LedgerId, blockId, utc, exactBody, compress);
         var candidate = BlockCodec.Parse(raw, Limits);
         var prospective = AuthorizationReplay.Evaluate(inventory.Select(x => x.Block).Append(candidate), binding);

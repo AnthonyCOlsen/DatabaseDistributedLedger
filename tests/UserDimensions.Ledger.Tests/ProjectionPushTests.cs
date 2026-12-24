@@ -29,7 +29,8 @@ internal static partial class Tests
     [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory | DllImportSearchPath.System32)]
     private static extern int TestImage([Out]byte[] output, int capacity, byte[] map, int length, int value);
 
-    private static readonly string[] NativeCases = ["idle", "unstepped", "cursor", "lost", "advance", "reopened", "deferred"];
+    private static readonly string[] NativeCases = ["idle", "unstepped", "cursor", "lost", "advance", "reopened", "deferred",
+        "nomem-reset", "nomem-finalize"];
 
     [SupportedOSPlatform("windows")]
     internal static void PushNative()
@@ -99,6 +100,7 @@ internal static partial class Tests
                 target.DatabasePath, ProjectionReadFence.Identity(target)[8..], Binary.GuidBytes(generation),
                 Convert.FromHexString(reply.ProjectionRead.ImageHash!), Verify, native);
             Assert(line==0,"Native control failed on line "+line);
+            if(native is 7 or 8) Assert(session.Retired);
             return 0;
         }
         string? command = Console.In.ReadLineAsync(deadline.Token).AsTask().GetAwaiter().GetResult();
@@ -380,7 +382,9 @@ internal static partial class Tests
             {
                 if(mode!="reopened")
                 {
-                    Assert(await reader.StandardOutput.ReadLineAsync(stop.Token)=="NATIVE_READY");
+                    bool memoryFault = mode is "nomem-reset" or "nomem-finalize";
+                    Assert(await reader.StandardOutput.ReadLineAsync(stop.Token)==
+                        (memoryFault ? "NATIVE_NOMEM_READY" : "NATIVE_READY"));
                     Assert(!extra.IsCompleted);
                     if(mode=="history-swap")
                     {
@@ -431,6 +435,9 @@ internal static partial class Tests
                     }
                     else coordinator.FenceForReplay();
                     if(mode is not ("advance" or "deferred" or "history-swap")) await reader.StandardInput.WriteLineAsync("x");
+                    if(memoryFault)
+                        Assert(await reader.StandardOutput.ReadLineAsync(stop.Token)==
+                            (mode=="nomem-reset" ? "NOMEM_RESET_CLOSED" : "NOMEM_FINALIZE_CLOSED"));
                 }
             }
             else if(mode is "miss" or "identical" or "changed" or "miss-identical" or "missing")

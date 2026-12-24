@@ -19,6 +19,19 @@ internal sealed class ProjectionApplicationContext(Func<bool>? exitObserved = nu
 // service's local application-session identity, never a client-supplied token.
 internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
 {
+#if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+    internal (ReplayTestHold Hook, Guid Location)? WalTest { private get; set; }
+    private EventDiagnosticObligation? walTicket;
+
+    internal void ObserveWalTest(string point, MutationDatabaseTarget actual, ProjectionInstallEvidence next,
+        CancellationToken stop)
+    {
+        if (OperatingSystem.IsLinux() && WalTest is { } binding && walTicket is { } ticket &&
+            MutationCallBinding.SameTarget(target, actual) && EventDiagnostics.Current is { } log &&
+            log.Correlation.DatabaseId == target.InstanceId && log.Correlation.LocationId == binding.Location)
+            binding.Hook.AtWal(point, target, next, ticket, stop);
+    }
+#endif
     private readonly object sync = new();
     private readonly ProjectionGenerationGate admission = new();
     private readonly HashSet<ProjectionReadiness.Subscription> readers = new();
@@ -387,7 +400,16 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
             admission.Advance(prior.Generation, prior.ImageHash, () =>
 #endif
             {
+#if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+                walTicket = checkpoint;
+                try
+                {
+#endif
                 successor = install();
+#if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+                }
+                finally { walTicket = null; }
+#endif
                 Errors.Require(successor.Generation == prior.Generation && successor.Checkpoint != prior.Checkpoint,
                     "PROJECTION_RECOVERY_REQUIRED", 4, "The ordinary installation does not advance the original generation.");
 #if UDDL_WAL_TARGET_READER

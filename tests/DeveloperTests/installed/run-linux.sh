@@ -1,5 +1,5 @@
 #!/bin/bash
-# From the repository root: bash tests/DeveloperTests/installed/run-linux.sh IMAGE startup|publication|history|whole-image|replay|replay-interrupted|replay-before|replay-after|optional0|optional1|optional2|shared
+# From the repository root: bash tests/DeveloperTests/installed/run-linux.sh IMAGE startup|publication|history|whole-image|failed-replay|replay|replay-interrupted|replay-before|replay-after|wal-before|wal-after|custody-possible|custody-prepared|custody-partial|optional0|optional1|optional2|shared
 set -euo pipefail
 # Opt in with: bash tests/DeveloperTests/installed/run-linux.sh IMAGE publication /absolute/nuget/packages
 cache=
@@ -7,8 +7,8 @@ if [[ $# == 3 && $2 == publication && $3 == /* ]]; then
     cache=$3
     set -- "$1" "$2"
 fi
-if [[ $# != 2 || ( "$2" != startup && "$2" != publication && "$2" != history && "$2" != whole-image && "$2" != replay && "$2" != replay-interrupted && "$2" != replay-before && "$2" != replay-after && "$2" != shared && "$2" != optional[012] ) ]]; then
-    echo "Usage: bash $0 CACHED_IMAGE startup|publication|history|whole-image|replay|replay-interrupted|replay-before|replay-after|optional0|optional1|optional2|shared" >&2
+if [[ $# != 2 || ( "$2" != startup && "$2" != publication && "$2" != history && "$2" != whole-image && "$2" != failed-replay && "$2" != replay && "$2" != replay-interrupted && "$2" != replay-before && "$2" != replay-after && "$2" != wal-before && "$2" != wal-after && "$2" != custody-possible && "$2" != custody-prepared && "$2" != custody-partial && "$2" != shared && "$2" != optional[012] ) ]]; then
+    echo "Usage: bash $0 CACHED_IMAGE startup|publication|history|whole-image|failed-replay|replay|replay-interrupted|replay-before|replay-after|wal-before|wal-after|custody-possible|custody-prepared|custody-partial|optional0|optional1|optional2|shared" >&2
     exit 2
 fi
 test -f UserDimensions.Ledger.slnx
@@ -17,10 +17,17 @@ revision=$(git rev-parse HEAD)
 # UDDL_TEST_VISIBILITY=1 bash tests/DeveloperTests/installed/run-linux.sh IMAGE publication
 visibility=${UDDL_TEST_VISIBILITY:-0}
 [[ $visibility == 0 || ( $visibility == 1 && "$2" == publication && -z $cache ) ]] || exit 2
+unsafe_case=${UDDL_TEST_UNSAFE:-none}
+[[ $unsafe_case == none || ( "$2" == whole-image && -z $cache &&
+   ( $unsafe_case == identity || $unsafe_case == unpaired || $unsafe_case == storage ) ) ]] || exit 2
+# UDDL_TEST_SUBSCRIBERS=1 bash tests/DeveloperTests/installed/run-linux.sh IMAGE optional2
+subscribers=${UDDL_TEST_SUBSCRIBERS:-0}
+[[ $subscribers == 0 || ( $subscribers == 1 && "$2" == optional2 ) ]] || exit 2
 echo "BUILD $2 $revision $image"
 # Only the five pinned signed archives may supplement the tracked inputs.
 extra=()
 sources=()
+if [[ $subscribers == 1 ]]; then sources=(tests/UserDimensions.Ledger.Tests); fi
 if [[ -n $cache ]]; then
     pins=$(git show "$revision:tests/DeveloperTests/installed/mcp.sha512")
     while read -r digest file; do
@@ -58,7 +65,7 @@ git archive "${extra[@]}" "$revision" -- "${sources[@]}" src build scripts docs/
         if [[ "$1" == shared || "$1" == optional[012] ]]; then
             as_app bash build/installation/package-linux.sh
             archive=package-linux-x64.tar.gz
-        elif [[ "$1" == replay || "$1" == replay-interrupted || "$1" == replay-before || "$1" == replay-after ]]; then
+        elif [[ "$1" == failed-replay || "$1" == replay || "$1" == replay-interrupted || "$1" == replay-before || "$1" == replay-after || "$1" == wal-before || "$1" == wal-after || "$1" == custody-* ]]; then
             as_app bash build/installation/package-linux.sh --isolated-step3 -p:UddlReplayTest=true
             archive=package-replay-test-linux-x64.tar.gz
         else
@@ -75,10 +82,23 @@ git archive "${extra[@]}" "$revision" -- "${sources[@]}" src build scripts docs/
                 tests/DeveloperTests/installed/optional.c -L/data/package/managed \
                 -Wl,-rpath,/data/package/managed -l:libsqlite3-uddl.so -o client
             install -m 0755 client /data/client
+            if [[ "$5" == 1 ]]; then
+                (
+                    export HOME=/app/eventlog/home DOTNET_CLI_HOME=/app/eventlog/home
+                    export NUGET_PACKAGES=/app/eventlog/packages DOTNET_NOLOGO=1 DOTNET_CLI_TELEMETRY_OPTOUT=1
+                    as_app dotnet build tests/UserDimensions.Ledger.Tests -c Release -o /data/src/observer \
+                        -p:RestoreSources=/opt/uddl-nuget -p:RestoreLockedMode=true -p:UseSharedCompilation=false -m:1
+                )
+                install -d -m 0755 /data/observer
+                install -m 0644 observer/UserDimensions.Ledger.Tests.{dll,deps.json,runtimeconfig.json} /data/observer/
+                install -m 0644 /data/package/managed/{UserDimensions.Ledger,BouncyCastle.Cryptography,SharpCompress}.dll /data/observer/
+                cmp /data/package/managed/UserDimensions.Ledger.dll /data/observer/UserDimensions.Ledger.dll
+            fi
+            export UDDL_TEST_SUBSCRIBERS="$5"
             exec python3 -IBu tests/DeveloperTests/installed/optional.py "${1#optional}"
         fi
         source_file=client.c
-        export UDDL_TEST_VISIBILITY="$3"
+        export UDDL_TEST_VISIBILITY="$3" UDDL_TEST_UNSAFE="$4"
         if [[ "$3" == 1 ]]; then source_file=visibility.c; fi
         as_app gcc-13 -Wall -Wextra -Werror -I/data/package "tests/DeveloperTests/installed/$source_file" \
             -L/data/package -Wl,-rpath,/data/package -l:libsqlite3-uddl.so -o client
@@ -111,4 +131,4 @@ git archive "${extra[@]}" "$revision" -- "${sources[@]}" src build scripts docs/
         fi
         echo "SETUP $1"
         exec python3 -Iu tests/DeveloperTests/installed/scenario.py "$1"
-    ' test "$2" "${#extra[@]}" "$visibility"
+    ' test "$2" "${#extra[@]}" "$visibility" "$unsafe_case" "$subscribers"

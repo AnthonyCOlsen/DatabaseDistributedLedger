@@ -1,5 +1,5 @@
 """Fresh installed Linux optional catalog test, invoked only by the offline runner."""
-from contextlib import nullcontext
+from contextlib import nullcontext, ExitStack
 import json
 import os
 from pathlib import Path
@@ -8,13 +8,16 @@ import stat
 import subprocess as sp
 import sys
 import time
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import scenario as s
 from scenario import (ACCOUNT, APP, UID, DOTNET, check, exchange, line, run_json)
 
 # Opt in only through the disposable runner. Keep separate application processes.
+subscribers = os.environ.get("UDDL_TEST_SUBSCRIBERS") == "1"
+if subscribers:
+    check(sys.argv[1:] == ["2"], "requires two explicit destinations")
 shared = sys.argv[1:] == ["shared"]
 READER, CLIENT = (ACCOUNT, APP) if shared else (s.READER, s.CLIENT)
 pkg = Path("/data/package")
@@ -141,7 +144,131 @@ def database_ready(path, t, cp, client, end):
         time.sleep(min(0.1,s.remaining(end)))
 
 
-def exercise(host, client, reg, digest, targets, count, again, snapshots, rid):
+def track(positions, key, response, advance):
+    epoch, sequence = response
+    check(str(UUID(epoch)) == epoch and UUID(epoch).int and sequence.isdecimal() and
+          0 < int(sequence) < 2**63, "invalid epoch or sequence")
+    current = int(sequence)
+    if key not in positions:
+        check(all(previous != epoch for previous, _ in positions.values()), "shared epoch")
+    else:
+        prior, last = positions[key]
+        check(epoch == prior and (current > last if advance else current == last), "unexpected hint progression")
+    positions[key] = epoch, current
+
+
+def observe(observer, positions, key, label, target, cp, end, advance=False):
+    generation, checkpoint = (cp["generation"], cp["id"]) if cp else (str(UUID(int=0)),)*2
+    observer.stdin.write(f"{label} {target['instance_guid']} {generation} {checkpoint}\n".encode())
+    name, epoch, sequence = line(observer.stdout, end).split()
+    check(label == name, "subscriber phase")
+    track(positions, key, (epoch, sequence), advance)
+    print("HINT", label, target["instance_guid"], generation, checkpoint, epoch, sequence)
+
+
+def subscriber(stack):
+    proc = sp.Popen([DOTNET, "/data/observer/UserDimensions.Ledger.Tests.dll", "--installed-subscribers"],
+                    stdin=sp.PIPE, stdout=sp.PIPE, bufsize=0, **CLIENT)
+    def close():
+        proc.stdin.close()
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=30)
+        proc.stdout.close()
+    stack.callback(close)
+    return proc
+
+
+def physical(stack, path):
+    image = path.with_suffix(".DLDB")
+    fd = s.pin(stack,image)
+    info = os.fstat(fd)
+    check(stat.S_ISREG(info.st_mode) and info.st_uid == UID and info.st_nlink == 1, "physical image")
+    return info
+
+
+def receipt(path, cp):
+    record = json.loads((Path("/data/service") / path.name / "projection-install.v1.json").read_bytes())
+    check(record["version"] == 4 and record["generation"] == cp["generation"] and
+          record["checkpoint"] == cp["id"] and record["stage_leaf"] is None, "ordinary WAL receipt")
+    return record["target"]
+
+
+def holder(rows, info):
+    owners = []
+    for line in rows:
+        fields = line.split()
+        if len(fields) != 8 or fields[1:4] != ["FLOCK","ADVISORY","WRITE"]:
+            continue
+        major, minor, inode = fields[5].split(":")
+        if (os.makedev(int(major,16),int(minor,16)), int(inode)) == (info.st_dev, info.st_ino):
+            check(fields[6:] == ["0","EOF"], "partial ownership lock")
+            owners.append(int(fields[4]))
+    check(len(owners) == 1, "missing or competing ownership lock")
+    return owners[0]
+
+
+def official(host):
+    # LinuxServicePaths.AcquireHostLock retains the exclusive normal-host lock.
+    # The existing parent descriptor separately pins the original inode.
+    children = Path(f"/proc/{host.pid}/task/{host.pid}/children").read_text().split()
+    pid = holder(Path("/proc/locks").read_text().splitlines(),host_lock.lstat())
+    check(host.poll() is None and children == [str(pid)], "wrong installed owner")
+    print("HOST LOCK", pid)
+    return pid
+
+
+def one_owner(targets, snapshots):
+    # Only the native application asks for projection work. Both explicit
+    # destinations share a drained service writer but have separate locations.
+    directory = state/"eventlog"
+    writer = new_writer(directory, "LEDGER_SERVICE", "SERVICE", "HOST", set())
+    stream = list(s.publication_records(directory, "SERVICE", "LEDGER_SERVICE", {"PROJECTION_CHECKPOINT_COMMITTED"}))
+    health = json.loads((directory/"health"/(writer+".json")).read_bytes())
+    check(health["writer_id"] == writer and health["state"] == "CLOSED" and
+          health["pending_count"] == health["retention_revision"] == "0" and health["error_code"] is None and
+          health["captured_through"] == health["readable_through"] and
+          all(r["writer_id"] == writer for r in stream), "service checkpoint writer health")
+    # The fork has one module startup across both targets. The unbound
+    # start goes to North. Each sink must carry its own proved READY.
+    module = new_writer(paths[0]/"eventlog","SQLITE_FORK","DATABASE","DATABASE",set(),targets[0])
+    locations = set()
+    for t, snapshot in zip(targets, snapshots):
+        cp = snapshot[0]
+        rows = [r for r in stream if r["event"] == "PROJECTION_CHECKPOINT_COMMITTED" and
+                r["details"]["checkpoint_id"] == cp["id"]]
+        row, = rows
+        check(row["database_id"] == t["instance_id"] and row["generation_id"] == cp["generation"] and
+              row["evidence_origin"] == "OBSERVED" and row["location_id"] and
+              row["details"]["history_revision"] == cp["history_revision"] and
+              int(row["details"]["applied_event_count"]) == int(cp["applied_event_count"]), "wrong checkpoint")
+        fork = list(s.publication_records(Path(t["instance_root"])/"eventlog","DATABASE","SQLITE_FORK",
+                                         {"COMPONENT_READY","MUTATION_FROZEN","SQL_ADMISSION_DECIDED"}))
+        fork.sort(key=lambda r:int(r["sequence"]))
+        check(any(r["event"] == "COMPONENT_READY" and r["location_id"] == row["location_id"] for r in fork)
+              and all(r["writer_id"] == module and r["database_id"] == t["instance_id"] and
+                      r["evidence_origin"] == "OBSERVED" for r in fork), "wrong fork route")
+        frozen = [r for r in fork if r["event"] == "MUTATION_FROZEN"]
+        check(len(frozen) == len(snapshot)-1 and len({r["request_id"] for r in frozen}) == len(frozen),
+              "duplicate or unexpected COMMIT")
+        decisions = [r for r in fork if r["event"] == "SQL_ADMISSION_DECIDED"]
+        check(any(r["details"]["operation"] == "OPEN" and r["details"]["disposition"] == "ADMIT" and
+                  r["location_id"] == row["location_id"] and r["generation_id"] == cp["generation"] and
+                  r["database_id"] == t["instance_id"] for r in decisions), "no matching fresh admission")
+        retired = [r for r in decisions if r["details"]["disposition"] == "REFUSE_RETIRED"]
+        if t == targets[0]:
+            check([r["details"]["operation"] for r in retired] == ["PREPARE","FIRST_STEP"] and
+                  retired[0]["connection_id"] == retired[1]["connection_id"] and
+                  all(r["details"]["diagnostic"] == "REPLAY_CONNECTION_RETIRED" and
+                      r["location_id"] == row["location_id"] for r in retired), "North retirement")
+        else:
+            check(not retired, "South retirement")
+        locations.add(row["location_id"])
+        print("OWNER", t["instance_id"], row["location_id"], row["writer_id"], row["record_id"], cp["id"])
+    check(len(locations) == 2, "shared location")
+
+
+def exercise(host, client, reg, digest, targets, count, again, snapshots, rid, stack):
     end = time.monotonic()+300
     def locations():
         return list(catalog.glob("location-*.json"))
@@ -162,9 +289,9 @@ def exercise(host, client, reg, digest, targets, count, again, snapshots, rid):
                 print("PASS prepared only, repeated preparation refused", path.name)
                 targets.append(target)
             if i < count:
-                receipt = run_json([DOTNET, cli, "service", "client-provision", "--database",
+                provisioning = run_json([DOTNET, cli, "service", "client-provision", "--database",
                                     path.with_suffix(".DLDB")], **CLIENT)
-                check(receipt["outcome"] == "provisioned_and_read_back" and receipt["submission"] == "not_started",
+                check(provisioning["outcome"] == "provisioned_and_read_back" and provisioning["submission"] == "not_started",
                       "reader provisioning")
             else:
                 check(len(locations()) == i-count, "unexpected pre-open catalog registration")
@@ -224,13 +351,20 @@ def exercise(host, client, reg, digest, targets, count, again, snapshots, rid):
         check(cfg["target"] == target and cfg["durable"] and
               cfg["projection"]["projection_delay_seconds"] == 0, "delay")
     exchange(client,"schema","schema",end)
-    schemas = []
+    schemas, initial = [], []
     for t in targets:
         target = expect_database(t)
         history = s.signed_history(target)
         print("PASS signed schema", s.ROOT.name, len(history)-1)
         schemas.append(history)
-        s.projected(target,len(history)-1,end)
+        initial.append(s.projected(target,len(history)-1,end))
+    if subscribers:
+        owner = official(host)
+        observer, positions = subscriber(stack), {}
+        north, south = map(expect_database, targets)
+        observe(observer,positions,"N","north",north,initial[0],end)
+        observe(observer,positions,"A","south",south,initial[1],end)
+        observe(observer,positions,"B","second",south,initial[1],end)
     exchange(client,"insert","inserted",end)
     for t, before in zip(targets,schemas):
         target = expect_database(t)
@@ -239,6 +373,13 @@ def exercise(host, client, reg, digest, targets, count, again, snapshots, rid):
         print("PASS signed inserts",s.ROOT.name, len(history)-len(before))
         snapshots.append([cp,history,s.row_effects(before,history)])
     check(snapshots[0][0]["generation"] != snapshots[1][0]["generation"],"independent cuts")
+    if subscribers:
+        observe(observer,positions,"A","first-batch",south,snapshots[1][0],end,True)
+        observe(observer,positions,"B","same-batch",south,snapshots[1][0],end,True)
+        north_image, south_image = [physical(stack,path) for path in paths]
+        check(not os.path.samestat(north_image,south_image), "aliased physical targets")
+        routes = [receipt(path,snapshot[0]) for path,snapshot in zip(paths,snapshots)]
+        check(routes[0] != routes[1], "aliased receipts")
     exchange(client,"pin","pinned",end)
     s.check_layout(*paths)
     print("PASS concurrent COMMIT independent signed effects and distinct typed reads")
@@ -254,16 +395,52 @@ def exercise(host, client, reg, digest, targets, count, again, snapshots, rid):
         south = expect_database(targets[1])
         check(s.status(south,end)[0]["applied_checkpoint"] == snapshots[1][0],"south disrupted")
         print("PASS North blocked and retired, South fresh and existing read with unchanged checkpoint")
+        if subscribers:
+            observe(observer,positions,"N","blocked",north,None,end,True)
+            check(official(host) == owner, "owner changed before missed delivery")
+            exchange(observer,"disconnect","offline",end)
+            exchange(client,"advance","committed",end)
+            history = s.signed_history(south)
+            extra = s.row_effects(snapshots[1][1],history)
+            updated = s.projected(south,len(history)-1,end)
+            prior = snapshots[1][0]
+            check(updated["id"] != prior["id"] and updated["generation"] == prior["generation"] and
+                  updated["history_revision"] != prior["history_revision"] and
+                  receipt(paths[1],updated) == routes[1], "South failed in-place advancement")
+            observe(observer,positions,"A","advanced",south,updated,end,True)
+            observe(observer,positions,"N","still-blocked",north,None,end)
+            observer.stdin.write(b"rejoin\n")
+            observe(observer,positions,"C","caught-up",south,updated,end)
+            exchange(client,"six","advanced",end)
+            check(s.signed_history(south) == history and
+                  s.status(south,end)[0]["applied_checkpoint"] == updated, "duplicate after rejoin")
+            snapshots[1][:2] = updated,history
+            snapshots[1].append(extra)
+            expect_database(targets[0])
+            p,item = s.status(north,end,rid)
+            check(item["state"] != "completed" and p["read_gate"] ==
+                  {"state":"blocked","reason":"REPLAY_IN_PROGRESS"} and
+                  s.signed_history(north) == snapshots[0][1], "North advanced while pinned")
+            check(official(host) == owner, "owner changed during South publication")
+            for path,previous in zip(paths,(north_image,south_image)):
+                check(os.path.samestat(previous,path.with_suffix(".DLDB").lstat()), "premature replacement")
         exchange(client,"release","released",end)
         expect_database(targets[0])
         cp = snapshots[0][0]
         fresh = s.projected(north,cp["applied_event_count"],end,rid)
     check(fresh["generation"] != cp["generation"] and fresh["history_revision"] == cp["history_revision"],
           "replay continuity")
+    if subscribers:
+        observe(observer,positions,"N","replaced",north,fresh,end,True)
+        observe(observer,positions,"A","unchanged",south,updated,end)
+        observe(observer,positions,"C","retained",south,updated,end)
+        check(observer.wait(timeout=30) == 0 and official(host) == owner and
+              not os.path.samestat(north_image,paths[0].with_suffix(".DLDB").lstat()) and
+              os.path.samestat(south_image,paths[1].with_suffix(".DLDB").lstat()), "physical replacement scope")
     snapshots[0][0] = fresh
     exchange(client,"reopened","verified",end)
     s.check_layout(*paths)
-    for t,(cp,history,_) in zip(targets,snapshots):
+    for t,(cp,history,*_) in zip(targets,snapshots):
         target = expect_database(t)
         check(s.signed_history(target) == history and s.status(target,end)[0]["applied_checkpoint"] == cp,
               "changed history/checkpoint")
@@ -372,9 +549,11 @@ def clean_restart(count, reg, digest, lock_fd):
             if not again:
                 s.readiness(state/"eventlog", "HOST",time.monotonic()+60,host)
             client = sp.Popen(["/data/client",*(p.with_suffix(".DLDB") for p in paths),
-                               "reopen" if again else "seed"],stdin=sp.PIPE,stdout=sp.PIPE,bufsize=0,**CLIENT)
+                               (("retained" if again else "subscribe") if subscribers else
+                                ("reopen" if again else "seed"))],stdin=sp.PIPE,stdout=sp.PIPE,bufsize=0,**CLIENT)
             try:
-                exercise(host,client,reg,digest,targets,count,again,snapshots,rid)
+                with ExitStack() as stack:
+                    exercise(host,client,reg,digest,targets,count,again,snapshots,rid,stack)
                 client.stdin.write(b"close\n")
                 check(client.wait(timeout=45)==0 and host.poll() is None, "client shutdown")
             finally:
@@ -392,6 +571,8 @@ def clean_restart(count, reg, digest, lock_fd):
             observe_runtime(lock_fd, False)
             s.check_layout(*paths, live=False)
             print("PASS stopped", "retained" if again else "initial")
+        if subscribers and not again:
+            one_owner(targets,snapshots)
         if shared:
             check(invoke("verify") == digest and attribution(digest) == binding, "receipt changed")
             service = new_writer(state/"eventlog", "LEDGER_SERVICE", "SERVICE", "HOST", writers)
@@ -405,9 +586,10 @@ def clean_restart(count, reg, digest, lock_fd):
                     check(rows and all(r["writer_id"] == writer for r in rows), "ACK writer attribution")
             writers.update((service, reader))
             print("PASS distinct service and database writers", service, reader)
-    for t,(_,_,effects) in zip(targets,snapshots):
+    for t,(_,_,*batches) in zip(targets,snapshots):
         target = expect_database(t)
-        s.publication_test(target,state/"eventlog",effects)
+        for effects in batches:
+            s.publication_test(target,state/"eventlog",effects)
         for record in s.publication_records(s.ROOT/"eventlog","DATABASE","SQLITE_FORK",
                                             {"COMPONENT_READY","MUTATION_FROZEN","PUBLICATION_ACK_RECEIVED"}):
             check(record["database_id"] == t["instance_id"],"log cross-routing")
