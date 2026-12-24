@@ -54,6 +54,8 @@ writer_native = "NO_RESULT"
 writer_clock = "CLOCK_0"
 writer_exit = "EXIT_X"
 writer_status = None
+writer_bridge = None
+BRIDGE_CODES = frozenset("NATIVE_CALL_INVALID|NATIVE_ADAPTER_FAILURE|READ_BARRIER_UNAVAILABLE|PROJECTION_FENCE_UNAVAILABLE|REPLAY_FAILED|REPLAY_IN_PROGRESS|SERVICE_RESPONSE_INVALID|EVENT_LOG_PERSISTENCE_FAILED|MULTIPLE|CONFIG_FAILED|NONE|OTHER".split("|"))
 writer_log_suffix = False
 OPEN_CODES = frozenset("PROJECTOR_UNAVAILABLE PROJECTOR_NOT_INSTALLED REPLAY_IN_PROGRESS REPLAY_RECOVERY_REQUIRED "
                        "PROJECTION_RECOVERY_REQUIRED RECOVERY_REQUIRED REPLAY_REOPEN_REQUIRED PROJECTION_LEASE_UNRESOLVED "
@@ -62,6 +64,18 @@ OPEN_CODES = frozenset("PROJECTOR_UNAVAILABLE PROJECTOR_NOT_INSTALLED REPLAY_IN_
                        "REPLAY_FAILED PROJECTION_UNAVAILABLE NATIVE_ADAPTER_FAILURE CLIENT_BINDING_UNAVAILABLE "
                        "PROJECTION_FENCE_UNAVAILABLE READ_BARRIER_UNAVAILABLE NATIVE_CALL_INVALID RESOURCE_LIMIT "
                        "IDENTITY_MISMATCH SIGNING_IDENTITY_UNAVAILABLE LOCATION_IDENTITY_UNAVAILABLE SQL_LOGIC_ERROR".split())
+
+
+def bridge_open(prefix):
+    # The native test emits at most one fixed summary, never the callback text.
+    rows = re.findall(rb"(?m)^bridge ([0-9]{1,5}) ([A-Z_]{1,40})\r?\n", prefix)
+    if len(rows) != 1 or len(re.findall(rb"(?m)^bridge ", prefix)) != 1:
+        return None
+    rc, token = rows[0]
+    code = token.decode("ascii")
+    if int(rc) > 65535 or code not in BRIDGE_CODES:
+        return None
+    return f"BRIDGE RC_{int(rc)} {code}"
 
 
 def native_open(prefix):
@@ -98,7 +112,7 @@ def native_open(prefix):
 
 
 async def diagnostics(stream, role):
-    global writer_native, writer_stage
+    global writer_native, writer_stage, writer_bridge
     # Drain continuously. Keep only numeric codes and fixed, known tokens.
     prefix = bytearray()
     total = 0
@@ -108,6 +122,7 @@ async def diagnostics(stream, role):
             prefix.extend(chunk[:8192 - len(prefix)])
     finally:
         if role == "writer":
+            writer_bridge = bridge_open(prefix)
             writer_native = ("RC_14_14 PROJECTOR_UNAVAILABLE" if writer_stage == "PROJECTOR_UNAVAILABLE"
                              else native_open(prefix))
             if writer_stage == "CLOCK_READ":
@@ -238,6 +253,12 @@ def projection_label(data):
     if gate != "blocked":
         return "UNKNOWN"
     if state in ("unavailable", "not_installed"):
+        projector = p.get("projector")
+        availability = projector.get("availability") if isinstance(projector, dict) else None
+        if state == "not_installed":
+            return "NOT_INSTALLED"
+        if availability == "application_offline":
+            return "APPLICATION_OFFLINE"
         return "UNAVAILABLE"
     if state != "failed":
         return "UNKNOWN"
