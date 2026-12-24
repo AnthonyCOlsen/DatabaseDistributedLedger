@@ -293,13 +293,16 @@ internal sealed class MutationClientConnection : IDisposable
         finally { End(); }
     }
 
-    internal MutationRoutedProjectionRead? LocalRead(ProjectionSession session, Guid request, Guid generation, CancellationToken stop)
+    internal MutationRoutedProjectionRead? LocalRead(ProjectionSession session, Guid request, Guid generation,
+        CancellationToken stop, bool snapshotPinned)
     {
         _ = Begin();
 #if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
         try
         {
-            var read = session.Acquire(request, generation, VerifyOriginal, () => route.Connect(target, proof), stop);
+            if (Feed is null || Feed != session.Feed) return null;
+            var read = session.Acquire(request, generation, VerifyOriginal, () => route.Connect(target, proof), stop,
+                snapshotPinned);
             if (Feed != session.Feed || Feed?.Current.Generation != generation) return null;
             return read;
         }
