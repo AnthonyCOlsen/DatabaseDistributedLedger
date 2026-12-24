@@ -12,7 +12,7 @@ HERE = Path(__file__).resolve().parent
 if __name__ == "__main__":
     sys.path.insert(0, str(HERE))
 import owner_preflight as checks
-from observations import need
+from observations import Incomplete, need
 from ntfs_pair import Watch, ORDER, replay, FS, sample
 
 
@@ -99,6 +99,57 @@ def verify_archive(root):
     return samples
 
 
+# Only exact fixture predicates can produce a named reason. Never print an
+# exception, path, file name, notification, receipt or arbitrary OS value.
+_REASONS = {s: s.upper().replace(" ", "_").replace("-", "_").replace("/", "_") for s in (
+    "watch scope", "stale trace", "mailbox format", "local path", "redirected path",
+    "directory required", "ordinary distinct file required", "Windows x64", "watch budget",
+    "watch reuse", "watch drift", "manual event", "unbound handles", "observer start",
+    "directory event reset", "cannot queue extended observation", "directory wait failed",
+    "directory operation failed", "lost notifications", "invalid completion", "observer cap",
+    "observer inactive", "observer deadline", "late observation", "overflow or missing notification",
+    "short notification", "unbound notification", "unsafe notification", "bad record span",
+    "bad next record", "invalid UTF-16", "ambiguous path", "root mutation", "marker count",
+    "marker order", "root drift", "unverified marker", "unstable marker", "watch wait expired",
+    "late fence", "database siblings", "stage unsettled", "support names", "unexpected file",
+    "missing ancestor", "volume drift", "aliased image or root", "unverified local NTFS path",
+    "link or file type", "unbound file ID", "observer thread unresolved", "observer I/O unresolved",
+    "uncertain read state", "cancel unresolved", "unresolved observer shutdown",
+    "late observer shutdown", "handle close", "unconfirmed abort", "abandoned observation",
+    "changed fence", "late drain", "raw drain", "fence identities", "missing marker",
+    "root or marker drift", "data outside fences", "unexpected work sibling or misplaced image",
+    "unpaired physical snapshot", "ordinary commit changed identity",
+    "stage not settled", "misplaced companion", "probe continuity", "marker identity",
+    "terminal identities", "reduction mismatch", "trace scope", "ambiguous fence",
+)}
+
+
+def report(watch, phase, operation, error):
+    try:
+        reason = "OTHER"
+        if type(error) in (Incomplete, checks.Hold):
+            key = error.args[0] if len(error.args) == 1 else None
+            reason = _REASONS.get(key, "PREDICATE") if type(key) is str else "PREDICATE"
+        elif isinstance(error, OSError):
+            code = getattr(error, "winerror", None)
+            reason = ("WIN32_" + str(code) if type(code) is int and
+                      code in (2, 3, 5, 32, 33, 80, 87, 183, 995, 1022) else "OS_ERROR")
+        elif isinstance(error, (TypeError, ValueError, KeyError, IndexError, AttributeError)):
+            reason = "FORMAT"
+        state = getattr(watch.feed, "state", None)
+        feed = state.upper() if type(state) is str and state in (
+            "new", "arming", "armed", "waiting", "completed", "draining", "drained") else "UNKNOWN"
+        source = "PUMP" if watch.failure is error else "OWNER"
+        cut = phase.upper() if type(phase) is str and phase in ORDER else "UNKNOWN"
+        if type(operation) is not str or operation not in (
+                "BEGIN", "WAIT_REQUEST", "ABORT_REQUEST", "REQUEST", "MARK", "ACK",
+                "ABORT_DRAIN", "FINISH", "PRESERVE", "ARCHIVE", "CLOSE_ACK"):
+            operation = "UNKNOWN"
+        print("WATCH_HOLD", cut, operation, source, reason, feed, flush=True)
+    except BaseException:
+        pass  # Never replace the original failure or prevent cleanup.
+
+
 def observe(root):
     need(sys.platform == "win32" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" and
          os.environ.get("PAIR_WATCH") == root.name and sys.version_info[:2] == (3,12), "watch release")
@@ -108,31 +159,53 @@ def observe(root):
     watch = Watch(root, deadline, deadline + 15)
     complete = aborted = False
     result = None
+    phase, operation = "armed", "BEGIN"
     try:
         watch.begin()
         for index, phase in enumerate(ORDER):
             if index:
+                operation = "WAIT_REQUEST"
                 while not os.path.lexists(directory / (phase + ".req")):
                     watch.wait(lambda: True)
                     if os.path.lexists(directory / "abort.req"):
+                        operation = "ABORT_REQUEST"
                         empty(directory / "abort.req")
                         aborted = True
                         return 3  # Only if finish and preservation both complete below.
                     time.sleep(.025)
+                operation = "REQUEST"
                 empty(directory / (phase + ".req"))
+                operation = "MARK"
                 watch.mark(phase)
             if phase != "close":
+                operation = "ACK"
                 with (directory / (phase + ".ack")).open("xb"):
                     pass
         complete = True
+    except BaseException as error:
+        report(watch, phase, operation, error)
+        raise
     finally:
         try:
             result = watch.finish(complete, abort=aborted)
+        except BaseException as error:
+            report(watch, phase, "ABORT_DRAIN" if aborted else "FINISH", error)
+            raise
         finally:
-            preserve(directory, watch, result)
-    verify_archive(root)
-    with (directory / "close.ack").open("xb"):
-        pass
+            try:
+                preserve(directory, watch, result)
+            except BaseException as error:
+                report(watch, phase, "PRESERVE", error)
+                raise
+    operation = "ARCHIVE"
+    try:
+        verify_archive(root)
+        operation = "CLOSE_ACK"
+        with (directory / "close.ack").open("xb"):
+            pass
+    except BaseException as error:
+        report(watch, phase, operation, error)
+        raise
 
 
 if __name__ == "__main__":
