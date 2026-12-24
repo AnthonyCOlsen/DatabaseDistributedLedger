@@ -22,8 +22,8 @@ jobs:
       run:
         shell: pwsh
     env:
-      SOURCE_SHA: 86db05d99b4cef5625f83ec116302e13f8e99ce4
-      SOURCE_PARENT: 78bc1bc509e8d5b95feebe90813b82e36c6d5625
+      SOURCE_SHA: 6b01377651bf19841c7115981136ddcfcd56acec
+      SOURCE_PARENT: 5a108fd63e4cc25b0e488e68a0a276ddee9bc732
       B07_SHA: 254cf13d587ac8b8ebf3c3fbf98a21571b700115
       BASE_SHA: c35d43651b3f92b613e7200b8dbe65670721c2b6
       PRODUCT_SHA: 5398f220efcfc7c835929eee133386d16b56e1cc
@@ -65,9 +65,9 @@ jobs:
           Pin "$($env:BASE_SHA)^{tree}" '7f0c75c26c396c2d925796fa1e481269fdc877aa'
           Pin "$($env:B07_SHA)^" $env:BASE_SHA
           Pin "$($env:B07_SHA)^{tree}" '93031018cac146e60acc7b0f3e2714e87d4b4e42'
-          Pin "$($env:SOURCE_PARENT)^{tree}" '263cdea683047314ecae297a1a2d2425a0310b17'
+          Pin "$($env:SOURCE_PARENT)^{tree}" 'a3ce2bb70f55e81685cee0faa031ee1bff391f32'
           Pin "$($env:SOURCE_SHA)^1" $env:SOURCE_PARENT
-          Pin "$($env:SOURCE_SHA)^{tree}" '69a00d66f7e9def11ce45aeca8a40cde61dca973'
+          Pin "$($env:SOURCE_SHA)^{tree}" 'e317d76087d2c7f7a3c75a076dabcfa0db268bfa'
           git merge-base --is-ancestor $env:B07_SHA $env:SOURCE_PARENT
           if ($LASTEXITCODE) { throw 'HOLD foreground ancestry' }
           # The seed is the same blob as c77e39e949549d529bc6f7440bef700207f31efa.
@@ -107,7 +107,7 @@ jobs:
           1b0ef20d1a715afea1196edad2832c2337996ae7e64aead45bfd74f6b6c82b54  tests/DeveloperTests/windows-qualification/hosted/owner_preflight.py
           eea97b5b0747c75d3858121262b423625baa4e4cef3845ef4482d3b1e64ce6bd  tests/DeveloperTests/windows-qualification/hosted/replay_case.py
           8335bc4b51a3869ac1f4ae287e3df4bfc1bbeaa22d359c7e65d59fc633fbbc08  tests/DeveloperTests/windows-qualification/hosted/replay_evidence.py
-          7a078a804c75607bd99261aeac2ac3acd3116cbaf2d02565f09737d889c63f9c  tests/DeveloperTests/windows-qualification/hosted/replay_host.py
+          26843847b90742fb33f6252e06eae8ee5ff3ca1ac6f082e0a9d7a7bdf5cd964b  tests/DeveloperTests/windows-qualification/hosted/replay_host.py
           53c6d550e23a734f6b05ab25dd53faf778523331f9e9bef0396299a7d850121b  tests/DeveloperTests/windows-qualification/hosted/replay_lease.py
           bebc571319107ae4749c615b57a9c4ce4bd2266c8f56ae3bf20aad2230461149  tests/DeveloperTests/windows-qualification/hosted/replay_owner.py
           0099a9e480a1c54a5e6794125076078f04a13e43fbe6717cecda3fc6d77829e4  tests/DeveloperTests/windows-qualification/hosted/replay_predecessor.py

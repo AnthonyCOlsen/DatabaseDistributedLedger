@@ -85,15 +85,51 @@ def remaining(deadline):
     return seconds
 
 
-def receipt(host, operation, expected):
+def _rejected_receipt(data, operation, expected, phase):
+    # Only fixed labels. A service.run failure can legitimately omit registry_id.
+    fields = data if isinstance(data, dict) else {}
+    phase_tag = {"PREDECESSOR": "PREDECESSOR", "ARMED": "ARMED",
+                 "RECOVERY": "RECOVERY"}.get(phase, "PHASE_OTHER")
+    wanted = {"service.host_created": "EXPECT_HOST_CREATED",
+              "service.stopped": "EXPECT_STOPPED"}.get(operation, "EXPECT_OTHER")
+    ok = ("OK_ABSENT" if "ok" not in fields else "OK_TRUE" if fields["ok"] is True else
+          "OK_FALSE" if fields["ok"] is False else "OK_INVALID")
+    actual = fields.get("operation")
+    op = ("OP_ABSENT" if "operation" not in fields else "OP_MATCH" if actual == operation else
+          "OP_MISMATCH_RUN" if actual == "service.run" else "OP_MISMATCH")
+    registry = ("REGISTRY_ABSENT" if "registry_id" not in fields else
+                "REGISTRY_MATCH" if fields["registry_id"] == expected else "REGISTRY_MISMATCH")
+    code = fields.get("code")
+    label = "CODE_ABSENT" if "code" not in fields else "CODE_OTHER"
+    if type(code) is str:
+        label = {
+            "EVENT_LOG_PERSISTENCE_FAILED": "CODE_EVENT_LOG",
+            "SERVICE_CONFIGURATION_UNAVAILABLE": "CODE_CONFIGURATION",
+            "SERVICE_REGISTRY_INVALID": "CODE_REGISTRY",
+            "SERVICE_IDENTITY_REQUIRED": "CODE_IDENTITY",
+            "SERVICE_BINDING_MISMATCH": "CODE_BINDING",
+            "IO_ERROR": "CODE_IO",
+            "INTERNAL_ERROR": "CODE_INTERNAL",
+        }.get(code, "CODE_OTHER")
+    print("HOLD HOST_RECEIPT", phase_tag, wanted, ok, op, registry, label, flush=True)
+
+
+def receipt(host, operation, expected, phase="PREDECESSOR"):
     line = host.stdout.readline(4097)
     need(line.endswith(b"\n") and len(line) <= 4096, "host response framing")
     data = json.loads(line, object_pairs_hook=unique)
-    need(data["ok"] is True and data["operation"] == operation and
-         data["registry_id"] == expected, "host receipt")
-    if operation == "service.host_created":
-        need(data["degraded"] is False and data["contexts"] == data["configured_contexts"] == 1,
-             "single healthy host required")
+    try:
+        need(data["ok"] is True and data["operation"] == operation and
+             data["registry_id"] == expected, "host receipt")
+        if operation == "service.host_created":
+            need(data["degraded"] is False and data["contexts"] == data["configured_contexts"] == 1,
+                 "single healthy host required")
+    except Exception:
+        try:
+            _rejected_receipt(data, operation, expected, phase)
+        except Exception:
+            pass  # Diagnostic failures cannot replace the original refusal.
+        raise
 
 
 @contextmanager
@@ -109,7 +145,8 @@ def cleanup(primary, label):
 
 class Foreground:
     # No caller-supplied PID or process name is accepted as a termination target.
-    def __init__(self, lease, control):
+    def __init__(self, lease, control, *, phase="PREDECESSOR"):
+        self.phase = phase
         self.lease = lease
         self.control = control
         self.child = None
@@ -180,7 +217,8 @@ class Foreground:
                 await wait_exit(proc, time.monotonic() + 30)
             if complete or self.termination == "refused":
                 need(proc.returncode == 0, "unclean foreground exit")
-                await self.lease.read(receipt, proc, "service.stopped", self.lease.fixture.registry_id)
+                await self.lease.read(receipt, proc, "service.stopped", self.lease.fixture.registry_id,
+                                      self.phase)
         except BaseException as error:
             primary = error
             raise
@@ -202,11 +240,12 @@ async def foreground(lease, route, *, armed):
     await lease.verify_build()
     await lease.before_host()
     with private_channel() if armed else nullcontext(None) as channel:
-        owner = Foreground(lease, channel)
+        owner = Foreground(lease, channel, phase="ARMED" if armed else "RECOVERY")
         primary = None
         try:
             owner.start()
-            await lease.read(receipt, owner.child, "service.host_created", lease.fixture.registry_id)
+            await lease.read(receipt, owner.child, "service.host_created", lease.fixture.registry_id,
+                             owner.phase)
             need(owner.child.poll() is None, "host startup failed")
             await lease.verify_host(owner.child)
             yield owner
