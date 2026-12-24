@@ -62,6 +62,7 @@ def check(records, cuts, volume, parent, roots, samples):
     def verified():
         nonlocal events
         pending=None
+        retiring=False
         i=0
         for phase in CUTS:
             start=i
@@ -76,6 +77,11 @@ def check(records, cuts, volume, parent, roots, samples):
                 for action,fid,base,isdir,parts in decode(buf):
                     events+=1
                     need(events<=200000,"event cap")
+                    if retiring:
+                        need(phase=="replay" and action==2 and not isdir and
+                             base==roots["ABC"][1] and parts==("ABC",".uddl-wal-stages",
+                             stage["ABC"][""][0]) and fid==stage["ABC"][""][1],
+                             "stage removal order")
                     if pending is not None:
                         t,expected,arrival=pending
                         need(action==arrival and fid==expected and base==parent and not isdir
@@ -85,6 +91,16 @@ def check(records, cuts, volume, parent, roots, samples):
                         pending=None
                         continue
                     if len(parts)==1:
+                        if phase=="replay" and action==2 and parts==("ABC.DLDB",):
+                            # Keep the old physical binding until the entire triple is joined.
+                            # A notification alone establishes neither absence nor atomicity.
+                            need(not isdir and base==parent and live["ABC"]=={"":fid} and
+                                 set(stage["ABC"])=={""} and
+                                 tuple(samples["ordinary"]["ABC"][:2])==(volume,fid) and
+                                 tuple(samples["replay"]["ABC"][:2])==(volume,stage["ABC"][""][1]),
+                                 "replay physical binding")
+                            retiring=True
+                            continue
                         # No fallback to an unrelated NEW event, even with a matching name.
                         need(False,"unjoined parent change")
                     t=parts[0]
@@ -102,7 +118,7 @@ def check(records, cuts, volume, parent, roots, samples):
                             used.add(fid)
                         elif (leaf,fid)==st[""]:
                             try:
-                                need(departure_allowed(phase, action) and len(st)==1 and
+                                need((retiring or departure_allowed(phase, action)) and len(st)==1 and
                                      (("" not in live[t]) if phase=="startup" else ("" in live[t])),
                                      "stage not settled")
                             except Incomplete:
@@ -113,10 +129,11 @@ def check(records, cuts, volume, parent, roots, samples):
                             # stage ID and matching action. No mixed pairs or phase crossing.
                             # The armed sample established absence. Independent startup
                             # handles must corroborate the same volume and image ID.
-                            if action == 2:
+                            if action == 2 and not retiring:
                                 v, image, _, _ = samples["startup"][t]
                                 need(v == volume and image == fid, "unpaired physical snapshot")
                             pending=(t,fid,1 if action == 2 else 5)
+                            retiring=False
                         else:
                             name=st[""][0]
                             suffix=leaf[len(name):]
@@ -142,7 +159,7 @@ def check(records, cuts, volume, parent, roots, samples):
                 need(False, "unresolved cut")
             name,left,right,digest=cuts[-1]
             need((name,left,right)==(phase,start,i), "unresolved cut")
-            need(h.hexdigest()==digest and not pending and not any(stage.values()),"ambiguous fence")
+            need(h.hexdigest()==digest and not retiring and not pending and not any(stage.values()),"ambiguous fence")
             snap=samples[phase]
             need(set(snap)==set(NAMES),"missing independent target")
             for t in NAMES:
@@ -162,5 +179,8 @@ def check(records, cuts, volume, parent, roots, samples):
     first={t:Roots(*roots[t],samples["startup"][t][1]) for t in NAMES}
     last={t:samples["close"][t][1] for t in NAMES}
     # Preserve QAC01's subtree, stage disposition, rename and event checks.
-    need(placement(parent,first,verified(),last)==(events,last["ABC"]),"different trace")
+    need(all(set(samples[k])==set(NAMES) for k in ("ordinary","replay")),
+         "missing independent target")
+    replay_ids=(samples["ordinary"]["ABC"][1],samples["replay"]["ABC"][1])
+    need(placement(parent,first,verified(),last,replay_ids=replay_ids)==(events,last["ABC"]),"different trace")
     return events, last["ABC"]
