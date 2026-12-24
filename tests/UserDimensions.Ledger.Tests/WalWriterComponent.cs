@@ -7,7 +7,7 @@ using UserDimensions.Ledger;
 // Explicit Linux-only component run. No service, IPC, application identity,
 // installation or pre-existing database. The source of admission is synthetic.
 [SupportedOSPlatform("linux")]
-internal static class WalWriterComponent
+internal static partial class WalWriterComponent
 {
     private static void Check(bool condition)
     {
@@ -68,13 +68,14 @@ internal static class WalWriterComponent
         Console.WriteLine("PASS scoped empty WAL stage read, unscoped open and aggregate refused");
     }
 
-    internal static void Run(string module, string expectedHash, string reader, string readerHash)
+    internal static void Run(string module, string expectedHash, string reader, string readerHash, string? boundary = null)
     {
         string root = Directory.GetCurrentDirectory();
         Check(Path.GetFileName(root).StartsWith("writer-case-", StringComparison.Ordinal) &&
             !Directory.EnumerateFileSystemEntries(root).Any() && LinuxServicePaths.EffectiveUid() != 0);
         LinuxServicePaths.RequirePrivateRoot(root);
-        var files = new DurableFiles();
+        Action<string>? armed = null;
+        var files = boundary is null ? new DurableFiles() : new DurableFiles(point => armed?.Invoke(point));
         var support = Path.Combine(root, "case");
         var service = Path.Combine(root, "private");
         var store = Path.Combine(root, "checkpoints");
@@ -135,7 +136,9 @@ internal static class WalWriterComponent
         var second = Sign(4, new(1, table, Guid.NewGuid(), Fields: [new(field.Id, LedgerValue.Integer(9))]));
         var seed = ProjectionReplayPlan.Create(target, [insert, genesis, create], 3, new());
         var manifest = new InstanceManifest(target.InstanceId, signer, new(signer, target.GenesisHash));
-        byte[] credential = RandomNumberGenerator.GetBytes(32);
+        byte[] credential = boundary is null ? RandomNumberGenerator.GetBytes(32) :
+            Convert.FromBase64String(Console.ReadLine() ?? throw new EndOfStreamException());
+        Check(credential.Length == 32);
         MutationCheckpoints.Provision(store, manifest, credential, files);
         using var checkpoints = new MutationCheckpoints(store, manifest, credential, files);
         using var logger = new EventLogWriter("LEDGER_SERVICE", "control", _ => { });
@@ -173,7 +176,11 @@ internal static class WalWriterComponent
             using var subscription = new ProjectionReadiness.Subscription(peer);
             var retained = reconstruction.Subscribe(subscription, 3);
             subscription.Published();
+            if (boundary is not null)
+                armed = Arm(boundary, root, target, original, logger.WriterId, before,
+                    [genesis, create, insert, second], reconstruction, checkpoints, receipts);
             var advanced = writer.Append(reconstruction, owner, receipts, original, cut, previous, default);
+            Check(boundary is null);
             Check(Loaded("ordinary-writer", writer.WriterSymbols, installed, hash) == source);
             next = receipts.ReadConfirmedEvidence()!;
             Check(next.WalCommit && next.Generation == generation && next.ReplayId == replay &&

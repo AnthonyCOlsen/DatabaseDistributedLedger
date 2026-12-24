@@ -117,6 +117,20 @@ if (args is ["--wal-reader-restart-child", var nonce])
     WalReaderLogTests.RestartChild(id);
     return 0;
 }
+#if !UDDL_WIN_REGISTERED_WAL
+if (args is ["--wal-append-interruption" or "--wal-append-child", "before" or "after", _, _, _, _])
+{
+    if (!OperatingSystem.IsLinux()) return 2;
+    if (args[0] == "--wal-append-child")
+    {
+        if (!Console.IsInputRedirected || !Console.IsOutputRedirected) return 2;
+        WalWriterComponent.Run(args[2], args[3], args[4], args[5], args[1]);
+        return 2; // Only the selected storage callback can complete this child.
+    }
+    WalWriterComponent.Interruption(args);
+    return 0;
+}
+#endif
 if (args is ["--wal-writer-component", ..])
 {
 #if UDDL_WIN_REGISTERED_WAL
