@@ -151,6 +151,13 @@ internal static partial class WalWriterComponent
         var reconstruction = new ProjectionReconstruction(target);
         var replay = Guid.NewGuid();
         var generation = Guid.NewGuid();
+        ProjectionReplayJournal? journal = null;
+        if (boundary is not null)
+        {
+            journal = new ProjectionReplayJournal(service, target, checkpoints, files);
+            Check(!journal.Admit(replay, false, null, null).Existing);
+            journal.MarkStarted(replay);
+        }
         var stage = ProjectionStagingWriter.BuildWalStage(root, seed, generation, default, engine);
         Check(Loaded("replay-writer", engine.WriterSymbols, installed, hash) == source);
         var original = new ProjectionInstallEvidence(replay, generation, stage.Checkpoint, stage.ImageHash,
@@ -162,6 +169,7 @@ internal static partial class WalWriterComponent
             receipts.Reserve(original);
             ProjectionImageInstaller.Publish(target, stage, null, files, predecessorAbsent: true);
             Check(receipts.ConfirmReserved(replay).Checkpoint == original.Checkpoint);
+            if (journal is not null) Check(journal.End(replay, generation, 2).State == "complete");
         }
         Console.WriteLine("PASS private WAL stage verified and published under the physical fence");
         ProjectionInstallEvidence next;

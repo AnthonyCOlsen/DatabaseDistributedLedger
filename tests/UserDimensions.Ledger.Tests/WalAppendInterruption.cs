@@ -138,14 +138,44 @@ internal static partial class WalWriterComponent
         Check(lines.Single(line => line.StartsWith("CUT ", StringComparison.Ordinal)) ==
             $"CUT {args[1]} {point} {next.Checkpoint:D} {next.ImageHash}");
         Check(File.ReadAllBytes(Path.Combine(service, "projection-install.v1.json")).SequenceEqual(seed.Receipt));
-        using var custody = new EventLogCustody(Path.Combine(root, "eventlog"), seed.Writer, recover: true);
-        var debt = custody.Pending().Single(t => t.Event == "PROJECTION_CHECKPOINT_COMMITTED");
+        string sink = Path.Combine(root, "eventlog");
+        EventLogCustody.Ticket debt;
+        // Release the old writer lock before discovery. A live incarnation is skipped.
+        using (var custody = new EventLogCustody(sink, seed.Writer, recover: true))
+            debt = custody.Pending().Single(t => t.Event == "PROJECTION_CHECKPOINT_COMMITTED");
         var proof = debt.Recovery as CheckpointLogRecovery ?? throw new InvalidDataException();
         Check(debt.Correlation.DatabaseId == target.InstanceId && proof.TargetDigest == MutationCallBinding.TargetDigest(target)
             && proof.Matches(next));
         var gate = new ProjectionReconstruction(target);
         Closed(gate);
         using var fence = ProjectionReadFence.AcquireWriter(target, files, requireExisting: true);
+        var journal = new ProjectionReplayJournal(service, target, checkpoints, files);
+        var entry = journal.ReadLatestForOwner(reconcile: false) ?? throw new InvalidDataException();
+        Check(entry.State == "complete" && !entry.Automatic && entry.ReplayId == old.ReplayId &&
+            entry.Generation == old.Generation && entry.EvaluatedEvents == 2 &&
+            ProjectionInstallReceipt.Unfinished(service, target, checkpoints));
+        var location = debt.Correlation.LocationId ?? throw new InvalidDataException();
+        Check(location != Guid.Empty && debt.Writer == seed.Writer && debt.Record != Guid.Empty &&
+            debt.Correlation.GenerationId == next.Generation && debt.Correlation.ReplayId is null &&
+            proof.InstallReplay == entry.ReplayId && next.WalCommit);
+        var route = new EventLogSchema.Correlation(DatabaseId: target.InstanceId, LocationId: location);
+        Console.WriteLine($"FIRST cut={point} exit={child.ExitCode} writer={debt.Writer:D} record={debt.Record:D} " +
+            $"replay={entry.ReplayId:D} old={old.Checkpoint:D} pending={next.Checkpoint:D} input={Binary.Sha512(raw)}");
+        Console.Out.Flush();
+        using var log = new EventLogWriter("LEDGER_SERVICE", "control", _ => { });
+        log.Emit("COMPONENT_STARTED", new { reason = "PROCESS_START" }, new(), sink, "SERVICE");
+        Check(log.WriterId != seed.Writer && log.Outstanding(target).Single() == debt &&
+            log.Replacement(route) is null);
+        // Exercise the ordinary same-route probe, never a replacement permit.
+        // This component has no authenticated service owner to settle the ticket.
+        try
+        {
+            log.Check(route, sink, "SERVICE");
+            throw new InvalidOperationException("Outstanding append did not fence target.");
+        }
+        catch (EventLogFailure e) when (e.HistoricalFence && e.Token == "EVENT_LOG_UNAVAILABLE") { }
+        Check(log.Outstanding(target).Single() == debt && Pending(checkpoints, receipts, target, old) == next);
+        Closed(gate);
         var cut = ProjectionReplayPlan.Create(target, after ? seed.History : seed.History[..3], after ? 4 : 3, new());
         var expected = after ? next : old;
         if (!after)
@@ -173,8 +203,15 @@ internal static partial class WalWriterComponent
         Check(Pending(checkpoints, receipts, target, old) == next &&
             File.ReadAllBytes(path).SequenceEqual(raw) && seed.Files == WalReaderFiles.ObserveWriter(target.DatabasePath));
         Closed(gate);
-        // No fabricated ACK, admission, debt settlement, reissue or forced drain.
-        Console.WriteLine($"PASS component {point} exit={child.ExitCode} original={old.Checkpoint:D} " +
+        Check(log.Outstanding(target).Single() == debt && log.Replacement(route) is null &&
+            journal.ReadLatestForOwner(reconcile: false) == entry &&
+            ProjectionInstallReceipt.Unfinished(service, target, checkpoints) &&
+            File.ReadAllBytes(Path.Combine(service, "projection-install.v1.json")).SequenceEqual(seed.Receipt));
+        using (var retained = new EventLogCustody(sink, seed.Writer, recover: true))
+            Check(retained.Pending().Single(t => t.Event == debt.Event) == debt);
+        Console.WriteLine($"DISCOVERY_ONLY fence=EVENT_LOG_UNAVAILABLE settlement=unproven " +
+            $"successor={(after ? "verified" : "refused")} " +
+            $"component {point} exit={child.ExitCode} original={old.Checkpoint:D} " +
             $"reservation={next.Checkpoint:D} observed={expected.Checkpoint:D} generation={expected.Generation:D} " +
             $"history={cut.HistoryDigest} map={expected.MapHash} progress={expected.ProgressHash} " +
             $"typed_rows={(after ? 2 : 1)} debt={debt.Record:D} admission=closed");
