@@ -4,6 +4,104 @@ using UserDimensions.Ledger;
 
 internal static partial class Tests
 {
+#if UDDL_WIN_REGISTERED_WAL
+    [SupportedOSPlatform("windows")]
+    private static void CheckPublication(bool module)
+    {
+        string role = module ? "PRIVATE" : "ORDINARY";
+        string step = "PARENT";
+        string? tempIdentity = null;
+        string observation = "NOT_SEEN";
+        int before = 0, after = 0;
+        try
+        {
+            var parent = Path.Combine(Repository(), "local", "win-projector-" + Guid.NewGuid().ToString("N"));
+            var service = Path.Combine(parent, "service");
+            var leaf = Path.Combine(service, "synthetic.bin");
+            var files = new DurableFiles();
+            files.Directory(parent);
+            if (module)
+            {
+                step = "MISSING_ROOT";
+                Throws("DURABILITY_UNCERTAIN", () => files.PublishPrivateModule(leaf, [1]));
+                Assert(!Directory.EnumerateFileSystemEntries(parent).Any());
+            }
+            step = "ROOT";
+            MutationServiceStorage.CreatePrivateRoot(service, files);
+            string rootId = ProjectionPhysicalStorage.PhysicalDirectoryIdentity(service);
+            Assert(!Directory.EnumerateFileSystemEntries(service).Any());
+
+            // Observe the closed temporary without changing the publication outcome.
+            // Never enumerate unrelated locations or print file names or exceptions.
+            var writer = new DurableFiles(name =>
+            {
+                if (name == "before-write:synthetic.bin") step = "WRITE";
+                if (name == "after-flush:synthetic.bin") step = "FLUSHED";
+                if (name == "after-rename:synthetic.bin") { after++; step = "RENAMED"; }
+                if (name != "before-rename:synthetic.bin") return;
+                before++;
+                step = "RENAME";
+                try
+                {
+                    observation = "ROOT_ID";
+                    Assert(ProjectionPhysicalStorage.PhysicalDirectoryIdentity(service) == rootId);
+                    observation = "ENUMERATE";
+                    string temp = Directory.EnumerateFileSystemEntries(service).Take(2).Single();
+                    observation = "NAME";
+                    string nameOnly = Path.GetFileName(temp);
+                    Assert(nameOnly.Length == 42);
+                    Assert(Guid.TryParseExact(nameOnly.Substring(6, 32), "N", out var id) &&
+                        id != Guid.Empty && temp == Path.Combine(service, ".uddl-" + id.ToString("N") + ".tmp"));
+                    observation = "TEMP_ID";
+                    tempIdentity = ProjectionPhysicalStorage.PhysicalFileIdentity(temp);
+                    observation = "OBSERVED";
+                }
+                catch (Exception) { tempIdentity = null; }
+            });
+            step = "PUBLISH";
+            if (module) writer.PublishPrivateModule(leaf, [1]);
+            else writer.Publish(leaf, [1]);
+            step = "CALLBACK";
+            Assert(before == 1 && after == 1 && tempIdentity != null);
+            step = "FINAL_ID";
+            Assert(ProjectionPhysicalStorage.PhysicalDirectoryIdentity(service) == rootId &&
+                ProjectionPhysicalStorage.PhysicalFileIdentity(leaf) == tempIdentity);
+            step = "METADATA";
+            MutationPrivateStorage.ValidatePrivateFile(leaf);
+            Assert((File.GetAttributes(leaf) & (FileAttributes.ReadOnly | FileAttributes.Directory |
+                FileAttributes.ReparsePoint | FileAttributes.Offline | FileAttributes.Device)) == 0);
+            step = "NO_OVERWRITE";
+            if (module) Throws("OUTPUT_EXISTS", () => files.PublishPrivateModule(leaf, [2]));
+            else Throws("OUTPUT_EXISTS", () => files.Publish(leaf, [2]));
+            step = "READBACK";
+            Assert(File.ReadAllBytes(leaf).SequenceEqual(new byte[] { 1 }) &&
+                Directory.EnumerateFileSystemEntries(service).Single() == leaf &&
+                ProjectionPhysicalStorage.PhysicalFileIdentity(leaf) == tempIdentity);
+            Console.WriteLine($"PUBLICATION {role} PASS");
+        }
+        catch (Exception error)
+        {
+            string kind = error switch
+            {
+                LedgerException { Code: "IO_ERROR" } => "IO_ERROR",
+                LedgerException { Code: "PROJECTION_RECOVERY_REQUIRED" } => "IDENTITY",
+                LedgerException => "LEDGER",
+                UnauthorizedAccessException => "DENIED",
+                IOException => "IO",
+                _ => "OTHER"
+            };
+            int native = 0;
+            if (error is LedgerException failure &&
+                failure.Details.GetType().GetProperty("native_error")?.GetValue(failure.Details) is int value)
+                native = value;
+            else if ((uint)error.HResult >> 16 == 0x8007) native = error.HResult & 65535;
+            string code = native is > 0 and <= 65535 ? $"WIN32_{native}" : "UNKNOWN";
+            Console.WriteLine($"PUBLICATION {role} FAIL {step} {observation} {kind} {code}");
+            throw new InvalidOperationException("Synthetic publication failed.");
+        }
+    }
+#endif
+
     [SupportedOSPlatform("windows")]
     internal static void WindowsRegisteredStageControls()
     {
@@ -27,22 +125,8 @@ internal static partial class Tests
             Reject(Descriptor(different), module);
             Reject(Descriptor(different), different);
         });
-        Check("Windows projector publication requires an existing root and never overwrites", () =>
-        {
-            var parent = Path.Combine(Repository(), "local", "win-projector-" + Guid.NewGuid().ToString("N"));
-            var files = new DurableFiles();
-            files.Directory(parent);
-            var service = Path.Combine(parent, "service");
-            var leaf = Path.Combine(service, "synthetic.bin");
-            Throws("DURABILITY_UNCERTAIN", () => files.PublishPrivateModule(leaf, [1]));
-            Assert(!Directory.EnumerateFileSystemEntries(parent).Any());
-            MutationServiceStorage.CreatePrivateRoot(service, files);
-            files.PublishPrivateModule(leaf, [1]);
-            MutationPrivateStorage.ValidatePrivateFile(leaf);
-            Throws("OUTPUT_EXISTS", () => files.PublishPrivateModule(leaf, [2]));
-            Assert(File.ReadAllBytes(leaf).SequenceEqual(new byte[] { 1 }) &&
-                Directory.EnumerateFileSystemEntries(service).Single() == leaf);
-        });
+        Check("Windows ordinary publication in a fresh private root", () => CheckPublication(false));
+        Check("Windows projector publication requires an existing root and never overwrites", () => CheckPublication(true));
         Check("Windows authenticated WAL subscription requires exact ordered file identities", () =>
         {
             var request = Guid.NewGuid();

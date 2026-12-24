@@ -1,0 +1,118 @@
+name: Windows private publication regression
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publication:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      SOURCE_SHA: c558c58f33c9c0946e8d239791001ca0f2a9eb69
+      TEST_PATH: tests/UserDimensions.Ledger.Tests/WindowsRegisteredStageStorageTests.cs
+      TEST_BLOB: f8ab801af73054460042b1fb9fbf76dc2478fb84
+      DOTNET_CLI_UI_LANGUAGE: en-US
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: product
+    steps:
+      - name: Check out the pinned product and component suite
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: product
+          persist-credentials: false
+
+      - name: Check out the reviewed test from the dispatch revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          path: fixture
+          persist-credentials: false
+          sparse-checkout: ${{ env.TEST_PATH }}
+          sparse-checkout-cone-mode: false
+
+      - name: Verify source and test identities
+        run: |
+          if ((git rev-parse HEAD) -cne $env:SOURCE_SHA -or
+              (git rev-parse "HEAD:$env:TEST_PATH") -cne '571b32b9890801e1ef9422c2a1dd3059fa9fb645' -or
+              (git -C ../fixture rev-parse HEAD) -cne $env:GITHUB_SHA -or
+              (git -C ../fixture rev-parse "HEAD:$env:TEST_PATH") -cne $env:TEST_BLOB) {
+            throw 'Unexpected source revision'
+          }
+
+      - name: Select repository SDK
+        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          global-json-file: product/global.json
+
+      - name: Restore locked packages and build the registered pair
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdk = dotnet --version
+          if ($LASTEXITCODE -ne 0 -or $sdk -notmatch '^10\.0\.4\d\d$') { throw 'Expected SDK 10.0.4xx' }
+          $dotnet = (Get-Command dotnet.exe).Source
+          $pack = Join-Path (Split-Path $dotnet) 'packs\Microsoft.NETCore.App.Host.win-x64\10.0.16'
+          if (!(Test-Path -LiteralPath "$pack\runtimes\win-x64\native\nethost.dll" -PathType Leaf)) {
+            throw 'Missing installed win-x64 host pack 10.0.16 or nethost.dll'
+          }
+          dotnet restore UserDimensions.Ledger.slnx --locked-mode --verbosity quiet
+          if ($LASTEXITCODE -ne 0) { throw 'Locked restore failed' }
+
+          $locator = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $locator -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or !$vs) { throw 'Missing Visual Studio x64 C++ tools' }
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64' -or !$env:WindowsSdkDir -or
+              (Get-Command dotnet.exe).Source -ne $dotnet) { throw 'Unexpected x64 toolchain or SDK' }
+          foreach ($tool in 'cl.exe','link.exe','nmake.exe','dumpbin.exe') {
+            Get-Command $tool -CommandType Application -ErrorAction Stop | Out-Null
+          }
+          Write-Host "SDK $sdk, MSVC $env:VCToolsVersion, host pack 10.0.16"
+          # The packager checks x64 PE headers and both export sets using dumpbin.
+          & ./build/Build-Step2Package.ps1 -RegisteredWindowsWal -DotnetHostPack $pack -OutputRoot "$PWD\artifacts\wal-pilot"
+          if ($LASTEXITCODE -ne 0) { throw 'Package build failed' }
+
+      - name: Build the registered test suite against the verified projector pin
+        run: |
+          $root = Join-Path $PWD 'artifacts\wal-pilot'
+          $m = Get-Content -LiteralPath "$root\package-manifest.json" -Raw | ConvertFrom-Json
+          $pin = (Get-FileHash -LiteralPath "$root\package\projector\sqlite3.projector.dll" -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($m.format -cne 'uddl-step2-build-package-v1' -or $m.platform -cne 'win-x64' -or
+              $m.nativeSelection -cne 'UDDL_NATIVE=1 UDDL_WIN_REGISTERED_WAL=1' -or
+              $m.qualification -cne 'compile_and_link_only' -or $m.tests -cne 'NOT_RUN' -or
+              $m.installed -ne $false -or $m.serviceStarted -ne $false -or $m.wal.installed -ne $false -or
+              $m.wal.projector_sha256 -cne $pin) { throw 'Unexpected package or projector pin' }
+          Copy-Item -LiteralPath "../fixture/$env:TEST_PATH" -Destination $env:TEST_PATH
+          $changed = @(git diff --name-only HEAD)
+          if ($LASTEXITCODE -ne 0 -or $changed.Count -ne 1 -or $changed[0] -cne $env:TEST_PATH -or
+              (git hash-object --path="$env:TEST_PATH" $env:TEST_PATH) -cne $env:TEST_BLOB -or
+              $LASTEXITCODE -ne 0) {
+            throw 'Unexpected test overlay'
+          }
+          dotnet build tests/UserDimensions.Ledger.Tests/UserDimensions.Ledger.Tests.csproj --no-restore -c Release -p:UddlWindowsWalCompileOnly=true "-p:UddlWindowsProjectorSha256=$pin"
+          if ($LASTEXITCODE -ne 0) { throw 'Component build failed' }
+
+      - name: Compare two inert publications and require all nine component checks
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $output = @(& dotnet ./tests/UserDimensions.Ledger.Tests/bin/Release/net10.0/UserDimensions.Ledger.Tests.dll --windows-private-wal-stage 2>&1)
+          $exitCode = $LASTEXITCODE
+          # Tests.Check may include exception text. Emit only the closed vocabulary.
+          $pattern = '^PUBLICATION (ORDINARY|PRIVATE) (PASS|FAIL (PARENT|MISSING_ROOT|ROOT|WRITE|FLUSHED|RENAME|RENAMED|PUBLISH|CALLBACK|FINAL_ID|METADATA|NO_OVERWRITE|READBACK) (NOT_SEEN|ROOT_ID|ENUMERATE|NAME|TEMP_ID|OBSERVED) (IO_ERROR|IDENTITY|LEDGER|DENIED|IO|OTHER) (WIN32_[0-9]{1,5}|UNKNOWN))$'
+          $rows = @($output | Where-Object { $_ -is [string] -and $_ -cmatch $pattern })
+          foreach ($row in $rows) {
+            Write-Host $row
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "- $row"
+          }
+          if ($exitCode -ne 0 -or $rows.Count -ne 2 -or $rows -cnotcontains 'PUBLICATION ORDINARY PASS' -or
+              $rows -cnotcontains 'PUBLICATION PRIVATE PASS' -or
+              $output -cnotcontains 'Developer regressions: 9 passed, 0 failed') {
+            throw 'Windows component regression failed or incomplete'
+          }
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value '9/9 Windows component checks passed. Runner identity only. No installed qualification.'
