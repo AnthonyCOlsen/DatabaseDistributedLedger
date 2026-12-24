@@ -1,0 +1,337 @@
+name: Windows x64 retained readers and live MCP
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fixture:
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: windows-2025
+    timeout-minutes: 55
+    env:
+      BASE_SHA: 54abd54c2b3b39fa6a1a5f4624972427b915d4ae
+      SOURCE_TREE: 9c6c9f337302aeef7ec8bd5ce127bef12fbbac20
+      SOURCE_SHA: d40a7ca463933731ba9fe479288e366b0e1ee721
+      HARNESS_SHA: c651607769f318e467cd94fc95a236c0b5a1a18a
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: product
+    steps:
+      - name: Check out reviewed WAL source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          fetch-depth: 2
+          path: product
+          persist-credentials: false
+
+      - name: Check out the public synthetic test source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.HARNESS_SHA }}
+          fetch-depth: 4
+          path: harness
+          persist-credentials: false
+
+      - name: Check out the separately reviewed fixture
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          path: testsuite
+          persist-credentials: false
+
+      - name: Verify source before setup
+        run: |
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:SOURCE_SHA) { throw 'Wrong WAL source' }
+          $harness = Join-Path $env:GITHUB_WORKSPACE 'harness'
+          $testHead = git -C $harness rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $testHead -cne $env:HARNESS_SHA) { throw 'Wrong test revision' }
+          if ((git -C $harness rev-parse 'HEAD^{tree}') -cne 'f75c8e7ca3006b08cb021b5e8a0a04eb35b0e7a3' -or
+              (git -C $harness rev-parse 'HEAD~1^{tree}') -cne '5124a056aaa5da1f0f475b35de43bd28fc838252' -or
+              (git -C $harness rev-parse 'HEAD~2^{tree}') -cne '78028f6a281c8e5ca65fa1c3daac547aecc9b7e4' -or
+              (git -C $harness rev-parse 'HEAD~3') -cne $env:SOURCE_SHA) { throw 'Companion ancestry' }
+          $expected = @{
+            'tests/DeveloperTests/windows-qualification/retained/snapshot.c' = 'e3c9ae663832a129744fb410ac3c1517cec77c0b'
+            'tests/DeveloperTests/installed/client.c' = '4c12b2ca6f8d2297d19b19c3de74d8df288ca1eb'
+          }
+          foreach ($file in $expected.Keys) {
+            $blob = git -C $harness rev-parse "HEAD:$file"
+            if ($LASTEXITCODE -ne 0 -or $blob -cne $expected[$file]) { throw 'Wrong test source blob' }
+            git -C $harness diff --quiet HEAD -- $file
+            if ($LASTEXITCODE -ne 0) { throw 'Test input changed' }
+          }
+
+          if ($PSVersionTable.PSVersion -lt [version]'7.4' -or $env:GITHUB_REF -cne 'refs/heads/main' -or
+              $env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') { throw 'Runner scope' }
+          $path='build/installation/windows/Install-EventLog.ps1'
+          if ((git rev-parse 'HEAD^{tree}') -cne $env:SOURCE_TREE -or
+              (git rev-parse 'HEAD^1') -cne $env:BASE_SHA -or
+              (git rev-parse 'HEAD^1^{tree}') -cne 'c252a4922d66ead27a5621185ea2b871e06b81f9' -or
+              (git rev-parse "HEAD:$path") -cne '83f8c77676a44720b93c6d27d91e031dcf4f3ff5' -or
+              (git rev-parse 'HEAD:tests/DeveloperTests/windows-qualification/openssl_verifier.py') -cne 'a3100db7a1696d43cfb1d64cd37f3cecc0a6ab8f' -or
+              (git rev-parse 'HEAD:tools/ai/uddl-mcp/tests/stdio.py') -cne '60f5946d346462a473a37cda5fcf06c7f996f69a' -or
+              (git rev-parse 'HEAD:tools/ai/uddl-mcp/tests/windows-live.py') -cne 'ccee94749c3b40bee56077d5c492195c50e08f3a') { throw 'Combined source pin' }
+          git cat-file blob "HEAD:$path" > $path
+          if ($LASTEXITCODE -or (Get-FileHash $path).Hash -cne '2CE29D8FA6767D1BEF3FC59C1B521A90525401FF66091B802EB680692D4AE663') { throw 'Installer bytes' }
+          git diff --quiet HEAD
+          if ($LASTEXITCODE) { throw 'Modified source' }
+          $tests=Join-Path $env:GITHUB_WORKSPACE 'testsuite\retained-fixture'
+          New-Item -ItemType Directory -Path $tests -ErrorAction Stop | Out-Null
+          $pins=@{
+            'append_session.py' = 'E7F328695872E68198A644A828D441A9CC625DC946FA093CEAA39F6570A2C00F'
+            'OpenTrace.c' = 'BC09385568F13492677E44BF0F3B33F3BDD4D21C3DE0A6153E1FB63CC4ECC5E3'
+            'ClrRundown.cpp' = 'C10A532F9105052224888BBD95E02EDBFDAA70132771BD8E3433FBABF9996569'
+            'controller.py' = 'D5D057BBE646CCB71B857378EA1AE1A0D966768584DDB22731EA7173E01435BD'
+            'evidence.py' = '49AAE2D73A69D6E2145B797691D84AD8224B7451E58CEE5EAB6DE58726E6407B'
+            'FreshDirectory.cs' = '3DB817EFCA1C039F490A824ED8B8CACE1C5BD18E8C21E91C399D25790E097E2D'
+            'HostedFixture.ps1' = '2D968BEA923D9A2C90CD3BF5CEA47C0E92C45CA8C9E78BEB674410E937D7A56E'
+            'Observe.ps1' = '8E2E4037586739099627333A4975A26FEDC066F0BA5290E6E72FA86C8E3BA7A4'
+            'OfflineSetup.cs' = '99D07FA7FB569763D8FEB257643FA6E35EED839A04A08D86DDB76A6AAE07AD5A'
+            'owner_preflight.py' = 'BABF28C7A6A532549FC17BBF52258AB4E991FC96775711BB65C1DC7DC0035DE4'
+            'runner.py' = '22FC31F4B5E951CFFDF20DE93597BC9E71D2DB210081F116F039B30DD9C1CFF8'
+          }
+          foreach ($leaf in $pins.Keys) {
+            if ((git -C "$env:GITHUB_WORKSPACE\testsuite" rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Harness checkout' }
+            $folder=if ($leaf -cin 'controller.py','append_session.py','owner_preflight.py') { 'retained' } else { 'hosted' }
+            $relative="tests/DeveloperTests/windows-qualification/$folder/$leaf"
+            $inputBlob=git -C $harness rev-parse "HEAD:$relative"
+            if ($LASTEXITCODE -or !$inputBlob -or (git -C "$env:GITHUB_WORKSPACE\testsuite" rev-parse "HEAD:$relative") -cne $inputBlob) { throw 'Fixture revision drift' }
+            git -C $harness cat-file blob "HEAD:$relative" > (Join-Path $tests $leaf)
+            if ($LASTEXITCODE -or (Get-FileHash -LiteralPath (Join-Path $tests $leaf)).Hash -cne $pins[$leaf]) { throw 'Harness drift' }
+          }
+
+      - name: Select repository SDK
+        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          global-json-file: product/global.json
+
+      - name: Restore locked packages and build the registered pair
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdk = dotnet --version
+          if ($LASTEXITCODE -ne 0 -or $sdk -notmatch '^10\.0\.4\d\d$') { throw 'Expected SDK 10.0.4xx' }
+          $dotnet = (Get-Command dotnet.exe).Source
+          $pack = Join-Path (Split-Path $dotnet) 'packs\Microsoft.NETCore.App.Host.win-x64\10.0.16'
+          if (!(Test-Path -LiteralPath "$pack\runtimes\win-x64\native\nethost.dll" -PathType Leaf)) {
+            throw 'Missing installed win-x64 host pack 10.0.16 or nethost.dll'
+          }
+          dotnet restore UserDimensions.Ledger.slnx --locked-mode --verbosity quiet
+          if ($LASTEXITCODE -ne 0) { throw 'Locked restore failed' }
+
+          $locator = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $locator -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or !$vs) { throw 'Missing Visual Studio x64 C++ tools' }
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64' -or !$env:WindowsSdkDir -or
+              (Get-Command dotnet.exe).Source -ne $dotnet) { throw 'Unexpected x64 toolchain or SDK' }
+          foreach ($tool in 'cl.exe','link.exe','nmake.exe','dumpbin.exe') {
+            Get-Command $tool -CommandType Application -ErrorAction Stop | Out-Null
+          }
+          Write-Host "SDK $sdk, MSVC $env:VCToolsVersion, host pack 10.0.16"
+          # The packager checks x64 PE headers and both export sets using dumpbin.
+          & ./build/Build-Step2Package.ps1 -RegisteredWindowsWal -DotnetHostPack $pack -OutputRoot "$PWD\artifacts\wal-pilot"
+
+      - name: Verify WAL inventory and managed pin, compile the client and inspect imports
+        id: client
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dotnet = (Get-Command dotnet.exe).Source
+          $locator = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $locator -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or !$vs) { throw 'Missing Visual Studio x64 C++ tools' }
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64' -or !$env:WindowsSdkDir -or
+              (Get-Command dotnet.exe).Source -ne $dotnet) { throw 'Unexpected x64 toolchain or SDK' }
+          foreach ($tool in 'cl.exe','link.exe','nmake.exe','dumpbin.exe') {
+            Get-Command $tool -CommandType Application -ErrorAction Stop | Out-Null
+          }
+          $root = Join-Path $PWD 'artifacts\wal-pilot'
+          $pkg = Join-Path $root 'package'
+          $receipt = Join-Path $root 'package-manifest.json'
+          $m = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json
+          if ($m.format -cne 'uddl-step2-build-package-v1' -or $m.platform -cne 'win-x64' -or
+              $m.nativeSelection -cne 'UDDL_NATIVE=1 UDDL_WIN_REGISTERED_WAL=1' -or
+              $m.qualification -cne 'compile_and_link_only' -or $m.tests -cne 'NOT_RUN' -or
+              $m.installed -ne $false -or $m.serviceStarted -ne $false -or $m.wal.installed -ne $false) {
+            throw 'Expected a compile-only Windows WAL receipt'
+          }
+          $files = @{}
+          foreach ($item in Get-ChildItem -LiteralPath $pkg -File -Force -Recurse) {
+            $name = [IO.Path]::GetRelativePath($pkg, $item.FullName)
+            $files.Add($name, $item)
+          }
+          $total = $files.Count
+          foreach ($entry in $m.files) {
+            $item = $files[$entry.path]
+            if (!$item -or $item.Length -ne $entry.bytes -or
+                (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash -ne $entry.sha256) {
+              throw 'Missing, duplicate or mismatched package entry'
+            }
+            $files.Remove($entry.path)
+          }
+          if ($files.Count) { throw 'Unlisted package files' }
+          $pack = Join-Path (Split-Path (Get-Command dotnet.exe).Source) 'packs\Microsoft.NETCore.App.Host.win-x64\10.0.16'
+          if ($m.hostPack -ne $pack -or (Get-FileHash "$pkg\nethost.dll").Hash -ne
+              (Get-FileHash "$pack\runtimes\win-x64\native\nethost.dll").Hash) { throw 'Host pack mismatch' }
+          $reader = (Get-FileHash "$pkg\sqlite3.dll").Hash.ToLowerInvariant()
+          $writer = (Get-FileHash "$pkg\projector\sqlite3.projector.dll").Hash.ToLowerInvariant()
+          if ($reader -ne (Get-FileHash "$root\native\sqlite3.dll").Hash -or
+              $writer -ne (Get-FileHash "$root\native\sqlite3.projector.dll").Hash) {
+            throw 'Packaged images differ from export-checked binaries'
+          }
+          $descriptor = Get-Content "$pkg\projector\projection-engine.v1.json" -Raw | ConvertFrom-Json
+          if ($reader -eq $writer -or $reader -cne $m.wal.reader_sha256 -or
+              $writer -cne $m.wal.projector_sha256 -or $descriptor.format -cne 'UDDL-PROJECTION-ENGINE' -or
+              $descriptor.version -ne 1 -or $descriptor.sqlite_sha256 -cne $writer) {
+            throw 'Reader, writer or descriptor mismatch'
+          }
+
+          function Read-AssemblyPins($path) {
+            $stream = [IO.File]::OpenRead($path)
+            try {
+              $pe = [System.Reflection.PortableExecutable.PEReader]::new($stream)
+              $md = [System.Reflection.Metadata.PEReaderExtensions]::GetMetadataReader($pe)
+              foreach ($handle in $md.GetAssemblyDefinition().GetCustomAttributes()) {
+                $attr = $md.GetCustomAttribute($handle)
+                if ($attr.Constructor.Kind -ne 'MemberReference') { continue }
+                $ctor = $md.GetMemberReference([System.Reflection.Metadata.MemberReferenceHandle]$attr.Constructor)
+                if ($ctor.Parent.Kind -ne 'TypeReference') { continue }
+                $type = $md.GetTypeReference([System.Reflection.Metadata.TypeReferenceHandle]$ctor.Parent)
+                if ($md.GetString($type.Namespace) -cne 'System.Reflection' -or
+                    $md.GetString($type.Name) -cne 'AssemblyMetadataAttribute') { continue }
+                $blob = $md.GetBlobReader($attr.Value)
+                if ($blob.ReadUInt16() -ne 1) { throw 'Invalid assembly attribute' }
+                if ($blob.ReadSerializedString() -ceq 'UddlWindowsProjectorSha256') {
+                  $blob.ReadSerializedString()
+                }
+              }
+            } finally {
+              if ($pe) { $pe.Dispose() }
+              $stream.Dispose()
+            }
+          }
+          $pins = @(Read-AssemblyPins "$pkg\UserDimensions.Ledger.dll")
+          if ($pins.Count -ne 1 -or $pins[0] -cne $writer) { throw 'Managed projector pin mismatch' }
+          # Each receipt is a distinct NUL-terminated literal in main.c's lease RPC.
+          # Inspect the hash-verified reader, independently of package metadata.
+          function Get-ReaderRole([byte[]]$bytes) {
+            $image = [Text.Encoding]::Latin1.GetString($bytes)
+            $wal = $image.Contains("`0WAL_SNAPSHOT_ACQUIRED`0")
+            $legacy = $image.Contains("`0PROJECTION_LEASE_ACQUIRED`0")
+            if ($wal -and $legacy) { return 'AMBIGUOUS' }
+            if ($legacy) { return 'LEGACY' }
+            if ($wal) { return 'WAL' }
+            return 'UNKNOWN'
+          }
+          function Get-ReaderFlags([string]$file) {
+            # Optional corroboration only. Never emit compiler text or paths.
+            try {
+              if (!(Test-Path -LiteralPath $file -PathType Leaf) -or
+                  (Get-Item -LiteralPath $file).Length -gt 16MB) { return 'UNKNOWN' }
+              $found = 'UNKNOWN'
+              foreach ($line in [IO.File]::ReadAllLines($file)) {
+                if ($line -notmatch '^\s*(?:cl(?:\.exe)?|".*?\\cl\.exe")\s' -or
+                    $line -notmatch '\s[-/]c\s+"?(?:[^"]*[/\\])?sqlite3\.c"?\s*$') { continue }
+                if ($found -ne 'UNKNOWN' -or $line -cmatch '\s(?:@|[-/]U(?:UDDL_|\s|$))' -or
+                    $line -cmatch '\s[-/]DUDDL_(?:WIN_REGISTERED_WAL|WAL_TARGET_READER)(?!=1(?:\s|$))') {
+                  return 'UNKNOWN'
+                }
+                $reg = $line -cmatch '\s[-/]DUDDL_WIN_REGISTERED_WAL=1(?:\s|$)'
+                $target = $line -cmatch '\s[-/]DUDDL_WAL_TARGET_READER=1(?:\s|$)'
+                $found = if ($reg -and $target) { 'BOTH' } elseif ($reg) { 'REGISTERED_ONLY' } elseif ($target) { 'TARGET_ONLY' } else { 'NEITHER' }
+              }
+              return $found
+            } catch { return 'UNKNOWN' }
+          }
+          $readerFlags = Get-ReaderFlags (Join-Path $root 'native-build.log')
+          $readerRole = Get-ReaderRole ([IO.File]::ReadAllBytes("$pkg\sqlite3.dll"))
+          Write-Host "READER_MARKER $readerRole COMPILE_FLAGS $readerFlags"
+          if ($readerRole -cne 'WAL') { throw 'Reader role unconfirmed before service setup' }
+          $digest = (Get-FileHash $receipt).Hash
+          @(
+            '## Windows x64 WAL compile and link passed'
+            "- Source $env:SOURCE_SHA"
+            "- Verified $total files, distinct role exports and projector binding"
+            "- Manifest SHA-256 $digest"
+            '- No service or runtime operation in this build step'
+          ) >> $env:GITHUB_STEP_SUMMARY
+
+          $native = Join-Path $root 'native'
+          $lib = Join-Path $native 'sqlite3.lib'
+          $source = Join-Path $env:GITHUB_WORKSPACE 'harness\tests\DeveloperTests\windows-qualification\retained\snapshot.c'
+          $out = Join-Path $env:RUNNER_TEMP 'snapshot-compile'
+          New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
+          if ((Get-FileHash "$pkg\sqlite3.h").Hash -ne (Get-FileHash "$native\sqlite3.h").Hash) {
+            throw 'Header mismatch'
+          }
+          if (!(Test-Path -LiteralPath $lib -PathType Leaf)) { throw 'Missing same-job reader import library' }
+          $archive = & dumpbin.exe /nologo /all $lib
+          if ($LASTEXITCODE -ne 0) { throw 'Import library inspection failed' }
+          $names = @($archive | ForEach-Object {
+            if ($_ -match '^\s*DLL name\s*:\s*(\S+)\s*$') { $Matches[1] }
+          } | Sort-Object -Unique)
+          if ($names.Count -ne 1 -or $names[0] -ine 'sqlite3.dll') { throw 'Wrong import library' }
+
+          $trace = Join-Path $env:GITHUB_WORKSPACE 'testsuite\retained-fixture\OpenTrace.c'
+          if ((Get-FileHash $trace).Hash -cne 'BC09385568F13492677E44BF0F3B33F3BDD4D21C3DE0A6153E1FB63CC4ECC5E3') { throw 'Open trace drift' }
+          $snapshotDir = Split-Path -Parent $source
+          & cl.exe /nologo /TC /std:c11 /W4 /c "/I$pkg" "/I$snapshotDir" "/Fo$out\snapshot.obj" $trace
+          if ($LASTEXITCODE -ne 0) { throw 'C11 compilation failed' }
+          $exe = Join-Path $out 'snapshot.exe'
+          & link.exe /nologo /MACHINE:X64 /SUBSYSTEM:CONSOLE "/OUT:$exe" "$out\snapshot.obj" $lib
+          if ($LASTEXITCODE -ne 0) { throw 'Client link failed' }
+          $headers = & dumpbin.exe /nologo /headers $exe
+          if ($LASTEXITCODE -ne 0 -or !($headers -match '^\s*8664 machine \(x64\)') -or
+              !($headers -match '^\s*20B magic # \(PE32\+\)')) { throw 'Expected x64 PE32+ client' }
+          $imports = & dumpbin.exe /nologo /imports $exe
+          if ($LASTEXITCODE -ne 0) { throw 'Client import inspection failed' }
+          $sqlite = @($imports | Where-Object { $_ -match '^\s*\S*sqlite\S*\.dll\s*$' })
+          if ($sqlite.Count -ne 1 -or $sqlite[0].Trim() -ine 'sqlite3.dll') { throw 'Wrong SQLite role' }
+          $symbols = & dumpbin.exe /nologo /imports:sqlite3.dll $exe
+          if ($LASTEXITCODE -ne 0) { throw 'Reader symbol inspection failed' }
+          foreach ($symbol in 'sqlite3_config','sqlite3_open_v2','sqlite3_db_readonly','sqlite3_step','sqlite3_close','sqlite3_next_stmt','sqlite3_get_autocommit') {
+            if (!($symbols -cmatch ("\s" + $symbol + "\s*$"))) { throw "Missing import $symbol" }
+          }
+          if ((Get-FileHash $receipt).Hash -ne $digest) { throw 'Build receipt changed' }
+          if (@(Get-ChildItem $pkg -File -Force -Recurse).Count -ne $total) { throw 'Package count changed' }
+          foreach ($entry in $m.files) {
+            if ((Get-FileHash -LiteralPath (Join-Path $pkg $entry.path)).Hash -ne $entry.sha256) {
+              throw 'Package changed'
+            }
+          }
+          @(
+            '## Synthetic client compile and link passed'
+            "- Public test revision $env:HARNESS_SHA"
+            '- x64 PE32+ and reader imports verified statically'
+            '- Client execution deferred to isolated fixture step'
+          ) >> $env:GITHUB_STEP_SUMMARY
+
+          "MANIFEST_PIN=$digest" >> $env:GITHUB_ENV
+          $observerSource=Join-Path $env:GITHUB_WORKSPACE 'testsuite\retained-fixture\ClrRundown.cpp'
+          if ((Get-FileHash $observerSource).Hash -cne 'C10A532F9105052224888BBD95E02EDBFDAA70132771BD8E3433FBABF9996569') { throw 'Observer drift' }
+          $collector=Join-Path $out 'ClrRundown.exe'
+          & cl.exe /nologo /TP /std:c++17 /EHsc /W4 /WX "/Fo$out\ClrRundown.obj" "/Fe$collector" $observerSource /link /MACHINE:X64 advapi32.lib ole32.lib
+          if ($LASTEXITCODE -ne 0) { throw 'CLR observer compile or link' }
+          "RUNDOWN_PIN=$((Get-FileHash $collector).Hash)" >> $env:GITHUB_ENV
+          "CLIENT_PIN=$((Get-FileHash -LiteralPath $exe).Hash)" >> $env:GITHUB_ENV
+
+          $mcp=Join-Path $PWD 'artifacts\mcp-live'
+          & ./tools/ai/uddl-mcp/build-windows-package.ps1 -WalRoot $root -ReaderSha256 $reader -OutputRoot $mcp
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash $receipt).Hash -ne $digest) { throw 'MCP build or receipt' }
+          $mpin=(Get-FileHash "$mcp\mcp-package.json").Hash
+          "MCP_PIN=$mpin" >> $env:GITHUB_ENV
+          Write-Host "MCP manifest SHA-256 $mpin"
+
+      - name: One isolated service and one synthetic database
+        timeout-minutes: 35
+        run: |
+          $ErrorActionPreference='Stop'
+          $controller=Join-Path $env:GITHUB_WORKSPACE 'testsuite\retained-fixture\HostedFixture.ps1'
+          if ((Get-FileHash -LiteralPath $controller).Hash -cne '2D968BEA923D9A2C90CD3BF5CEA47C0E92C45CA8C9E78BEB674410E937D7A56E') { throw 'Controller drift' }
+          & $controller -Package (Join-Path $PWD 'artifacts\wal-pilot\package') -ManifestSha $env:MANIFEST_PIN -ClientSha $env:CLIENT_PIN
+          if ($LASTEXITCODE -ne 0) { throw 'HOLD lifecycle' }
