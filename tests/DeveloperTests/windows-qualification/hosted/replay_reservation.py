@@ -85,6 +85,32 @@ def config_failure(rc, out, err, empty_header):
     return None
 
 
+def key_failure(rc, out, err, empty_header):
+    # A failed pre-ownership reservation is never a successful owner handshake.
+    if not empty_header or rc != 1 or out or len(err) > 1024:
+        return ()
+    lines = err.split(b"\r\n")
+    if (len(lines) not in (4, 5) or lines[0] != b"HOLD PRIMARY KEY_PROTECTION"
+            or lines[-2:] != [b"HOLD RESERVATION KEY_PROTECTION", b""]):
+        return ()
+    absent = b"VERIFIED KEY_PROTECTION KEYS_ABSENT"
+    if len(lines) == 5 and lines[2] not in (absent, b"HOLD RESERVATION_CLEANUP"):
+        return ()
+    fields = lines[1].split(b" ")
+    if len(fields) != 5 or fields[:2] != [b"HOLD", b"KEY"]:
+        return ()
+    role, point, category = fields[2:]
+    shared = b"""OPEN SECURITY_READ DESCRIPTOR OWNER DACL_NULL DACL_PRESENT ACE_TABLE
+        ACE_TYPE ACE_QUALIFIER WRITE_ALLOW WRITE_ALLOW_INHERITED WRITE_ALLOW_INHERIT_ONLY
+        WRITE_ALLOW_INHERITED_ONLY""".split()
+    allowed = {b"MACHINE": [b"OPEN"], b"SOFTWARE": [b"OPEN"], b"PRODUCT": shared,
+               b"SERVICE": shared + b"VALUE_NAMES PROFILE_READ PROFILE_DECODE PROFILE_ABSENT NO_SUBKEYS NO_VALUES".split()}
+    if point not in allowed.get(role, ()) or category not in b"ACCESS_DENIED SECURITY REJECTED IO OTHER".split():
+        return ()
+    result = (lines[1].decode("ascii"),)
+    return result + (absent.decode("ascii"),) if lines[2] == absent else result
+
+
 async def finish_holder(proc, ready, *, empty_header=False):
     rc = await proc.wait()
     out = await proc.stdout.read(1)
@@ -101,6 +127,8 @@ async def finish_holder(proc, ready, *, empty_header=False):
     if detail:
         print(detail, flush=True)
         print("HOLDER EXITED_BEFORE_OWNERSHIP REGISTRY_NOT_REACHED", flush=True)
+    for line in key_failure(rc, out, err, empty_header and not ready):
+        print(line, flush=True)
     need(ready and rc == 0 and out == err == b"", "reservation cleanup HOLD")
 
 

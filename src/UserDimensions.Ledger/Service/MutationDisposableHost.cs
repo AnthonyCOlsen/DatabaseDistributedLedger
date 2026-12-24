@@ -16,25 +16,95 @@ internal sealed record MutationDisposableHost(Guid Id, string PipeName, string P
     private const int MaxProfileBytes = 4096;
     private const string SystemSid = "S-1-5-18", AdministratorsSid = "S-1-5-32-544";
 
-    internal static MutationDisposableHost? Read()
+#if UDDL_REPLAY_TEST && UDDL_WIN_REGISTERED_WAL
+    // Only the test reservation's first, pre-write read supplies an observer.
+    // It retains categories only. No second registry or descriptor read.
+    internal sealed class KeyProbe
     {
+        internal enum Role { MACHINE, SOFTWARE, PRODUCT, SERVICE }
+        internal enum Point
+        {
+            OPEN, SECURITY_READ, DESCRIPTOR, OWNER, DACL_NULL, DACL_PRESENT,
+            ACE_TABLE, ACE_TYPE, ACE_QUALIFIER, WRITE_ALLOW, WRITE_ALLOW_INHERITED,
+            WRITE_ALLOW_INHERIT_ONLY, WRITE_ALLOW_INHERITED_ONLY,
+            VALUE_NAMES, PROFILE_READ, PROFILE_DECODE, PROFILE_ABSENT,
+            NO_SUBKEYS, NO_VALUES
+        }
+        internal Role Key { get; private set; }
+        internal Point Step { get; private set; }
+        internal void At(Role key, Point step) => (Key, Step) = (key, step);
+        internal void At(Point step) => Step = step;
+
+        // Describe an already rejected predicate. The existing checks below
+        // remain authoritative, including their treatment of inherit-only ACEs.
+        internal void Rejected(RawSecurityDescriptor descriptor, GenericAce? entry)
+        {
+            if (entry is null)
+                At(!Trusted(descriptor.Owner) ? Point.OWNER :
+                    descriptor.DiscretionaryAcl is null ? Point.DACL_NULL : Point.DACL_PRESENT);
+            else if (entry is not QualifiedAce rule) At(Point.ACE_TYPE);
+            else if (rule.AceQualifier != AceQualifier.AccessAllowed) At(Point.ACE_QUALIFIER);
+            else At((entry.AceFlags & (AceFlags.Inherited | AceFlags.InheritOnly)) switch
+            {
+                AceFlags.InheritOnly => Point.WRITE_ALLOW_INHERIT_ONLY,
+                AceFlags.Inherited => Point.WRITE_ALLOW_INHERITED,
+                AceFlags.Inherited | AceFlags.InheritOnly => Point.WRITE_ALLOW_INHERITED_ONLY,
+                _ => Point.WRITE_ALLOW
+            });
+        }
+    }
+
+#endif
+    internal static MutationDisposableHost? Read()
+#if UDDL_REPLAY_TEST && UDDL_WIN_REGISTERED_WAL
+        => Read(null);
+
+    internal static MutationDisposableHost? Read(KeyProbe? probe)
+#endif
+    {
+#if UDDL_REPLAY_TEST && UDDL_WIN_REGISTERED_WAL
+        probe?.At(KeyProbe.Role.MACHINE, KeyProbe.Point.OPEN);
+#endif
         using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+#if UDDL_REPLAY_TEST && UDDL_WIN_REGISTERED_WAL
+        probe?.At(KeyProbe.Role.SOFTWARE, KeyProbe.Point.OPEN);
+#endif
         using var software = machine.OpenSubKey("SOFTWARE", RegistryRights.ReadKey)
             ?? throw Unavailable();
+#if UDDL_REPLAY_TEST && UDDL_WIN_REGISTERED_WAL
+        probe?.At(KeyProbe.Role.PRODUCT, KeyProbe.Point.OPEN);
+#endif
         using var product = software.OpenSubKey("UDDL", RegistryRights.ReadKey);
         if (product is null) return null;
+#if UDDL_REPLAY_TEST && UDDL_WIN_REGISTERED_WAL
+        probe?.At(KeyProbe.Role.SERVICE, KeyProbe.Point.OPEN);
+#endif
         using var service = product.OpenSubKey("LedgerService", RegistryRights.ReadKey);
         if (service is null) return null;
+#if UDDL_REPLAY_TEST && UDDL_WIN_REGISTERED_WAL
+        probe?.At(KeyProbe.Role.PRODUCT, KeyProbe.Point.SECURITY_READ);
+        RequireProtected(product, probe);
+        probe?.At(KeyProbe.Role.SERVICE, KeyProbe.Point.SECURITY_READ);
+        RequireProtected(service, probe);
+        probe?.At(KeyProbe.Point.VALUE_NAMES);
+#else
         RequireProtected(product);
         RequireProtected(service);
+#endif
         // A present value with an unsupported registry type must not be
         // interpreted as an absent reservation on the normal route.
         if (!service.GetValueNames().Contains(ProfileValue, StringComparer.OrdinalIgnoreCase)) return null;
+#if UDDL_REPLAY_TEST && UDDL_WIN_REGISTERED_WAL
+        probe?.At(KeyProbe.Point.PROFILE_READ);
+#endif
         if (service.GetValueKind(ProfileValue) != RegistryValueKind.Binary ||
             service.GetValue(ProfileValue, null, RegistryValueOptions.DoNotExpandEnvironmentNames) is
                 not byte[] { Length: <= MaxProfileBytes } bytes)
             throw new LedgerException("SERVICE_CONFIGURATION_UNAVAILABLE", 4,
                 "Disposable host trust requires a bounded REG_BINARY machine profile.");
+#if UDDL_REPLAY_TEST && UDDL_WIN_REGISTERED_WAL
+        probe?.At(KeyProbe.Point.PROFILE_DECODE);
+#endif
         return Decode(bytes);
     }
 
@@ -69,10 +139,27 @@ internal sealed record MutationDisposableHost(Guid Id, string PipeName, string P
     private static LedgerException Unavailable()
         => new("SERVICE_CONFIGURATION_UNAVAILABLE", 4, "Protected disposable host provisioning is unavailable.");
 
+#if UDDL_REPLAY_TEST && UDDL_WIN_REGISTERED_WAL
+    private static void RequireProtected(RegistryKey key, KeyProbe? probe)
+#else
     private static void RequireProtected(RegistryKey key)
+#endif
     {
         var security = key.GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access);
+#if UDDL_REPLAY_TEST && UDDL_WIN_REGISTERED_WAL
+        probe?.At(KeyProbe.Point.DESCRIPTOR);
+#endif
         var descriptor = new RawSecurityDescriptor(security.GetSecurityDescriptorBinaryForm(), 0);
+#if UDDL_REPLAY_TEST && UDDL_WIN_REGISTERED_WAL
+        CheckDescriptor(descriptor, probe);
+    }
+
+    private static void CheckDescriptor(RawSecurityDescriptor descriptor, KeyProbe? probe)
+    {
+        GenericAce? entry = null;
+        try
+        {
+#endif
         Errors.Require(Trusted(descriptor.Owner) && descriptor.DiscretionaryAcl is not null &&
             (descriptor.ControlFlags & ControlFlags.DiscretionaryAclPresent) != 0,
             "SERVICE_CONFIGURATION_UNAVAILABLE", 4, "Disposable trust requires administrator-owned registry configuration.");
@@ -80,12 +167,29 @@ internal sealed record MutationDisposableHost(Guid Id, string PipeName, string P
         // RegistryRights). Unrecognized access grants cannot establish trust.
         const int writes = (int)(RegistryRights.SetValue | RegistryRights.CreateSubKey | RegistryRights.CreateLink |
             RegistryRights.Delete | RegistryRights.ChangePermissions | RegistryRights.TakeOwnership) | 0x50000000;
+#if UDDL_REPLAY_TEST && UDDL_WIN_REGISTERED_WAL
+        probe?.At(KeyProbe.Point.ACE_TABLE);
+#endif
         foreach (GenericAce ace in descriptor.DiscretionaryAcl!)
+#if UDDL_REPLAY_TEST && UDDL_WIN_REGISTERED_WAL
+        {
+            entry = ace;
+#endif
             Errors.Require(ace is QualifiedAce rule &&
                 (rule.AceQualifier == AceQualifier.AccessDenied ||
                  (rule.AceQualifier == AceQualifier.AccessAllowed &&
                   (Trusted(rule.SecurityIdentifier) || (rule.AccessMask & writes) == 0))),
                 "SERVICE_CONFIGURATION_UNAVAILABLE", 4, "An ordinary principal can replace disposable host trust.");
+#if UDDL_REPLAY_TEST && UDDL_WIN_REGISTERED_WAL
+        }
+        }
+        catch (LedgerException) when (probe != null)
+        {
+            try { probe.Rejected(descriptor, entry); }
+            catch { /* Never replace the original validation failure. */ }
+            throw;
+        }
+#endif
     }
 
     private static bool Trusted(SecurityIdentifier? sid) => sid?.Value is SystemSid or AdministratorsSid;
