@@ -152,6 +152,43 @@ internal sealed class ProjectionInstallReceipt(string serviceRoot, MutationDatab
         return progress;
     }
 
+#if UDDL_WAL_TARGET_READER
+    internal ProjectionInstallEvidence WalPredecessor(ProjectionInstallEvidence reserved)
+    {
+        var witness = checkpoints.ReadProjectionInstall(target.InstanceId);
+        var pending = new MutationCheckpointValue(NextVersion(witness), Digest(reserved.Encode(target)));
+        Errors.Require(reserved is { WalCommit:true, WalReplacement:false, StageLeaf:null, PredecessorAbsent:false } &&
+            witness.Pending == pending && checkpoints.ReadStagedProjectionAbandonment(target.InstanceId) is null &&
+            ProjectionInstallEvidence.Decode(ReadExact(candidate, pending), target) == reserved,
+            "PROJECTION_RECOVERY_REQUIRED", 4, "The ordinary WAL reservation is not independently witnessed.");
+        var bytes = RequireCurrent(witness) ?? throw new LedgerException("PROJECTION_RECOVERY_REQUIRED", 4,
+            "The ordinary WAL predecessor is missing.");
+        var prior = ProjectionInstallEvidence.Decode(bytes, target);
+        Errors.Require(prior.ReplayId == reserved.ReplayId && prior.Generation == reserved.Generation &&
+            prior.Checkpoint != reserved.Checkpoint && prior.ImageHash != reserved.ImageHash &&
+            prior.ProgressHash != reserved.ProgressHash, "PROJECTION_RECOVERY_REQUIRED", 4,
+            "The ordinary WAL reservation does not advance its original installation.");
+        return prior;
+    }
+
+    // Only an intact, verified committed transaction view can prove noncommit.
+    internal void AbandonUnusedWal(ProjectionInstallEvidence reserved, ProjectionStagingWriter.VerifiedProgress live)
+    {
+        var prior = WalPredecessor(reserved);
+        var pending = checkpoints.ReadProjectionInstall(target.InstanceId).Pending;
+        var bytes = reserved.Encode(target);
+        Errors.Require(live.WalSnapshot?.Confirms(target, live, prior) == true &&
+            pending is not null && pending.Digest == Digest(bytes),
+            "PROJECTION_RECOVERY_REQUIRED", 4, "Cannot establish WAL noncommit.");
+        files.Confirm(candidate, bytes);
+        checkpoints.AbandonProjectionInstall(target.InstanceId, pending!);
+        ArchiveAbandoned(bytes, pending!.Digest);
+        Errors.Require(checkpoints.ReadProjectionInstall(target.InstanceId).LastAbandoned == pending &&
+            ReadConfirmedEvidence() == prior, "PROJECTION_RECOVERY_REQUIRED", 4,
+            "The abandoned WAL reservation did not preserve its predecessor.");
+    }
+#endif
+
     internal Recovery? ReadRecovery(Guid replayId)
     {
         var witness = checkpoints.ReadProjectionInstall(target.InstanceId);

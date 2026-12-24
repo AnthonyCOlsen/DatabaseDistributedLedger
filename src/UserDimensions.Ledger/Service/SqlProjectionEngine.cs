@@ -14,7 +14,8 @@ internal sealed partial class MutationService
 #if UDDL_WIN_REGISTERED_WAL
         string ObjectsFor(Progress progress);
 #endif
-        Progress OpenVerified(ProjectionInstallEvidence? evidence, ProjectionNativeImage installed);
+        Progress OpenVerified(ProjectionInstallEvidence? evidence, ProjectionNativeImage installed,
+            ProjectionInstallEvidence? prior = null);
         Progress OpenPredecessor(ProjectionInstallEvidence confirmed, ProjectionInstallReceipt receipts,
             ProjectionNativeImage installed, out bool migration);
         Progress? PreparePredecessor(ProjectionInstallEvidence? confirmed, ProjectionInstallReceipt receipts,
@@ -50,12 +51,13 @@ internal sealed partial class MutationService
 #endif
 
         public Progress OpenVerified(ProjectionInstallEvidence? evidence,
-            ProjectionNativeImage installed)
+            ProjectionNativeImage installed, ProjectionInstallEvidence? prior = null)
         {
-            if (!WriterPlatform || evidence is null) throw WalUnavailable();
-            registeredWriter ??= new(databaseTarget, serviceRoot, evidence, installed.ModuleHash);
+            if (!WriterPlatform || evidence is null || (prior is not null && registeredWriter is not null)) throw WalUnavailable();
+            registeredWriter ??= new(databaseTarget, serviceRoot, evidence, installed.ModuleHash, prior);
             if (registeredWriter.ModuleHash != installed.ModuleHash) throw WalUnavailable();
-            return registeredWriter.Check(evidence);
+            return registeredWriter.Check(prior is not null && registeredWriter.Current.Checkpoint == prior.Checkpoint
+                ? prior : evidence);
         }
 
         private void RetireWal(ProjectionInstallEvidence? prior)

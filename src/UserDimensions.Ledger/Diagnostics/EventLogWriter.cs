@@ -246,6 +246,15 @@ internal sealed partial class EventLogWriter : IDisposable
     internal void Establish(EventLogCustody.Ticket ticket,object detail,string root)=>
         Submit(ticket.Event,detail,ticket.Correlation,root,"SERVICE",null,historicalTicket:ticket);
 
+#if UDDL_WAL_TARGET_READER
+    internal void ResolveAbandonedWal(PilotCheckpoint owner, string root)
+    {
+        var ticket = owner.Ticket;
+        PilotCheckpoint.Require(owner.Abandoned && Replacement(ticket.Correlation) == owner);
+        Submit(ticket.Event, null, ticket.Correlation, root, "SERVICE", null,
+            resolveUnusedOverride:true, historicalTicket:ticket);
+    }
+#endif
     internal void ResolveConfirmedUnsigned(EventLogCustody.Ticket ticket, MutationRequestObservation facts, string root)
     {
         if (ticket.Event != "PUBLICATION_DURABLE" || ticket.Correlation.RequestId != facts.Request ||
@@ -268,6 +277,11 @@ internal sealed partial class EventLogWriter : IDisposable
             (pending.Sequence==0 && pending.Recovery!=ticket.Recovery))
             throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
         pending=old.ReconcileCapturedPayload(pending);
+#if UDDL_WAL_TARGET_READER
+        if (job.ResolveUnusedOverride && Replacement(ticket.Correlation) is { Abandoned:true } owner)
+            old.ResolveAbandonedWal(pending, owner);
+        else
+#endif
         if (job.ResolveUnusedOverride)
         {
             if (pending.Event != "PUBLICATION_DURABLE" || old.IsCaptured(pending))

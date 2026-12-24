@@ -101,8 +101,7 @@ internal sealed partial class MutationService
                         .ReadLatestForOwner(reconcile: false);
 #if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
                     if (call.Diagnostic?.Pilot is {} denied)
-                        PilotCheckpoint.Require(latest is { State:"pending", Automatic:false } &&
-                            latest.ReplayId == denied.Owner.Evidence.ReplayId);
+                        PilotCheckpoint.Require(denied.Owner.MatchesEntry(latest));
 #endif
                     var refusal = FreshProjectionRefusal(latest, ProjectionNativeImage.HasInstalledDescriptor(serviceRoot));
                     if (refusal is not null)

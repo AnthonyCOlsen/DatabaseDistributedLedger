@@ -917,6 +917,19 @@ internal sealed partial class MutationService : IDisposable
             using var fence=ProjectionReadFence.AcquireWriter(databaseTarget,serviceFiles,requireExisting:true);
             var receipts=new ProjectionInstallReceipt(serviceRoot,databaseTarget,checkpoints,serviceFiles,engine);
 #if UDDL_WAL_TARGET_READER
+            if (outstanding.Length == 1 && !sqlEngine.HasWriter && !reconstruction.Observe().Ready &&
+                checkpointsToVerify[0].Correlation.ReplayId is null &&
+                checkpointsToVerify[0].Recovery is CheckpointLogRecovery proof &&
+                receipts.ReadRecovery(proof.InstallReplay) is { PendingWitness:true, CandidatePresent:true } append &&
+                append.Evidence.WalCommit)
+            {
+                _ = receipts.WalPredecessor(append.Evidence);
+                var completed = new ProjectionReplayJournal(serviceRoot, databaseTarget, checkpoints, serviceFiles)
+                    .ReadLatestForOwner(reconcile:false);
+                context.Writer.BindReplacement(PilotCheckpoint.BindOrdinary(databaseTarget,
+                    context.Correlation.LocationId, completed, append, outstanding));
+                return;
+            }
             // A reserved replacement cannot be confirmed from a closed predecessor.
             // Retain its original ticket for the authenticated projector only.
             if (OperatingSystem.IsLinux() && outstanding.Length == 1 && !sqlEngine.HasWriter &&

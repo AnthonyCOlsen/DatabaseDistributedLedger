@@ -296,6 +296,54 @@ internal sealed class PilotCheckpoint
         return new(target, t, e);
     }
 
+#if UDDL_WAL_TARGET_READER
+    internal bool Ordinary => Evidence.WalCommit;
+    internal bool Abandoned { get; private set; }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("linux")]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    internal void Abandon(Permit permit, ProjectionInstallReceipt receipts,
+        ProjectionStagingWriter.VerifiedProgress predecessor)
+    {
+        Require(Ordinary);
+        BeginSettlement(permit, Evidence);
+        receipts.AbandonUnusedWal(Evidence, predecessor);
+        Abandoned = true;
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("linux")]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    internal static PilotCheckpoint BindOrdinary(MutationDatabaseTarget target, Guid? location,
+        ProjectionReplayEntry? entry, ProjectionInstallReceipt.Recovery state, EventLogCustody.Ticket[] debts)
+    {
+        var e = state.Evidence;
+        Require(location is not null && location != Guid.Empty && debts.Length == 1 &&
+            state is { PendingWitness:true, CandidatePresent:true } &&
+            e is { WalCommit:true, WalReplacement:false, StageLeaf:null, PredecessorAbsent:false } &&
+            entry is { State:"complete" } && entry.ReplayId == e.ReplayId && entry.Generation == e.Generation);
+        var t = debts[0];
+        // Ordinary append prepares a generation-scoped ticket. Its original
+        // install replay is in the recovery proof, not a new replay request.
+        Require(t is { Event:"PROJECTION_CHECKPOINT_COMMITTED", Sequence:0 } &&
+            t.Writer != Guid.Empty && t.Record != Guid.Empty &&
+            t.Correlation.DatabaseId == target.InstanceId && t.Correlation.LocationId == location &&
+            t.Correlation.RequestId is null && t.Correlation.ReplayId is null &&
+            t.Correlation.GenerationId == e.Generation && t.Recovery is CheckpointLogRecovery proof &&
+            proof.TargetDigest == MutationCallBinding.TargetDigest(target) && proof.Matches(e));
+        t.Recovery!.Validate(t.Event, t.Correlation);
+        return new(target, t, e);
+    }
+#endif
+
+    internal bool MatchesEntry(ProjectionReplayEntry? entry)
+    {
+        if (entry is null || entry.ReplayId != Evidence.ReplayId) return false;
+#if UDDL_WAL_TARGET_READER
+        if (Ordinary) return entry.State == "complete" && entry.Generation == Evidence.Generation;
+#endif
+        return entry is { State:"pending", Automatic:false };
+    }
+
     internal sealed record Permit(PilotCheckpoint Owner, MutationCallOperation Operation);
     internal Permit Authorize(MutationAuthenticatedCall call, Guid? replay, Guid? generation)
     {
@@ -304,6 +352,8 @@ internal sealed class PilotCheckpoint
         switch (b.Operation)
         {
 #if UDDL_WAL_TARGET_READER
+            case MutationCallOperation.Status when Ordinary && replay is null && generation is null:
+                break;
             // LedgerInstance.Open first locates this exact registered target.
             // Locate only reads the catalog. ReadReplay proves its ID separately.
             case MutationCallOperation.Route:

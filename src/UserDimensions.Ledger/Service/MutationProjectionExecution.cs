@@ -178,7 +178,7 @@ internal sealed partial class MutationService
             if (permit is not null)
                 PilotCheckpoint.Require(permit.Operation == MutationCallOperation.ExecuteProjection &&
                     permit.Owner == call.Diagnostic!.Writer.Replacement(call.Diagnostic.Correlation) &&
-                    latest is { State:"pending", Automatic:false } && owner.Connected &&
+                    permit.Owner.MatchesEntry(latest) && owner.Connected &&
                     installation is { PendingWitness:true, CandidatePresent:true } &&
                     installation.Evidence == permit.Owner.Evidence && !reconstruction.Observe().Ready);
 #endif

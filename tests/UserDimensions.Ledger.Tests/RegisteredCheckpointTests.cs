@@ -45,6 +45,22 @@ internal static partial class Tests
             evidence with { Generation=Guid.NewGuid() }, evidence with { ImageHash=stage.MapHash },
             evidence with { ProgressHash=stage.ImageHash }, evidence with { WalReplacement=false } })
             Refuse(() => PilotCheckpoint.Bind(target, location, entry, state with { Evidence=wrong }, [ticket]));
+        var append = state with { Evidence = evidence with { WalReplacement=false, WalCommit=true, StageLeaf=null } };
+        var completed = entry with { State="complete", Generation=stage.Generation };
+        var ordinary = ticket with { Correlation = correlation with { ReplayId=null } };
+        var recovery = PilotCheckpoint.BindOrdinary(target, location, completed, append, [ordinary]);
+        Assert(recovery.Ordinary && recovery.MatchesEntry(completed) && !recovery.MatchesEntry(entry));
+        Assert(!pending.Ordinary && !pending.MatchesEntry(completed));
+        Refuse(() => PilotCheckpoint.BindOrdinary(target, location, entry, append, [ordinary]));
+        Refuse(() => PilotCheckpoint.BindOrdinary(target, location, completed, state, [ordinary]));
+        Refuse(() => PilotCheckpoint.BindOrdinary(target, Guid.NewGuid(), completed, append, [ordinary]));
+        Refuse(() => PilotCheckpoint.BindOrdinary(target, location, completed, append, [ordinary, ticket]));
+        Refuse(() => PilotCheckpoint.BindOrdinary(target, location, completed, append, [ticket]));
+        Refuse(() => PilotCheckpoint.BindOrdinary(target, location, completed, append, [ordinary with { Sequence=1 }]));
+        Refuse(() => PilotCheckpoint.BindOrdinary(target, location, completed, append with { CandidatePresent=false }, [ordinary]));
+        Refuse(() => PilotCheckpoint.BindOrdinary(target, location, completed, append with { PendingWitness=false }, [ordinary]));
+        Refuse(() => PilotCheckpoint.BindOrdinary(target, location, completed, append,
+            [ordinary with { Recovery=proof with { ProgressHash=stage.MapHash } }]));
         var map = new Dictionary<Guid,EventLogCustody.Ticket> { [ticket.Record]=ticket };
         Assert(!pending.OnlyDebt([correlation, correlation], map));
         Assert(pending.OnlyDebt([correlation, route with { LocationId=Guid.NewGuid() }], map));
@@ -59,6 +75,13 @@ internal static partial class Tests
             var signed = signer.Sign(challenges.Issue(call), call, replayId:id);
             return pending.Authorize(challenges.Consume(call, signed), id, null);
         }
+        var query = MutationCallBinding.Create(target, MutationCallOperation.Status, Guid.NewGuid());
+        var auth = challenges.Consume(query, signer.Sign(challenges.Issue(query), query));
+        var observe = recovery.Authorize(auth, null, null);
+        Assert(recovery.Allows(observe, route, "COMPONENT_READY", true));
+        Assert(!recovery.Allows(observe, route, name, false));
+        Refuse(() => recovery.BeginSettlement(observe, append.Evidence));
+        Refuse(() => log.ResolveAbandonedWal(recovery, sink));
         log.BindReplacement(pending);
         Assert(log.Replacement(route) == pending);
         var other = route with { LocationId=Guid.NewGuid() };

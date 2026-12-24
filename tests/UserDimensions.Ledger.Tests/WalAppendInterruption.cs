@@ -190,9 +190,18 @@ internal static partial class WalWriterComponent
             catch (LedgerException e) when (e.Code == "PROJECTION_RECOVERY_REQUIRED") { }
             Closed(gate);
         }
-        using (var reopened = new ProjectionStagingWriter.RegisteredWriter(target, service, expected, args[3]))
+        var prior = receipts.WalPredecessor(next);
+        Check(prior == old);
+        try
+        {
+            _ = receipts.WalPredecessor(next with { Checkpoint=Guid.NewGuid() });
+            throw new InvalidOperationException("Unwitnessed WAL alternative accepted.");
+        }
+        catch (LedgerException e) when (e.Code == "PROJECTION_RECOVERY_REQUIRED") { }
+        using (var reopened = new ProjectionStagingWriter.RegisteredWriter(target, service, next, args[3], prior))
         {
             var progress = reopened.Current;
+            Check(progress.WalSnapshot?.Confirms(target, progress, after ? old : next) == false);
             Check(progress.WalSnapshot?.Confirms(target, progress, expected) == true &&
                 progress.Applied.Select(e => (e.Key, e.Value)).SequenceEqual(cut.OrderedOriginals()) &&
                 progress.HistoryDigest == cut.HistoryDigest && progress.CutoffUtcMs == cut.CutoffUtcMs &&
