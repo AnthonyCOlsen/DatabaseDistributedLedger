@@ -12,9 +12,9 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 55
     env:
-      BASE_SHA: 0619923bd0e3bf8e95b7e81c3dc9b0c4162e5657
-      SOURCE_TREE: 437f1797f5f002c1b6bbc4f9d2488798f0da3662
-      SOURCE_SHA: c558c58f33c9c0946e8d239791001ca0f2a9eb69
+      BASE_SHA: 27a5d1a39f4d6c230cde0bc1cfd782c23c376137
+      SOURCE_TREE: c80f53df296ec604f5b89e734c0c822862f51db7
+      SOURCE_SHA: 6f36f05d1616eece529808bfea5795b6e906d834
       HARNESS_SHA: c77e39e949549d529bc6f7440bef700207f31efa
     defaults:
       run:
@@ -66,7 +66,7 @@ jobs:
           $path='build/installation/windows/Install-EventLog.ps1'
           if ((git rev-parse 'HEAD^{tree}') -cne $env:SOURCE_TREE -or
               (git rev-parse 'HEAD^1') -cne $env:BASE_SHA -or
-              (git rev-parse 'HEAD^1^{tree}') -cne '5e2dbad9a4bbacebd952f376a27c815d01403710' -or
+              (git rev-parse 'HEAD^1^{tree}') -cne 'fabff71f27a1523be448ccda0763dd6c7643abd0' -or
               (git rev-parse "HEAD:$path") -cne '83f8c77676a44720b93c6d27d91e031dcf4f3ff5' -or
               (git rev-parse 'HEAD:tests/DeveloperTests/windows-qualification/openssl_verifier.py') -cne 'a3100db7a1696d43cfb1d64cd37f3cecc0a6ab8f' -or
               (git rev-parse 'HEAD:tools/ai/uddl-mcp/tests/windows-live.py') -cne 'ccee94749c3b40bee56077d5c492195c50e08f3a') { throw 'Combined source pin' }
@@ -83,7 +83,7 @@ jobs:
             'HostedFixture.ps1' = '6FB33D1D092BBE0554C6EF218B70D8707833A30C9608ADD354A70E26E81F8357'
             'Observe.ps1' = '8E2E4037586739099627333A4975A26FEDC066F0BA5290E6E72FA86C8E3BA7A4'
             'OfflineSetup.cs' = '99D07FA7FB569763D8FEB257643FA6E35EED839A04A08D86DDB76A6AAE07AD5A'
-            'owner_preflight.py' = '28F3455A19EEE422BE9793757675993FA12CFECE2CC05E7E02E957AB004D8ED4'
+            'owner_preflight.py' = '0B03414CAD07EE459C1B6952770F5758BB09145191B5BA8F78C4701F10F9CD01'
             'runner.py' = 'E33DE2076322C5A32637BA0B3B8553E177384A043F48CDD255FC80565C95009E'
           }
           foreach ($leaf in $pins.Keys) {
