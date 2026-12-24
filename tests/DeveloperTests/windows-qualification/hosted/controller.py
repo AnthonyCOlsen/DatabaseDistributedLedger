@@ -53,27 +53,46 @@ writer_stage = "LAUNCH"
 writer_native = "NO_RESULT"
 writer_clock = "CLOCK_0"
 writer_exit = "EXIT_X"
+writer_status = None
+writer_log_suffix = False
 OPEN_CODES = frozenset("PROJECTOR_UNAVAILABLE PROJECTOR_NOT_INSTALLED REPLAY_IN_PROGRESS REPLAY_RECOVERY_REQUIRED "
                        "PROJECTION_RECOVERY_REQUIRED RECOVERY_REQUIRED REPLAY_REOPEN_REQUIRED PROJECTION_LEASE_UNRESOLVED "
                        "SERVICE_BINDING_MISMATCH SERVICE_RESPONSE_INVALID SERVICE_OPERATION_REQUIRED "
-                       "EVENT_LOG_UNAVAILABLE EVENT_LOG_PERSISTENCE_FAILED AUTHENTICATION_FAILED NATIVE_TARGET_UNAVAILABLE".split())
+                       "EVENT_LOG_UNAVAILABLE EVENT_LOG_PERSISTENCE_FAILED AUTHENTICATION_FAILED NATIVE_TARGET_UNAVAILABLE "
+                       "REPLAY_FAILED PROJECTION_UNAVAILABLE NATIVE_ADAPTER_FAILURE CLIENT_BINDING_UNAVAILABLE "
+                       "PROJECTION_FENCE_UNAVAILABLE READ_BARRIER_UNAVAILABLE NATIVE_CALL_INVALID RESOURCE_LIMIT "
+                       "IDENTITY_MISMATCH SIGNING_IDENTITY_UNAVAILABLE LOCATION_IDENTITY_UNAVAILABLE SQL_LOGIC_ERROR".split())
 
 
 def native_open(prefix):
+    global writer_log_suffix
+    writer_log_suffix = False
     # Only complete records from the pinned native client's bounded stderr prefix.
     rows = re.findall(rb"(?m)^native ([0-9]{1,2})/([0-9]{1,5}|-1) ([^\r\n]*)\r?\n", prefix)
-    if not rows or len(rows) > 2 or (len(rows) == 2 and rows[0][:2] != (b"5", b"5")):
+    if (not rows or len(rows) != len(re.findall(rb"(?m)^native ", prefix)) or len(rows) > 2
+            or (len(rows) == 2 and (writer_stage == "FIRST_RESPONSE"
+                or rows[0] != (b"5", b"5", b"UDDL: REPLAY_IN_PROGRESS")))):
         return "NO_RESULT"
     primary, extended, message = rows[-1]
     rc, ext = int(primary), int(extended)
     if rc > 28 or ext > 65535 or (ext != -1 and (ext & 255) != rc):
         return "NO_RESULT"
+    # Only the exact first-OPEN diagnostic trailer from sqlite3UddlLogResult.
+    trailer = b"; EVENT_LOG_PERSISTENCE_FAILED publication_state=UNKNOWN next_action=WAIT_REPAIR"
+    if message.endswith(trailer) and message.count(b";") == 1:
+        message = message[:-len(trailer)]
+        writer_log_suffix = True
     code = "UNKNOWN"
-    if message == b"UDDL: native target unavailable":
+    if message == b"SQL logic error":
+        code = "SQL_LOGIC_ERROR"
+    elif message == b"UDDL: native target unavailable":
         code = "NATIVE_TARGET_UNAVAILABLE"
+    elif message == (b"UDDL: PROJECTOR_UNAVAILABLE. Close the failed handle and "
+                     b"open a fresh connection when the projection is ready."):
+        code = "PROJECTOR_UNAVAILABLE"
     elif message.startswith(b"UDDL: "):
-        value = message[6:].partition(b".")[0].decode("ascii", "replace")
-        if value in OPEN_CODES:
+        value = message[6:].decode("ascii", "replace")
+        if value in OPEN_CODES and value not in ("SQL_LOGIC_ERROR", "NATIVE_TARGET_UNAVAILABLE"):
             code = value
     return f"RC_{rc}_{ext if ext >= 0 else 'NONE'} {code}"
 
@@ -209,6 +228,56 @@ async def manage(lease, *args, timeout=45):
         raise RuntimeError("management failure, do not retry mutations")
     check(reply["ok"] and reply["data"]["target"] == lease.target, "management binding")
     return reply["data"]
+
+
+def projection_label(data):
+    p = data["projection"]
+    state, gate = p["state"], p["read_gate"]["state"]
+    if state == "ready" and gate == "open":
+        return "READY"
+    if gate != "blocked":
+        return "UNKNOWN"
+    if state in ("unavailable", "not_installed"):
+        return "UNAVAILABLE"
+    if state != "failed":
+        return "UNKNOWN"
+    replay = p.get("replay")
+    if not replay or replay.get("reason") != "missing_database":
+        return "FAILED"
+    failure = p["failure"]
+    if replay["state"] != "failed" or replay["failure"] != failure or failure["phase"] != "failed":
+        return "UNKNOWN"
+    code = failure["code"]
+    primary, extended = failure["native_primary_code"], failure["native_extended_code"]
+    if code == "PROJECTION_SQLITE_FAILED":
+        if (type(primary) is int and type(extended) is int and 0 < extended <= 2147483647
+                and extended & 255 == primary):
+            return {11: "FAILED_CORRUPT", 26: "FAILED_NOTADB"}.get(primary, "UNKNOWN")
+        return "UNKNOWN"
+    if primary is not None or extended is not None:
+        return "UNKNOWN"
+    return {"PROJECTION_SCHEMA_UNSUPPORTED": "FAILED_SCHEMA", "PROJECTION_GUID_CONFLICT": "FAILED_GUID",
+            "PROJECTION_EVENT_UNSUPPORTED": "FAILED_EVENT", "PROJECTION_VALUE_UNSUPPORTED": "FAILED_VALUE",
+            "REPLAY_FAILED": "FAILED_REPLAY"}.get(code, "UNKNOWN")
+
+
+async def failed_open_status(lease):
+    # Called only after client supervision has unwound. No new client or readiness poll.
+    global writer_status
+    if writer_clock != "CLOCK_1" or not (
+            (writer_stage == "FIRST_RESPONSE" and writer_exit == "EXIT_1"
+             and re.fullmatch(r"RC_[1-9][0-9]?_(?:[0-9]{1,5}|NONE) [A-Z0-9_]+", writer_native))
+            or (writer_stage == "PROJECTOR_UNAVAILABLE" and writer_exit == "EXIT_2")):
+        return
+    writer_status = "UNKNOWN"
+    end = lease.clients["writer"] + 300
+    budget = min(end - time.perf_counter(), lease.deadline - asyncio.get_running_loop().time())
+    # Leave the existing 10+10+5 second supervision and drain allowance intact.
+    if budget <= 30:
+        return
+    data = await manage(lease, "status", timeout=min(10, budget - 30))
+    if time.perf_counter() < end and asyncio.get_running_loop().time() < lease.deadline:
+        writer_status = projection_label(data)
 
 
 def startup_remaining(deadline):
