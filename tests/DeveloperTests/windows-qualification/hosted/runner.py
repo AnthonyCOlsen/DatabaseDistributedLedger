@@ -495,6 +495,8 @@ if __name__ == "__main__":
             if controller.writer_status or controller.writer_log_suffix:
                 print("OPEN_STATUS", controller.writer_status or "SKIPPED",
                       "LOG_SUFFIX_1" if controller.writer_log_suffix else "LOG_SUFFIX_0")
+            if controller.writer_bridge and controller.writer_stage == "FIRST_RESPONSE":
+                print(controller.writer_bridge)
         else:
             print("HOLD", PHASE)
         sys.exit(1)

@@ -76,15 +76,16 @@ jobs:
           if ($LASTEXITCODE) { throw 'Modified source' }
           $tests=Join-Path $env:GITHUB_WORKSPACE 'testsuite\tests\DeveloperTests\windows-qualification\hosted'
           $pins=@{
+            'OpenTrace.c' = '8E1F1CD413FD603C09232F4B9756163F89F0018D68BF735DCDA79A09F7D4FD05'
             'ClrRundown.cpp' = 'C10A532F9105052224888BBD95E02EDBFDAA70132771BD8E3433FBABF9996569'
-            'controller.py' = '59E9C3AC26F2FA48B811E6EB2DC2D00EF5A709090B453F6F7D3CA6848E064EA3'
+            'controller.py' = 'CA7336623D224CD3A233A0D6E873CBE1AB8B0492EE5210FDF9C9377017D35DE7'
             'evidence.py' = '49AAE2D73A69D6E2145B797691D84AD8224B7451E58CEE5EAB6DE58726E6407B'
             'FreshDirectory.cs' = '3DB817EFCA1C039F490A824ED8B8CACE1C5BD18E8C21E91C399D25790E097E2D'
-            'HostedFixture.ps1' = 'E7ACB40B6A33CAC3115E90DEE3AFD53BE1182585AF9316BCEDC884B784402988'
+            'HostedFixture.ps1' = '344A17E0B0E836B0986FE7DD1EBCD09CCBC6177466B5E1B4208FB29250D02309'
             'Observe.ps1' = '8E2E4037586739099627333A4975A26FEDC066F0BA5290E6E72FA86C8E3BA7A4'
             'OfflineSetup.cs' = '99D07FA7FB569763D8FEB257643FA6E35EED839A04A08D86DDB76A6AAE07AD5A'
             'owner_preflight.py' = '0B03414CAD07EE459C1B6952770F5758BB09145191B5BA8F78C4701F10F9CD01'
-            'runner.py' = 'C88DD874294272DADA2B312C1543409D7244475FBEAED2A77388E625734EBFC4'
+            'runner.py' = '09AEDACA515F886718DB7D97E8721CD91C20ADC4BF3E71FBBED6C0755FB020C3'
           }
           foreach ($leaf in $pins.Keys) {
             if ((git -C "$env:GITHUB_WORKSPACE\testsuite" rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Harness checkout' }
@@ -205,6 +206,41 @@ jobs:
           }
           $pins = @(Read-AssemblyPins "$pkg\UserDimensions.Ledger.dll")
           if ($pins.Count -ne 1 -or $pins[0] -cne $writer) { throw 'Managed projector pin mismatch' }
+          # Each receipt is a distinct NUL-terminated literal in main.c's lease RPC.
+          # Inspect the hash-verified reader, independently of package metadata.
+          function Get-ReaderRole([byte[]]$bytes) {
+            $image = [Text.Encoding]::Latin1.GetString($bytes)
+            $wal = $image.Contains("`0WAL_SNAPSHOT_ACQUIRED`0")
+            $legacy = $image.Contains("`0PROJECTION_LEASE_ACQUIRED`0")
+            if ($wal -and $legacy) { return 'AMBIGUOUS' }
+            if ($legacy) { return 'LEGACY' }
+            if ($wal) { return 'WAL' }
+            return 'UNKNOWN'
+          }
+          function Get-ReaderFlags([string]$file) {
+            # Optional corroboration only. Never emit compiler text or paths.
+            try {
+              if (!(Test-Path -LiteralPath $file -PathType Leaf) -or
+                  (Get-Item -LiteralPath $file).Length -gt 16MB) { return 'UNKNOWN' }
+              $found = 'UNKNOWN'
+              foreach ($line in [IO.File]::ReadAllLines($file)) {
+                if ($line -notmatch '^\s*(?:cl(?:\.exe)?|".*?\\cl\.exe")\s' -or
+                    $line -notmatch '\s[-/]c\s+"?(?:[^"]*[/\\])?sqlite3\.c"?\s*$') { continue }
+                if ($found -ne 'UNKNOWN' -or $line -cmatch '\s(?:@|[-/]U(?:UDDL_|\s|$))' -or
+                    $line -cmatch '\s[-/]DUDDL_(?:WIN_REGISTERED_WAL|WAL_TARGET_READER)(?!=1(?:\s|$))') {
+                  return 'UNKNOWN'
+                }
+                $reg = $line -cmatch '\s[-/]DUDDL_WIN_REGISTERED_WAL=1(?:\s|$)'
+                $target = $line -cmatch '\s[-/]DUDDL_WAL_TARGET_READER=1(?:\s|$)'
+                $found = if ($reg -and $target) { 'BOTH' } elseif ($reg) { 'REGISTERED_ONLY' } elseif ($target) { 'TARGET_ONLY' } else { 'NEITHER' }
+              }
+              return $found
+            } catch { return 'UNKNOWN' }
+          }
+          $readerFlags = Get-ReaderFlags (Join-Path $root 'native-build.log')
+          $readerRole = Get-ReaderRole ([IO.File]::ReadAllBytes("$pkg\sqlite3.dll"))
+          Write-Host "READER_MARKER $readerRole COMPILE_FLAGS $readerFlags"
+          if ($readerRole -cne 'WAL') { throw 'Reader role unconfirmed before service setup' }
           $digest = (Get-FileHash $receipt).Hash
           @(
             '## Windows x64 WAL compile and link passed'
@@ -230,7 +266,10 @@ jobs:
           } | Sort-Object -Unique)
           if ($names.Count -ne 1 -or $names[0] -ine 'sqlite3.dll') { throw 'Wrong import library' }
 
-          & cl.exe /nologo /TC /std:c11 /W4 /c "/I$pkg" "/Fo$out\snapshot.obj" $source
+          $trace = Join-Path $env:GITHUB_WORKSPACE 'testsuite\tests\DeveloperTests\windows-qualification\hosted\OpenTrace.c'
+          if ((Get-FileHash $trace).Hash -cne '8E1F1CD413FD603C09232F4B9756163F89F0018D68BF735DCDA79A09F7D4FD05') { throw 'Open trace drift' }
+          $snapshotDir = Split-Path -Parent $source
+          & cl.exe /nologo /TC /std:c11 /W4 /c "/I$pkg" "/I$snapshotDir" "/Fo$out\snapshot.obj" $trace
           if ($LASTEXITCODE -ne 0) { throw 'C11 compilation failed' }
           $exe = Join-Path $out 'snapshot.exe'
           & link.exe /nologo /MACHINE:X64 /SUBSYSTEM:CONSOLE "/OUT:$exe" "$out\snapshot.obj" $lib
@@ -244,7 +283,7 @@ jobs:
           if ($sqlite.Count -ne 1 -or $sqlite[0].Trim() -ine 'sqlite3.dll') { throw 'Wrong SQLite role' }
           $symbols = & dumpbin.exe /nologo /imports:sqlite3.dll $exe
           if ($LASTEXITCODE -ne 0) { throw 'Reader symbol inspection failed' }
-          foreach ($symbol in 'sqlite3_open_v2','sqlite3_db_readonly','sqlite3_step','sqlite3_close') {
+          foreach ($symbol in 'sqlite3_config','sqlite3_open_v2','sqlite3_db_readonly','sqlite3_step','sqlite3_close') {
             if (!($symbols -cmatch ("\s" + $symbol + "\s*$"))) { throw "Missing import $symbol" }
           }
           if ((Get-FileHash $receipt).Hash -ne $digest) { throw 'Build receipt changed' }
@@ -282,6 +321,6 @@ jobs:
         run: |
           $ErrorActionPreference='Stop'
           $controller=Join-Path $env:GITHUB_WORKSPACE 'testsuite\tests\DeveloperTests\windows-qualification\hosted\HostedFixture.ps1'
-          if ((Get-FileHash -LiteralPath $controller).Hash -cne 'E7ACB40B6A33CAC3115E90DEE3AFD53BE1182585AF9316BCEDC884B784402988') { throw 'Controller drift' }
+          if ((Get-FileHash -LiteralPath $controller).Hash -cne '344A17E0B0E836B0986FE7DD1EBCD09CCBC6177466B5E1B4208FB29250D02309') { throw 'Controller drift' }
           & $controller -Package (Join-Path $PWD 'artifacts\wal-pilot\package') -ManifestSha $env:MANIFEST_PIN -ClientSha $env:CLIENT_PIN
           if ($LASTEXITCODE -ne 0) { throw 'HOLD lifecycle' }
