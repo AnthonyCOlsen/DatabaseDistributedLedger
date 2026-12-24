@@ -298,6 +298,8 @@ internal sealed class PilotCheckpoint
 
 #if UDDL_WAL_TARGET_READER
     internal bool Ordinary => Evidence.WalCommit;
+    private static bool IsSettlementQuery(MutationCallOperation operation) =>
+        operation is MutationCallOperation.Route or MutationCallOperation.Status;
     internal bool Abandoned { get; private set; }
 
     [System.Runtime.Versioning.SupportedOSPlatform("linux")]
@@ -344,11 +346,36 @@ internal sealed class PilotCheckpoint
         return entry is { State:"pending", Automatic:false };
     }
 
-    internal sealed record Permit(PilotCheckpoint Owner, MutationCallOperation Operation);
+    internal sealed record Permit(PilotCheckpoint Owner, MutationCallOperation Operation)
+    {
+#if UDDL_WAL_TARGET_READER
+        internal EventLogSchema.Correlation? RefusalOnly { get; init; }
+        private int recorded;
+
+        // Called only by the serialized writer after matching the event and original debt.
+        // Copies of a diagnostic context share this same single-use refusal.
+        internal bool TryRecordRefusal(System.Text.Json.JsonElement details) =>
+            details.GetProperty("reason").GetString() == "STATE" &&
+            details.GetProperty("error").GetProperty("code").GetString() == "PROJECTION_RECOVERY_REQUIRED" &&
+            Interlocked.CompareExchange(ref recorded, 1, 0) == 0;
+#endif
+    }
     internal Permit Authorize(MutationAuthenticatedCall call, Guid? replay, Guid? generation)
     {
         var b = call.Binding;
-        Require(Volatile.Read(ref settling) == 0 && MutationCallBinding.SameTarget(Target,b.Target));
+        var settlingNow = SettlementStarted;
+#if UDDL_WAL_TARGET_READER
+        // Authentication succeeded but settlement must still refuse the operation.
+        // Keep its single diagnostic separate from the caller's operational permit.
+        if (settlingNow && Ordinary && IsSettlementQuery(b.Operation) &&
+            replay is null && generation is null && call.Diagnostic is {} log &&
+            b.Matches(MutationCallBinding.Create(Target, b.Operation, b.Request)) &&
+            log.Correlation == new EventLogSchema.Correlation(DatabaseId:Target.InstanceId,
+                LocationId:Ticket.Correlation.LocationId, AttemptId:b.Diagnostic?.Attempt,
+                StatementId:b.Diagnostic?.Statement) && log.Writer.Replacement(log.Correlation) == this)
+            log.SettlementRefusal = new(this, b.Operation) { RefusalOnly=log.Correlation };
+#endif
+        Require(!settlingNow && MutationCallBinding.SameTarget(Target,b.Target));
         switch (b.Operation)
         {
 #if UDDL_WAL_TARGET_READER
@@ -393,6 +420,9 @@ internal sealed class PilotCheckpoint
             (c.ReplayId is {} r && r != Evidence.ReplayId) ||
             (c.GenerationId is {} g && g != Evidence.Generation)) return false;
 #if UDDL_WAL_TARGET_READER
+        if (permit.RefusalOnly is {} refusal)
+            return Ordinary && SettlementStarted && IsSettlementQuery(permit.Operation) &&
+                !probe && name == "REQUEST_REJECTED" && c == refusal;
         if (permit.Operation == MutationCallOperation.Route) return !probe && name == "REQUEST_REJECTED";
 #endif
         if (probe) return name == "COMPONENT_READY" && Volatile.Read(ref settling) == 0;
@@ -476,7 +506,11 @@ internal sealed partial class EventLogWriter
         Replacement(job.Correlation) is {} p &&
 #endif
         PilotExact(p) && job.Prepared is null && !job.ReserveOnly &&
-        p.Allows(job.Pilot,job.Correlation,job.Name,job.Probe);
+        p.Allows(job.Pilot,job.Correlation,job.Name,job.Probe)
+#if UDDL_WAL_TARGET_READER
+        && (job.Pilot?.RefusalOnly is null || job.Pilot.TryRecordRefusal(job.Details))
+#endif
+        ;
 
 #if UDDL_WAL_PILOT
     internal void ArmPilot(PilotCheckpoint p)

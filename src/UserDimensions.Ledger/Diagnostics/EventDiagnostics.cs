@@ -35,6 +35,9 @@ internal sealed record EventDiagnosticContext(EventLogWriter Writer,string Root,
 #if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
     internal PilotCheckpoint.Permit? Pilot { get; set; }
 #endif
+#if UDDL_WAL_TARGET_READER
+    internal PilotCheckpoint.Permit? SettlementRefusal { get; set; }
+#endif
     internal void Check()
     {
         RequireHealthy();
@@ -68,6 +71,10 @@ internal sealed record EventDiagnosticContext(EventLogWriter Writer,string Root,
         try {
 #if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
             if (Pilot is {} p) return Writer.PilotDiagnostic(p,name,details,this,c);
+#endif
+#if UDDL_WAL_TARGET_READER
+            if (name == "REQUEST_REJECTED" && SettlementRefusal is {} refusal)
+                return Writer.PilotDiagnostic(refusal,name,details,this,c);
 #endif
             return Writer.Emit(name,details,c,Root,Sink,FallbackRoot,LoggingDeadline,LoggingCancellation);
         }
