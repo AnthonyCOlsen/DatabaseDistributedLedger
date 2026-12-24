@@ -163,6 +163,61 @@ internal static partial class Tests
                     ProjectionStagingWriter.WindowsSet.RequireSameVolume(Id(1), Id(2), Id(3), Id(4), invalid));
         });
 #endif
+        Check("Windows private credential reopens under its original binding and refuses replacement", () =>
+        {
+            var files = new DurableFiles();
+            var root = Path.Combine(Scratch, "credential-provision");
+            MutationServiceStorage.CreatePrivateRoot(root, files);
+            var original = new InstanceManifest(Guid.NewGuid(), new string('a', 64),
+                new(new string('b', 64), new string('c', 128)));
+            MutationCredential.Provision(root, original, files);
+            var path = Path.Combine(root, MutationCredential.FileName);
+            string identity = ProjectionPhysicalStorage.PhysicalFileIdentity(path);
+            using var first = MutationCredential.Open(root, original);
+            Throws("OUTPUT_EXISTS", () => MutationCredential.Provision(root, original, files));
+            Throws("JOURNAL_CREDENTIAL_UNAVAILABLE", () =>
+            {
+                using var wrong = MutationCredential.Open(root, original with { InstanceId = Guid.NewGuid() });
+            });
+            using var reopened = MutationCredential.Open(root, original);
+            Assert(CryptographicOperations.FixedTimeEquals(first.Key, reopened.Key));
+            Assert(Directory.EnumerateFileSystemEntries(root).Single() == path &&
+                ProjectionPhysicalStorage.PhysicalFileIdentity(path) == identity);
+        });
+        Check("Windows reset credential publication preserves the exact retained packet across interruption", () =>
+        {
+            // Exercise the publication and interrupted-file recovery primitives used by
+            // MutationResetInstallation.EnsurePrivateFiles without activating a reset.
+            var files = new DurableFiles();
+            var root = Path.Combine(Scratch, "credential-recovery");
+            MutationServiceStorage.CreatePrivateRoot(root, files);
+            var replacement = new InstanceManifest(Guid.NewGuid(), new string('d', 64),
+                new(new string('b', 64), new string('c', 128)));
+            byte[] retained = MutationCredential.CreatePacket(replacement);
+            var path = Path.Combine(root, MutationCredential.FileName);
+            var interruption = new IOException("Interrupted credential publication");
+            var interrupted = new DurableFiles(point =>
+            {
+                if (point == "before-rename:" + MutationCredential.FileName) throw interruption;
+            });
+            try { interrupted.PublishPrivateCredential(path, retained); }
+            catch (IOException error) when (ReferenceEquals(error, interruption)) { }
+            Assert(!Paths.ExistsOrRefuse(path));
+            string temp = Directory.EnumerateFileSystemEntries(root).Single();
+            MutationServiceStorage.ValidatePrivateFile(temp);
+            string identity = ProjectionPhysicalStorage.PhysicalFileIdentity(temp);
+            byte[] other = MutationCredential.CreatePacket(replacement);
+            Throws("RECOVERY_REQUIRED", () => files.Confirm(temp, other));
+            files.Confirm(temp, retained);
+            files.Move(temp, path);
+            Throws("OUTPUT_EXISTS", () => files.PublishPrivateCredential(path, other));
+            using var expected = MutationCredential.OpenPacket(retained, replacement);
+            using var reopened = MutationCredential.Open(root, replacement);
+            Assert(CryptographicOperations.FixedTimeEquals(expected.Key, reopened.Key));
+            Assert(Directory.EnumerateFileSystemEntries(root).Single() == path &&
+                ProjectionPhysicalStorage.PhysicalFileIdentity(path) == identity &&
+                File.ReadAllBytes(path).AsSpan().SequenceEqual(retained));
+        });
 #if (!UDDL_WAL_TARGET_READER || UDDL_WIN_REGISTERED_WAL) && !UDDL_WAL_PILOT
         Check("Windows staging refuses missing support without creating a sibling or restoring identity", () =>
         {
