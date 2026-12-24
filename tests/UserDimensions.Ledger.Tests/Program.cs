@@ -21,6 +21,12 @@ if (OperatingSystem.IsLinux() && args is ["--wal-pilot" or "--wal-pilot-replay",
     return 0;
 }
 #endif
+if (args is ["--linux-configuration-recovery", ..])
+{
+    if (args.Length != 1 || !OperatingSystem.IsLinux()) return 2;
+    Tests.ConfigurationRecovery();
+    return Tests.Finish();
+}
 if (args is ["--linux-host-lifetime", ..])
 {
     if (args.Length != 1) return 2;
@@ -46,6 +52,12 @@ if (args is ["--wal-borrowed-guards", ..])
 #else
     return 2;
 #endif
+}
+if (args is ["--linux-stat-rotation-recovery", ..])
+{
+    if (args.Length != 1 || !OperatingSystem.IsLinux()) return 2;
+    Tests.StatRotationRecovery();
+    return Tests.Finish();
 }
 if (args is ["--wal-offline-preflight", ..])
 {
