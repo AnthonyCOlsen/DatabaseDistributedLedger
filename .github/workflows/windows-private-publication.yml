@@ -12,9 +12,9 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 30
     env:
-      SOURCE_SHA: c558c58f33c9c0946e8d239791001ca0f2a9eb69
+      SOURCE_SHA: 6f36f05d1616eece529808bfea5795b6e906d834
       TEST_PATH: tests/UserDimensions.Ledger.Tests/WindowsRegisteredStageStorageTests.cs
-      TEST_BLOB: f8ab801af73054460042b1fb9fbf76dc2478fb84
+      TEST_BLOB: 515740ca1e962c6379726b080514dd577251a8e9
       DOTNET_CLI_UI_LANGUAGE: en-US
     defaults:
       run:
@@ -40,7 +40,7 @@ jobs:
       - name: Verify source and test identities
         run: |
           if ((git rev-parse HEAD) -cne $env:SOURCE_SHA -or
-              (git rev-parse "HEAD:$env:TEST_PATH") -cne '571b32b9890801e1ef9422c2a1dd3059fa9fb645' -or
+              (git rev-parse "HEAD:$env:TEST_PATH") -cne 'f8ab801af73054460042b1fb9fbf76dc2478fb84' -or
               (git -C ../fixture rev-parse HEAD) -cne $env:GITHUB_SHA -or
               (git -C ../fixture rev-parse "HEAD:$env:TEST_PATH") -cne $env:TEST_BLOB) {
             throw 'Unexpected source revision'
@@ -98,7 +98,7 @@ jobs:
           dotnet build tests/UserDimensions.Ledger.Tests/UserDimensions.Ledger.Tests.csproj --no-restore -c Release -p:UddlWindowsWalCompileOnly=true "-p:UddlWindowsProjectorSha256=$pin"
           if ($LASTEXITCODE -ne 0) { throw 'Component build failed' }
 
-      - name: Compare two inert publications and require all nine component checks
+      - name: Compare two inert publications and require all eleven component checks
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
           $output = @(& dotnet ./tests/UserDimensions.Ledger.Tests/bin/Release/net10.0/UserDimensions.Ledger.Tests.dll --windows-private-wal-stage 2>&1)
@@ -112,7 +112,7 @@ jobs:
           }
           if ($exitCode -ne 0 -or $rows.Count -ne 2 -or $rows -cnotcontains 'PUBLICATION ORDINARY PASS' -or
               $rows -cnotcontains 'PUBLICATION PRIVATE PASS' -or
-              $output -cnotcontains 'Developer regressions: 9 passed, 0 failed') {
+              $output -cnotcontains 'Developer regressions: 11 passed, 0 failed') {
             throw 'Windows component regression failed or incomplete'
           }
-          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value '9/9 Windows component checks passed. Runner identity only. No installed qualification.'
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value '11/11 Windows component checks passed. Runner identity only. No installed qualification.'
