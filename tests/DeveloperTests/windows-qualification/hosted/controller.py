@@ -111,8 +111,68 @@ def native_open(prefix):
     return f"RC_{rc}_{ext if ext >= 0 else 'NONE'} {code}"
 
 
+# Ordered calls between the pinned reader's two barriers. No message text leaves this parser.
+SNAP_CALLS = (
+    ("FRESH_OPEN", "OPEN", 0), ("FRESH_PREPARE", "PREPARE", 0),
+    *((f"FRESH_ROW_{i}", "STEP", 100) for i in range(1, 7)),
+    ("FRESH_DONE", "STEP", 101), ("FRESH_FINALIZE", "FINALIZE", 0), ("FRESH_CLOSE", "CLOSE", 0),
+    ("HELD_ROW_2", "STEP", 100), ("HELD_ROW_3", "STEP", 100), ("HELD_DONE", "STEP", 101),
+    ("HELD_FINALIZE", "FINALIZE", 0), ("HELD_CLOSE", "CLOSE", 0),
+    ("RETAINED_OPEN", "OPEN", 0), ("RETAINED_PREPARE", "PREPARE", 0),
+)
+snapshot_result = "UNKNOWN UNKNOWN NO_RC"
+snapshot_exit = "UNCONFIRMED"
+snapshot_detail = "UNKNOWN MS_UNAVAILABLE"
+BUSY_REASONS = frozenset("READ_BARRIER_UNAVAILABLE REPLAY_IN_PROGRESS PROJECTION_LEASE_UNRESOLVED "
+                         "PROJECTION_CHECKPOINT_CHANGED GENERATION_UNAVAILABLE DATABASE_LOCKED".split())
+
+
+def snapshot_trace(prefix):
+    global snapshot_detail
+    snapshot_detail = "UNKNOWN MS_UNAVAILABLE"
+    unknown = "UNKNOWN UNKNOWN NO_RC"
+    lines = prefix.splitlines(keepends=True)
+    events = [line.rstrip(b"\r\n") for line in lines if line.startswith(b"snap")]
+    if (not events or len(events) > 2 * len(SNAP_CALLS) or not prefix.endswith(b"\n")):
+        return unknown
+    for i, (stage, operation, expected) in enumerate(SNAP_CALLS, 1):
+        if events[2*i-2] != f"snap {i} {operation}".encode():
+            return unknown
+        if len(events) == 2*i-1:
+            return f"{stage} NO_RETURN NO_RC"
+        m = re.fullmatch(rb"snaprc ([1-9][0-9]?) ([0-9]{1,5}) ([A-Z_]{1,40}) (-1|[0-9]{1,6})", events[2*i-1])
+        if not m or int(m[1]) != i or int(m[2]) > 65535:
+            return unknown
+        rc = int(m[2])
+        if len(events) != 2*i:
+            if rc != expected:
+                return unknown
+            continue
+        token = m[3].decode("ascii")
+        if operation != "STEP" or (rc & 255) != 5 or token not in BUSY_REASONS:
+            token = "UNKNOWN"
+        elapsed = int(m[4])
+        snapshot_detail = token + (" MS_UNAVAILABLE" if elapsed < 0 else f" MS_{elapsed}")
+        reason = "RETURNED" if rc == expected else "UNEXPECTED_RC"
+        # CHECK uses the same client.c prefix for both included files.
+        # These snapshot.c assertion lines are unique within the named operation.
+        failures = re.findall(rb"(?m)^client[.]c:([0-9]{1,3}): ", prefix)
+        if len(failures) == 1 and rc == expected:
+            line = int(failures[0])
+            if expected == 100:
+                reason = {15: "INTEGER_TYPE", 16: "INTEGER_VALUE", 17: "TEXT_TYPE",
+                          18: "TEXT_SIZE", 19: "TEXT_VALUE", 20: "BLOB_TYPE_SIZE",
+                          21: "BLOB_VALUE"}.get(line, reason)
+            elif operation == "OPEN" and line == 21:
+                reason = "OPEN_RESULT"
+            elif stage == "FRESH_OPEN" and line == 45:
+                reason = "READONLY"
+        return f"{stage} {reason} RC_{rc}"
+    return unknown
+
+
 async def diagnostics(stream, role):
-    global writer_native, writer_stage, writer_bridge
+    global writer_native, writer_stage, writer_bridge, snapshot_result
     # Drain continuously. Keep only numeric codes and fixed, known tokens.
     prefix = bytearray()
     total = 0
@@ -131,6 +191,8 @@ async def diagnostics(stream, role):
                     writer_stage = {92: "ARGUMENTS", 95: "DLL_LOAD", 97: "DLL_PATH",
                                     99: "PATH_ENCODING", 100: "PATH_ENCODING",
                                     34: "QPC", 35: "QPC"}.get(int(match[1]), writer_stage)
+        if role == "reader" and total == len(prefix):
+            snapshot_result = snapshot_trace(bytes(prefix))
         codes = re.findall(rb"(?m)^native (\d{1,5}/\d{1,5}) ", prefix)[:16]
         tokens = [t for t in ("PROJECTOR_UNAVAILABLE", "REPLAY_IN_PROGRESS",
                                "REPLAY_CONNECTION_RETIRED", "EVENT_LOG_UNAVAILABLE")
@@ -141,7 +203,7 @@ async def diagnostics(stream, role):
 
 @asynccontextmanager
 async def supervise(proc, role):
-    global writer_exit
+    global writer_exit, snapshot_exit
     drain = asyncio.create_task(diagnostics(proc.stderr, role))
     first = None
     try:
@@ -164,6 +226,10 @@ async def supervise(proc, role):
             secondary = error
         if role == "writer" and proc.returncode in (0, 1, 2):
             writer_exit = f"EXIT_{proc.returncode}"
+        if role == "reader":
+            # Final child observation can include teardown after a timeout.
+            snapshot_exit = {0: "EXIT_0", 1: "EXIT_1", 2: "EXIT_2", None: "UNCONFIRMED"}.get(
+                proc.returncode, "EXIT_OTHER")
         print(role, "exit", proc.returncode)
         try:
             await asyncio.wait_for(drain, 5)

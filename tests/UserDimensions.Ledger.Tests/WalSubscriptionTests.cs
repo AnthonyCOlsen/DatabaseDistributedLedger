@@ -1,7 +1,10 @@
 #if UDDL_WAL_TARGET_READER
 using UserDimensions.Ledger;
+#if UDDL_WIN_REGISTERED_WAL
+using System.IO.Pipes;
+#endif
 
-// In-memory production codecs and delivery paths. No host, credentials or SQLite.
+// Production codecs and delivery paths. No host, credentials or SQLite.
 internal static class WalSubscriptionTests
 {
     internal static async Task Run()
@@ -113,7 +116,109 @@ internal static class WalSubscriptionTests
         await congested.Send(overflow, writes, token);
         Check(!overflow.CanRead);
         Console.WriteLine("PASS queue overflow closes stream without stale grant");
+#if UDDL_WIN_REGISTERED_WAL
+        if (OperatingSystem.IsWindows()) await WindowsPipes();
+#endif
     }
+
+#if UDDL_WIN_REGISTERED_WAL
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static async Task WindowsPipes()
+    {
+        // Exercise the real 30-second deadline concurrently, with no service or SQLite.
+        using var bound = new CancellationTokenSource(TimeSpan.FromSeconds(50));
+        var stop = bound.Token;
+        await Task.WhenAll(Pair(Idle), Pair(Disconnect), Pair(Shutdown),
+            Pair((s, c) => Deadline(s, c, 0)), Pair((s, c) => Deadline(s, c, 1)),
+            Pair((s, c) => Deadline(s, c, 5)));
+
+        async Task Pair(Func<NamedPipeServerStream, NamedPipeClientStream, Task> test)
+        {
+            string name = "uddl-subscription-" + Guid.NewGuid().ToString("N");
+            using var server = new NamedPipeServerStream(name, PipeDirection.InOut, 1,
+                PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+            using var client = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous);
+            await Task.WhenAll(server.WaitForConnectionAsync(stop), client.ConnectAsync(stop));
+            await test(server, client);
+        }
+
+        async Task Idle(NamedPipeServerStream server, NamedPipeClientStream client)
+        {
+            var id = Guid.NewGuid();
+            var epoch = Guid.NewGuid();
+            var board = new PilotBoard();
+            var first = new PilotPosition(Guid.NewGuid(), Guid.NewGuid());
+            board.Change(first);
+            using var writes = new SemaphoreSlim(1, 1);
+            using var sender = new PilotSender(id, epoch);
+            var receiver = new PilotReceiver(id, epoch);
+            sender.Attach(board);
+            var send = sender.Send(server, writes, stop);
+            var receive = receiver.Read(client);
+            Check(await receiver.After(0, stop) == first);
+            var request = MutationStreamServer.ReadRequest(server, true, stop);
+            await Task.Delay(TimeSpan.FromSeconds(32), stop);
+            Check(!request.IsCompleted && receiver.Current == first);
+
+            var append = first with { Checkpoint = Guid.NewGuid() };
+            board.Change(append);
+            Check(await receiver.After(1, stop) == append);
+            board.Change(default);
+            Check(await receiver.After(2, stop) == default && !receiver.Current.Ready);
+            var replay = new PilotPosition(Guid.NewGuid(), Guid.NewGuid());
+            board.Change(replay);
+            Check(await receiver.After(3, stop) == replay && !request.IsCompleted);
+
+            // A split nonzero prefix and a second frame detect lost, duplicated or over-read bytes.
+            await client.WriteAsync(new byte[] { 2 }, stop);
+            await client.WriteAsync(new byte[] { 0, 0, 0, 42, 43 }, stop);
+            Check(await request is [42, 43]);
+            var next = MutationStreamServer.ReadRequest(server, true, stop);
+            await MutationPipeProtocol.Write(client, new byte[256], stop);
+            Check(await next is { Length: 256 });
+            sender.Dispose();
+            await send.WaitAsync(stop);
+            server.Dispose();
+            await receive.WaitAsync(stop);
+            Check(!receiver.Current.Ready);
+            Console.WriteLine("PASS duplex idle >30s, append, withdrawal, replacement, framed reads and EOF");
+        }
+
+        async Task Disconnect(NamedPipeServerStream server, NamedPipeClientStream client)
+        {
+            var read = MutationStreamServer.ReadRequest(server, true, stop);
+            Check(!read.IsCompleted);
+            client.Dispose();
+            Check(await read.WaitAsync(TimeSpan.FromSeconds(5)) is null);
+            Console.WriteLine("PASS idle subscriber disconnect");
+        }
+
+        async Task Shutdown(NamedPipeServerStream server, NamedPipeClientStream client)
+        {
+            using var shutdown = CancellationTokenSource.CreateLinkedTokenSource(stop);
+            var read = MutationStreamServer.ReadRequest(server, true, shutdown.Token);
+            Check(!read.IsCompleted);
+            shutdown.Cancel();
+            try { await read.WaitAsync(TimeSpan.FromSeconds(5)); throw new Exception("Shutdown ignored"); }
+            catch (OperationCanceledException) { Check(read.IsCanceled && !stop.IsCancellationRequested); }
+            Console.WriteLine("PASS shutdown cancels idle read");
+        }
+
+        async Task Deadline(NamedPipeServerStream server, NamedPipeClientStream client, int sent)
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            var read = MutationStreamServer.ReadRequest(server, sent != 0, stop);
+            if (sent != 0) await client.WriteAsync(new byte[] { 2, 0, 0, 0, 42 }.AsMemory(0, sent), stop);
+            try { await read; throw new Exception("Incomplete frame accepted"); }
+            catch (OperationCanceledException)
+            {
+                Check(!stop.IsCancellationRequested && clock.Elapsed.TotalSeconds is >= 29 and < 45);
+            }
+            Console.WriteLine("PASS request deadline " + (sent == 0 ? "unsubscribed" :
+                sent == 1 ? "partial header" : "partial body"));
+        }
+    }
+#endif
 
     private static void Check(bool value)
     {

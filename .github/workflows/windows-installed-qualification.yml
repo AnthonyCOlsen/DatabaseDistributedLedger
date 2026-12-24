@@ -12,9 +12,9 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 55
     env:
-      BASE_SHA: 2f83cd92470693da5811ae06f2ddde45a9b1edb7
-      SOURCE_TREE: 07d6e5f6b307374a502536cb23d868347cd60eba
-      SOURCE_SHA: bcb08d10f9db1320d12f82499a5b952cc23c51f2
+      BASE_SHA: 521fadb95e697abcdc97c3f915da50f2d106697f
+      SOURCE_TREE: 6b2e987661bfc9d31af88ac131e69c0342668665
+      SOURCE_SHA: 5398f220efcfc7c835929eee133386d16b56e1cc
       HARNESS_SHA: c77e39e949549d529bc6f7440bef700207f31efa
     defaults:
       run:
@@ -66,7 +66,7 @@ jobs:
           $path='build/installation/windows/Install-EventLog.ps1'
           if ((git rev-parse 'HEAD^{tree}') -cne $env:SOURCE_TREE -or
               (git rev-parse 'HEAD^1') -cne $env:BASE_SHA -or
-              (git rev-parse 'HEAD^1^{tree}') -cne '9c146504b4929ff59f9010f682d0264b3884168a' -or
+              (git rev-parse 'HEAD^1^{tree}') -cne 'b9dca36645cdfdd2520e62894b0fdc7356720c99' -or
               (git rev-parse "HEAD:$path") -cne '83f8c77676a44720b93c6d27d91e031dcf4f3ff5' -or
               (git rev-parse 'HEAD:tests/DeveloperTests/windows-qualification/openssl_verifier.py') -cne 'a3100db7a1696d43cfb1d64cd37f3cecc0a6ab8f' -or
               (git rev-parse 'HEAD:tools/ai/uddl-mcp/tests/windows-live.py') -cne 'ccee94749c3b40bee56077d5c492195c50e08f3a') { throw 'Combined source pin' }
@@ -76,16 +76,16 @@ jobs:
           if ($LASTEXITCODE) { throw 'Modified source' }
           $tests=Join-Path $env:GITHUB_WORKSPACE 'testsuite\tests\DeveloperTests\windows-qualification\hosted'
           $pins=@{
-            'OpenTrace.c' = '8E1F1CD413FD603C09232F4B9756163F89F0018D68BF735DCDA79A09F7D4FD05'
+            'OpenTrace.c' = 'BC09385568F13492677E44BF0F3B33F3BDD4D21C3DE0A6153E1FB63CC4ECC5E3'
             'ClrRundown.cpp' = 'C10A532F9105052224888BBD95E02EDBFDAA70132771BD8E3433FBABF9996569'
-            'controller.py' = 'CC50A86816E6269DB5DD4DF3848361B3A41F34577A4BA89ABC0B8F9B23FCD87E'
+            'controller.py' = 'DECFF56608F6DFDA3F13A43B9938E077EAD1E4C345332018F52BE733D8510004'
             'evidence.py' = '49AAE2D73A69D6E2145B797691D84AD8224B7451E58CEE5EAB6DE58726E6407B'
             'FreshDirectory.cs' = '3DB817EFCA1C039F490A824ED8B8CACE1C5BD18E8C21E91C399D25790E097E2D'
-            'HostedFixture.ps1' = '5F47F223752B077577EEFB2AC69CD08EDDC0B052B0AA4D18ED0AFA71C6B7CE90'
+            'HostedFixture.ps1' = '2D968BEA923D9A2C90CD3BF5CEA47C0E92C45CA8C9E78BEB674410E937D7A56E'
             'Observe.ps1' = '8E2E4037586739099627333A4975A26FEDC066F0BA5290E6E72FA86C8E3BA7A4'
             'OfflineSetup.cs' = '99D07FA7FB569763D8FEB257643FA6E35EED839A04A08D86DDB76A6AAE07AD5A'
-            'owner_preflight.py' = '7BACE5996704E3E2680D02B850723EF6B5BAD73BF534B34B17D959ED0ECF9A39'
-            'runner.py' = '55164599061183B10AA4344E0DDB43F621E2DD1E34C6B1812419CB1CBF2B1786'
+            'owner_preflight.py' = '1B0EF20D1A715AFEA1196EDAD2832C2337996AE7E64AEAD45BFD74F6B6C82B54'
+            'runner.py' = '22FC31F4B5E951CFFDF20DE93597BC9E71D2DB210081F116F039B30DD9C1CFF8'
           }
           foreach ($leaf in $pins.Keys) {
             if ((git -C "$env:GITHUB_WORKSPACE\testsuite" rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Harness checkout' }
@@ -267,7 +267,7 @@ jobs:
           if ($names.Count -ne 1 -or $names[0] -ine 'sqlite3.dll') { throw 'Wrong import library' }
 
           $trace = Join-Path $env:GITHUB_WORKSPACE 'testsuite\tests\DeveloperTests\windows-qualification\hosted\OpenTrace.c'
-          if ((Get-FileHash $trace).Hash -cne '8E1F1CD413FD603C09232F4B9756163F89F0018D68BF735DCDA79A09F7D4FD05') { throw 'Open trace drift' }
+          if ((Get-FileHash $trace).Hash -cne 'BC09385568F13492677E44BF0F3B33F3BDD4D21C3DE0A6153E1FB63CC4ECC5E3') { throw 'Open trace drift' }
           $snapshotDir = Split-Path -Parent $source
           & cl.exe /nologo /TC /std:c11 /W4 /c "/I$pkg" "/I$snapshotDir" "/Fo$out\snapshot.obj" $trace
           if ($LASTEXITCODE -ne 0) { throw 'C11 compilation failed' }
@@ -321,6 +321,6 @@ jobs:
         run: |
           $ErrorActionPreference='Stop'
           $controller=Join-Path $env:GITHUB_WORKSPACE 'testsuite\tests\DeveloperTests\windows-qualification\hosted\HostedFixture.ps1'
-          if ((Get-FileHash -LiteralPath $controller).Hash -cne '5F47F223752B077577EEFB2AC69CD08EDDC0B052B0AA4D18ED0AFA71C6B7CE90') { throw 'Controller drift' }
+          if ((Get-FileHash -LiteralPath $controller).Hash -cne '2D968BEA923D9A2C90CD3BF5CEA47C0E92C45CA8C9E78BEB674410E937D7A56E') { throw 'Controller drift' }
           & $controller -Package (Join-Path $PWD 'artifacts\wal-pilot\package') -ManifestSha $env:MANIFEST_PIN -ClientSha $env:CLIENT_PIN
           if ($LASTEXITCODE -ne 0) { throw 'HOLD lifecycle' }

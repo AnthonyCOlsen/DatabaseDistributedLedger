@@ -551,4 +551,7 @@ if __name__ == "__main__":
                 print("WRITER_CHECK", checks.writer_check)
             elif PHASE == "APPEND_REPLAY":
                 print("APPEND_CHECK", controller.append_stage, append_reason(error))
+                if controller.append_stage == "SNAPSHOTS":
+                    print("SNAP_CHECK", controller.snapshot_result, controller.snapshot_exit)
+                    print("SNAP_DETAIL", controller.snapshot_detail)
         sys.exit(1)
