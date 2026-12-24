@@ -32,7 +32,7 @@ async def case(owner, runner, controller):
                 raise
             require(new.phase == "recovery-read-closed" and new.pending_read is False,
                     "incomplete child closure")
-            verified_rows, writers = await owner.stop_and_drain_once()
+            verified_rows, writers = await owner.stop_and_drain_once(saved[3])
             replay = await new.read(drained,new,frozen,checks,controller.inventory,saved,
                                     verified_rows,prior_ids,writers,cleanup=True)
             boundary = await owner.reconcile_attribution(replay, saved)

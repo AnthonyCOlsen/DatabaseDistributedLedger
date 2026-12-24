@@ -169,9 +169,9 @@ class RecoveryOwner:
     async def record_present_without_open(self):
         await self.parent.record_present_without_open()
 
-    async def stop_and_drain_once(self):
+    async def stop_and_drain_once(self, live_status):
         self._take("after-read","stopping")
-        stopped, writers = await self.parent.stop_and_drain_once()
+        stopped, writers = await self.parent.stop_and_drain_once(live_status)
         stopped.match(self.new)
         require(stopped.registration == self.first.registration, "lost registration")
         end = Window(*await self.parent.qualified_originals("final"),earlier=self.last)

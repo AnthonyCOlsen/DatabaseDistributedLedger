@@ -16,7 +16,7 @@ import time
 from binding import ROLE, require, Hold, nonzero, pin, role_exe
 from owner_bridge import Registration, Stopped, RecoveryOwner, EarlierEpisode
 from recovery_session import ProjectorUnavailable
-from owned_image import (seal, stable, PresentBeforeOpen, fingerprint, no_companions)
+from owned_image import (checkpoint, seal, stable, PresentBeforeOpen, fingerprint, no_companions)
 from lifecycle import case
 from owner_windows import receipt, Capture, strict
 
@@ -120,6 +120,53 @@ def checkpoint_detail(projection, expected):
         "CURRENT_COUNT", kind(projection.get("applied_count", missing))))
 
 
+def require_completed(episode, rid, generation):
+    require(type(episode) is dict and episode["replay_id"] == rid and
+            episode["state"] == "completed" and episode["result_generation"] == generation,
+            "replay outcome not corroborated")
+
+
+def require_ready(target, status, cp, rid):
+    # Validate the entire current checkpoint while the application owner is connected.
+    checkpoint(target, status)
+    p = status["projection"]
+    require(set(cp) == {"id", "generation", "history_revision", "applied_event_count"} and
+            stable(p["applied_checkpoint"]) == stable(cp) and
+            p["projector"]["availability"] == "available" and
+            p["last_completed_generation"] == cp["generation"], "baseline changed")
+    require_completed(p["replay"], nonzero(rid), cp["generation"])
+
+
+def require_lookup(status, rid, generation):
+    lookup = status["replay_lookup"]
+    require(lookup["result"] == "found" and lookup["replay_id"] == rid, "wrong replay lookup")
+    require_completed(lookup["replay"], rid, generation)
+
+
+def require_after_close(target, status, cp, rid):
+    # The replay remains historical evidence even when admission has closed.
+    p = status["projection"]
+    try:
+        require(stable(status["target"]) == stable(target) and
+                p["last_completed_generation"] == cp["generation"], "baseline changed")
+        require_lookup(status, rid, cp["generation"])
+        if p["state"] == "ready":
+            require_ready(target, status, cp, rid)
+            return
+        require(p["state"] == "unavailable" and
+                p["projector"]["availability"] == "application_offline" and
+                p["read_gate"] == {"state": "blocked", "reason": "PROJECTOR_UNAVAILABLE"} and
+                p["generation"] is None and p["applied_checkpoint"] is None and
+                p["applied_count"] is None, "baseline changed")
+        require_completed(p["replay"], rid, cp["generation"])
+    except Hold as error:
+        try:
+            error.checkpoint_detail = checkpoint_detail(p, cp)
+        except Exception:
+            pass  # Never replace the original failure.
+        raise
+
+
 class HostedParent:
     def __init__(self,runner,controller,lease,probe_digest,probe_fileid,channel):
         self.runner,self.controller = runner,controller
@@ -175,6 +222,10 @@ class HostedParent:
         async def keep(cp,history,rid):
             require(not hasattr(self,"previous"),"duplicate baseline")
             await verify(cp,history,rid)
+            live = await self.controller.manage(l,"status","--replay-id",rid)
+            require_ready(l.target,live,cp,rid)
+            require_lookup(live,rid,cp["generation"])
+            self.live_status = live
             self.previous = cp,history,rid
         l.verify_reopened = keep
         self.runner.phase("CLIENTS")
@@ -182,21 +233,15 @@ class HostedParent:
         self.runner.phase("BASELINE")
         cp,blocks,rid = self.previous
         self.runner.phase("REPLAY_LOOKUP")
-        status = await self.controller.manage(l,"status","--replay-id",rid)
-        episode = status["replay_lookup"]["replay"]
+        status = self.live_status
+        closed = await self.controller.manage(l,"status","--replay-id",rid)
+        episode = closed["replay_lookup"]["replay"]
         self.runner.phase("REPLAY_STATE")
         require(episode["state"]=="completed" and episode["replay_id"]==rid,"baseline changed")
         self.runner.phase("REPLAY_GENERATION")
         require(episode["result_generation"]==cp["generation"],"baseline changed")
         self.runner.phase("FINAL_CHECKPOINT")
-        try:
-            require(status["projection"]["applied_checkpoint"]==cp,"baseline changed")
-        except Hold as error:
-            try:
-                error.checkpoint_detail = checkpoint_detail(status["projection"], cp)
-            except Exception:
-                pass  # Never replace the original failure.
-            raise
+        require_after_close(l.target,closed,cp,rid)
         self.runner.phase("BATCH_COUNT")
         require(len(batches)==2,"baseline changed")
         self.runner.phase("FINAL_BINDINGS")
@@ -285,7 +330,7 @@ class HostedParent:
     async def record_present_without_open(self):
         self.before_call = True
 
-    async def stop_and_drain_once(self):
+    async def stop_and_drain_once(self, live_status):
         l = self.current
         observed = [r for r in self.capture.views["after-read"].rows
                     if r["record_id"] not in self.capture.views["before-open"].records
@@ -296,12 +341,12 @@ class HostedParent:
         done, = observed
         rid = nonzero(done["replay_id"])
         require(rid!=self.previous[2],"previous replay")
-        state = await self.controller.manage(l,"status","--replay-id",rid)
-        lookup = state["replay_lookup"]["replay"]
-        cp = state["projection"]["applied_checkpoint"]
-        require(lookup["replay_id"]==rid and lookup["state"]=="completed" and
-                lookup["result_generation"]==cp["generation"]==done["generation_id"] and
+        cp = live_status["projection"]["applied_checkpoint"]
+        require_ready(l.target,live_status,cp,rid)
+        require(cp["generation"]==done["generation_id"] and
                 cp["id"]==done["details"]["checkpoint_id"],"replay outcome not corroborated")
+        closed = await self.controller.manage(l,"status","--replay-id",rid)
+        require_after_close(l.target,closed,cp,rid)
         self.recovered_replay = rid,cp
         stop = await self.stopped_observation("STOP2")
         routes = self.capture.routes
