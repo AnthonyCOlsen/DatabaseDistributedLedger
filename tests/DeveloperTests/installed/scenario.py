@@ -379,9 +379,62 @@ def failed_receipts(target, service, result):
     print("PASS failed replay status, original terminal retained and admission blocked", rid)
 
 
-def projected(target, count, end, rid=None):
+def wal_recovery_status(target, identity, end):
+    # A healthy diagnostic-only status can report the original manifest but
+    # no authenticated service target during settlement. It cannot prove OPEN.
+    def unique(pairs):
+        result = dict(pairs)
+        check(len(result) == len(pairs), "duplicate WAL status field")
+        return result
+
+    result = sp.run([DOTNET, CLI, "--instance-root", ROOT, "status"], stdin=sp.DEVNULL,
+                    capture_output=True, timeout=min(40, remaining(end)), **APP)
+    result.check_returncode()
+    check(not result.stderr, "unexpected WAL status diagnostics")
+    reply = json.loads(result.stdout, object_pairs_hook=unique)
+    state = reply["data"]
+    check(set(reply) == {"ok", "error", "data"} and reply["ok"] is True and reply["error"] is None and
+          set(state) == {"operation", "schema_version", "target", "correlation_id", "instance", "binding",
+                         "signing", "blocks", "projection", "peers"} and state["operation"] == "status" and
+          type(state["schema_version"]) is int and state["schema_version"] == 2, "WAL status envelope")
+    p, observation = state["projection"], state["correlation_id"]
+    check(UUID(observation).int and str(UUID(observation)) == observation == p["observation_id"] and
+          type(p["schema_version"]) is int and p["schema_version"] == 1 and
+          (ROOT / "instance.identity.json").read_bytes() == identity and
+          state["binding"] == dict(state="bound", ledger_id_hex=target["ledger_id_hex"],
+                                   genesis_sha512=target["genesis_sha512"]), "WAL status binding")
+    instance = dict(instance_guid=target["instance_guid"], public_key_hex=target["public_key_hex"])
+    if state["target"] is not None:
+        check(state["target"] == target and state["instance"] == dict(instance, state="bound", recovery_codes=[]),
+              "wrong WAL status target")
+        return p
+
+    codes = ["PROJECTION_RECOVERY_REQUIRED"]
+    stamp = p["observed_at_utc_ms"]
+    check(state["instance"] == dict(instance, state="recovery_required", recovery_codes=codes) and
+          state["signing"]["available"] is False and state["signing"]["authorized"] is False and
+          set(state["signing"]) == {"available", "authorized"} and state["blocks"] is None and
+          state["peers"] is None and isinstance(stamp, str) and re.fullmatch(r"[0-9]+", stamp) and
+          p == dict(schema_version=1, state="unavailable", observation_id=observation, observed_at_utc_ms=stamp,
+                    generation=None, last_completed_generation=None, applied_checkpoint=None, applied_count=None,
+                    projection_delay_seconds=None, age_evaluation=None, replay=None, failure=None,
+                    pending=dict(by_age=None, authorization=None, dependencies=None), recovery_codes=codes,
+                    read_gate=dict(state="blocked", reason="PROJECTOR_UNAVAILABLE"),
+                    projector=dict(availability="unknown", reconstruction_required=None)),
+          "conflicting WAL recovery diagnostic")
+    return None
+
+
+def projected(target, count, end, rid=None, *, wal_identity=None):
     while remaining(end):
-        p, item = status(target, end, rid)
+        if wal_identity is None:
+            p, item = status(target, end, rid)
+        else:
+            check(rid is None, "WAL recovery poll cannot select a replay")
+            p, item = wal_recovery_status(target, wal_identity, end), None
+            if p is None:
+                time.sleep(min(0.25, remaining(end)))
+                continue
         check(p["state"] != "failed", "projection failed")
         cp = p["applied_checkpoint"]
         if (p["state"] == "ready" and p["read_gate"]["state"] == "open" and
@@ -2022,7 +2075,7 @@ def wal_recovered(target, effects, prior, end, service):
                     wal_order(replay_events(fd), watches, decision, writer, pins, wal_pins(old, slot))
                 except (OSError, ValueError, RuntimeError, KeyError, struct.error):
                     require(False, "INCOMPLETE WAL admission evidence")
-            current = projected(target, len(history)-1, end)
+            current = projected(target, len(history)-1, end, wal_identity=identity)
             wal_settlement(service, target, effects, current)
             wal_image(json.loads(WAL_CURRENT.read_bytes()))
             if opened == "reconstruct":
