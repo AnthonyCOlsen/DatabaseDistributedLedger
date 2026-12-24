@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import redirect_stdout
 import io
+import re
 import sys
 from pathlib import Path
 
@@ -29,6 +30,15 @@ REASONS = frozenset((
     "REPLAY_FAILED SIBLINGS REDIRECTION FILE_KIND IDENTITY STAGING JOURNAL COMPANIONS "
     "PRIOR_HISTORY EFFECT_COUNT PAYLOAD EVENT_KIND ASSERTION OTHER "
 ).split())
+
+CHECKPOINT_DETAIL = re.compile(
+    r"CHECKPOINT (?:MISSING|NULL|STRING|INTEGER|BOOLEAN|ARRAY|OBJECT|FLOAT|OTHER) KEYS (?:MATCH|DIFFER|NA) "
+    r"ID (?:MISSING|NULL|(?:STRING|INTEGER|BOOLEAN|ARRAY|OBJECT|FLOAT|OTHER)_(?:MATCH|DIFFER|TYPE)) GENERATION (?:MISSING|NULL|(?:STRING|INTEGER|BOOLEAN|ARRAY|OBJECT|FLOAT|OTHER)_(?:MATCH|DIFFER|TYPE)) "
+    r"HISTORY_REVISION (?:MISSING|NULL|(?:STRING|INTEGER|BOOLEAN|ARRAY|OBJECT|FLOAT|OTHER)_(?:MATCH|DIFFER|TYPE)) APPLIED_EVENT_COUNT (?:MISSING|NULL|(?:STRING|INTEGER|BOOLEAN|ARRAY|OBJECT|FLOAT|OTHER)_(?:MATCH|DIFFER|TYPE)) "
+    r"STATE (?:READY|REBUILDING|RECONCILING|FAILED|NOT_INSTALLED|UNAVAILABLE|NULL|MISSING|OTHER) GATE (?:REPLAY_IN_PROGRESS|RECOVERY_REQUIRED|RECONSTRUCTION_REQUIRED|REPLAY_FAILED|NOT_INSTALLED|PROJECTOR_UNAVAILABLE|NULL|MISSING|OTHER) "
+    r"PROJECTOR (?:AVAILABLE|OWNERSHIP_UNRESOLVED|APPLICATION_OFFLINE|CONNECTION_UNAVAILABLE|UNKNOWN|NULL|MISSING|OTHER) "
+    r"LAST_GENERATION (?:MISSING|NULL|(?:STRING|INTEGER|BOOLEAN|ARRAY|OBJECT|FLOAT|OTHER)_(?:MATCH|DIFFER|TYPE)) CURRENT_GENERATION (?:MISSING|NULL|STRING|INTEGER|BOOLEAN|ARRAY|OBJECT|FLOAT|OTHER) CURRENT_COUNT (?:MISSING|NULL|STRING|INTEGER|BOOLEAN|ARRAY|OBJECT|FLOAT|OTHER)"
+)
 
 # Only fixed categories leave this process. Do not stringify errors or dump frames.
 def incomplete(observer, error):
@@ -60,7 +70,12 @@ def incomplete(observer, error):
                 "wrong retained installation": "REGISTRATION",
                 "preflight drift": "INITIAL_PINS",
             }.get(error.args[0], "UNKNOWN")
-        return f"HOLD INCOMPLETE {stage} {detail} {reason}", 1
+        label = f"HOLD INCOMPLETE {stage} {detail} {reason}"
+        if label == "HOLD INCOMPLETE FINAL_CHECKPOINT UNKNOWN PREDICATE" and error.args == ("baseline changed",):
+            value = getattr(error, "checkpoint_detail", None)
+            if type(value) is str and len(value) <= 400 and CHECKPOINT_DETAIL.fullmatch(value):
+                return label + " " + value, 1
+        return label, 1
     except Exception:
         return "HOLD INCOMPLETE", 1
 
