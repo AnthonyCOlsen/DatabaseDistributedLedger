@@ -22,7 +22,9 @@ jobs:
       run:
         shell: pwsh
     env:
-      SOURCE_SHA: 254cf13d587ac8b8ebf3c3fbf98a21571b700115
+      SOURCE_SHA: 14a4d04688320ed24df0c60cc978315ce78b9f78
+      SOURCE_PARENT: 710d1e74268157026f550f45a74b969e2687fe92
+      B07_SHA: 254cf13d587ac8b8ebf3c3fbf98a21571b700115
       BASE_SHA: c35d43651b3f92b613e7200b8dbe65670721c2b6
       PRODUCT_SHA: 5398f220efcfc7c835929eee133386d16b56e1cc
       FIXTURE: tests/DeveloperTests/windows-qualification/hosted
@@ -61,8 +63,13 @@ jobs:
           Pin "$($env:PRODUCT_SHA)^" '521fadb95e697abcdc97c3f915da50f2d106697f'
           Pin "$($env:PRODUCT_SHA)^{tree}" '6b2e987661bfc9d31af88ac131e69c0342668665'
           Pin "$($env:BASE_SHA)^{tree}" '7f0c75c26c396c2d925796fa1e481269fdc877aa'
-          Pin "$($env:SOURCE_SHA)^" $env:BASE_SHA
-          Pin "$($env:SOURCE_SHA)^{tree}" '93031018cac146e60acc7b0f3e2714e87d4b4e42'
+          Pin "$($env:B07_SHA)^" $env:BASE_SHA
+          Pin "$($env:B07_SHA)^{tree}" '93031018cac146e60acc7b0f3e2714e87d4b4e42'
+          Pin "$($env:SOURCE_PARENT)^{tree}" 'c5f69648155d10da31af58b9c2b99398176b685f'
+          Pin "$($env:SOURCE_SHA)^1" $env:SOURCE_PARENT
+          Pin "$($env:SOURCE_SHA)^{tree}" '2bc376ce51fe35b664f1098732262699cb10ec60'
+          git merge-base --is-ancestor $env:B07_SHA $env:SOURCE_PARENT
+          if ($LASTEXITCODE) { throw 'HOLD foreground ancestry' }
           # The seed is the same blob as c77e39e949549d529bc6f7440bef700207f31efa.
           Pin 'HEAD:tests/DeveloperTests/windows-qualification/snapshot.c' 'f758c2752402dd5b0424a51019a301164dda1e18'
           git merge-base --is-ancestor $env:PRODUCT_SHA $env:BASE_SHA
@@ -72,7 +79,7 @@ jobs:
           # Run-ReplayFixture requires the real dispatch SHA. Only this workflow may differ.
           $delta = @(git diff --no-renames --name-status $env:SOURCE_SHA HEAD)
           if ($LASTEXITCODE -or $delta.Count -ne 1 -or
-              $delta[0] -cne ("A" + [char]9 + '.github/workflows/windows-replay-interruption.yml')) {
+              $delta[0] -cne ("M" + [char]9 + '.github/workflows/windows-replay-interruption.yml')) {
             throw 'HOLD unreviewed tree'
           }
           $pins = @'
@@ -83,9 +90,9 @@ jobs:
           1a1d50edb655bebfd304e100da524aae4f0dbbe4f0ba220b88a1279616786bf0  src/UserDimensions.Ledger/Management/LedgerServiceManagement.cs
           41474cddd47ef2a33ddb7e6c1b1633d1157671d262c1b097a931d90e6ee42a42  src/UserDimensions.Ledger/Service/MutationDisposableHost.cs
           9c11e509c4b762b6177c96fa0ddb9c3e5f90d81e7e9a4ec532d8f36f88e71679  src/UserDimensions.Ledger/Storage/MutationServiceStorage.cs
-          353bd8524c6f090be914c8f7c62ee01999da2ed19e0f4e92d23b69df642294fa  src/UserDimensions.Ledger/TestHooks/ReplayTestConfig.cs
+          d65c6c8ac034dd2fa6fa479f09dd7464ffb4444197b60acdacaf5e08475d88dd  src/UserDimensions.Ledger/TestHooks/ReplayTestConfig.cs
           5c6d6764436aa8db1e4cd730747a0b759151f76c568c24b2bca7ca81670cd0ff  src/UserDimensions.Ledger/TestHooks/ReplayTestHold.cs
-          a5925abf2ef0f10ab179326010c0cc017cbbc64fed8fb0b8a6acdd3162c2e49f  src/UserDimensions.Ledger/TestHooks/ReplayTestLaunch.cs
+          967f201b7fb2c67ac8bd2ff91d7ccafee7bb438349040707110284a3433269e4  src/UserDimensions.Ledger/TestHooks/ReplayTestLaunch.cs
           3b34de6830af9838c87990b8314e10b7e379d2cfd39be6b78ec82460fcd3fc5d  src/sqlite/src/sqlite.h.in
           5878a1d93f6551c7afc0b10df1de93bc29d73a0361ab8658079eae74604da31c  src/sqlite/tool/mksqlite3h.tcl
           c93e9f4fc83a0dc0c1c4dcc6f27749c5eb48161f0beae9a7f16b44debda61d42  tests/DeveloperTests/installed/client.c
@@ -103,7 +110,7 @@ jobs:
           53c6d550e23a734f6b05ab25dd53faf778523331f9e9bef0396299a7d850121b  tests/DeveloperTests/windows-qualification/hosted/replay_lease.py
           bebc571319107ae4749c615b57a9c4ce4bd2266c8f56ae3bf20aad2230461149  tests/DeveloperTests/windows-qualification/hosted/replay_owner.py
           0099a9e480a1c54a5e6794125076078f04a13e43fbe6717cecda3fc6d77829e4  tests/DeveloperTests/windows-qualification/hosted/replay_predecessor.py
-          a0a8f9f9ce8a72d6c4c9adb7c428daac816380fd0baa5f884c69cbadbe93d711  tests/DeveloperTests/windows-qualification/hosted/replay_reservation.py
+          0160f757fb3398f26a94a869021ffbbe89b94c253a8cb44e25e7a05338a68240  tests/DeveloperTests/windows-qualification/hosted/replay_reservation.py
           0120d8647a00173787785cbb1a3e4de3798faf335e82c3b8aaf9dcacaa654afa  tests/DeveloperTests/windows-qualification/hosted/replay_trial.py
           22fc31f4b5e951cffdf20de93597bc9e71d2db210081f116f039b30dd9c1cff8  tests/DeveloperTests/windows-qualification/hosted/runner.py
           62fb0c550005335c505598555f6ae1e44154993beb1ac9014d7676ca1bf8bf54  tests/DeveloperTests/windows-qualification/hosted/windows_channel.py
@@ -113,7 +120,7 @@ jobs:
           77c088517c9f04b19352810ee05866693e604d27be938ead53bff8bf0e285f33  tests/UserDimensions.Ledger.Tests/Program.cs
           3e737d0cc54f5e538a803aeeef4436ba1079a6404847c09b0dfdefcbb432c979  tests/UserDimensions.Ledger.Tests/ReplayHoldControl.cs
           a77daf639c88bdda6765898137df67e5d5672594672d24d2f98a4b6edbd83c32  tests/UserDimensions.Ledger.Tests/ReplayOwnerChecks.cs
-          6389d82d84b5ab9378c85bfd4457d6a4ce710a5bf5e8b163e7a9502f78251556  tests/UserDimensions.Ledger.Tests/ReplayReservation.cs
+          8df9ce68613f1e98118c33ab937ddd928d3837761453bb068f2b2efd73a7835a  tests/UserDimensions.Ledger.Tests/ReplayReservation.cs
           '@
           foreach ($line in ($pins -split '\r?\n')) {
             $hash, $name = $line -split '  ', 2
