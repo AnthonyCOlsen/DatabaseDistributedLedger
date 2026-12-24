@@ -174,6 +174,7 @@ class Watch:
         self.stop, self.cv = Event(), Condition()
         self.armed, self.failure, self.finished = False, None, False
         self.seen, self.fences, self.samples, self.probes = [], [], {}, {}
+        self.marker_counts = []
         self.feed = self.event = self.directory = self.thread = None
 
     def _pump(self):
@@ -188,10 +189,11 @@ class Watch:
                 self.armed = True
                 self.cv.notify_all()
             while not self.stop.is_set():
-                for action, fid, base, directory, path in self.feed.service():
+                for (action, fid, base, directory, path), count in self.feed.service():
                     need(action == 1 and base == self.keys[0] and not directory, "root mutation")
                     with self.cv:
                         need(len(self.seen) < len(ORDER), "marker count")
+                        self.marker_counts.append(count)
                         self.seen.append((path[0], fid))
                         self.cv.notify_all()
         except BaseException as e:
@@ -245,6 +247,10 @@ class Watch:
         right = sample(self.fs, self.work, n != 0)
         need(right == left and self.fs.identity(token) == (v, i), "unstable marker")
         self.probes[phase] = (left, right, monotonic())
+        try:
+            print("WATCH_MARK", ORDER[n].upper(), "EVENTS", self.marker_counts[n], flush=True)
+        except OSError:
+            pass
         self.fences.append((phase, token.name, i))
         if n:
             self.samples[phase] = left[1]

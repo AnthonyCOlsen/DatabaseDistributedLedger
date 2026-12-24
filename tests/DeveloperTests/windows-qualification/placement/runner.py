@@ -510,10 +510,25 @@ def append_reason(error):
     return "OTHER"
 
 
+_times = []
+
+
+def stamp(label):
+    if label in ("CLOSE_BEGIN", "CLOSE_EXITED", "DEF_QUERY", "DEF_REPLY", "ABC_QUERY", "ABC_REPLY"):
+        _times.append((label, time.time_ns() // 1_000_000))
+
+
 if __name__ == "__main__":
     try:
-        with redirect_stdout(io.StringIO()):
-            asyncio.run(run(sys.argv[1], Path(sys.argv[2])))
+        try:
+            with redirect_stdout(io.StringIO()):
+                asyncio.run(run(sys.argv[1], Path(sys.argv[2])))
+        finally:
+            for label, tick in _times:
+                try:
+                    print("PAIR_TIME", label, "UTC_MS", tick)
+                except OSError:
+                    break
         print("VERIFIED", sys.argv[1].upper())
     except Exception as error:
         if PHASE != "APPEND_REPLAY" and controller.append_stage != "READER_WINDOW":
