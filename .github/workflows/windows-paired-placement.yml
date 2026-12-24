@@ -76,8 +76,8 @@ jobs:
           if ($LASTEXITCODE) { throw 'Modified source' }
           $tests=Join-Path $env:GITHUB_WORKSPACE 'testsuite\tests\DeveloperTests\windows-qualification\placement'
           $pins=@{
-            'pair_session.py' = '512999241BD349814EC9089FD612F4500DC26C0D36891A823458B68ADDCF94B0'
-            'pair_watch.py' = '27C3483F238CA55FBBCAF81F7F16DFE0B1C5DA9DD41C111479AEDAD130FA366D'
+            'pair_session.py' = '4857DB21DD2FBDFD4FDE365A2353B41D01CC79A41661FD4F95B6CFB7F8419C99'
+            'pair_watch.py' = '255505FC93613CD9F680B625791781F5F1FD8266998A90C46514096E374F5A18'
             'ntfs_pair.py' = 'BD8B001A2F3CA7D0F1D592859194C74F9549653DEA60253B732B6E8A7FAD2305'
             'PairTrace.c' = '6814809F333076A7835396049BA52F18F0C3C5AE677018A70CC1B6F3CC174A08'
             'windows_feed.py' = '6A299A4FFB5806118A5E2192A413D599C76E7D73B69591B4AA88D69F18620841'
@@ -88,11 +88,11 @@ jobs:
             'controller.py' = 'F4F5547AC7FB84BC1392CD8FCE5B48164C4CF40A2721E3AC5A9005CB1D680C9A'
             'evidence.py' = '49AAE2D73A69D6E2145B797691D84AD8224B7451E58CEE5EAB6DE58726E6407B'
             'FreshDirectory.cs' = '3DB817EFCA1C039F490A824ED8B8CACE1C5BD18E8C21E91C399D25790E097E2D'
-            'HostedFixture.ps1' = '6F4646849F9C2E87FF5FDF9485774B62E9A23C11F8A0726EA0ED1C024913C209'
+            'HostedFixture.ps1' = '173D5406C55B132BDF040686CADE31BBDE1A2D541975281E0568FB5CE043D397'
             'Observe.ps1' = '8E2E4037586739099627333A4975A26FEDC066F0BA5290E6E72FA86C8E3BA7A4'
             'OfflineSetup.cs' = '692393AA8CEECB0CA0F693BBBE83726DB417959DFB4DB32E71A1FE515071B40D'
             'owner_preflight.py' = '2BD8F8E961C5E763BDEED821E2472088098D226A5074F8F057CD6E5949DF30D1'
-            'runner.py' = '4F9F0A647ECD4BACDCCFDDE6F91FD13ED2349B951D2F9D6DADF64373F75FA0E9'
+            'runner.py' = '1CEF3EFE22A1DC098AA3948550E8ECFBCFAAF7CD6CF008A8CD7ED235985FFC0C'
           }
           foreach ($leaf in $pins.Keys) {
             if ((git -C "$env:GITHUB_WORKSPACE\testsuite" rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Harness checkout' }
@@ -337,6 +337,6 @@ jobs:
         run: |
           $ErrorActionPreference='Stop'
           $controller=Join-Path $env:GITHUB_WORKSPACE 'testsuite\tests\DeveloperTests\windows-qualification\placement\HostedFixture.ps1'
-          if ((Get-FileHash -LiteralPath $controller).Hash -cne '6F4646849F9C2E87FF5FDF9485774B62E9A23C11F8A0726EA0ED1C024913C209') { throw 'Controller drift' }
+          if ((Get-FileHash -LiteralPath $controller).Hash -cne '173D5406C55B132BDF040686CADE31BBDE1A2D541975281E0568FB5CE043D397') { throw 'Controller drift' }
           & $controller -Package (Join-Path $PWD 'artifacts\wal-pilot\package') -ManifestSha $env:MANIFEST_PIN -ClientSha $env:CLIENT_PIN
           if ($LASTEXITCODE -ne 0) { throw 'HOLD lifecycle' }

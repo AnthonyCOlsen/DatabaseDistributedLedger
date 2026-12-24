@@ -465,6 +465,7 @@ async def run(mode, outer):
         pair_session.bind(pair, api)
         if mode == "exercise":
             saved = await pair_session.exercise(pair, api)
+            controller.append_stage = "PAIR_RECEIPT"
             with effects.open("x", encoding="utf-8") as output:
                 json.dump(saved, output)
             return
@@ -476,6 +477,9 @@ async def run(mode, outer):
 
 def append_reason(error):
     # Only return fixed labels. Never copy a message, exception name or path.
+    watch = sys.modules.get("pair_watch")
+    if watch and type(error) is getattr(watch, "WatchAckTimeout", None):
+        return "WATCH_ACK_TIMEOUT"
     if isinstance(error, (TimeoutError, controller.StartupIncomplete)):
         return "TIMEOUT"
     if isinstance(error, (BrokenPipeError, ConnectionResetError)):
@@ -512,6 +516,8 @@ if __name__ == "__main__":
             asyncio.run(run(sys.argv[1], Path(sys.argv[2])))
         print("VERIFIED", sys.argv[1].upper())
     except Exception as error:
+        if PHASE != "APPEND_REPLAY" and controller.append_stage != "READER_WINDOW":
+            print("PAIR_CHECK", controller.append_stage, append_reason(error))
         if PHASE == "OPEN_WRITER":
             print("HOLD", PHASE, controller.writer_stage, controller.writer_clock,
                   controller.writer_exit, controller.writer_native)

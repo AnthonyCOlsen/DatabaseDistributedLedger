@@ -123,6 +123,7 @@ async def stable(lease, history, cp, rid=None):
 
 async def exercise(leases, api):
     a, d = leases
+    api.controller.append_stage = "PAIR_BINDINGS"
     before = [x.retain() for x in leases]
     genesis = []
     for x in leases:
@@ -131,48 +132,85 @@ async def exercise(leases, api):
         need(len(h) == 1, "preexisting history")
         genesis.append(h)  # verified_history verifies the genesis hash and signer
     async with AsyncExitStack() as stack:
+        api.controller.append_stage = "ABC_WRITER_OPEN"
         aw = await open_writer(stack, a)
+        api.controller.append_stage = "DEF_WRITER_OPEN"
         dw = await open_writer(stack, d)
+        api.controller.append_stage = "WRITER_IDENTITIES"
         need(a.writer != d.writer and aw.pid != dw.pid, "aliased writers")
+        api.controller.append_stage = "NTFS_STARTUP"
         await mark(a.base, "startup")
+        api.controller.append_stage = "ABC_SEED"
         base, acp = await seed(a, aw, genesis[0])
+        api.controller.append_stage = "DEF_SEED"
         ctrl, dcp = await seed(d, dw, genesis[1])
+        api.controller.append_stage = "DEF_READER_PIN"
         dr = await pin(stack, d, dcp, "control-pinned")
+        api.controller.append_stage = "ABC_READER_PIN"
         ar = await pin(stack, a, acp, "pinned")
+        api.controller.append_stage = "ACTOR_IDENTITIES"
         need(len({aw.pid, dw.pid, dr.pid, ar.pid}) == 4 and
              len({a.writer, d.writer, a.reader_writer, d.reader_writer}) == 4, "aliased actors")
+        api.controller.append_stage = "INITIAL_LAYOUT"
         first = [await x.read(inventory, x.root, True) for x in leases]
+        api.controller.append_stage = "APPEND_COMMIT"
         need(await message(aw, "append") == "committed", "append")
+        api.controller.append_stage = "APPEND_HISTORY"
         history = await a.verified_history()
+        api.controller.append_stage = "APPEND_EFFECTS"
         a.batches.append(await a.read(row_effects, base, history))
+        api.controller.append_stage = "APPEND_STATUS"
         updated = await ready(a, len(history)-1)
+        api.controller.append_stage = "APPEND_CHECKPOINT"
         need(updated["generation"] == acp["generation"] and
              updated["history_revision"] != acp["history_revision"], "append progress")
+        api.controller.append_stage = "SNAPSHOTS"
         need(await message(ar, "appended") == "snapshots", "ABC snapshots")
+        api.controller.append_stage = "COMMIT_LAYOUT"
         need([await x.read(inventory, x.root, True) for x in leases] == first, "commit layout")
+        api.controller.append_stage = "DEF_COMMIT_STABLE"
         await stable(d, ctrl, dcp)
+        api.controller.append_stage = "NTFS_ORDINARY"
         await mark(a.base, "ordinary")
+        api.controller.append_stage = "REPLAY_REQUEST"
         rid = str(uuid4())
         ack = await manage(a, "instance", "replay", "--replay-id", rid)
+        api.controller.append_stage = "REPLAY_ACK"
         need(ack["request_durable"] is True and ack["replay_id"] == rid, "replay ACK")
+        api.controller.append_stage = "ABC_SUBSCRIBER_RETIRE"
         need(await message(ar, "retire") == "retired", "old reader")
+        api.controller.append_stage = "REPLAY_STATUS"
         replayed = await ready(a, len(history)-1, rid)
+        api.controller.append_stage = "REPLAY_CHECKPOINT"
         need(replayed["generation"] != updated["generation"] and
              replayed["history_revision"] == updated["history_revision"], "replay checkpoint")
+        api.controller.append_stage = "ABC_REOPEN"
         need(await message(ar, "reopen") == "reopened", "fresh ABC typed read")
+        api.controller.append_stage = "DEF_SUBSCRIBER_VERIFY"
         need(await message(dr, "verify") == "control-fresh", "DEF cursor and fresh typed read")
+        api.controller.append_stage = "DEF_REPLAY_STABLE"
         await stable(d, ctrl, dcp)
+        api.controller.append_stage = "ABC_REPLAY_STABLE"
         await stable(a, history, replayed, rid)
+        api.controller.append_stage = "ABC_REOPEN_VERIFY"
         await a.verify_reopened(replayed, history, rid)
+        api.controller.append_stage = "REPLAY_LAYOUT"
         d.image = await d.read(inventory, d.root, True)
         need(a.image != first[0] and d.image == first[1], "wrong replacement")
+        api.controller.append_stage = "NTFS_REPLAY"
         await mark(a.base, "replay")
         for reader in (ar, dr):
+            api.controller.append_stage = "ABC_READER_CLOSE" if reader is ar else "DEF_READER_CLOSE"
             need(await message(reader, "close") == "closed", "close reader")
         for writer in (aw, dw):
+            api.controller.append_stage = "ABC_WRITER_CLOSE" if writer is aw else "DEF_WRITER_CLOSE"
             need(await message(writer, "finish") == "finished", "finish writer")
+        api.controller.append_stage = "CLIENT_WAIT"
+    api.controller.append_stage = "DEF_FINAL_STABLE"
     await stable(d, ctrl, dcp)
+    api.controller.append_stage = "ABC_FINAL_STABLE"
     await stable(a, history, replayed, rid)
+    api.controller.append_stage = "RESOURCE_CHECK"
     need(before == [x.retain() for x in leases], "resource drift")
     return dict(replay=rid, checkpoints=[acp, updated, replayed, dcp], targets=[
         dict(pins=x.retain(), writer=x.writer, reader=x.reader_writer, image=x.image,

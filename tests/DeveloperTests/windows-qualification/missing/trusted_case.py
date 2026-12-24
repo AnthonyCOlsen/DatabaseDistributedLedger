@@ -119,12 +119,15 @@ class HostedParent:
 
     async def baseline_and_stop_once(self):
         l = self.old
+        self.runner.phase("REGISTRY")
         self.pinned = await self.registration()
+        self.runner.phase("RESERVE")
         self.reserve = l.checks.inspect(l.base/"reserve",True)
         require(not list((l.base/"reserve").iterdir()),"nonempty reserve")
         # Run stock controller.exercise unmodified including both publications,
         # snapshot cursor, manual replay, exact MCP and original client shutdown.
         batches = []
+        self.runner.phase("BINDINGS")
         pins = l.retain()
         verify = l.verify_reopened
         async def keep(cp,history,rid):
@@ -132,20 +135,35 @@ class HostedParent:
             await verify(cp,history,rid)
             self.previous = cp,history,rid
         l.verify_reopened = keep
+        self.runner.phase("CLIENTS")
         await self.controller.exercise(l,batches)
+        self.runner.phase("BASELINE")
         cp,blocks,rid = self.previous
+        self.runner.phase("REPLAY_LOOKUP")
         status = await self.controller.manage(l,"status","--replay-id",rid)
         episode = status["replay_lookup"]["replay"]
-        require(episode["state"]=="completed" and episode["replay_id"]==rid and
-                episode["result_generation"]==cp["generation"] and
-                status["projection"]["applied_checkpoint"]==cp and len(batches)==2
-                and l.retain()==pins and await l.verified_history()==blocks,"baseline changed")
+        self.runner.phase("REPLAY_STATE")
+        require(episode["state"]=="completed" and episode["replay_id"]==rid,"baseline changed")
+        self.runner.phase("REPLAY_GENERATION")
+        require(episode["result_generation"]==cp["generation"],"baseline changed")
+        self.runner.phase("FINAL_CHECKPOINT")
+        require(status["projection"]["applied_checkpoint"]==cp,"baseline changed")
+        self.runner.phase("BATCH_COUNT")
+        require(len(batches)==2,"baseline changed")
+        self.runner.phase("FINAL_BINDINGS")
+        require(l.retain()==pins,"baseline changed")
+        self.runner.phase("FINAL_HISTORY")
+        require(await l.verified_history()==blocks,"baseline changed")
+        self.runner.phase("SPOOL")
         spool = Path(os.environ["APPLICATION_ROOT"])/"UDDL/ClientRequests"/l.binding
         spool_id = await l.read(l.checks.inspect,spool,True)
+        self.runner.phase("RESULT_ENCODE")
         saved = json.loads(stable(dict(pins=pins,writer=l.writer,image=l.image,history=l.history,
                                        effects=[sorted(b) for b in batches])))
+        self.runner.phase("RESULT_EXCLUSIVE")
         with (l.base/"result.json").open("x",encoding="utf-8") as out:
             out.write(stable(saved))
+        self.runner.phase("PRE_STOP")
         await self.exchange("STOP1")
         self.cut = status,blocks,tuple(saved["image"])
         return l,saved,status,cp,blocks,spool_id
