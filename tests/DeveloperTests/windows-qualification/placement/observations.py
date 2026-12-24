@@ -59,7 +59,7 @@ class Roots:
     image: int
 
 
-def placement(data_id, roots, observed, final_images):
+def placement(data_id, roots, observed, final_images, *, replay_ids=None):
     """ABC replays once, DEF is the control. Before/after phases include initial
     reconstruction and clean close. Only 'cut' begins after both initial opens.
     observed is a sequence of (phase, original buffer) for one fenced subtree.
@@ -71,6 +71,7 @@ def placement(data_id, roots, observed, final_images):
          "ambiguous root binding")
     phase_index = -1
     stage = moved = replacement = None
+    retiring = False
     companions = set()
     seen_pairs = set()
     total = events = 0
@@ -86,9 +87,26 @@ def placement(data_id, roots, observed, final_images):
             events += 1
             need(events <= 200000, "event budget")
             top = parts[0]
+            if retiring:
+                # Only the next two data records, even across completion boundaries.
+                if moved is None:
+                    need(phase == "cut" and action == _REMOVED and not directory and
+                         parts == ("ABC", ".uddl-wal-stages", stage[0]) and
+                         parent == roots["ABC"].stages and fid == stage[1], "stage removal order")
+                else:
+                    need(phase == "cut" and action == _ADDED and not directory and
+                         parts == ("ABC.DLDB",) and parent == data_id and fid == moved,
+                         "image addition order")
             if len(parts) == 1:
                 need(parent == data_id and not directory and top in ("ABC.DLDB", "DEF.DLDB"),
                      "unexpected sibling or root drift")
+                if (phase == "cut" and top == "ABC.DLDB" and action == _REMOVED
+                        and not retiring and moved is None and replacement is None):
+                    need(stage is not None and not companions and fid == roots["ABC"].image and
+                         replay_ids == (fid, stage[1]) and final_images["ABC"] == stage[1],
+                         "replay predecessor")
+                    retiring = True
+                    continue
                 if phase == "open":
                     try:
                         need(action in (_ADDED, _NEW) and fid == roots[top[:3]].image,
@@ -103,7 +121,8 @@ def placement(data_id, roots, observed, final_images):
                         raise
                 else:
                     try:
-                        need(phase == "cut" and top == "ABC.DLDB" and action == _NEW and
+                        need(phase == "cut" and top == "ABC.DLDB" and
+                             action == (_ADDED if retiring else _NEW) and
                              moved == fid and replacement is None, "unexpected image change")
                     except Incomplete as error:
                         try:
@@ -114,6 +133,7 @@ def placement(data_id, roots, observed, final_images):
                             pass  # Preserve the original rejection even if diagnostics fail.
                         raise
                     replacement = fid
+                    retiring = False
                 continue
             need(top in roots, "unknown target")
             root = roots[top]
@@ -140,7 +160,8 @@ def placement(data_id, roots, observed, final_images):
                 stage = leaf, fid
             elif (leaf, fid) == stage:
                 try:
-                    need(action == _OLD and not companions, "stage departure")
+                    need(action == (_REMOVED if retiring else _OLD) and not companions,
+                         "stage departure")
                 except Incomplete as error:
                     try:
                         expected = stage[1]
@@ -161,7 +182,7 @@ def placement(data_id, roots, observed, final_images):
                     companions.remove((leaf, fid))
     need(all(t + ".DLDB-" + s in seen_pairs for t in roots for s in ("wal", "shm")),
          "unobserved live companions")
-    need(replacement is not None and final_images == {"ABC": replacement, "DEF": roots["DEF"].image},
+    need(not retiring and replacement is not None and final_images == {"ABC": replacement, "DEF": roots["DEF"].image},
          "unverified final images")
     return events, replacement
 

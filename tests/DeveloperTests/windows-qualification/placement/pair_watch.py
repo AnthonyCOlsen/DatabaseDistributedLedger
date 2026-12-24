@@ -11,8 +11,8 @@ HERE = Path(__file__).resolve().parent
 if __name__ == "__main__":
     sys.path.insert(0, str(HERE))
 import owner_preflight as checks
-from observations import Incomplete, decode, need
-from windows_feed import PHYSICAL, EXPANDED, EVENTS
+from observations import Incomplete, decode, need, _STAGE
+from windows_feed import frames, PHYSICAL, EXPANDED, EVENTS
 from ntfs_pair import Watch, ORDER, replay, FS, sample
 
 
@@ -126,6 +126,7 @@ _REASONS = {s: s.upper().replace(" ", "_").replace("-", "_").replace("/", "_") f
     "unexpected staging activity", "stage creation", "stage departure", "unknown stage entry",
     "duplicate companion", "unpaired companion", "unobserved live companions",
     "unverified final images",
+    "stage removal order", "image addition order", "replay predecessor", "replay physical binding",
     "stage not settled", "misplaced companion", "probe continuity", "marker identity",
     "terminal identities", "reduction mismatch", "trace scope", "ambiguous fence",
 )}
@@ -209,6 +210,62 @@ def report(watch, phase, operation, error):
         pass  # Never replace the original failure or prevent cleanup.
 
 
+def report_sequence(watch):
+    """Failure-only, after preservation. No successful grade or ACK from this pass."""
+    try:
+        if watch.feed.state != "drained" or tuple(k for k, _, _ in watch.fences) != ORDER:
+            return
+        work, volume, parent, roots = watch.keys
+        old, new = (watch.samples[k]["ABC"] for k in ("ordinary", "replay"))
+        stage = None
+        cut = count = shown = 0
+        limit = min(watch.cleanup, time.monotonic() + 3)
+        source = watch.feed.archive
+        source.seek(0)
+        for buf in frames(source):
+            for action, fid, base, directory, path in decode(buf):
+                count += 1
+                if count > EVENTS or time.monotonic() >= limit:
+                    print("WATCH_SEQUENCE INCOMPLETE", flush=True)
+                    return
+                if len(path) == 1:
+                    if (cut >= len(ORDER) or action != 1 or directory or base != work or
+                            watch.fences[cut][1:] != (path[0], fid)):
+                        print("WATCH_SEQUENCE UNBOUND", flush=True)
+                        return
+                    cut += 1
+                    continue
+                if cut != ORDER.index("replay") or path[0] != "data":
+                    continue
+                if path[1:] == ("ABC.DLDB",):
+                    role, anchor = "IMAGE", parent
+                elif path[1:3] == ("ABC", ".uddl-wal-stages") and len(path) == 4:
+                    role, anchor = "STAGE_MEMBER", roots["ABC"][1]
+                    if _STAGE.fullmatch(path[3]):
+                        role = "STAGE"
+                        if stage is None and action == 1:
+                            stage = fid
+                elif path[1] == "ABC" and path[-1].startswith("ABC.DLDB-"):
+                    role, anchor = "LIVE_SIDE", roots["ABC"][0]
+                else:
+                    continue
+                if shown == 24:
+                    print("WATCH_SEQUENCE TRUNCATED", flush=True)
+                    return
+                shown += 1
+                event = {1: "ADDED", 2: "REMOVED", 4: "RENAME_OLD", 5: "RENAME_NEW"}[action]
+                print("WATCH_SEQUENCE REPLAY ABC", count, role, event,
+                      "PARENT", int(base == anchor and not directory), "OLD", int(fid == old[1]),
+                      "STAGE", int(fid == stage), "NEW", int(fid == new[1]),
+                      "VOLUME", int(old[0] == volume == new[0]), flush=True)
+        print("WATCH_SEQUENCE END" if cut == len(ORDER) else "WATCH_SEQUENCE INCOMPLETE", flush=True)
+    except BaseException:
+        try:
+            print("WATCH_SEQUENCE UNAVAILABLE", flush=True)
+        except BaseException:
+            pass
+
+
 def observe(root):
     need(sys.platform == "win32" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" and
          os.environ.get("PAIR_WATCH") == root.name and sys.version_info[:2] == (3,12), "watch release")
@@ -216,7 +273,7 @@ def observe(root):
     need(not any(directory.iterdir()), "stale trace")
     deadline = time.monotonic() + 1470
     watch = Watch(root, deadline, deadline + 15)
-    complete = aborted = False
+    complete = aborted = grade_failed = False
     result = None
     phase, operation = "armed", "BEGIN"
     try:
@@ -248,11 +305,14 @@ def observe(root):
         try:
             result = watch.finish(complete, abort=aborted)
         except BaseException as error:
+            grade_failed = complete and type(error) is Incomplete
             report(watch, phase, "ABORT_DRAIN" if aborted else "FINISH", error)
             raise
         finally:
             try:
                 preserve(directory, watch, result)
+                if grade_failed:
+                    report_sequence(watch)
             except BaseException as error:
                 report(watch, phase, "PRESERVE", error)
                 raise
