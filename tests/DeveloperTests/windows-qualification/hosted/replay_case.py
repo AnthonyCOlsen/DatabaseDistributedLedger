@@ -1,5 +1,6 @@
 """One reviewed Windows replay case per clean runner. No SCM service or fallback."""
 import asyncio
+from contextlib import asynccontextmanager
 import hashlib
 import os
 from pathlib import Path
@@ -9,7 +10,7 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from owner_preflight import digest, inspect, need
+from owner_preflight import Hold, digest, inspect, need
 from replay_evidence import document
 from replay_owner import OwnerLease, Review, helper_inventory, package_binding
 from replay_predecessor import Rundown, predecessor
@@ -18,6 +19,85 @@ from replay_trial import CASES, trial
 
 CONFIG = b'{"version":1,"enabled_hooks":["REPLAY_HOLD"]}'
 stage = "INPUT"
+
+
+# One failure line before the reservation holder unwinds. Inspect only known
+# supervisor call sites. No exception text, paths, frames, IDs or peer data
+# are printed. A worker read can rethrow with its original frames attached.
+_TRIAL_SITES = {
+    "replay_trial": {"trial": "ENTRY", "open_actor": "OPEN", "exchange": "EXCHANGE",
+                     "expect": "CONTROL_REPLY", "before_recovery_open": "RECOVERY_STATUS",
+                     "finish": "CLIENT_CLOSE"},
+    "replay_host": {"check_route": "ROUTE", "profile_bytes": "PROFILE",
+                    "foreground": "HOST_ENTRY", "start": "HOST_LAUNCH", "receipt": "HOST_RECEIPT",
+                    "interrupt": "INTERRUPT", "close": "HOST_CLOSE"},
+    "windows_channel": {"private_channel": "CHANNEL_CREATE", "launch_options": "CHANNEL_INHERIT",
+                        "send": "CONTROL_SEND", "receive": "CONTROL_READ", "require_quiet": "QUIET",
+                        "disconnect": "DISCONNECT", "expect_expiry": "EXPIRY"},
+    "replay_lease": {"verify_build": "BUILD", "before_host": "HOST_LOG",
+                     "verify_host": "HOST_VERIFY", "before_client": "CLIENT_PREPARE",
+                     "require_client": "CLIENT_VERIFY", "verify_fresh_read": "CONTROL_OPEN"},
+    "replay_owner": {"before_host": "HOST_PREPARE", "before_client": "CLIENT_PREPARE",
+                     "_route": "ROUTE_PROBE", "_observe": "ACTOR_PROBE", "attribution": "MODULES"},
+    "replay_predecessor": {"__call__": "CLR_OBSERVE"},
+    "runner": {"verified_history": "HISTORY", "first_open": "OPEN_CLOCK"},
+    "controller": {"client": "CLIENT_LAUNCH", "message": "CLIENT_SIGNAL",
+                   "manage": "MANAGEMENT", "ready": "READINESS", "inventory": "INVENTORY"},
+    "replay_evidence": {"parse_notice": "NOTICE", "predecessor_evidence": "PREDECESSOR",
+                        "paused": "PAUSED", "settled": "SETTLED", "witness": "WITNESS"},
+}
+_PREDICATES = {
+    "not the pinned synthetic predecessor": "HISTORY_CHANGED", "changed scope": "ROUTE_CHANGED",
+    "host response framing": "FRAMING", "host receipt": "BINDING", "host startup failed": "EXIT",
+    "single healthy host required": "HEALTH", "host binding": "RUNTIME",
+    "helper failure": "HELPER_EXIT", "unconfirmed protected route": "ROUTE_REPLY",
+    "CLR proof or shutdown missing": "CLR_RESULT", "incomplete client signal": "INCOMPLETE",
+    "control reply": "REPLY", "missing original durable admission": "ADMISSION",
+    "not retired": "RETIRE", "wrong blocked status": "STATUS", "missing fresh OPEN refusal": "BUSY",
+    "unsettled trial": "UNSETTLED", "lost holder": "HOLDER_LOST",
+}
+
+
+def first_failure(error):
+    site = "TRIAL"
+    trace = error.__traceback__
+    for _ in range(48):
+        if trace is None:
+            break
+        frame = trace.tb_frame
+        sites = _TRIAL_SITES.get(frame.f_globals.get("__name__"), {})
+        site = sites.get(frame.f_code.co_name, site)
+        trace = trace.tb_next
+    if isinstance(error, asyncio.CancelledError):
+        reason = "CANCELLED"
+    elif isinstance(error, TimeoutError):
+        reason = "TIMEOUT"
+    elif isinstance(error, OSError):
+        reason = {5: "ACCESS_DENIED", 6: "INVALID_HANDLE", 87: "PARAMETER",
+                  109: "BROKEN_PIPE", 231: "PIPE_BUSY", 232: "NO_DATA",
+                  233: "NOT_CONNECTED"}.get(getattr(error, "winerror", None), "OS_ERROR")
+    elif type(error) in (Hold, RuntimeError):
+        reason = "REFUSED"
+        if len(error.args) == 1 and type(error.args[0]) is str and len(error.args[0]) <= 64:
+            reason = _PREDICATES.get(error.args[0], reason)
+    else:
+        reason = {KeyError: "FIELD", ValueError: "VALUE", TypeError: "TYPE", AttributeError: "ATTRIBUTE",
+                  EOFError: "EOF"}.get(type(error), "OTHER")
+    return site, reason
+
+
+@asynccontextmanager
+async def trial_report():
+    try:
+        yield
+    except BaseException as error:
+        if stage in ("TRIAL_BEFORE", "TRIAL_AFTER", "TRIAL_RELEASE", "TRIAL_CANCEL",
+                     "TRIAL_TIMEOUT", "TRIAL_DISCONNECT"):
+            try:
+                print("HOLD TRIAL_FIRST", *first_failure(error), flush=True)
+            except Exception:
+                pass  # A failed diagnostic must not displace the trial error.
+        raise
 
 
 def expected_build(checkout, revision, pin):
@@ -53,7 +133,7 @@ async def exercise(checkout, case, config, bundle, verifier):
         stage = "OFFLINE"
         fixture, target, genesis, bound = await offline(
             scope, checkout, package, checks, config, reviewed, root / "probe/probe.exe", verifier)
-        async with scope.actors():
+        async with trial_report(), scope.actors():
             observer = Rundown(root / "observer/observer.exe", observer_pin,
                                package / "UserDimensions.Ledger.dll", bound.package["userdimensions.ledger.dll"],
                                deadline=scope.deadline)
