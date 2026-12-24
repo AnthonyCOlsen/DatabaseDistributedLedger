@@ -3,7 +3,7 @@ Inputs come from a future trusted owner. This can disprove consistency but
 cannot manufacture coverage, phase boundaries or physical path observations.
 """
 from hashlib import sha256
-from observations import Roots, decode, need, placement, _STAGE
+from observations import Incomplete, Roots, decode, need, placement, _STAGE
 
 NAMES = ("ABC","DEF")
 CUTS = ("startup","ordinary","replay","close")
@@ -12,6 +12,29 @@ SIDES = ("-wal","-shm","-journal")
 
 def distinct(items):
     return all(type(i) is int and 0<i<2**64 for i in items) and len(set(items))==len(items)
+
+
+def departure_allowed(phase, action):
+    # MS-FSA cross-directory move to an absent startup destination.
+    # Replacing an existing replay image still requires RENAME_OLD/RENAME_NEW.
+    return action == 4 or (phase == "startup" and action == 2)
+
+
+def report_departure(phase, target, action, stage, live):
+    """Only the rejected matching stage main. Never print an observed name or ID."""
+    try:
+        if phase not in ("startup", "replay") or target not in NAMES:
+            return
+        count = len(stage) - 1
+        if not 0 <= count <= len(SIDES):
+            return
+        event = {1: "ADDED", 2: "REMOVED", 4: "RENAME_OLD", 5: "RENAME_NEW"}.get(action, "UNKNOWN")
+        reason = "ACTION" if not departure_allowed(phase, action) else "COMPANIONS" if count else "PRIOR_IMAGE"
+        print("WATCH_STAGE", reason, "PHASE", phase.upper(), "TARGET", target,
+              "ROLE MAIN ACTION", event, "COMPANIONS", count,
+              "PRIOR", "PRESENT" if "" in live else "ABSENT", flush=True)
+    except BaseException:
+        pass  # Reporting must not replace the original rejection.
 
 
 def check(records, cuts, volume, parent, roots, samples):
@@ -54,8 +77,8 @@ def check(records, cuts, volume, parent, roots, samples):
                     events+=1
                     need(events<=200000,"event cap")
                     if pending is not None:
-                        t,expected=pending
-                        need(action==5 and fid==expected and base==parent and not isdir
+                        t,expected,arrival=pending
+                        need(action==arrival and fid==expected and base==parent and not isdir
                              and parts==(t+".DLDB",) and not (set(live[t]) & set(SIDES)),
                              "unmatched replacement")
                         live[t][""]=fid
@@ -78,11 +101,22 @@ def check(records, cuts, volume, parent, roots, samples):
                             st[""]=(leaf,fid)
                             used.add(fid)
                         elif (leaf,fid)==st[""]:
-                            need(action==4 and len(st)==1 and
-                                 (("" not in live[t]) if phase=="startup" else ("" in live[t])),
-                                 "stage not settled")
+                            try:
+                                need(departure_allowed(phase, action) and len(st)==1 and
+                                     (("" not in live[t]) if phase=="startup" else ("" in live[t])),
+                                     "stage not settled")
+                            except Incomplete:
+                                report_departure(phase, t, action, st, live[t])
+                                raise
                             st.clear()
-                            pending=(t,fid)
+                            # Bind the immediately following data change to this exact
+                            # stage ID and matching action. No mixed pairs or phase crossing.
+                            # The armed sample established absence. Independent startup
+                            # handles must corroborate the same volume and image ID.
+                            if action == 2:
+                                v, image, _, _ = samples["startup"][t]
+                                need(v == volume and image == fid, "unpaired physical snapshot")
+                            pending=(t,fid,1 if action == 2 else 5)
                         else:
                             name=st[""][0]
                             suffix=leaf[len(name):]
