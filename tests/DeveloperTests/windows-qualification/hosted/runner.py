@@ -17,6 +17,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import owner_preflight as checks
 from owner_preflight import need
+import controller
 from controller import exercise, inventory, ready
 from evidence import publication_test
 
@@ -480,5 +481,9 @@ if __name__ == "__main__":
             asyncio.run(run(sys.argv[1], Path(sys.argv[2])))
         print("VERIFIED", sys.argv[1].upper())
     except Exception:
-        print("HOLD", PHASE)
+        if PHASE == "OPEN_WRITER":
+            print("HOLD", PHASE, controller.writer_stage, controller.writer_clock,
+                  controller.writer_exit, controller.writer_native)
+        else:
+            print("HOLD", PHASE)
         sys.exit(1)
