@@ -572,7 +572,20 @@ function Assert-Owner {
 }
 function Assert-HostEvent([string]$event,[string]$writer) {
     $rows=@(foreach($file in Get-ChildItem -LiteralPath "$stateRoot\eventlog" -Filter '*.jsonl' -File) {
-        foreach($line in [IO.File]::ReadLines($file.FullName)) {
+        # Only live observations must coexist with the service's read/write segment.
+        $share=if ($event -ceq 'COMPONENT_STOPPED') { [IO.FileShare]::Read } else { [IO.FileShare]::ReadWrite }
+        $stream=[IO.File]::Open($file.FullName,[IO.FileMode]::Open,[IO.FileAccess]::Read,$share)
+        try {
+            # Snapshot the initial extent only. A record is complete only after its LF.
+            $length=$stream.Length
+            if (!$length) { continue }
+            Need ($length -le 16MB)
+            $bytes=[byte[]]::new($length)
+            $stream.ReadExactly($bytes,0,$bytes.Length)
+            Need ($bytes[-1] -eq 10)
+        } finally { $stream.Dispose() }
+        foreach($line in [Text.UTF8Encoding]::new($false,$true).GetString($bytes,0,$bytes.Length-1).Split([char]10)) {
+            Need (![string]::IsNullOrWhiteSpace($line))
             $row=ConvertFrom-Json -AsHashtable -InputObject $line
             if ($row.component -ceq 'LEDGER_SERVICE' -and $row.sink -ceq 'SERVICE' -and
                 $row.evidence_origin -ceq 'OBSERVED' -and $row.event -ceq $event) { $row }
