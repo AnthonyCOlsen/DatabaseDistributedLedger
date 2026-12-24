@@ -100,14 +100,20 @@ def phase(label):
 
 
 def records(path):
+    checks.writer_check = "LOG_DIRECTORY"
     checks.inspect(path, True)
     rows = []
     for leaf in sorted(path.glob("*.jsonl")):
+        checks.writer_check = "LOG_SEGMENT"
         checks.inspect(leaf)
+        checks.writer_check = "LOG_OPEN"
         with leaf.open("rb") as stream:
             for line in stream:
+                checks.writer_check = "LOG_COMPLETE"
                 need(line.endswith(b"\n"), "partial record")
+                checks.writer_check = "LOG_JSON"
                 rows.append(json.loads(line))
+    checks.writer_check = "LOG_SEQUENCE"
     return sorted(rows, key=lambda row: int(row["sequence"]))
 
 
@@ -288,14 +294,21 @@ class Lease:
             writer = self.host_id
             rows = await self.read(records, self.service_eventlog)
         else:
+            checks.writer_check = "LOG_READ"
             rows = await self.read(records, self.root / "eventlog")
+            checks.writer_check = "START_RECORDS"
             current = starts(rows)
+            checks.writer_check = "START_SET"
             need(self.prior[role] < current, "missing new component start")
+            checks.writer_check = "START_UNIQUE"
             writer, = current - self.prior[role]
+        checks.writer_check = "OBSERVATION"
         obs = Observation(data["pid"], str(data["started"]), exe, modules, assembly, writer,
                           tuple(rows), self.bound_location)
+        checks.writer_check = "PROCESS"
         need(obs.pid == pid and obs.incarnation and time.perf_counter() <= started + 300,
              "process attribution")
+        checks.writer_check = "ASSEMBLY"
         await self.read(self.verify_modules, role, obs)
         return obs
 
@@ -371,8 +384,11 @@ class Lease:
         start = self.clients[role]
         need(proc.returncode is None, "native client exited")
         obs = await self.observe(role, proc.pid, start)
+        checks.writer_check = "CLIENT_BINDING"
         need(proc.returncode is None and obs.executable == self.client, "native client binding")
+        checks.writer_check = "MODULES"
         await self.read(checks.reader_modules, obs.modules, self.package, self.files, self.runtime)
+        checks.writer_check = "READY"
         await self.read(checks.readiness_pair, obs.records, start, obs.writer_id, self.target,
                         obs.location, generation)
         if role == "writer":
@@ -499,4 +515,6 @@ if __name__ == "__main__":
                 print(controller.writer_bridge)
         else:
             print("HOLD", PHASE)
+            if PHASE == "LOG_WRITER":
+                print("WRITER_CHECK", checks.writer_check)
         sys.exit(1)
