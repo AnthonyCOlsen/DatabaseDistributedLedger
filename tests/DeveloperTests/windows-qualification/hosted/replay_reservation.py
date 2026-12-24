@@ -62,7 +62,30 @@ def exclusive(path, data):
     need(document(path, 2*1024*1024) == data, "input readback")
 
 
-async def finish_holder(proc, ready):
+def config_failure(rc, out, err, empty_header):
+    # Exact two-line stderr from an exited holder, before its first frame.
+    # No exception text, path, ACL principal or unverified suffix is relayed.
+    if not empty_header or rc != 1 or out or len(err) > 1024:
+        return None
+    lines = err.split(b"\r\n")
+    if len(lines) != 3 or lines[0] != b"HOLD RESERVATION CONFIG" or lines[2]:
+        return None
+    fields = lines[1].split(b" ")
+    if len(fields) != 4 or fields[:2] != [b"HOLD", b"CONFIG"]:
+        return None
+    points = set(b"""OPEN LOCAL_PATH STREAM_PATH IDENTITY ANCESTRY FILE_DIRECTORY FILE_DEVICE
+        FILE_OPEN FILE_INFO FILE_LINKS FILE_HANDLE_REPARSE HOOK_JSON HOOK_OBJECT HOOK_VERSION_TYPE
+        HOOK_VERSION HOOK_ARRAY HOOK_TYPE HOOK_NAME HOOK_UNIQUE HOOK_MEMBER HOOK_HAS_VERSION
+        HOOK_HAS_LIST HOOK_ENABLED""".split())
+    points.update(area + b"_" + check for area in (b"ROOT", b"ANCESTOR", b"PARENT", b"FILE")
+                  for check in b"""ATTRIBUTES REPARSE ACL_READ DESCRIPTOR OWNER_PRESENT OWNER_MATCH
+                      DACL DACL_PRESENT RULES WRITER_MATCH""".split())
+    if fields[2] in points and fields[3] in b"ACCESS_DENIED SECURITY JSON REJECTED IO MISSING OTHER".split():
+        return lines[1].decode("ascii")
+    return None
+
+
+async def finish_holder(proc, ready, *, empty_header=False):
     rc = await proc.wait()
     out = await proc.stdout.read(1)
     err = await proc.stderr.read(1025)
@@ -74,6 +97,10 @@ async def finish_holder(proc, ready):
     for line in err.splitlines():
         if line in messages:
             print(line.decode("ascii"))
+    detail = config_failure(rc, out, err, empty_header and not ready)
+    if detail:
+        print(detail, flush=True)
+        print("HOLDER EXITED_BEFORE_OWNERSHIP REGISTRY_NOT_REACHED", flush=True)
     need(ready and rc == 0 and out == err == b"", "reservation cleanup HOLD")
 
 
@@ -162,6 +189,7 @@ async def _holder(checkout, package, checks, config, approval, work):
         exe, "--windows-replay-reservation", root, pin, config, cwd=checks, close_fds=True,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         limit=4096)
+    header = None
     primary = scope = None
     try:
         async with asyncio.timeout_at(min(work, asyncio.get_running_loop().time()+30)):
@@ -180,7 +208,7 @@ async def _holder(checkout, package, checks, config, approval, work):
             else:
                 child.stdin.close()
                 async with asyncio.timeout(15):
-                    await finish_holder(child, False)
+                    await finish_holder(child, False, empty_header=header == b"")
                 raise RuntimeError("reservation ownership unconfirmed")
 
 

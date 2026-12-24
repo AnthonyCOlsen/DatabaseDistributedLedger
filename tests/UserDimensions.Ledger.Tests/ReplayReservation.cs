@@ -16,6 +16,8 @@ using UserDimensions.Ledger;
 internal static class ReplayReservation
 {
     static string stage = "ADMISSION";
+    static string predicate = "OPEN", reason = "REJECTED";
+    static void Mark(string code) => predicate = code;
     const string Value = "DisposableHost";
     const string Normal = "machine-ledger-service-v1", Trial = "machine-ledger-disposable-v1";
     const uint View64 = 0x0100, ReadKey = 0x20019, CreateChild = 4, SetValue = 2, Delete = 0x10000;
@@ -110,8 +112,9 @@ internal static class ReplayReservation
         Check(Path.IsPathFullyQualified(config) && Path.GetFullPath(config) == config &&
             Path.GetFileName(config) == "uddl.test.config.json");
         stage = "CONFIG";
-        using var file = ReplayTestConfig.OpenWindows(config);
-        Check(file is not null && ReplayTestLaunch.Enabled(file));
+        using var file = ReplayTestConfig.OpenWindows(config, Mark);
+        if (file is null) reason = "MISSING";
+        Check(file is not null && ReplayTestLaunch.Enabled(file, Mark));
         stage = "FRESH_AREAS";
         foreach (var area in Areas) Check(!Directory.EnumerateFileSystemEntries(Path.Combine(root, area)).Any());
     }
@@ -287,9 +290,23 @@ internal static class ReplayReservation
             Own(args[1]);
             return 0;
         }
-        catch (Exception)
+        catch (Exception ex)
         {
             Console.Error.WriteLine("HOLD RESERVATION " + stage);
+            if (stage == "CONFIG")
+            {
+                string category = ex switch
+                {
+                    UnauthorizedAccessException => "ACCESS_DENIED",
+                    System.Security.SecurityException => "SECURITY",
+                    JsonException => "JSON",
+                    InvalidDataException => "REJECTED",
+                    IOException => "IO",
+                    InvalidOperationException => reason,
+                    _ => "OTHER"
+                };
+                Console.Error.WriteLine($"HOLD CONFIG {predicate} {category}");
+            }
             return 1;
         }
     }

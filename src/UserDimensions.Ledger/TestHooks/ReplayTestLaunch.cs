@@ -32,31 +32,50 @@ internal static class ReplayTestLaunch
         catch { channel.Dispose(); throw; }
     }
 
-    internal static bool Enabled(Stream file)
+    internal static bool Enabled(Stream file, Action<string>? mark = null)
     {
+        mark?.Invoke("HOOK_JSON");
         using var doc = JsonDocument.Parse(file);
+        mark?.Invoke("HOOK_OBJECT");
         Require(doc.RootElement.ValueKind == JsonValueKind.Object);
         bool version = false, hooks = false, hold = false;
         foreach (var field in doc.RootElement.EnumerateObject())
         {
             if (field.NameEquals("version") && !version)
             {
-                Require(field.Value.ValueKind == JsonValueKind.Number && field.Value.GetRawText() == "1");
+                mark?.Invoke("HOOK_VERSION_TYPE");
+                Require(field.Value.ValueKind == JsonValueKind.Number);
+                mark?.Invoke("HOOK_VERSION");
+                Require(field.Value.GetRawText() == "1");
                 version = true;
             }
             else if (field.NameEquals("enabled_hooks") && !hooks)
             {
+                mark?.Invoke("HOOK_ARRAY");
                 Require(field.Value.ValueKind == JsonValueKind.Array);
                 foreach (var hook in field.Value.EnumerateArray())
                 {
-                    Require(hook.ValueKind == JsonValueKind.String && hook.GetString() == "REPLAY_HOLD" && !hold);
+                    mark?.Invoke("HOOK_TYPE");
+                    Require(hook.ValueKind == JsonValueKind.String);
+                    mark?.Invoke("HOOK_NAME");
+                    Require(hook.GetString() == "REPLAY_HOLD");
+                    mark?.Invoke("HOOK_UNIQUE");
+                    Require(!hold);
                     hold = true;
                 }
                 hooks = true;
             }
-            else throw new InvalidDataException("Unexpected replay test configuration member.");
+            else
+            {
+                mark?.Invoke("HOOK_MEMBER");
+                throw new InvalidDataException("Unexpected replay test configuration member.");
+            }
         }
-        Require(version && hooks);
+        mark?.Invoke("HOOK_HAS_VERSION");
+        Require(version);
+        mark?.Invoke("HOOK_HAS_LIST");
+        Require(hooks);
+        mark?.Invoke("HOOK_ENABLED");
         return hold;
     }
 

@@ -64,14 +64,19 @@ internal static class ReplayTestConfig
     }
 
     [SupportedOSPlatform("windows")]
-    internal static Stream? OpenWindows(string path)
+    internal static Stream? OpenWindows(string path, Action<string>? mark = null)
     {
-        Require(!path.StartsWith(@"\\", StringComparison.Ordinal) &&
-            !path.AsSpan(2).Contains(':'));
+        // Only the disposable test reservation supplies a diagnostic sink.
+        mark?.Invoke("LOCAL_PATH");
+        Require(!path.StartsWith(@"\\", StringComparison.Ordinal));
+        mark?.Invoke("STREAM_PATH");
+        Require(!path.AsSpan(2).Contains(':'));
+        mark?.Invoke("IDENTITY");
         using var identity = WindowsIdentity.GetCurrent();
         var principal = identity.User!.Value;
         var trusted = new HashSet<string> { principal, "S-1-5-18", "S-1-5-32-544",
             "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464" };
+        mark?.Invoke("ANCESTRY");
         var parent = new DirectoryInfo(Path.GetDirectoryName(path)!);
         var ancestors = new Stack<DirectoryInfo>();
         for (var dir = parent; dir is not null; dir = dir.Parent) ancestors.Push(dir);
@@ -79,17 +84,35 @@ internal static class ReplayTestConfig
         {
             foreach (var dir in ancestors)
             {
-                Require((File.GetAttributes(dir.FullName) & FileAttributes.ReparsePoint) == 0);
-                ValidateAcl(dir.GetAccessControl(), trusted, dir.FullName == parent.FullName, true);
+                bool immediate = dir.FullName == parent.FullName;
+                string area = immediate ? "PARENT" : dir == ancestors.Peek() ? "ROOT" : "ANCESTOR";
+                mark?.Invoke(area + "_ATTRIBUTES");
+                var attributes = File.GetAttributes(dir.FullName);
+                mark?.Invoke(area + "_REPARSE");
+                Require((attributes & FileAttributes.ReparsePoint) == 0);
+                mark?.Invoke(area + "_ACL_READ");
+                ValidateAcl(dir.GetAccessControl(), trusted, immediate, true, area, mark);
             }
+            mark?.Invoke("FILE_ATTRIBUTES");
             var attr = File.GetAttributes(path);
-            Require((attr & (FileAttributes.ReparsePoint | FileAttributes.Directory | FileAttributes.Device)) == 0);
+            mark?.Invoke("FILE_REPARSE");
+            Require((attr & FileAttributes.ReparsePoint) == 0);
+            mark?.Invoke("FILE_DIRECTORY");
+            Require((attr & FileAttributes.Directory) == 0);
+            mark?.Invoke("FILE_DEVICE");
+            Require((attr & FileAttributes.Device) == 0);
+            mark?.Invoke("FILE_OPEN");
             var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
             try
             {
-                Require(GetFileInformationByHandle(stream.SafeFileHandle, out var info) &&
-                    info.Links == 1 && (info.Attributes & (uint)FileAttributes.ReparsePoint) == 0);
-                ValidateAcl(stream.GetAccessControl(), trusted, true, false);
+                mark?.Invoke("FILE_INFO");
+                Require(GetFileInformationByHandle(stream.SafeFileHandle, out var info));
+                mark?.Invoke("FILE_LINKS");
+                Require(info.Links == 1);
+                mark?.Invoke("FILE_HANDLE_REPARSE");
+                Require((info.Attributes & (uint)FileAttributes.ReparsePoint) == 0);
+                mark?.Invoke("FILE_ACL_READ");
+                ValidateAcl(stream.GetAccessControl(), trusted, true, false, "FILE", mark);
                 return stream;
             }
             catch { stream.Dispose(); throw; }
@@ -99,19 +122,33 @@ internal static class ReplayTestConfig
     }
 
     [SupportedOSPlatform("windows")]
-    private static void ValidateAcl(FileSystemSecurity security, HashSet<string> trusted, bool immediate, bool directory)
+    private static void ValidateAcl(FileSystemSecurity security, HashSet<string> trusted, bool immediate, bool directory,
+                                    string area, Action<string>? mark)
     {
+        mark?.Invoke(area + "_DESCRIPTOR");
         var descriptor = new RawSecurityDescriptor(security.GetSecurityDescriptorBinaryForm(), 0);
-        Require(descriptor.Owner is not null && trusted.Contains(descriptor.Owner.Value) &&
-            descriptor.DiscretionaryAcl is not null && (descriptor.ControlFlags & ControlFlags.DiscretionaryAclPresent) != 0);
+        mark?.Invoke(area + "_OWNER_PRESENT");
+        var owner = descriptor.Owner;
+        Require(owner is not null);
+        mark?.Invoke(area + "_OWNER_MATCH");
+        Require(trusted.Contains(owner!.Value));
+        mark?.Invoke(area + "_DACL");
+        Require(descriptor.DiscretionaryAcl is not null);
+        mark?.Invoke(area + "_DACL_PRESENT");
+        Require((descriptor.ControlFlags & ControlFlags.DiscretionaryAclPresent) != 0);
         var writes = FileSystemRights.Delete | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership |
             FileSystemRights.WriteAttributes | FileSystemRights.WriteExtendedAttributes;
         if (directory) writes |= FileSystemRights.DeleteSubdirectoriesAndFiles;
         if (immediate) writes |= FileSystemRights.WriteData | FileSystemRights.AppendData;
+        mark?.Invoke(area + "_RULES");
         foreach (FileSystemAccessRule rule in security.GetAccessRules(true, true, typeof(SecurityIdentifier)))
             if (rule.AccessControlType == AccessControlType.Allow && (rule.PropagationFlags & PropagationFlags.InheritOnly) == 0 &&
                 ((rule.FileSystemRights & writes) != 0 || ((uint)rule.FileSystemRights & 0x50000000) != 0))
+            {
+                mark?.Invoke(area + "_WRITER_MATCH");
                 Require(trusted.Contains(rule.IdentityReference.Value));
+                mark?.Invoke(area + "_RULES");
+            }
     }
 
     [StructLayout(LayoutKind.Sequential)]
