@@ -22,8 +22,8 @@ jobs:
       run:
         shell: pwsh
     env:
-      SOURCE_SHA: 14a4d04688320ed24df0c60cc978315ce78b9f78
-      SOURCE_PARENT: 710d1e74268157026f550f45a74b969e2687fe92
+      SOURCE_SHA: 2817c0b2318f6612e188066513c7d215b55099fb
+      SOURCE_PARENT: ed5f7aeff32bfbc6ac725685dfc7fcec34b93492
       B07_SHA: 254cf13d587ac8b8ebf3c3fbf98a21571b700115
       BASE_SHA: c35d43651b3f92b613e7200b8dbe65670721c2b6
       PRODUCT_SHA: 5398f220efcfc7c835929eee133386d16b56e1cc
@@ -65,9 +65,9 @@ jobs:
           Pin "$($env:BASE_SHA)^{tree}" '7f0c75c26c396c2d925796fa1e481269fdc877aa'
           Pin "$($env:B07_SHA)^" $env:BASE_SHA
           Pin "$($env:B07_SHA)^{tree}" '93031018cac146e60acc7b0f3e2714e87d4b4e42'
-          Pin "$($env:SOURCE_PARENT)^{tree}" 'c5f69648155d10da31af58b9c2b99398176b685f'
+          Pin "$($env:SOURCE_PARENT)^{tree}" '754fa8a22dd04553d2ffac60aa22490c0905d4a1'
           Pin "$($env:SOURCE_SHA)^1" $env:SOURCE_PARENT
-          Pin "$($env:SOURCE_SHA)^{tree}" '2bc376ce51fe35b664f1098732262699cb10ec60'
+          Pin "$($env:SOURCE_SHA)^{tree}" '76a37b034e9d6cb986751d5139cb11722ed528bd'
           git merge-base --is-ancestor $env:B07_SHA $env:SOURCE_PARENT
           if ($LASTEXITCODE) { throw 'HOLD foreground ancestry' }
           # The seed is the same blob as c77e39e949549d529bc6f7440bef700207f31efa.
@@ -90,9 +90,10 @@ jobs:
           1a1d50edb655bebfd304e100da524aae4f0dbbe4f0ba220b88a1279616786bf0  src/UserDimensions.Ledger/Management/LedgerServiceManagement.cs
           41474cddd47ef2a33ddb7e6c1b1633d1157671d262c1b097a931d90e6ee42a42  src/UserDimensions.Ledger/Service/MutationDisposableHost.cs
           9c11e509c4b762b6177c96fa0ddb9c3e5f90d81e7e9a4ec532d8f36f88e71679  src/UserDimensions.Ledger/Storage/MutationServiceStorage.cs
-          d65c6c8ac034dd2fa6fa479f09dd7464ffb4444197b60acdacaf5e08475d88dd  src/UserDimensions.Ledger/TestHooks/ReplayTestConfig.cs
+          c1526937d65a8caa79d40179ba7c09fc6a645048f332602b7746047183a87448  src/UserDimensions.Ledger/TestHooks/ReplayTestConfig.cs
           5c6d6764436aa8db1e4cd730747a0b759151f76c568c24b2bca7ca81670cd0ff  src/UserDimensions.Ledger/TestHooks/ReplayTestHold.cs
           967f201b7fb2c67ac8bd2ff91d7ccafee7bb438349040707110284a3433269e4  src/UserDimensions.Ledger/TestHooks/ReplayTestLaunch.cs
+          4a733d8620c34ffbf4294bd915ecdc1ffa1a6513431cd36e5bfab1a7e90170e0  src/UserDimensions.Ledger/TestHooks/ReplayWindowsConfig.cs
           3b34de6830af9838c87990b8314e10b7e379d2cfd39be6b78ec82460fcd3fc5d  src/sqlite/src/sqlite.h.in
           5878a1d93f6551c7afc0b10df1de93bc29d73a0361ab8658079eae74604da31c  src/sqlite/tool/mksqlite3h.tcl
           c93e9f4fc83a0dc0c1c4dcc6f27749c5eb48161f0beae9a7f16b44debda61d42  tests/DeveloperTests/installed/client.c
@@ -100,7 +101,7 @@ jobs:
           c10a532f9105052224888bbd95e02edbfdaa70132771bd8e3433fbabf9996569  tests/DeveloperTests/windows-qualification/hosted/ClrRundown.cpp
           3db817efca1c039f490a824ed8b8cace1c5bd18e8c21e91c399d25790e097e2d  tests/DeveloperTests/windows-qualification/hosted/FreshDirectory.cs
           4c3b958e77b8b911e8a21733079ed97fa7f67eeb284ae676fd66156bb2c2b4a3  tests/DeveloperTests/windows-qualification/hosted/ReplayRundown.cpp
-          f5564bb141f16e8ed7ade0d05184bdb271cc1b7d9a9418e34e0837697d514c78  tests/DeveloperTests/windows-qualification/hosted/Run-ReplayFixture.ps1
+          28d61ab99bb8a2b25d4dee6512cc5f1cb5fa40516ca3b4bd4321abafc6fab276  tests/DeveloperTests/windows-qualification/hosted/Run-ReplayFixture.ps1
           decff56608f6dfda3f13a43b9938e077ead1e4c345332018f52be733d8510004  tests/DeveloperTests/windows-qualification/hosted/controller.py
           49aae2d73a69d6e2145b797691d84ad8224b7451e58cee5eab6de58726e6407b  tests/DeveloperTests/windows-qualification/hosted/evidence.py
           1b0ef20d1a715afea1196edad2832c2337996ae7e64aead45bfd74f6b6c82b54  tests/DeveloperTests/windows-qualification/hosted/owner_preflight.py
@@ -110,7 +111,7 @@ jobs:
           53c6d550e23a734f6b05ab25dd53faf778523331f9e9bef0396299a7d850121b  tests/DeveloperTests/windows-qualification/hosted/replay_lease.py
           bebc571319107ae4749c615b57a9c4ce4bd2266c8f56ae3bf20aad2230461149  tests/DeveloperTests/windows-qualification/hosted/replay_owner.py
           0099a9e480a1c54a5e6794125076078f04a13e43fbe6717cecda3fc6d77829e4  tests/DeveloperTests/windows-qualification/hosted/replay_predecessor.py
-          0160f757fb3398f26a94a869021ffbbe89b94c253a8cb44e25e7a05338a68240  tests/DeveloperTests/windows-qualification/hosted/replay_reservation.py
+          61ee140b70755242aa8c097edbb02ab711b4c577311410680d757797020c34a5  tests/DeveloperTests/windows-qualification/hosted/replay_reservation.py
           0120d8647a00173787785cbb1a3e4de3798faf335e82c3b8aaf9dcacaa654afa  tests/DeveloperTests/windows-qualification/hosted/replay_trial.py
           22fc31f4b5e951cffdf20de93597bc9e71d2db210081f116f039b30dd9c1cff8  tests/DeveloperTests/windows-qualification/hosted/runner.py
           62fb0c550005335c505598555f6ae1e44154993beb1ac9014d7676ca1bf8bf54  tests/DeveloperTests/windows-qualification/hosted/windows_channel.py

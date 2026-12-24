@@ -39,18 +39,31 @@ try {
     Add-Type -Path "$PSScriptRoot\FreshDirectory.cs"
     $root = Join-Path $temp ('uddl-replay-' + $env:GITHUB_RUN_ID)
     $config = Join-Path $temp ('uddl-config-' + $env:GITHUB_RUN_ID)
-    # Atomic CreateDirectoryW only. A collision stops the trial.
-    foreach ($path in $root,"$root\database","$root\registry","$root\service","$root\checkpoints",$config) {
-        [FreshDirectory]::Create($path,'Operator')
-        if (!(Get-Acl -LiteralPath $path).AreAccessRulesProtected) { throw 'unprotected root' }
-    }
-    $stage = 'CONFIG'
-    $bytes = [Text.Encoding]::ASCII.GetBytes('{"version":1,"enabled_hooks":["REPLAY_HOLD"]}')
-    $file = [IO.File]::Open("$config\uddl.test.config.json",'CreateNew','Write','None')
-    try { $file.Write($bytes,0,$bytes.Length); $file.Flush($true) } finally { $file.Dispose() }
-    $stage = 'OWNER'
-    & python -IB "$PSScriptRoot\replay_case.py" $case $Revision $BuildPin
-    if ($LASTEXITCODE) { throw 'trial' }
+    Add-Type -Path "$PWD\src\UserDimensions.Ledger\TestHooks\ReplayWindowsConfig.cs" -CompilerOptions '/define:UDDL_REPLAY_TEST,UDDL_REPLAY_FIXTURE_PARENT'
+    $custody = [UserDimensions.Ledger.ReplayConfigSupervisor]::new($temp)
+    try {
+        # Atomic CreateDirectoryW only. A collision stops the trial.
+        foreach ($path in $root,"$root\database","$root\registry","$root\service","$root\checkpoints",$config) {
+            [FreshDirectory]::Create($path,'Operator')
+            if (!(Get-Acl -LiteralPath $path).AreAccessRulesProtected) { throw 'unprotected root' }
+        }
+        $stage = 'CONFIG'
+        $bytes = [Text.Encoding]::ASCII.GetBytes('{"version":1,"enabled_hooks":["REPLAY_HOLD"]}')
+        $custody.Create($config, $bytes)
+        # The two independently created Operator directories must still agree.
+        $access = [Security.AccessControl.AccessControlSections]::Access
+        $operator = (Get-Acl -LiteralPath $root).GetSecurityDescriptorSddlForm($access)
+        $actual = Get-Acl -LiteralPath $config
+        if (!$actual.AreAccessRulesProtected -or $actual.GetSecurityDescriptorSddlForm($access) -cne $operator) {
+            throw 'config protection'
+        }
+        $custody.Verify()
+        $stage = 'OWNER'
+        & python -IB "$PSScriptRoot\replay_case.py" $case $Revision $BuildPin
+        if ($LASTEXITCODE) { throw 'trial' }
+        $stage = 'CONFIG'
+        $custody.Verify()
+    } finally { $custody.Dispose() }
     # Registry removal is verified by the holder. Synthetic files stay on
     # this single-use VM for runner disposal, including on uncertain cleanup.
 } catch {

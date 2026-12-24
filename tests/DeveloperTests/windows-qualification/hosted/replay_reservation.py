@@ -73,13 +73,13 @@ def config_failure(rc, out, err, empty_header):
     fields = lines[1].split(b" ")
     if len(fields) != 4 or fields[:2] != [b"HOLD", b"CONFIG"]:
         return None
-    points = set(b"""OPEN LOCAL_PATH STREAM_PATH IDENTITY ANCESTRY FILE_DIRECTORY FILE_DEVICE
-        FILE_OPEN FILE_INFO FILE_LINKS FILE_HANDLE_REPARSE HOOK_JSON HOOK_OBJECT HOOK_VERSION_TYPE
+    points = set(b"""OPEN LOCAL_PATH STREAM_PATH ANCESTRY FILE_WRITER_SCOPE
+        FILE_LINKS HOOK_JSON HOOK_OBJECT HOOK_VERSION_TYPE
         HOOK_VERSION HOOK_ARRAY HOOK_TYPE HOOK_NAME HOOK_UNIQUE HOOK_MEMBER HOOK_HAS_VERSION
         HOOK_HAS_LIST HOOK_ENABLED""".split())
     points.update(area + b"_" + check for area in (b"ROOT", b"ANCESTOR", b"PARENT", b"FILE")
-                  for check in b"""ATTRIBUTES REPARSE ACL_READ DESCRIPTOR OWNER_PRESENT OWNER_MATCH
-                      DACL DACL_PRESENT RULES WRITER_MATCH""".split())
+                  for check in b"""OPEN DISK INFO REPARSE DIRECTORY DEVICE IDENTITY LOCATION ACL_READ
+                      DESCRIPTOR OWNER_PRESENT DACL DACL_PRESENT RULES CONTINUITY""".split())
     if fields[2] in points and fields[3] in b"ACCESS_DENIED SECURITY JSON REJECTED IO MISSING OTHER".split():
         return lines[1].decode("ascii")
     return None
