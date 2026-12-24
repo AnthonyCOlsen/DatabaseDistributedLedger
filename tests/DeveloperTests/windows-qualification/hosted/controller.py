@@ -48,7 +48,38 @@ class StartupIncomplete(RuntimeError):
     pass
 
 
+# One writer per exercise process. Only the outer OPEN_WRITER hold may expose these labels.
+writer_stage = "LAUNCH"
+writer_native = "NO_RESULT"
+writer_clock = "CLOCK_0"
+writer_exit = "EXIT_X"
+OPEN_CODES = frozenset("PROJECTOR_UNAVAILABLE PROJECTOR_NOT_INSTALLED REPLAY_IN_PROGRESS REPLAY_RECOVERY_REQUIRED "
+                       "PROJECTION_RECOVERY_REQUIRED RECOVERY_REQUIRED REPLAY_REOPEN_REQUIRED PROJECTION_LEASE_UNRESOLVED "
+                       "SERVICE_BINDING_MISMATCH SERVICE_RESPONSE_INVALID SERVICE_OPERATION_REQUIRED "
+                       "EVENT_LOG_UNAVAILABLE EVENT_LOG_PERSISTENCE_FAILED AUTHENTICATION_FAILED NATIVE_TARGET_UNAVAILABLE".split())
+
+
+def native_open(prefix):
+    # Only complete records from the pinned native client's bounded stderr prefix.
+    rows = re.findall(rb"(?m)^native ([0-9]{1,2})/([0-9]{1,5}|-1) ([^\r\n]*)\r?\n", prefix)
+    if not rows or len(rows) > 2 or (len(rows) == 2 and rows[0][:2] != (b"5", b"5")):
+        return "NO_RESULT"
+    primary, extended, message = rows[-1]
+    rc, ext = int(primary), int(extended)
+    if rc > 28 or ext > 65535 or (ext != -1 and (ext & 255) != rc):
+        return "NO_RESULT"
+    code = "UNKNOWN"
+    if message == b"UDDL: native target unavailable":
+        code = "NATIVE_TARGET_UNAVAILABLE"
+    elif message.startswith(b"UDDL: "):
+        value = message[6:].partition(b".")[0].decode("ascii", "replace")
+        if value in OPEN_CODES:
+            code = value
+    return f"RC_{rc}_{ext if ext >= 0 else 'NONE'} {code}"
+
+
 async def diagnostics(stream, role):
+    global writer_native, writer_stage
     # Drain continuously. Keep only numeric codes and fixed, known tokens.
     prefix = bytearray()
     total = 0
@@ -57,6 +88,15 @@ async def diagnostics(stream, role):
             total += len(chunk)
             prefix.extend(chunk[:8192 - len(prefix)])
     finally:
+        if role == "writer":
+            writer_native = ("RC_14_14 PROJECTOR_UNAVAILABLE" if writer_stage == "PROJECTOR_UNAVAILABLE"
+                             else native_open(prefix))
+            if writer_stage == "CLOCK_READ":
+                match = re.search(rb"(?m)^client[.]c:([0-9]{1,3}): ", prefix)
+                if match:
+                    writer_stage = {92: "ARGUMENTS", 95: "DLL_LOAD", 97: "DLL_PATH",
+                                    99: "PATH_ENCODING", 100: "PATH_ENCODING",
+                                    34: "QPC", 35: "QPC"}.get(int(match[1]), writer_stage)
         codes = re.findall(rb"(?m)^native (\d{1,5}/\d{1,5}) ", prefix)[:16]
         tokens = [t for t in ("PROJECTOR_UNAVAILABLE", "REPLAY_IN_PROGRESS",
                                "REPLAY_CONNECTION_RETIRED", "EVENT_LOG_UNAVAILABLE")
@@ -67,6 +107,7 @@ async def diagnostics(stream, role):
 
 @asynccontextmanager
 async def supervise(proc, role):
+    global writer_exit
     drain = asyncio.create_task(diagnostics(proc.stderr, role))
     first = None
     try:
@@ -87,6 +128,8 @@ async def supervise(proc, role):
                     await asyncio.wait_for(proc.wait(), 10)
         except BaseException as error:
             secondary = error
+        if role == "writer" and proc.returncode in (0, 1, 2):
+            writer_exit = f"EXIT_{proc.returncode}"
         print(role, "exit", proc.returncode)
         try:
             await asyncio.wait_for(drain, 5)
@@ -112,6 +155,7 @@ async def message(proc, command=None, *, timeout=60):
 
 @asynccontextmanager
 async def client(lease, mode):
+    global writer_stage, writer_clock
     earliest = await lease.before_client(mode)
     # The lease verifies the fresh synthetic target, package, and isolated client
     # directory before either process starts. No fallback to a system SQLite.
@@ -121,6 +165,8 @@ async def client(lease, mode):
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE)
     async with supervise(proc, mode):
+        if mode == "writer":
+            writer_stage = "CLOCK_READ"
         # Native QPC timestamp sampled at the first OPEN, never reset on reconstruction.
         # The marker is sent AFTER sqlite3_open_v2 returns. Until then the
         # real start is unknown. Bound collection by the controller deadline,
@@ -130,13 +176,18 @@ async def client(lease, mode):
                 marker = await message(proc, timeout=None)
         except TimeoutError as error:
             raise StartupIncomplete("controller deadline before native OPEN clock") from error
+        if mode == "writer":
+            writer_stage = "CLOCK_CHECK"
         deadline = lease.first_open(mode, earliest, marker)
+        if mode == "writer":
+            writer_clock = "CLOCK_1"
         yield proc, deadline
         proc.stdin.close()
         check(await asyncio.wait_for(proc.wait(), 30) == 0, "native shutdown")
 
 
 async def manage(lease, *args, timeout=45):
+    global writer_stage
     proc = await asyncio.create_subprocess_exec(
         str(lease.package / "ledgerctl.exe"), "--instance-root", str(lease.root), *args,
         cwd=lease.package, stdin=asyncio.subprocess.DEVNULL,
@@ -150,6 +201,8 @@ async def manage(lease, *args, timeout=45):
             await proc.wait()
     reply = json.loads(raw)
     if proc.returncode or not reply.get("ok"):
+        if writer_stage in ("INITIAL_STATUS", "RECONSTRUCT_STATUS"):
+            writer_stage = "STATUS_REPLY"
         code = reply.get("code")
         print(args[0], code if code in ("REPLAY_IN_PROGRESS", "PROJECTOR_UNAVAILABLE",
               "SERVICE_OPERATION_REQUIRED", "PROJECTION_RECOVERY_REQUIRED") else "REDACTED")
@@ -166,6 +219,7 @@ def startup_remaining(deadline):
 
 
 async def ready(lease, count, rid=None, *, startup_deadline=None):
+    global writer_stage
     args = ("--replay-id", rid) if rid else ()
     budget = 240 if startup_deadline is None else startup_remaining(startup_deadline)
     async with asyncio.timeout(budget):
@@ -174,6 +228,8 @@ async def ready(lease, count, rid=None, *, startup_deadline=None):
             state = await manage(lease, "status", *args, timeout=poll)
             p = state["projection"]
             cp = p["applied_checkpoint"]
+            if startup_deadline is not None and p["state"] == "failed":
+                writer_stage = "PROJECTION_FAILED"
             check(p["state"] != "failed", "projection failed")
             completed = True
             if rid:
@@ -198,6 +254,7 @@ async def startup_window(deadline):
 
 
 async def exercise(lease, batches):
+    global writer_stage
     check(os.name == "nt" and lease.root.is_absolute() and lease.package.is_absolute() and
           lease.client.is_absolute() and lease.root.name == "ABC", "Windows synthetic ABC only")
     check(lease.target["instance_root"] == str(lease.root) and
@@ -208,15 +265,22 @@ async def exercise(lease, batches):
           == lease.target["genesis_sha512"], "fresh synthetic genesis required")
     async with client(lease, "writer") as (writer, deadline):
         async with startup_window(deadline):
+            writer_stage = "FIRST_RESPONSE"
             start = await message(writer, timeout=startup_remaining(deadline))
             if start == "startup 14/14 PROJECTOR_UNAVAILABLE":
+                writer_stage = "PROJECTOR_UNAVAILABLE"
                 print("INCOMPLETE", start)
                 raise StartupIncomplete(start)
             if start == "reconstruct":
+                writer_stage = "RECONSTRUCT_STATUS"
                 await ready(lease, 0, startup_deadline=deadline)
+                writer_stage = "REOPEN_RESPONSE"
                 start = await message(writer, "ready", timeout=startup_remaining(deadline))
+            writer_stage = "OPEN_CHECK"
             check(start == "opened", "authenticated open")
+            writer_stage = "INITIAL_STATUS"
             initial = await ready(lease, 0, startup_deadline=deadline)
+            writer_stage = "CLIENT_EXIT"
             await lease.require_client("writer", writer, initial["generation"])
         cfg = await manage(lease, "config", "set", "--name", "projection_delay_seconds", "--value", "0")
         check(cfg["durable"] and cfg["projection"]["projection_delay_seconds"] == 0, "projection delay")
