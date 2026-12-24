@@ -17,6 +17,7 @@ def need(condition, why):
 
 # Windows SDK FILE_NOTIFY_EXTENDED_INFORMATION. Require native extended IDs,
 # not a guess based on timing or the order of two independent directory streams.
+EXPANDED = 4 * 32 * 1024**2
 _HEADER = Struct("<II48xI4xQQI")
 _STAGE = re.compile(r"\.uddl-projection-[0-9a-f]{32}\.stage")
 _ADDED, _REMOVED, _OLD, _NEW = 1, 2, 4, 5
@@ -79,7 +80,8 @@ def placement(data_id, roots, observed, final_images):
         need(phase_index <= index, "interval regression")
         phase_index = index
         total += len(raw)
-        need(total <= 32 * 1024 * 1024, "capture budget")
+        # Derived records are streamed and shorter than their original frames.
+        need(total <= EXPANDED, "capture budget")
         for action, fid, parent, directory, parts in decode(raw):
             events += 1
             need(events <= 200000, "event budget")

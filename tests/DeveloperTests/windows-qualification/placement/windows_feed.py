@@ -4,9 +4,13 @@ one manual-reset event HANDLE for this operation only. See HANDOFF.md.
 """
 import ctypes as c
 import os
+from collections import deque
+from hashlib import sha256
+from io import BytesIO
+import zlib
 from time import monotonic
 
-from observations import Incomplete, need
+from observations import Incomplete, decode, need, EXPANDED
 
 D = c.c_uint32
 H = c.c_void_p
@@ -65,6 +69,47 @@ class Native:
             need(c.get_last_error() == NOT_FOUND, "cancel unresolved")
 
 
+PHYSICAL = 32 * 1024**2
+EVENTS = 200000
+# Framed expansion limit, never an allocation. Allows four times the physical
+# budget (about 671 framed bytes per event at the full event ceiling).
+
+
+
+def frames(source):
+    """Strict single zlib stream. No unbounded read, flush or expanded copy."""
+    decoder = zlib.decompressobj()
+    pending = bytearray()
+    physical = expanded = count = 0
+    while chunk := source.read(SIZE):
+        physical += len(chunk)
+        need(physical <= PHYSICAL and not decoder.eof, "oversized or trailing archive")
+        while chunk:
+            before = len(chunk)
+            try:
+                piece = decoder.decompress(chunk, SIZE)
+            except zlib.error:
+                raise Incomplete("corrupt archive") from None
+            chunk = decoder.unconsumed_tail
+            need(not decoder.unused_data and (piece or len(chunk) < before), "damaged stream")
+            expanded += len(piece)
+            need(expanded <= EXPANDED, "expansion cap")
+            pending.extend(piece)
+            offset = 0
+            while len(pending) - offset >= 4:
+                n = int.from_bytes(pending[offset:offset+4], "little")
+                need(0 < n <= SIZE, "damaged stream")
+                end = offset + 4 + n
+                if end > len(pending):
+                    break
+                count += 1
+                need(count <= EVENTS, "raw event budget")
+                yield bytes(pending[offset+4:end])
+                offset = end
+            del pending[:offset]
+    need(decoder.eof and not pending and count, "incomplete archive")
+
+
 class Feed:
     """One serial pump in a dedicated collector, a single outstanding read.
     Keep the collector, buffers and handles alive until positively drained.
@@ -73,7 +118,22 @@ class Feed:
     def __init__(self, api, deadline):
         self.api, self.deadline = api, deadline
         self.state = "new"
-        self.buffers, self.total = [], 0
+        # A bounded compressed spool. Persist unchanged outside work after drain.
+        self.archive = BytesIO()
+        self.encoder = zlib.compressobj(1)
+        self.raw_hash = sha256()
+        self.count = self.total = self.events = 0
+        self.tail = deque(maxlen=16)
+
+    def _limit(self, label, incoming):
+        if not hasattr(self, "cap"):
+            self.cap = (label, self.count, self.total, self.events, self.archive.tell(), incoming)
+        raise Incomplete("observer cap")
+
+    def _write(self, block):
+        if self.archive.tell() + len(block) > PHYSICAL:
+            self._limit("BYTES", len(block))
+        need(self.archive.write(block) == len(block), "short archive write")
 
     def start(self):
         need(self.state == "new" and monotonic() < self.deadline, "observer start")
@@ -83,9 +143,25 @@ class Feed:
 
     def _save(self, data):
         need(type(data) is bytes and 0 < len(data) <= SIZE, "invalid completion")
-        need(len(self.buffers) < 32768 and self.total + len(data) <= 32*1024*1024, "observer cap")
-        self.buffers.append(data)
-        self.total += len(data)
+        # Every completion must contain at least one event. Never coalesce.
+        if self.count >= EVENTS:
+            self._limit("COUNT", len(data))
+        if self.total + 4 + len(data) > EXPANDED:
+            self._limit("EXPANDED", len(data))
+        framed = len(data).to_bytes(4, "little") + data
+        self._write(self.encoder.compress(framed))
+        self.raw_hash.update(framed)
+        self.count += 1
+        self.total += len(framed)
+        self.tail.append(data)
+        markers = []
+        for record in decode(data):
+            if self.events == EVENTS:
+                self._limit("EVENTS", len(data))
+            self.events += 1
+            if len(record[-1]) == 1:
+                markers.append(record)
+        return markers
 
     def service(self):
         need(self.state == "armed", "observer inactive")
@@ -93,13 +169,16 @@ class Feed:
         need(left > 0, "observer deadline")
         self.state = "waiting"
         data = self.api.collect(min(50, int(1000*left)))
+        markers = ()
         if data is not None:
-            self.state = "completed"
-            self._save(data)
+            # Native.collect copied the completion before reuse of the OS buffer.
+            self.state = "arming"
             self.api.arm()
+            self.state = "armed"
+            markers = self._save(data)
         self.state = "armed"
         need(monotonic() <= self.deadline, "late observation")
-        return len(self.buffers)  # not a phase boundary or a readiness indication
+        return markers
 
     def finish(self, cleanup_deadline):
         # Call only after the owner fences all writers and obtains the final
@@ -115,5 +194,7 @@ class Feed:
                 self.state = "drained"
                 if data is not False:
                     self._save(data)
+                self._write(self.encoder.flush())
+                self.encoder = None
                 need(monotonic() <= cleanup_deadline, "late observer shutdown")
-                return tuple(self.buffers)
+                return

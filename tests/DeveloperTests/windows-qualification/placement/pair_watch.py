@@ -5,14 +5,14 @@ import os
 from pathlib import Path
 import sys
 import time
-from types import SimpleNamespace
 from uuid import UUID
 
 HERE = Path(__file__).resolve().parent
 if __name__ == "__main__":
     sys.path.insert(0, str(HERE))
 import owner_preflight as checks
-from observations import Incomplete, need
+from observations import Incomplete, decode, need
+from windows_feed import PHYSICAL, EXPANDED, EVENTS
 from ntfs_pair import Watch, ORDER, replay, FS, sample
 
 
@@ -55,9 +55,9 @@ async def mark(root, phase):
 def preserve(directory, watch, result):
     with (directory / "stream.bin").open("xb") as output:
         if watch.feed:
-            for raw in watch.feed.buffers:
-                output.write(len(raw).to_bytes(4, "little"))
-                output.write(raw)
+            need(not watch.thread or not watch.thread.is_alive(), "observer thread unresolved")
+            with watch.feed.archive.getbuffer() as stream:
+                need(len(stream) <= PHYSICAL and output.write(stream) == len(stream), "short archive write")
     with (directory / "cuts.json").open("x", encoding="ascii") as output:
         json.dump(dict(root=directory.parent.name, result=result, fences=watch.fences, keys=getattr(watch,"keys",None),
                        probes=watch.probes, state=getattr(watch.feed,"state",None)), output)
@@ -67,17 +67,9 @@ def verify_archive(root):
     directory = box(root)
     for path in ("stream.bin","cuts.json"):
         checks.inspect(directory / path)
-        need((directory / path).stat().st_size <= 36*1024**2, "oversized evidence")
+        need((directory / path).stat().st_size <= (PHYSICAL if path == "stream.bin" else 36*1024**2), "oversized evidence")
     saved = json.loads((directory / "cuts.json").read_bytes())
     need(saved["root"] == root.name and saved["result"] and saved["state"] == "drained", "trace scope")
-    buffers = []
-    with (directory / "stream.bin").open("rb") as source:
-        while head := source.read(4):
-            n = int.from_bytes(head, "little")
-            need(len(head)==4 and 0<n<=65536 and len(buffers)<32768, "damaged stream")
-            buffers.append(source.read(n))
-            need(len(buffers[-1]) == n, "short read")
-    raw = SimpleNamespace(buffers=buffers, state=saved["state"], total=sum(map(len,buffers)))
     keys = saved["keys"]
     samples = {}
     previous = 0
@@ -94,7 +86,8 @@ def verify_archive(root):
         else:
             need(not first[1] and not first[2], "prior activity")
     need(json.loads(json.dumps(sample(fs, root / "work", True))) == second, "terminal identities")
-    result = replay(raw, list(map(tuple,saved["fences"])), *keys, samples)
+    with (directory / "stream.bin").open("rb") as source:
+        result = replay(source, list(map(tuple,saved["fences"])), *keys, samples)
     need(json.loads(json.dumps(result)) == saved["result"], "reduction mismatch")
     return samples
 
@@ -102,6 +95,8 @@ def verify_archive(root):
 # Only exact fixture predicates can produce a named reason. Never print an
 # exception, path, file name, notification, receipt or arbitrary OS value.
 _REASONS = {s: s.upper().replace(" ", "_").replace("-", "_").replace("/", "_") for s in (
+    "oversized or trailing archive", "corrupt archive", "damaged stream", "expansion cap",
+    "raw event budget", "incomplete archive", "short archive write", "capture mismatch",
     "watch scope", "stale trace", "mailbox format", "local path", "redirected path",
     "directory required", "ordinary distinct file required", "Windows x64", "watch budget",
     "watch reuse", "watch drift", "manual event", "unbound handles", "observer start",
@@ -122,6 +117,32 @@ _REASONS = {s: s.upper().replace(" ", "_").replace("-", "_").replace("/", "_") f
     "stage not settled", "misplaced companion", "probe continuity", "marker identity",
     "terminal identities", "reduction mismatch", "trace scope", "ambiguous fence",
 )}
+
+
+def report_cap(feed):
+    cap = getattr(feed, "cap", None)
+    if type(cap) is not tuple or len(cap) != 6:
+        return
+    label, count, total, events, physical, incoming = cap
+    if type(label) is not str or label not in ("COUNT", "BYTES", "EVENTS", "EXPANDED"):
+        return
+    if not all(type(n) is int and 0 <= n <= top for n, top in
+               zip(cap[1:], (EVENTS, EXPANDED, EVENTS, PHYSICAL, 2*65536))):
+        return
+    print("WATCH_CAP", label, "BUFFERS", count, "FRAMED", total, "EVENTS", events,
+          "PHYSICAL", physical, "INCOMING", incoming, flush=True)
+    # At most 1 MiB. This diagnostic sample never contributes to a verdict.
+    tail = tuple(feed.tail)
+    counts = dict(ROOT=0, DATA=0, STATE=0, SERVICE=0, CHECKPOINTS=0, OTHER=0)
+    for raw in tail:
+        for *_, path in decode(raw):
+            if len(path) == 1:
+                counts["ROOT"] += 1
+            elif path[0] in ("data", "state", "service", "checkpoints"):
+                counts[path[0].upper()] += 1
+            else:
+                counts["OTHER"] += 1
+    print("WATCH_TAIL BUFFERS", len(tail), *(v for item in counts.items() for v in item), flush=True)
 
 
 def report(watch, phase, operation, error):
@@ -146,6 +167,8 @@ def report(watch, phase, operation, error):
                 "ABORT_DRAIN", "FINISH", "PRESERVE", "ARCHIVE", "CLOSE_ACK"):
             operation = "UNKNOWN"
         print("WATCH_HOLD", cut, operation, source, reason, feed, flush=True)
+        if reason == "OBSERVER_CAP":
+            report_cap(watch.feed)
     except BaseException:
         pass  # Never replace the original failure or prevent cleanup.
 

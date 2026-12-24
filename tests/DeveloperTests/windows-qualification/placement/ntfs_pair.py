@@ -8,10 +8,9 @@ import os
 from pathlib import Path
 from threading import Thread, Event, Condition
 from time import monotonic
-from types import SimpleNamespace
 from uuid import uuid4
 
-from windows_feed import Native, Feed, D, H
+from windows_feed import Native, Feed, D, H, frames, EVENTS
 from observations import need, decode, _HEADER
 from paired_trace import check, distinct, CUTS, NAMES
 
@@ -19,55 +18,54 @@ ORDER = ("armed",) + CUTS
 HELD = set()    # Prevent freeing unresolved OVERLAPPED or handles on error.
 
 
-def digest(stream):
-    h = sha256()
-    for raw in stream:
-        h.update(len(raw).to_bytes(4, "little"))
-        h.update(raw)
-    return h.hexdigest()
-
-
-def replay(raw, fences, work_id, volume, parent, roots, samples):
-    """Recompute ordered data-relative views from ORIGINAL work-relative buffers.
-    Only the action, type, IDs and relative name are input to the QAC08 parser.
-    Return a source coordinate per derived record, never label a view as raw.
-    """
-    need(raw.state == "drained" and type(raw.buffers) is list and
-         0 < len(raw.buffers) <= 32768 and
-         0 < raw.total == sum(map(len, raw.buffers)) <= 32*1024**2, "raw drain")
+def replay(source, fences, work_id, volume, parent, roots, samples):
+    """Stream original frames into both reducers. Only coordinates survive."""
     need(tuple(k for k, _, _ in fences) == ORDER and
          len(set(n for _, n, _ in fences)) == len(ORDER) and
          distinct([work_id, parent] + [i for _, _, i in fences] +
                   [i for v in roots.values() for i in v]), "fence identities")
-    index = start = count = 0
-    parts, cuts, source, markers = [], [], [], []
-    for b, buf in enumerate(raw.buffers):
-        for j, (action, fid, base, directory, path) in enumerate(decode(buf)):
-            count += 1
-            need(count <= 200000, "raw event budget")
-            if len(path) == 1:
-                need(index < len(ORDER) and action == 1 and not directory and
-                     base == work_id and fences[index][1:] == (path[0], fid), "root or marker drift")
-                markers.append((b, j))
-                if index:
-                    cuts.append((ORDER[index], start, len(parts), digest(parts[start:])))
-                start = len(parts)
-                index += 1
-            elif path[0] == "data":
-                need(0 < index < len(ORDER), "data outside fences")
-                need(fid not in {work_id, *(i for _, _, i in fences)}, "cross-linked marker")
-                name = "\\".join(path[1:]).encode("utf-16-le")
-                parts.append(_HEADER.pack(0, action, 16 if directory else 0, fid, base, len(name)) + name)
-                source.append((b, j))
-            else:
-                need(path[0] in ("state", "service", "checkpoints") and
-                     not any(".dldb" in p.casefold() or p.casefold().startswith(".uddl-projection-")
-                             for p in path), "unexpected work sibling or misplaced image")
-    need(index == len(ORDER), "missing marker")
-    view = SimpleNamespace(state="drained", buffers=parts, total=sum(map(len, parts)))
-    answer = check(view, cuts, volume, parent, roots, samples)
-    return dict(count=count, raw_digest=digest(raw.buffers), fences=markers,
-                cuts=cuts, sources=source, checked=answer)
+    cuts, coords, markers = [], [], []
+    original = sha256()
+    count = 0
+
+    def records():
+        nonlocal count
+        index = start = 0
+        phase = sha256()
+        for b, buf in enumerate(frames(source)):
+            original.update(len(buf).to_bytes(4, "little"))
+            original.update(buf)
+            for j, (action, fid, base, directory, path) in enumerate(decode(buf)):
+                count += 1
+                need(count <= EVENTS, "raw event budget")
+                if len(path) == 1:
+                    need(index < len(ORDER) and action == 1 and not directory and
+                         base == work_id and fences[index][1:] == (path[0], fid), "root or marker drift")
+                    markers.append((b, j))
+                    if index:
+                        cuts.append((ORDER[index], start, len(coords), phase.hexdigest()))
+                        yield None
+                    start = len(coords)
+                    phase = sha256()
+                    index += 1
+                elif path[0] == "data":
+                    need(0 < index < len(ORDER), "data outside fences")
+                    need(fid not in {work_id, *(i for _, _, i in fences)}, "cross-linked marker")
+                    name = "\\".join(path[1:]).encode("utf-16-le")
+                    part = _HEADER.pack(0, action, 16 if directory else 0, fid, base, len(name)) + name
+                    phase.update(len(part).to_bytes(4, "little"))
+                    phase.update(part)
+                    coords.append((b, j))
+                    yield part
+                else:
+                    need(path[0] in ("state", "service", "checkpoints") and
+                         not any(".dldb" in p.casefold() or p.casefold().startswith(".uddl-projection-")
+                                 for p in path), "unexpected work sibling or misplaced image")
+        need(index == len(ORDER), "missing marker")
+
+    answer = check(records(), cuts, volume, parent, roots, samples)
+    return dict(count=count, raw_digest=original.hexdigest(), fences=markers,
+                cuts=cuts, sources=coords, checked=answer)
 
 
 class FS:
@@ -189,18 +187,13 @@ class Watch:
             with self.cv:
                 self.armed = True
                 self.cv.notify_all()
-            last = 0
             while not self.stop.is_set():
-                end = self.feed.service()
-                for raw in self.feed.buffers[last:end]:
-                    for action, fid, base, directory, path in decode(raw):
-                        if len(path) == 1:
-                            need(action == 1 and base == self.keys[0] and not directory, "root mutation")
-                            with self.cv:
-                                need(len(self.seen) < len(ORDER), "marker count")
-                                self.seen.append((path[0], fid))
-                                self.cv.notify_all()
-                last = end
+                for action, fid, base, directory, path in self.feed.service():
+                    need(action == 1 and base == self.keys[0] and not directory, "root mutation")
+                    with self.cv:
+                        need(len(self.seen) < len(ORDER), "marker count")
+                        self.seen.append((path[0], fid))
+                        self.cv.notify_all()
         except BaseException as e:
             fail(e)
         finally:
@@ -283,6 +276,10 @@ class Watch:
         for _, name, i in self.fences:
             need(self.fs.identity(self.work / name) == (self.keys[1], i) and
                  (self.work / name).stat().st_size == 0, "changed fence")
-        result = replay(self.feed, self.fences, *self.keys, self.samples)
+        need(self.feed.state == "drained" and self.feed.encoder is None, "raw drain")
+        self.feed.archive.seek(0)
+        result = replay(self.feed.archive, self.fences, *self.keys, self.samples)
+        need(result["raw_digest"] == self.feed.raw_hash.hexdigest() and
+             result["count"] == self.feed.events, "capture mismatch")
         need(monotonic() < self.cleanup, "late drain")
         return result
