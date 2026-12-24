@@ -1,5 +1,5 @@
 #!/bin/bash
-# From the repository root: bash tests/DeveloperTests/installed/run-linux.sh IMAGE startup|publication|replay|replay-interrupted|replay-before|replay-after|optional0|optional1|optional2|shared
+# From the repository root: bash tests/DeveloperTests/installed/run-linux.sh IMAGE startup|publication|history|replay|replay-interrupted|replay-before|replay-after|optional0|optional1|optional2|shared
 set -euo pipefail
 # Opt in with: bash tests/DeveloperTests/installed/run-linux.sh IMAGE publication /absolute/nuget/packages
 cache=
@@ -7,8 +7,8 @@ if [[ $# == 3 && $2 == publication && $3 == /* ]]; then
     cache=$3
     set -- "$1" "$2"
 fi
-if [[ $# != 2 || ( "$2" != startup && "$2" != publication && "$2" != replay && "$2" != replay-interrupted && "$2" != replay-before && "$2" != replay-after && "$2" != shared && "$2" != optional[012] ) ]]; then
-    echo "Usage: bash $0 CACHED_IMAGE startup|publication|replay|replay-interrupted|replay-before|replay-after|optional0|optional1|optional2|shared" >&2
+if [[ $# != 2 || ( "$2" != startup && "$2" != publication && "$2" != history && "$2" != replay && "$2" != replay-interrupted && "$2" != replay-before && "$2" != replay-after && "$2" != shared && "$2" != optional[012] ) ]]; then
+    echo "Usage: bash $0 CACHED_IMAGE startup|publication|history|replay|replay-interrupted|replay-before|replay-after|optional0|optional1|optional2|shared" >&2
     exit 2
 fi
 test -f UserDimensions.Ledger.slnx

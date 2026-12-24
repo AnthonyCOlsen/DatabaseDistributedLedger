@@ -98,7 +98,60 @@ def check_layout(*roots, live=True):
     check(set(parent.iterdir()) == expected, "unexpected database sibling")
 
 
-def provision(replay):
+def history_events():
+    # 1.03 events. The two offline updates change (-1, old) to (0, red).
+    # Inserting the missing update in canonical order yields (1, red).
+    # Arrival order yields (1, bad), ignoring it leaves (0, red).
+    table, row = uuid4().bytes, uuid4().bytes
+    i, t, v = sorted(uuid4().bytes for _ in range(3))
+    yield (b"\x10" + table + b"\x07samples\x03" + i + b"\x01i\x07INTEGER\x01\x00" +
+           t + b"\x01t\x04TEXT\x01\x00" + v + b"\x01v\x04BLOB\x01\x00")
+    for key, number, label, blob in ((row, -1, b"old", b"\x00\x01\xff"),
+                                     (uuid4().bytes, 2, b"green", b"\x02\x00\x03"),
+                                     (uuid4().bytes, 3, b"blue", b"\x04\x05\x00")):
+        zigzag = (number << 1) ^ (number >> 63)
+        yield (b"\x01" + table + key + b"\x03" + i + bytes([1, zigzag]) +
+               t + bytes([3, len(label)]) + label + v + b"\x04\x03" + blob)
+    update = b"\x02" + table + row
+    yield update + b"\x01" + i + b"\x01\x00"
+    yield update + b"\x02" + i + b"\x01\x02" + t + b"\x03\x03bad"
+    yield update + b"\x01" + t + b"\x03\x03red"
+
+
+def prepare_history(history, identity):
+    # Generate only synthetic originals with the packaged standalone master
+    # before installation. No second server, copied private key or clock override.
+    source = Path("/data/src/origin")
+
+    def issue(*args):
+        return run_json([DOTNET, CLI, "--instance-root", source, *args], **APP)["data"]
+
+    master = issue("instance", "init")
+    genesis = issue("ledger", "init")
+    ledger = genesis["ledger_id_hex"]
+    check(master["durable"] and genesis["binding_durable"] and genesis["durable"] and
+          master["public_key_hex"] == ledger != identity["public_key_hex"], "source master")
+    original, = (source / "BLK").rglob("*.BLK")
+    history.append((original, original.read_bytes()))
+    event = source.parent / "input.event"
+    for body in history_events():
+        sp.run(["tee", event], input=body, stdout=sp.DEVNULL, check=True, timeout=10, **APP)
+        result = issue("block", "publish", "--event-file", event)
+        path = Path(result["path"])
+        block = path.read_bytes()
+        check(result["durable"] and result["authorization"] == "authorized" and
+              result["sha512"] == hashlib.sha512(block).hexdigest() and
+              block[162:-64] == b"\x00" + body and
+              history[-1][1][50:58] < block[50:58], "expected strictly ordered signed fixture")
+        history.append((path, block))
+    joined = manage("ledger", "join", "--ledger-id", ledger, "--genesis-sha512",
+                    genesis["genesis_sha512"], "--genesis-file", original)
+    check(identity["durable"] and joined["binding_durable"] and joined["ledger_id_hex"] == ledger and
+          joined["genesis_sha512"] == genesis["genesis_sha512"], "replica binding")
+    return joined
+
+
+def provision(replay, history=None):
     # This scenario is never an installer for the developer's own system.
     check(Path("/.dockerenv").exists() and os.getuid() == 0 and UID != 0, "container only")
     check(READER.pw_uid not in (0, UID) and READER.pw_gid > 0, "distinct non-root reader required")
@@ -111,9 +164,12 @@ def provision(replay):
             "/run/uddl/private/normal-host.lock"], check=True)
     Path("/data/deployment").mkdir()
     identity = manage("instance", "init")
-    genesis = manage("ledger", "init")
-    check(identity["durable"] and genesis["binding_durable"] and genesis["durable"] and
-          identity["public_key_hex"] == genesis["ledger_id_hex"], "local master binding")
+    if history is not None:
+        genesis = prepare_history(history, identity)
+    else:
+        genesis = manage("ledger", "init")
+        check(identity["durable"] and genesis["binding_durable"] and genesis["durable"] and
+              identity["public_key_hex"] == genesis["ledger_id_hex"], "local master binding")
     # Only this disposable installation. Use the packaged verifier's exact
     # named-reader ACL encoding, never a group grant or a copied signing key.
     acl = runpy.run_path(str(INSTALL / "install-linux.py"))["wal_acl"]
@@ -234,10 +290,10 @@ def projected(target, count, end, rid=None):
         time.sleep(min(0.25, remaining(end)))
 
 
-def signed_history(target):
+def signed_history(target, replica=False):
     # The isolated master signed all blocks. Check the original 1.03 envelopes
     # with OpenSSL independently of the SQLite projection.
-    key = bytes.fromhex(target["public_key_hex"])
+    key = bytes.fromhex(target["ledger_id_hex" if replica else "public_key_hex"])
     blocks = sorted(p.read_bytes() for p in (ROOT / "BLK").rglob("*.BLK"))
     history = {}
     check(any(hashlib.sha512(b).hexdigest() == target["genesis_sha512"] for b in blocks), "genesis")
@@ -754,12 +810,121 @@ def publication_test(target, service, effects):
     print("Substituted ACK ID rejected")
 
 
-def exercise(target, channel, mode, interruption=None, point=None):
+def check_import(result, guid, block):
+    expected = dict(index=0, ledger_id_hex=block[2:34].hex(), block_guid=guid,
+                    sha512=hashlib.sha512(block).hexdigest(), status="retained",
+                    reason="AUTHORIZED_RETAINED", authorization="authorized",
+                    duplicate=False, durable=True, retryable=False)
+    check(result["operation"] == "block.import" and result["durable_count"] == result["total_count"] == 1
+          and result["duplicate_count"] == result["rejected_count"] == 0 and
+          result["results"] == [expected], "single authenticated import")
+
+
+def check_cut(projection, cp, originals, previous, reason):
+    # Same fingerprint as ProjectionReplayPlan, independently derived from
+    # original signed bytes, including genesis, in strict timestamp order.
+    digest = hashlib.sha256(b"UDDL-PROJECTION-HISTORY-v1")
+    for block in sorted(originals.values(), key=lambda b: b[50:58]):
+        digest.update(hashlib.sha512(block).digest())
+    check(projection["state"] == "ready" and projection["read_gate"]["state"] == "open" and
+          projection["generation"] == cp["generation"] and projection["applied_checkpoint"] == cp and
+          projection["age_evaluation"]["history_revision"] == cp["history_revision"] == digest.hexdigest()
+          and cp["id"] and cp["generation"] and cp["applied_event_count"] == len(originals) - 1 and
+          (not previous or previous["id"] != cp["id"]), "wrong authenticated cut")
+    if reason:
+        item = projection["replay"]
+        check(item["reason"] == reason and item["state"] == "completed" and item["replay_id"] and
+              item["result_generation"] == cp["generation"] and item["failure"] is None and
+              (not previous or previous["generation"] != cp["generation"]), "automatic replay")
+
+
+def check_stat(cp, originals, genesis):
+    seen = set()
+    for path in (ROOT / "STAT").rglob("*.STAT"):
+        entry = json.loads(path.read_bytes())
+        guid = entry["block_id"]
+        check(guid in originals and guid not in seen and
+              entry["block_sha512"] == hashlib.sha512(originals[guid]).hexdigest() and
+              entry["generation"] == cp["generation"] and entry["checkpoint"] == cp["id"] and
+              entry["state"] == ("not_relational" if guid == genesis else "evaluated"),
+              "advisory STAT does not describe verified cut")
+        seen.add(guid)
+    check(seen == originals.keys(), "incomplete advisory STAT")
+
+
+def history_test(target, history):
+    cfg = manage("config", "set", "--name", "projection_delay_seconds", "--value", "0")
+    check(cfg["target"] == target and cfg["durable"] and
+          cfg["projection"]["projection_delay_seconds"] == 0, "eligible history")
+    identity = (ROOT / "instance.identity.json").read_bytes()
+    genesis = str(UUID(bytes=history[0][1][34:50]))
+    expected = {genesis: history[0][1]}
+    check(hashlib.sha512(history[0][1]).hexdigest() == target["genesis_sha512"],
+          "original genesis")
+    previous = location = prior = None
+    replays = set()
+    for phase, indices, reason in (("missing", (1, 2, 3, 4), "missing_database"),
+                                   ("catchup", (5, 7), None), ("late", (6,), "history_change")):
+        end = time.monotonic() + 300
+        for index in indices:
+            path, block = history[index]
+            guid = str(UUID(bytes=block[34:50]))
+            check(guid not in expected and path.read_bytes() == block, "changed source or duplicate")
+            check_import(manage("block", "import", "--input", path, timeout=remaining(end)), guid, block)
+            expected[guid] = block
+            print("RETAINED", phase, guid, hashlib.sha512(block).hexdigest())
+        check(signed_history(target, replica=True) == expected, "signed backlog")
+        # No application has started or the previous client exited cleanly.
+        offline = manage("status", timeout=remaining(end))
+        check(offline["target"] == target and offline["blocks"]["retained_count"] == len(expected) and
+              offline["projection"]["projector"]["availability"] == "application_offline" and
+              offline["projection"]["read_gate"]["state"] == "blocked", "offline maintenance")
+        if phase == "missing":
+            check(not os.path.lexists(DB), "image already exists before first application open")
+        else:
+            prior = previous_logs(ROOT / "eventlog")
+        print("OFFLINE", phase, target["instance_guid"], len(expected), "signed originals")
+        client = sp.Popen(["/data/client", DB, phase], stdin=sp.PIPE, stdout=sp.PIPE, bufsize=0, **CLIENT)
+        try:
+            opened = line(client.stdout, end)
+            check(opened in ("opened", "reconstruct"), "authenticated history OPEN")
+            cp = projected(target, len(expected) - 1, end)
+            if opened == "reconstruct":
+                exchange(client, "ready", "opened", end)
+            location = readiness(ROOT / "eventlog", "DATABASE", end, client, target,
+                                 cp["generation"], prior, location)
+            check_layout(ROOT)
+            projection, _ = status(target, end)
+            check_cut(projection, cp, expected, previous, reason)
+            if reason:
+                rid = projection["replay"]["replay_id"]
+                check(rid not in replays and projected(target, len(expected) - 1, end, rid) == cp,
+                      "completed automatic replay lookup")
+                replays.add(rid)
+                print("REPLAY", reason, rid)
+            exchange(client, "verify", "verified", end)
+            check(client.wait(timeout=30) == 0, "history client exit")
+        finally:
+            client.stdin.close()
+            if client.poll() is None:
+                client.terminate()
+                client.wait(timeout=30)
+        check_stat(cp, expected, genesis)
+        check((ROOT / "instance.identity.json").read_bytes() == identity and
+              signed_history(target, replica=True) == expected, "history changed on application open")
+        print("VERIFIED", phase, cp, "three typed rows")
+        previous = cp
+    return expected
+
+
+def exercise(target, channel, mode, interruption=None, point=None, history=None):
     print("SETUP authenticated client")
     receipt = run_json([DOTNET, CLI, "service", "client-provision", "--database", DB], **CLIENT)
     check(receipt["operation"] == "service.client-provision" and
           receipt["outcome"] == "provisioned_and_read_back" and receipt["submission"] == "not_started",
           "reader provisioning")
+    if mode == "history":
+        return history_test(target, history)
     print("STARTUP DATABASE")
     end = time.monotonic() + 300
     client = sp.Popen(["/data/client", DB, mode],
@@ -989,12 +1154,13 @@ def restart(command, launch, target, receipt, verify, effects, continuity, origi
 def main(mode):
     point = {"replay-before": "BEFORE", "replay-after": "AFTER"}.get(mode)
     interrupted = point is not None or mode == "replay-interrupted"
-    check(interrupted or mode in ("startup", "publication", "replay"), "unknown scenario")
+    check(interrupted or mode in ("startup", "publication", "replay", "history"), "unknown scenario")
     if interrupted:
         require(hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"),
                 "HOLD no descriptor-based child control")
     replay = interrupted or mode == "replay"
-    command, launch, target, receipt, verify = provision(replay)
+    history = [] if mode == "history" else None
+    command, launch, target, receipt, verify = provision(replay, history)
     check(not any((ROOT / "eventlog").glob("*.jsonl")) and
           not any(Path(launch["service_eventlog"]).glob("*.jsonl")), "expected empty log routes")
     with ExitStack() as stack, tempfile.TemporaryFile() as output:
@@ -1032,7 +1198,7 @@ def main(mode):
                     effects = exercise(target, parent, "replay-interrupted",
                                        (host, launch, endpoint, continuity, (pid, descriptor), output, receipt), point)
                 else:
-                    effects = exercise(target, parent, mode)
+                    effects = exercise(target, parent, mode, history=history)
                     check(host.poll() is None, "premature host exit")
             finally:
                 parent.close()
@@ -1050,6 +1216,8 @@ def main(mode):
         # ACK_SENT can be appended after the fork returns. Inspect both drained
         # writers, never compare clocks or assume delivery from a send alone.
         publication_test(target, Path(launch["service_eventlog"]), effects)
+    if mode == "history":
+        check(signed_history(target, replica=True) == effects, "signed history after host shutdown")
     if mode == "replay":
         replay_admissions(target, *effects)
     print("PASS", mode)
