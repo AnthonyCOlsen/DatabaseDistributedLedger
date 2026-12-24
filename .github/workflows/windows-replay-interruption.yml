@@ -22,8 +22,8 @@ jobs:
       run:
         shell: pwsh
     env:
-      SOURCE_SHA: 2817c0b2318f6612e188066513c7d215b55099fb
-      SOURCE_PARENT: ed5f7aeff32bfbc6ac725685dfc7fcec34b93492
+      SOURCE_SHA: a0901d131850dfa9875f1ba23bf9bb2865b8fefa
+      SOURCE_PARENT: 72bb4b6c9c45bb03d2f2483dd4c89ea11eb70132
       B07_SHA: 254cf13d587ac8b8ebf3c3fbf98a21571b700115
       BASE_SHA: c35d43651b3f92b613e7200b8dbe65670721c2b6
       PRODUCT_SHA: 5398f220efcfc7c835929eee133386d16b56e1cc
@@ -65,9 +65,9 @@ jobs:
           Pin "$($env:BASE_SHA)^{tree}" '7f0c75c26c396c2d925796fa1e481269fdc877aa'
           Pin "$($env:B07_SHA)^" $env:BASE_SHA
           Pin "$($env:B07_SHA)^{tree}" '93031018cac146e60acc7b0f3e2714e87d4b4e42'
-          Pin "$($env:SOURCE_PARENT)^{tree}" '754fa8a22dd04553d2ffac60aa22490c0905d4a1'
+          Pin "$($env:SOURCE_PARENT)^{tree}" 'ade5646532b2308a7dc78ff467465c2291e039fd'
           Pin "$($env:SOURCE_SHA)^1" $env:SOURCE_PARENT
-          Pin "$($env:SOURCE_SHA)^{tree}" '76a37b034e9d6cb986751d5139cb11722ed528bd'
+          Pin "$($env:SOURCE_SHA)^{tree}" '57894137136f4b3a5481f508776e5cf247e8c378'
           git merge-base --is-ancestor $env:B07_SHA $env:SOURCE_PARENT
           if ($LASTEXITCODE) { throw 'HOLD foreground ancestry' }
           # The seed is the same blob as c77e39e949549d529bc6f7440bef700207f31efa.
@@ -88,15 +88,15 @@ jobs:
           66e0df90fc3e26928c9558f9e928447020d5e5224c292c246a08f412d2cd1a16  build/WindowsWal.mak
           41e1e017878c51c1c14c1de2151a24c3b303ea644182ad81f9f98a16318a877c  global.json
           1a1d50edb655bebfd304e100da524aae4f0dbbe4f0ba220b88a1279616786bf0  src/UserDimensions.Ledger/Management/LedgerServiceManagement.cs
-          41474cddd47ef2a33ddb7e6c1b1633d1157671d262c1b097a931d90e6ee42a42  src/UserDimensions.Ledger/Service/MutationDisposableHost.cs
+          f744ca96d6848bd4a63d6193459aa8517405ea70ce2ca8687d5267c9d33a53cc  src/UserDimensions.Ledger/Service/MutationDisposableHost.cs
           9c11e509c4b762b6177c96fa0ddb9c3e5f90d81e7e9a4ec532d8f36f88e71679  src/UserDimensions.Ledger/Storage/MutationServiceStorage.cs
           c1526937d65a8caa79d40179ba7c09fc6a645048f332602b7746047183a87448  src/UserDimensions.Ledger/TestHooks/ReplayTestConfig.cs
-          5c6d6764436aa8db1e4cd730747a0b759151f76c568c24b2bca7ca81670cd0ff  src/UserDimensions.Ledger/TestHooks/ReplayTestHold.cs
+          bc7a04b572eab6f1836145f60b5281f2106ad2edac14739448b63a2c0115429b  src/UserDimensions.Ledger/TestHooks/ReplayTestHold.cs
           967f201b7fb2c67ac8bd2ff91d7ccafee7bb438349040707110284a3433269e4  src/UserDimensions.Ledger/TestHooks/ReplayTestLaunch.cs
           4a733d8620c34ffbf4294bd915ecdc1ffa1a6513431cd36e5bfab1a7e90170e0  src/UserDimensions.Ledger/TestHooks/ReplayWindowsConfig.cs
           3b34de6830af9838c87990b8314e10b7e379d2cfd39be6b78ec82460fcd3fc5d  src/sqlite/src/sqlite.h.in
           5878a1d93f6551c7afc0b10df1de93bc29d73a0361ab8658079eae74604da31c  src/sqlite/tool/mksqlite3h.tcl
-          c93e9f4fc83a0dc0c1c4dcc6f27749c5eb48161f0beae9a7f16b44debda61d42  tests/DeveloperTests/installed/client.c
+          285c4f6a61cad14c30ef056d8465ac6a03696bb700865f4f1ad392dfa8519e24  tests/DeveloperTests/installed/client.c
           996c755fb462360858c8bd1406f938e5a8333182d8de5394476dd288951a46ea  tests/DeveloperTests/windows-qualification/hosted/Build-ReplayFixture.ps1
           c10a532f9105052224888bbd95e02edbfdaa70132771bd8e3433fbabf9996569  tests/DeveloperTests/windows-qualification/hosted/ClrRundown.cpp
           3db817efca1c039f490a824ed8b8cace1c5bd18e8c21e91c399d25790e097e2d  tests/DeveloperTests/windows-qualification/hosted/FreshDirectory.cs
@@ -111,17 +111,17 @@ jobs:
           53c6d550e23a734f6b05ab25dd53faf778523331f9e9bef0396299a7d850121b  tests/DeveloperTests/windows-qualification/hosted/replay_lease.py
           bebc571319107ae4749c615b57a9c4ce4bd2266c8f56ae3bf20aad2230461149  tests/DeveloperTests/windows-qualification/hosted/replay_owner.py
           0099a9e480a1c54a5e6794125076078f04a13e43fbe6717cecda3fc6d77829e4  tests/DeveloperTests/windows-qualification/hosted/replay_predecessor.py
-          61ee140b70755242aa8c097edbb02ab711b4c577311410680d757797020c34a5  tests/DeveloperTests/windows-qualification/hosted/replay_reservation.py
+          dc54344d5a110c246eba35bf93d764dfe51db06c255097c20730f5efb830a16e  tests/DeveloperTests/windows-qualification/hosted/replay_reservation.py
           0120d8647a00173787785cbb1a3e4de3798faf335e82c3b8aaf9dcacaa654afa  tests/DeveloperTests/windows-qualification/hosted/replay_trial.py
           22fc31f4b5e951cffdf20de93597bc9e71d2db210081f116f039b30dd9c1cff8  tests/DeveloperTests/windows-qualification/hosted/runner.py
           62fb0c550005335c505598555f6ae1e44154993beb1ac9014d7676ca1bf8bf54  tests/DeveloperTests/windows-qualification/hosted/windows_channel.py
           bc30526f13c327198d97cd2773e23bb58547c3d6ea80c7cd40afacaf6d859238  tests/DeveloperTests/windows-qualification/openssl_verifier.py
           3ebfbc9f99e6f1aa4d4a6c010d0bd76c23473e8ec5f0a29f22694e575d5486d7  tests/DeveloperTests/windows-qualification/replay_snapshot.c
           e3d3c92bac38c287888d7e234e5659d085018412047c0aa8ddce30314196bfc5  tests/DeveloperTests/windows-qualification/snapshot.c
-          77c088517c9f04b19352810ee05866693e604d27be938ead53bff8bf0e285f33  tests/UserDimensions.Ledger.Tests/Program.cs
+          89fb1a2160501557a7055ba78a0d1a4749a955f798bb4975ba3194b6e277e686  tests/UserDimensions.Ledger.Tests/Program.cs
           3e737d0cc54f5e538a803aeeef4436ba1079a6404847c09b0dfdefcbb432c979  tests/UserDimensions.Ledger.Tests/ReplayHoldControl.cs
           a77daf639c88bdda6765898137df67e5d5672594672d24d2f98a4b6edbd83c32  tests/UserDimensions.Ledger.Tests/ReplayOwnerChecks.cs
-          8df9ce68613f1e98118c33ab937ddd928d3837761453bb068f2b2efd73a7835a  tests/UserDimensions.Ledger.Tests/ReplayReservation.cs
+          e49503bf70cfb296558ff3c8d2c9c993b143421980d32a50ef5a8f20d9e4ce9e  tests/UserDimensions.Ledger.Tests/ReplayReservation.cs
           '@
           foreach ($line in ($pins -split '\r?\n')) {
             $hash, $name = $line -split '  ', 2

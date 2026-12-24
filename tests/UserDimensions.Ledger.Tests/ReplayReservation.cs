@@ -158,6 +158,25 @@ internal static class ReplayReservation
             Hash(Paths.ReadBounded(registry, 2 * 1024 * 1024)) == digest);
     }
 
+    // No exception message, registry data or caller-supplied string is rendered.
+    static void KeyFailure(MutationDisposableHost.KeyProbe probe, Exception error)
+    {
+        try
+        {
+            string kind = error switch
+            {
+                UnauthorizedAccessException => "ACCESS_DENIED",
+                System.Security.SecurityException => "SECURITY",
+                LedgerException or InvalidOperationException => "REJECTED",
+                IOException => "IO",
+                _ => "OTHER"
+            };
+            if (Enum.IsDefined(probe.Key) && Enum.IsDefined(probe.Step))
+                Console.Error.WriteLine($"HOLD KEY {probe.Key} {probe.Step} {kind}");
+        }
+        catch { /* Preserve the primary exception. */ }
+    }
+
     static void Own(string root)
     {
         var clock = Stopwatch.StartNew();
@@ -184,6 +203,7 @@ internal static class ReplayReservation
         RegistryKey? product = null, service = null;
         bool writeStarted = false, written = false, exposed = false, stopped = false;
         string? registryPin = null;
+        var keyProbe = new MutationDisposableHost.KeyProbe();
         try
         {
             using (new IdentityLease(Trial))
@@ -198,8 +218,13 @@ internal static class ReplayReservation
                 // Read requires both existing key descriptors to pass product
                 // policy even when the named value has not been written yet.
                 stage = "KEY_PROTECTION";
-                Check(MutationDisposableHost.Read() is null);
-                Empty(service);
+                var existing = MutationDisposableHost.Read(keyProbe);
+                keyProbe.At(MutationDisposableHost.KeyProbe.Role.SERVICE, MutationDisposableHost.KeyProbe.Point.PROFILE_ABSENT);
+                Check(existing is null);
+                keyProbe.At(MutationDisposableHost.KeyProbe.Point.NO_SUBKEYS);
+                Check(service.SubKeyCount == 0);
+                keyProbe.At(MutationDisposableHost.KeyProbe.Point.NO_VALUES);
+                Check(service.ValueCount == 0);
                 stage = "PROFILE_READBACK";
                 writeStarted = true;
                 service.SetValue(Value, bytes, RegistryValueKind.Binary);
@@ -239,9 +264,10 @@ internal static class ReplayReservation
             stopped = true;
             stage = "CLEANUP";
         }
-        catch
+        catch (Exception primary)
         {
             Console.Error.WriteLine("HOLD PRIMARY " + stage);
+            if (stage == "KEY_PROTECTION") KeyFailure(keyProbe, primary);
             throw;
         }
         finally
@@ -276,6 +302,13 @@ internal static class ReplayReservation
                 throw;
             }
             finally { service?.Dispose(); product?.Dispose(); }
+            // Only reachable after both RemoveEmpty/Absent checks, final
+            // profile absence and disposal. Never substitute for REMOVED.
+            if (stage == "KEY_PROTECTION" && product != null && service != null && !writeStarted && !exposed)
+            {
+                try { Console.Error.WriteLine("VERIFIED KEY_PROTECTION KEYS_ABSENT"); }
+                catch { /* The primary failure still wins. */ }
+            }
         }
         Console.WriteLine($"REMOVED {id:D}");
         Console.Out.Flush();
