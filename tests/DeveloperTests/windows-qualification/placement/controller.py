@@ -375,7 +375,7 @@ def startup_remaining(deadline):
     return remaining
 
 
-async def ready(lease, count, rid=None, *, startup_deadline=None):
+async def ready(lease, count, rid=None, *, startup_deadline=None, include_status=False):
     global writer_stage
     args = ("--replay-id", rid) if rid else ()
     budget = 240 if startup_deadline is None else startup_remaining(startup_deadline)
@@ -396,7 +396,7 @@ async def ready(lease, count, rid=None, *, startup_deadline=None):
             if (completed and p["state"] == "ready" and p["read_gate"]["state"] == "open"
                     and cp and cp["generation"] == p["generation"] and p["generation"]
                     and cp["applied_event_count"] == p["applied_count"] == count):
-                return cp
+                return state if include_status else cp
             await asyncio.sleep(0.25)
 
 

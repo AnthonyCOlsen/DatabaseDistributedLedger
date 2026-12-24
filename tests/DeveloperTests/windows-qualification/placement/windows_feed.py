@@ -160,7 +160,7 @@ class Feed:
                 self._limit("EVENTS", len(data))
             self.events += 1
             if len(record[-1]) == 1:
-                markers.append(record)
+                markers.append((record, self.events))
         return markers
 
     def service(self):

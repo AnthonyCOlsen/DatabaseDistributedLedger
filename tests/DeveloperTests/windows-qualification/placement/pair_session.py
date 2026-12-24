@@ -121,6 +121,60 @@ async def stable(lease, history, cp, rid=None):
     await lease.recheck_package()
 
 
+def check_status(lease, data, cp, rid, *, closed=False, prior=None):
+    p = data["projection"]
+    generation = cp["generation"]
+    need(data["target"] == lease.target and p["last_completed_generation"] == generation,
+         "target or historical generation changed")
+    latest = p["replay"]
+    if latest is not None:
+        need(UUID(latest["replay_id"]).int and latest["state"] == "completed" and
+             latest["result_generation"] == generation, "latest replay changed")
+    if rid is not None:
+        lookup = data["replay_lookup"]
+        need(latest is not None and latest["replay_id"] == rid and
+             lookup["result"] == "found" and lookup["replay_id"] == rid and
+             lookup["replay"] == latest, "replay lookup changed")
+    if closed:
+        need(latest == prior, "different replay after close")
+    if p["state"] == "ready":
+        need(p["read_gate"] == {"state": "open", "reason": None} and
+             p["projector"]["availability"] == "available" and p["generation"] == generation and
+             type(p["applied_count"]) is int and p["applied_count"] == cp["applied_event_count"] and
+             type(p["applied_checkpoint"]["applied_event_count"]) is int and
+             p["applied_checkpoint"] == cp, "live checkpoint changed")
+    else:
+        need(closed and p["state"] == "unavailable" and
+             p["projector"]["availability"] == "application_offline" and
+             p["read_gate"] == {"state": "blocked", "reason": "PROJECTOR_UNAVAILABLE"} and
+             p["generation"] is None and p["applied_checkpoint"] is None and p["applied_count"] is None,
+             "unexpected post-close state")
+    return latest
+
+
+async def verify_identity(lease, history):
+    need(await lease.verified_history() == history and
+         await lease.read(inventory, lease.root, True) == lease.image, "history or image changed")
+    await lease.recheck_package()
+
+
+async def final_live(lease, history, cp, rid=None):
+    data = await ready(lease, len(history)-1, rid, include_status=True)
+    latest = check_status(lease, data, cp, rid)
+    await verify_identity(lease, history)
+    return latest
+
+
+async def after_close(lease, history, cp, prior, api, rid=None):
+    # One authenticated observation. No waiting for an application owner to return.
+    args = ("--replay-id", rid) if rid is not None else ()
+    api.stamp("ABC_QUERY" if rid else "DEF_QUERY")
+    data = await manage(lease, "status", *args)
+    api.stamp("ABC_REPLY" if rid else "DEF_REPLY")
+    check_status(lease, data, cp, rid, closed=True, prior=prior)
+    await verify_identity(lease, history)
+
+
 async def exercise(leases, api):
     a, d = leases
     api.controller.append_stage = "PAIR_BINDINGS"
@@ -199,6 +253,12 @@ async def exercise(leases, api):
         need(a.image != first[0] and d.image == first[1], "wrong replacement")
         api.controller.append_stage = "NTFS_REPLAY"
         await mark(a.base, "replay")
+        api.controller.append_stage = "DEF_FINAL_STABLE"
+        control = await final_live(d, ctrl, dcp)
+        need(control is None or control["replay_id"] != rid, "foreign control replay")
+        api.controller.append_stage = "ABC_FINAL_STABLE"
+        completed = await final_live(a, history, replayed, rid)
+        api.stamp("CLOSE_BEGIN")
         for reader in (ar, dr):
             api.controller.append_stage = "ABC_READER_CLOSE" if reader is ar else "DEF_READER_CLOSE"
             need(await message(reader, "close") == "closed", "close reader")
@@ -206,10 +266,11 @@ async def exercise(leases, api):
             api.controller.append_stage = "ABC_WRITER_CLOSE" if writer is aw else "DEF_WRITER_CLOSE"
             need(await message(writer, "finish") == "finished", "finish writer")
         api.controller.append_stage = "CLIENT_WAIT"
-    api.controller.append_stage = "DEF_FINAL_STABLE"
-    await stable(d, ctrl, dcp)
-    api.controller.append_stage = "ABC_FINAL_STABLE"
-    await stable(a, history, replayed, rid)
+    api.stamp("CLOSE_EXITED")
+    api.controller.append_stage = "DEF_CLOSED_STATUS"
+    await after_close(d, ctrl, dcp, control, api)
+    api.controller.append_stage = "ABC_CLOSED_STATUS"
+    await after_close(a, history, replayed, completed, api, rid)
     api.controller.append_stage = "RESOURCE_CHECK"
     need(before == [x.retain() for x in leases], "resource drift")
     return dict(replay=rid, checkpoints=[acp, updated, replayed, dcp], targets=[
