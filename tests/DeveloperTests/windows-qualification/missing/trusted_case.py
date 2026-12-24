@@ -78,6 +78,48 @@ def typed_role(child, exe, argv, raw):
     return child.pid,data["started"],exe,argv
 
 
+def checkpoint_detail(projection, expected):
+    # Only classify the existing observation. Never copy arbitrary JSON into output.
+    missing = object()
+
+    def kind(value):
+        if value is missing:
+            return "MISSING"
+        return {dict: "OBJECT", list: "ARRAY", str: "STRING", int: "INTEGER",
+                bool: "BOOLEAN", float: "FLOAT", type(None): "NULL"}.get(type(value), "OTHER")
+
+    def category(obj, key, choices):
+        value = obj.get(key, missing) if type(obj) is dict else missing
+        if type(value) is str:
+            return value.upper() if value in choices.split() else "OTHER"
+        return kind(value) if value is missing or value is None else "OTHER"
+
+    def compare(value, reference):
+        if value is missing or value is None:
+            return kind(value)
+        if type(value) is not type(reference):
+            return kind(value) + "_TYPE"
+        return kind(value) + ("_MATCH" if value == reference else "_DIFFER")
+
+    current = projection.get("applied_checkpoint", missing)
+    fields = current if type(current) is dict else {}
+    keys = "NA" if type(current) is not dict else ("MATCH" if fields.keys() == expected.keys() else "DIFFER")
+    state = category(projection, "state", "ready rebuilding reconciling failed not_installed unavailable")
+    reason = category(projection.get("read_gate"), "reason",
+                      "REPLAY_IN_PROGRESS RECOVERY_REQUIRED RECONSTRUCTION_REQUIRED REPLAY_FAILED "
+                      "NOT_INSTALLED PROJECTOR_UNAVAILABLE")
+    availability = category(projection.get("projector"), "availability",
+                            "available ownership_unresolved application_offline connection_unavailable unknown")
+    history = compare(projection.get("last_completed_generation", missing), expected["generation"])
+    return " ".join((
+        "CHECKPOINT", kind(current), "KEYS", keys,
+        *(key.upper() + " " + compare(fields.get(key, missing), expected[key])
+          for key in ("id", "generation", "history_revision", "applied_event_count")),
+        "STATE", state, "GATE", reason, "PROJECTOR", availability,
+        "LAST_GENERATION", history, "CURRENT_GENERATION", kind(projection.get("generation", missing)),
+        "CURRENT_COUNT", kind(projection.get("applied_count", missing))))
+
+
 class HostedParent:
     def __init__(self,runner,controller,lease,probe_digest,probe_fileid,channel):
         self.runner,self.controller = runner,controller
@@ -147,7 +189,14 @@ class HostedParent:
         self.runner.phase("REPLAY_GENERATION")
         require(episode["result_generation"]==cp["generation"],"baseline changed")
         self.runner.phase("FINAL_CHECKPOINT")
-        require(status["projection"]["applied_checkpoint"]==cp,"baseline changed")
+        try:
+            require(status["projection"]["applied_checkpoint"]==cp,"baseline changed")
+        except Hold as error:
+            try:
+                error.checkpoint_detail = checkpoint_detail(status["projection"], cp)
+            except Exception:
+                pass  # Never replace the original failure.
+            raise
         self.runner.phase("BATCH_COUNT")
         require(len(batches)==2,"baseline changed")
         self.runner.phase("FINAL_BINDINGS")
