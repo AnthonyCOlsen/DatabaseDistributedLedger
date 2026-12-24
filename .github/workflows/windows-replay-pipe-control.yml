@@ -1,0 +1,124 @@
+name: Windows x64 isolated replay pipe controls
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pipe:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      SOURCE_SHA: 12aef18a6cf53fcdc549cfa53d656612b23e7485
+      SOURCE_TREE: 23fd2a2704f98ee7cbdc718849c2b5c9871db96f
+      SOURCE_PARENT: e72cfce3a91239c5c69ad1e563867e208e9ff73b
+      FIXTURE: tests/DeveloperTests/windows-qualification/hosted
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+    steps:
+      - name: Require one fresh manual Windows x64 run on main
+        run: |
+          if ($env:GITHUB_REPOSITORY -cne 'AnthonyCOlsen/DatabaseDistributedLedger' -or
+              $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or $env:GITHUB_REF -cne 'refs/heads/main' -or
+              $env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:GITHUB_RUN_ID -cnotmatch '^[1-9][0-9]*$' -or
+              $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or
+              $env:RUNNER_ARCH -cne 'X64' -or $env:ImageOS -cnotin 'win25','win25-vs2026' -or
+              !$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:UDDL_TEST_CONFIG -or
+              $env:UDDL_TEST_CONTROL -or $env:UDDL_TEST_RELEASE) { throw 'HOLD dispatch' }
+
+      - name: Check out the dispatch and its history
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the exact reviewed source and single workflow delta
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Assert-Revision($spec, $expected) {
+            $actual = git rev-parse --verify $spec
+            if ($LASTEXITCODE -or $actual -cne $expected) { throw 'HOLD revision' }
+          }
+          Assert-Revision HEAD $env:GITHUB_SHA
+          Assert-Revision "$($env:SOURCE_SHA)^{tree}" $env:SOURCE_TREE
+          $parents = git show -s --format=%P $env:SOURCE_SHA
+          if ($LASTEXITCODE -or $parents -cne $env:SOURCE_PARENT) { throw 'HOLD parent' }
+          git merge-base --is-ancestor $env:SOURCE_SHA HEAD
+          if ($LASTEXITCODE) { throw 'HOLD ancestry' }
+          $delta = @(git diff --no-renames --name-status $env:SOURCE_SHA HEAD)
+          if ($LASTEXITCODE -or $delta.Count -ne 1 -or
+              $delta[0] -cne ("A" + [char]9 + '.github/workflows/windows-replay-pipe-control.yml')) {
+            throw 'HOLD workflow delta'
+          }
+          $dirty = git status --porcelain
+          if ($LASTEXITCODE -or $dirty) { throw 'HOLD checkout' }
+          Write-Host "PASS source $env:SOURCE_SHA dispatch $env:GITHUB_SHA"
+
+      - name: Build matching managed pairs and check production exclusion
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdk = dotnet --version
+          if ($LASTEXITCODE -or $sdk -notmatch '^10\.0\.4\d\d$') { throw 'HOLD SDK' }
+          dotnet restore UserDimensions.Ledger.slnx --locked-mode --verbosity quiet
+          if ($LASTEXITCODE) { throw 'HOLD restore' }
+          # Compile-only metadata from job 159753105750. No native projector is loaded.
+          $pin = 'c99afbd2c53c4a2503544dc23c0dff3dda2b9ec43f452e1d857973268d8e5203'
+          $out = "$PWD\artifacts\pipe-control"
+          if (Test-Path -LiteralPath $out) { throw 'HOLD output' }
+          foreach ($role in 'ordinary','registered','replay') {
+            $options = @('--configuration','Release','--no-restore','-p:UseAppHost=true','-p:UseSharedCompilation=false','-nodeReuse:false')
+            if ($role -ne 'ordinary') { $options += @('-p:UddlWindowsWalCompileOnly=true',"-p:UddlWindowsProjectorSha256=$pin") }
+            if ($role -eq 'replay') { $options += '-p:UddlReplayTest=true' }
+            foreach ($kind in 'checks','cli') {
+              $project = if ($kind -eq 'checks') { 'tests/UserDimensions.Ledger.Tests/UserDimensions.Ledger.Tests.csproj' } else { 'src/ledgerctl/ledgerctl.csproj' }
+              dotnet build $project @options --output "$out\$role-$kind"
+              if ($LASTEXITCODE) { throw 'HOLD build' }
+            }
+            $assembly = (Get-FileHash "$out\$role-checks\UserDimensions.Ledger.dll").Hash
+            if ($assembly -cne (Get-FileHash "$out\$role-cli\UserDimensions.Ledger.dll").Hash) { throw 'HOLD pair' }
+            if ($role -ne 'replay') {
+              try {
+                $env:UDDL_TEST_CONFIG = 'invalid-relative-config'
+                $env:UDDL_TEST_CONTROL = 'invalid-test-handle'
+                & "$out\$role-checks\UserDimensions.Ledger.Tests.exe" --replay-hold-production-exclusion
+                if ($LASTEXITCODE) { throw 'HOLD production' }
+              } finally { $env:UDDL_TEST_CONFIG = $null; $env:UDDL_TEST_CONTROL = $null }
+              Write-Host "PASS $role EXCLUSION $assembly"
+            } else { Write-Host "PASS replay TEST PAIR $assembly" }
+          }
+          python -IB -m unittest discover -s "$env:FIXTURE" -p test_replay_pipe_control.py
+          if ($LASTEXITCODE) { throw 'HOLD mocks' }
+
+      - name: Verify inherited duplex and read-only channels with the isolated driver
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $temp = $env:RUNNER_TEMP
+          if (![IO.Path]::IsPathFullyQualified($temp) -or [IO.Path]::GetFullPath($temp) -cne $temp -or
+              $temp -cnotmatch '^[A-Za-z]:\\' -or [IO.DriveInfo]::new([IO.Path]::GetPathRoot($temp)).DriveFormat -ne 'NTFS') {
+            throw 'HOLD temp'
+          }
+          for ($d = [IO.DirectoryInfo]::new($temp); $null -ne $d; $d = $d.Parent) {
+            if (!$d.Exists -or ($d.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'HOLD temp' }
+          }
+          Add-Type -Path "$env:FIXTURE/FreshDirectory.cs"
+          Add-Type -Path 'src/UserDimensions.Ledger/TestHooks/ReplayWindowsConfig.cs' -CompilerOptions '/define:UDDL_REPLAY_TEST,UDDL_REPLAY_FIXTURE_PARENT'
+          $owner = [UserDimensions.Ledger.ReplayConfigSupervisor]::new($temp)
+          try {
+            $config = Join-Path $temp ('uddl-pipe-' + $env:GITHUB_RUN_ID)
+            [FreshDirectory]::Create($config,'Operator')
+            if (!(Get-Acl -LiteralPath $config).AreAccessRulesProtected) { throw 'HOLD configuration' }
+            $owner.Create($config, [Text.Encoding]::ASCII.GetBytes('{"version":1,"enabled_hooks":["REPLAY_HOLD"]}'))
+            $owner.Verify()
+            & python -IB "$env:FIXTURE/replay_pipe_control.py"
+            if ($LASTEXITCODE) { throw 'HOLD isolated control' }
+            $owner.Verify()
+          } finally { $owner.Dispose() }
+          # The single new fixture directory is discarded with this disposable VM.
+          'PASS PIPE_CONTROL VERIFIED'

@@ -133,7 +133,8 @@ internal static class ReplayTestLaunch
         Require(GetFileType(borrowed) == 3 && GetNamedPipeInfo(borrowed, out uint flags, 0, 0, 0) &&
             (flags & 4) == 0 && PeekNamedPipe(borrowed, 0, 0, 0, out _, 0));
         // ObjectBasicInformation. Reject a one-way pipe even if an OS read succeeds.
-        byte[] info = new byte[128];
+        // PUBLIC_OBJECT_BASIC_INFORMATION requires exactly 14 DWORDs (56 bytes).
+        byte[] info = new byte[56];
         Require(NtQueryObject(borrowed, 0, info, info.Length, out _) == 0 &&
             (BitConverter.ToUInt32(info, 4) & 3) == 3);
         // FileModeInformation: synchronous handles have either SYNCHRONOUS_IO bit.
