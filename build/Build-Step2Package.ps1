@@ -88,6 +88,14 @@ function Get-ProjectorApi {
       'sqlite3_bind_zeroblob','sqlite3_malloc64','sqlite3_free','sqlite3_serialize',
       'sqlite3_deserialize')
 }
+function Assert-WalReaderMarker([byte[]] $Bytes) {
+    # Both roles export the SQLite API. Inspect the lease receipt selected by the reader.
+    $image = [Text.Encoding]::ASCII.GetString($Bytes)
+    if (!$image.Contains("`0WAL_SNAPSHOT_ACQUIRED`0") -or $image.Contains("`0PROJECTION_LEASE_ACQUIRED`0")) {
+        throw 'Expected only the registered Windows WAL reader marker.'
+    }
+}
+
 function Assert-WalRole([string] $Leaf, [bool] $Writer) {
     $dll = Join-Path $native $Leaf
     Assert-X64Pe $dll
@@ -101,6 +109,7 @@ function Assert-WalRole([string] $Leaf, [bool] $Writer) {
     $needed = @(Get-ProjectorApi)
     if ($Writer) { $needed += $private }
     else {
+        Assert-WalReaderMarker ([IO.File]::ReadAllBytes($dll))
         # Additional read-only client imports beyond the common API.
         $needed += @('sqlite3_db_readonly','sqlite3_file_control','sqlite3_set_authorizer',
             'sqlite3_shutdown','sqlite3_limit','sqlite3_progress_handler','sqlite3_prepare_v3',
