@@ -11,7 +11,7 @@ namespace UserDimensions.Ledger;
 
 internal static class ReplayTestLaunch
 {
-    internal static ReplayTestHold? Open()
+    internal static ReplayTestHold? Open(bool windowsForeground = false)
     {
         var path = Environment.GetEnvironmentVariable("UDDL_TEST_CONFIG");
         if (path is null) return null;
@@ -28,7 +28,7 @@ internal static class ReplayTestLaunch
             throw new InvalidDataException("Invalid inherited test control handle.");
         Stream channel = OperatingSystem.IsLinux() ? UnixStream(number) :
             OperatingSystem.IsWindows() ? WindowsStream(number) : throw new PlatformNotSupportedException();
-        try { return new ReplayTestHold(channel); }
+        try { return new ReplayTestHold(channel, windowsForeground); }
         catch { channel.Dispose(); throw; }
     }
 

@@ -1,6 +1,20 @@
 using System.Security.Cryptography;
 using UserDimensions.Ledger;
 
+if (args is ["--windows-replay-reservation", ..])
+{
+#if UDDL_REPLAY_TEST && UDDL_WIN_REGISTERED_WAL
+    if (OperatingSystem.IsWindows()) return ReplayReservation.Run(args);
+#endif
+    return 2;
+}
+if (args is ["--windows-replay-owner", ..])
+{
+#if UDDL_REPLAY_TEST && UDDL_WIN_REGISTERED_WAL
+    if (OperatingSystem.IsWindows()) return ReplayOwnerChecks.Run(args);
+#endif
+    return 2;
+}
 #if UDDL_WAL_PILOT
 if (args is ["--wal-pilot-restart", ..])
 {

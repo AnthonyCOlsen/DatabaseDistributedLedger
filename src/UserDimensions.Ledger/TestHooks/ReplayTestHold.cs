@@ -13,6 +13,7 @@ internal sealed class ReplayTestHold : IDisposable
     private static readonly TimeSpan Budget = TimeSpan.FromSeconds(120);
     private readonly object gate = new();
     private readonly Stream stream;
+    private readonly bool publicationEnabled;
     private static readonly TimeProvider Clock = TimeProvider.System;
     private readonly Channel<string> replies = Channel.CreateBounded<string>(3);
     private readonly TaskCompletionSource released = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -45,9 +46,14 @@ internal sealed class ReplayTestHold : IDisposable
         }
     }
 
-    internal ReplayTestHold(Stream stream)
+    internal ReplayTestHold(Stream stream, bool windowsForeground = false)
     {
         this.stream = stream;
+        publicationEnabled = OperatingSystem.IsLinux();
+#if UDDL_WIN_REGISTERED_WAL
+        // Only the foreground host can inherit the supervisor's private endpoint.
+        publicationEnabled |= windowsForeground && OperatingSystem.IsWindows();
+#endif
         expiry = Clock.CreateTimer(_ => Dispose(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         _ = Task.Run(ReadCommands);
         _ = Task.Run(WriteReplies);
@@ -164,7 +170,7 @@ internal sealed class ReplayTestHold : IDisposable
             }
             if (fields.Length != 2 || Id(fields[1]) != run || !InTime())
                 throw new InvalidDataException("Unbound test control command.");
-            if (OperatingSystem.IsLinux() && phase == Phase.Held && heldSendStarted &&
+            if (publicationEnabled && phase == Phase.Held && heldSendStarted &&
                 fields[0] is "BEFORE" or "AFTER")
             {
                 boundary = fields[0];

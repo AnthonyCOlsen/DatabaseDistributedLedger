@@ -205,7 +205,7 @@ public static class LedgerServiceManagement
             if (registry.Disposable is not null) registry.RequireServiceIdentity();
             using var host = registry.CreateHost();
 #if UDDL_REPLAY_TEST
-            using var testHold = ReplayTestLaunch.Open();
+            using var testHold = ReplayTestLaunch.Open(windowsForeground: !installed);
             host.ReplayTest = testHold;
 #endif
             host.EventLog=eventLog;
