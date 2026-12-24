@@ -64,7 +64,7 @@ try {
         $stage = 'CONFIG'
         $custody.Verify()
     } finally { $custody.Dispose() }
-    # Registry removal is verified by the holder. Synthetic files stay on
+    # Reservation file removal is verified by the holder. Synthetic files stay on
     # this single-use VM for runner disposal, including on uncertain cleanup.
 } catch {
     Write-Host "HOLD FOREGROUND $stage"

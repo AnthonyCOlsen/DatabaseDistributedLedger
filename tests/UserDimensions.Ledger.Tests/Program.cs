@@ -1,6 +1,13 @@
 using System.Security.Cryptography;
 using UserDimensions.Ledger;
 
+if (args is ["--windows-file-profile-checks", ..])
+{
+#if UDDL_REPLAY_TEST && UDDL_WIN_REGISTERED_WAL
+    if (args.Length == 1 && OperatingSystem.IsWindows()) return ReplayReservation.FileChecks();
+#endif
+    return 2;
+}
 if (args is ["--windows-replay-reservation", ..])
 {
 #if UDDL_REPLAY_TEST && UDDL_WIN_REGISTERED_WAL

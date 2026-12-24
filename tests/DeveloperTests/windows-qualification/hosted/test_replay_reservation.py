@@ -5,11 +5,12 @@ import json
 from pathlib import Path
 from uuid import UUID
 import unittest
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from owner_preflight import Hold
 from replay_predecessor import Rundown
 import replay_reservation as owner
+import replay_host
 
 
 class ReservationTests(unittest.IsolatedAsyncioTestCase):
@@ -51,6 +52,38 @@ class ReservationTests(unittest.IsolatedAsyncioTestCase):
         for n, m in ((1025, 1), (1, 4097)):
             with self.assertRaises(Hold):
                 owner.verify_profile(b"x"*n, b"x"*m, self.root)
+
+    def test_independent_reader_is_bounded_and_rechecks_identity(self):
+        path = MagicMock()
+        stream = path.open.return_value.__enter__.return_value
+        stream.read.return_value = self.raw
+        info = Mock(st_dev=1, st_ino=2, st_size=len(self.raw), st_nlink=1)
+        with patch.object(replay_host, "profile_path", return_value=path), \
+                patch.object(replay_host, "inspect", return_value=(1, 2)) as inspect, \
+                patch.object(replay_host.os, "fstat", return_value=info):
+            self.assertEqual(replay_host.profile_bytes(), self.raw)
+            stream.read.assert_called_once_with(4097)
+            info.st_size = 4097
+            with self.assertRaises(Hold):
+                replay_host.profile_bytes()
+            info.st_size = len(self.raw)
+            info.st_nlink = 2
+            with self.assertRaises(Hold):
+                replay_host.profile_bytes()
+            info.st_nlink = 1
+            inspect.side_effect = [(1, 2), (1, 3)]
+            with self.assertRaises(Hold):
+                replay_host.profile_bytes()
+            inspect.side_effect = PermissionError()
+            with self.assertRaises(PermissionError):
+                replay_host.profile_bytes()
+
+    def test_rejects_noninteger_version_and_alternate_encoding(self):
+        for raw in (json.dumps({**self.profile, "version": True}).encode(),
+                    json.dumps(self.profile).encode("utf-16")):
+            with self.assertRaises((Hold, UnicodeError)):
+                owner.verify_profile(json.dumps({**self.header,
+                    "profile_sha256": hashlib.sha256(raw).hexdigest()}).encode(), raw, self.root)
 
     async def test_verified_closed(self):
         await self.holder.bind(self.file)

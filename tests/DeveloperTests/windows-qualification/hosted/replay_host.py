@@ -11,22 +11,52 @@ import re
 import signal
 import subprocess
 import time
+from uuid import UUID
 
 from owner_preflight import digest, inspect, need, registry_input
 from replay_evidence import document, unique
 from windows_channel import private_channel
 
 
+def profile_path():
+    # FOLDERID_ProgramData, the same OS-known location as CommonApplicationData.
+    # No environment, CLI argument, catalog or database selects this path.
+    folder = (c.c_ubyte * 16).from_buffer_copy(UUID("62ab5d82-fdc1-4dc3-a9dd-070d1d495d97").bytes_le)
+    known = c.WinDLL("shell32").SHGetKnownFolderPath
+    known.argtypes = [c.c_void_p, w.DWORD, w.HANDLE, c.POINTER(c.c_void_p)]
+    known.restype = c.c_long
+    free = c.WinDLL("ole32").CoTaskMemFree
+    free.argtypes = [c.c_void_p]
+    free.restype = None
+    address = c.c_void_p()
+    try:
+        need(known(c.byref(folder), 0x4000, None, c.byref(address)) == 0 and address.value,
+             "common application data unavailable")
+        return Path(c.wstring_at(address)) / "UDDL" / "disposable-host.json"
+    finally:
+        free(address)
+
+
+def profile_bytes():
+    path = profile_path()
+    identity = inspect(path)
+    with path.open("rb") as stream:
+        info = os.fstat(stream.fileno())
+        need((info.st_dev, info.st_ino) == identity and info.st_nlink == 1 and
+             0 < info.st_size <= 4096, "reservation identity or size")
+        raw = stream.read(4097)
+        need(len(raw) == info.st_size and inspect(path) == identity, "changed reservation")
+    return raw
+
+
 def check_route(lease):
     """The separately provisioned Windows fixture is a prerequisite, never created here."""
-    import winreg
     f = lease.fixture
     need(os.name == "nt" and f.root == lease.root and f.root.name == "ABC", "disposable root")
-    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\UDDL\LedgerService", 0,
-                        winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
-        raw, kind = winreg.QueryValueEx(key, "DisposableHost")
-    need(kind == winreg.REG_BINARY and len(raw) <= 4096, "disposable machine reservation")
-    profile = json.loads(raw, object_pairs_hook=unique)
+    raw = profile_bytes()
+    profile = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    need(set(profile) == {"version", "scope_id", "pipe_name", "service_principal", "root"}
+         and type(profile["version"]) is int, "reservation fields")
     pipe = profile["pipe_name"]
     base = Path(profile["root"])
     inspect(base, True)
