@@ -118,7 +118,7 @@ def history_events():
     yield update + b"\x01" + t + b"\x03\x03red"
 
 
-def prepare_history(history, identity):
+def prepare_history(history, identity, initial_only):
     # Generate only synthetic originals with the packaged standalone master
     # before installation. No second server, copied private key or clock override.
     source = Path("/data/src/origin")
@@ -135,6 +135,8 @@ def prepare_history(history, identity):
     history.append((original, original.read_bytes()))
     event = source.parent / "input.event"
     for body in history_events():
+        if initial_only and len(history) == 5:
+            break
         sp.run(["tee", event], input=body, stdout=sp.DEVNULL, check=True, timeout=10, **APP)
         result = issue("block", "publish", "--event-file", event)
         path = Path(result["path"])
@@ -151,7 +153,7 @@ def prepare_history(history, identity):
     return joined
 
 
-def provision(replay, history=None):
+def provision(replay, history=None, initial_only=False):
     # This scenario is never an installer for the developer's own system.
     check(Path("/.dockerenv").exists() and os.getuid() == 0 and UID != 0, "container only")
     check(READER.pw_uid not in (0, UID) and READER.pw_gid > 0, "distinct non-root reader required")
@@ -165,7 +167,7 @@ def provision(replay, history=None):
     Path("/data/deployment").mkdir()
     identity = manage("instance", "init")
     if history is not None:
-        genesis = prepare_history(history, identity)
+        genesis = prepare_history(history, identity, initial_only)
     else:
         genesis = manage("ledger", "init")
         check(identity["durable"] and genesis["binding_durable"] and genesis["durable"] and
@@ -852,9 +854,12 @@ def check_stat(cp, originals, genesis):
     check(seen == originals.keys(), "incomplete advisory STAT")
 
 
-def history_test(target, history):
-    cfg = manage("config", "set", "--name", "projection_delay_seconds", "--value", "0")
-    check(cfg["target"] == target and cfg["durable"] and
+def history_test(target, history, initial_only=False, restore=None, custody=None):
+    if restore:
+        cfg = manage("config", "get")
+    else:
+        cfg = manage("config", "set", "--name", "projection_delay_seconds", "--value", "0")
+    check(cfg["target"] == target and (restore is not None or cfg["durable"]) and
           cfg["projection"]["projection_delay_seconds"] == 0, "eligible history")
     identity = (ROOT / "instance.identity.json").read_bytes()
     genesis = str(UUID(bytes=history[0][1][34:50]))
@@ -863,8 +868,17 @@ def history_test(target, history):
           "original genesis")
     previous = location = prior = None
     replays = set()
-    for phase, indices, reason in (("missing", (1, 2, 3, 4), "missing_database"),
-                                   ("catchup", (5, 7), None), ("late", (6,), "history_change")):
+    phases = (("missing", (1, 2, 3, 4), "missing_database"),
+              ("catchup", (5, 7), None), ("late", (6,), "history_change"))
+    if restore:
+        expected, previous, location, original_rid, original_identity = restore
+        replays.add(original_rid)
+        check(identity == original_identity, "changed instance after image loss")
+        prior = previous_logs(ROOT / "eventlog")
+        phases = (("missing", (), "missing_database"),)
+    elif initial_only:
+        phases = phases[:1]
+    for phase, indices, reason in phases:
         end = time.monotonic() + 300
         for index in indices:
             path, block = history[index]
@@ -879,7 +893,13 @@ def history_test(target, history):
         check(offline["target"] == target and offline["blocks"]["retained_count"] == len(expected) and
               offline["projection"]["projector"]["availability"] == "application_offline" and
               offline["projection"]["read_gate"]["state"] == "blocked", "offline maintenance")
-        if phase == "missing":
+        if restore:
+            before, original = status(target, end, original_rid)
+            check(before["read_gate"]["state"] == "blocked" and before["generation"] is None and
+                  before["applied_checkpoint"] is None and original["state"] == "completed" and
+                  original["result_generation"] == previous["generation"], "old state used as readiness")
+            absent_set()
+        elif phase == "missing":
             check(not os.path.lexists(DB), "image already exists before first application open")
         else:
             prior = previous_logs(ROOT / "eventlog")
@@ -902,6 +922,14 @@ def history_test(target, history):
                       "completed automatic replay lookup")
                 replays.add(rid)
                 print("REPLAY", reason, rid)
+            if custody:
+                require(offline["blocks"]["pending_count"] == offline["blocks"]["quarantined_count"] == 0 and
+                        projection["recovery_codes"] == [] and projection["failure"] is None and
+                        projection["projector"]["reconstruction_required"] is False,
+                        "HOLD recovery not settled")
+                stack, pins = custody
+                for path in (*image_paths(), ROOT, DB.parent):
+                    pins[path] = pin(stack, path)
             exchange(client, "verify", "verified", end)
             check(client.wait(timeout=30) == 0, "history client exit")
         finally:
@@ -913,18 +941,23 @@ def history_test(target, history):
         check((ROOT / "instance.identity.json").read_bytes() == identity and
               signed_history(target, replica=True) == expected, "history changed on application open")
         print("VERIFIED", phase, cp, "three typed rows")
+        if initial_only:
+            return expected, cp, location, rid, identity
+        if restore:
+            check(cp["history_revision"] == previous["history_revision"], "changed restored cut")
+            return rid, cp
         previous = cp
     return expected
 
 
-def exercise(target, channel, mode, interruption=None, point=None, history=None):
+def exercise(target, channel, mode, interruption=None, point=None, history=None, custody=None):
     print("SETUP authenticated client")
     receipt = run_json([DOTNET, CLI, "service", "client-provision", "--database", DB], **CLIENT)
     check(receipt["operation"] == "service.client-provision" and
           receipt["outcome"] == "provisioned_and_read_back" and receipt["submission"] == "not_started",
           "reader provisioning")
-    if mode == "history":
-        return history_test(target, history)
+    if mode in ("history", "whole-image"):
+        return history_test(target, history, initial_only=mode == "whole-image", custody=custody)
     print("STARTUP DATABASE")
     end = time.monotonic() + 300
     client = sp.Popen(["/data/client", DB, mode],
@@ -1151,18 +1184,307 @@ def restart(command, launch, target, receipt, verify, effects, continuity, origi
     print("Unattended recovery verified in fixture. External disposal confirmation pending")
 
 
+def require_absent(path):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        require(path not in set(path.parent.iterdir()), "HOLD ambiguous absence")
+        return
+    require(False, f"HOLD retained {path.name}")
+
+
+def image_paths():
+    return (DB, ROOT / (DB.name + "-wal"), ROOT / (DB.name + "-shm"))
+
+
+def absent_set():
+    require_absent(DB)
+    for suffix in ("-wal", "-shm", "-journal"):
+        for directory in (ROOT, DB.parent):
+            require_absent(directory / (DB.name + suffix))
+
+
+def exclusive_fixture():
+    # Only the scenario, timeout and init may remain in this disposable PID namespace.
+    require(Path("/.dockerenv").is_file() and os.getpid() != 1, "HOLD wrong fixture")
+    chain = {1}
+    pid = os.getpid()
+    while pid != 1:
+        require(pid > 1 and pid not in chain and len(chain) < 8, "HOLD unexpected ancestry")
+        chain.add(pid)
+        pid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+    require({int(name) for name in os.listdir("/proc") if name.isdecimal()} == chain,
+            "HOLD other fixture processes")
+
+
+def committed(records, kind, binding, instance, payload):
+    # Structural corroboration of the service-authenticated cut, never a substitute for it.
+    # Fresh target only: unsegmented stage/commit pairs, no temporary or pending tail.
+    require(2 <= len(records) <= 32 and len(records) % 2 == 0 and
+            sorted(records) == [f"{i:04d}.checkpoint" for i in range(len(records))],
+            "HOLD incomplete independent chain")
+    previous = bytes(32)
+    for i, name in enumerate(sorted(records)):
+        row = records[name]
+        prefix = b"UDDLMCP1" + binding + bytes([kind]) + instance.bytes + struct.pack("<IBQ", i, i % 2, i // 2)
+        require(len(row) == 166 and row[:70] == prefix and row[102:134] == previous,
+                "HOLD wrong independent transition")
+        if i % 2 == 0:
+            reserved = row[70:102]
+        else:
+            require(row[70:102] == reserved, "HOLD changed reservation")
+        previous = hashlib.sha256(row).digest()
+    require(reserved == hashlib.sha256(payload).digest(), "HOLD witness disagrees with receipt")
+
+
+def settlement(target, baseline, recovered=None):
+    expected, old, _, rid, identity = baseline
+    instance = UUID(target["instance_guid"])
+    database, support = str(DB).encode(), str(ROOT).encode()
+    # Both fixed fixture paths have single-byte BinaryWriter lengths.
+    binding = hashlib.sha256(b"UDDL-DATABASE-BINDING-v1" + bytes([len(database)]) + database +
+                             bytes([len(support)]) + support + instance.bytes +
+                             bytes.fromhex(target["public_key_hex"] + target["ledger_id_hex"] +
+                                           target["genesis_sha512"])).hexdigest()
+    ledger = Path("/data/service/ledger")
+    witness = Path("/data/checkpoints/local")
+    require(not any((ROOT / ".uddl-wal-stages").iterdir()), "HOLD residual stage")
+    require(len(expected) == 5 and old["applied_event_count"] == 4 and
+            (ROOT / "instance.identity.json").read_bytes() == identity and
+            signed_history(target, replica=True) == expected, "HOLD different signed baseline")
+    evidence = {}
+
+    def observe(path):
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= 1 << 20 and
+                path.resolve(strict=True) == path, "HOLD ambiguous progress file")
+        raw = path.read_bytes()
+        evidence[path] = info.st_dev, info.st_ino, hashlib.sha256(raw).digest()
+        return raw
+
+    require(not any(p.name.startswith(".uddl-") and p.name.endswith(".tmp")
+                    for p in ledger.iterdir()), "HOLD outstanding temporary")
+    owner = observe(witness / "identity")
+    require(len(owner) == 72 and owner[:40] == b"UDDLMCI1" + hashlib.sha256(identity).digest(),
+            "HOLD checkpoint owner")
+    observe(ROOT / "signing-key.v1.json")
+    observe(ROOT / "instance.identity.json")
+    receipts = []
+    for name, kind in (("projection-install", 11), ("projection-replay", 10)):
+        path = ledger / (name + ".v1.json")
+        require_absent(path.with_suffix(".next"))
+        raw = observe(path)
+        records = {p.name: observe(p) for p in (witness / name / instance.hex).iterdir()}
+        committed(records, kind, owner[8:40], instance, raw)
+        item = json.loads(raw)
+        require(item["target"] == binding, "HOLD wrong receipt target")
+        receipts.append(item)
+    install, replay = receipts
+    cuts = [(rid, old)]
+    if recovered:
+        cuts.append(recovered)
+    require(replay["format"] == "UDDL-PROJECTION-REPLAY" and replay["previous"] is None and
+            len(replay["entries"]) == len(cuts), "HOLD unexpected replay chain")
+    for entry, (request, cp) in zip(replay["entries"], cuts):
+        require(entry["id"] == request and entry["automatic"] is True and
+                entry["reason"] == "missing_database" and entry["state"] == "complete" and
+                entry["failure_code"] is None and entry["generation"] == cp["generation"] and
+                entry["evaluated_events"] == cp["applied_event_count"] == 4,
+                "HOLD unresolved replay")
+    require(install["format"] == "UDDL-PROJECTION-INSTALL" and install["version"] == 6 and
+            install["replay_id"] == request and install["generation"] == cp["generation"] and
+            install["checkpoint"] == cp["id"] and
+            all(re.fullmatch("[0-9a-f]{128}", install[key]) for key in
+                ("map_sha512", "progress_sha512", "image_sha512")), "HOLD wrong installed cut")
+    return install["image_sha512"], evidence
+
+
+def closed_group(pins, image):
+    main, wal, shm = image_paths()
+    for path in (main, ROOT, main.parent):
+        require(os.path.samestat(os.fstat(pins[path]), path.lstat()), "HOLD changed fixture path")
+    require_absent(ROOT / (main.name + "-journal"))
+    names = set(ROOT.iterdir())
+    require(not any(p.name.startswith(main.name + "-") and p not in (wal, shm) for p in names),
+            "HOLD unknown companion")
+    require((wal in names) == (shm in names), "HOLD partial WAL set")
+    members = (main, wal, shm) if wal in names else (main,)
+    if wal in names:
+        require(wal.lstat().st_size == 0 and 0 < shm.lstat().st_size <= 1 << 20,
+                f"HOLD WAL size {wal.lstat().st_size} or SHM size {shm.lstat().st_size} uncertain")
+    group = {}
+    for path in members:
+        info = path.lstat()
+        require(os.path.samestat(os.fstat(pins[path]), info) and stat.S_ISREG(info.st_mode) and
+                info.st_nlink == 1 and info.st_dev == ROOT.stat().st_dev and
+                info.st_size <= 64 << 20, "HOLD changed recovery member")
+        digest = hashlib.sha512(path.read_bytes()).hexdigest()
+        group[path] = (info.st_dev, info.st_ino, info.st_size, digest)
+    require(group[main][2] >= 100 and group[main][3] == image, "HOLD image differs from committed receipt")
+    return group
+
+
+def preserve_group(target, baseline, pins):
+    # Only a fresh replay installation, never an incremental WAL transaction.
+    exclusive_fixture()
+    check_layout(ROOT, live=False)
+    require(DB == Path("/data/db/Sample.DLDB") and DB.resolve(strict=True) == DB and
+            ROOT.resolve(strict=True) == ROOT and target["database_path"] == str(DB) and
+            target["instance_root"] == str(ROOT), "HOLD wrong fixture")
+    prior = settlement(target, baseline)
+    group = closed_group(pins, prior[0])
+    vault = Path(tempfile.mkdtemp(prefix="prior-", dir="/data"))
+    pending, sealed = vault / "pending", vault / "sealed"
+    require(vault.stat().st_dev == DB.stat().st_dev, "HOLD different storage")
+    require_absent(sealed)
+    pending.mkdir()
+    (pending / ROOT.name).mkdir()
+    manifest = {str(p.relative_to(DB.parent)): facts for p, facts in group.items()}
+    print("SETTLED", baseline[3], baseline[1], manifest, flush=True)
+
+    def verify(source, path):
+        info = path.lstat()
+        require(os.path.samestat(os.fstat(pins[source]), info) and info.st_nlink == 1 and
+                (info.st_dev, info.st_ino, info.st_size, hashlib.sha512(path.read_bytes()).hexdigest())
+                == group[source], "HOLD changed recovery set")
+
+    def verify_group(directory):
+        require({str(p.relative_to(directory)) for p in directory.rglob("*")} ==
+                set(manifest) | {ROOT.name}, "HOLD recovery inventory")
+        for source in group:
+            verify(source, directory / source.relative_to(DB.parent))
+
+    # Two parents: individual moves are not atomic as a set. No restart after a
+    # partial move. Only publish the complete reverified directory in one rename.
+    for source in group:
+        require_absent(pending / source.relative_to(DB.parent))
+    require(settlement(target, baseline) == prior and closed_group(pins, prior[0]) == group,
+            "HOLD changed settlement")
+    exclusive_fixture()
+    for source in group:
+        dest = pending / source.relative_to(DB.parent)
+        verify(source, source)
+        require_absent(dest)
+        source.rename(dest)
+        require_absent(source)
+        verify(source, dest)
+    absent_set()
+    verify_group(pending)
+    require(settlement(target, baseline) == prior, "HOLD changed prior evidence")
+    require_absent(sealed)
+    pending.rename(sealed)
+    verify_group(sealed)
+    absent_set()
+    print("PRESERVED closed set", sorted(manifest), flush=True)
+
+    def continuity():
+        verify_group(sealed)
+        for path in prior[1]:
+            # After recovery, the two current JSON heads advance legitimately.
+            if path.parent == Path("/data/service/ledger"):
+                continue
+            info = path.lstat()
+            require((info.st_dev, info.st_ino, hashlib.sha256(path.read_bytes()).digest()) ==
+                    prior[1][path], "HOLD changed identity or key")
+    return continuity
+
+
+def closed_checkpoint(files, target, rid, cp):
+    matches = []
+    for data in files.values():
+        for line in data.splitlines():
+            row = json.loads(line)
+            if row["event"] == "PROJECTION_CHECKPOINT_COMMITTED" and (
+                    row["replay_id"] == rid or row["details"]["checkpoint_id"] == cp["id"]):
+                matches.append(row)
+    require(len(matches) == 1, "HOLD missing or ambiguous checkpoint settlement")
+    row = matches[0]
+    require(row["component"] == "LEDGER_SERVICE" and row["sink"] == "SERVICE" and
+            row["evidence_origin"] == "OBSERVED" and row["database_id"] == target["instance_guid"] and
+            row["replay_id"] == rid and row["generation_id"] == cp["generation"] and
+            row["details"]["checkpoint_id"] == cp["id"] and
+            row["details"]["history_revision"] == cp["history_revision"] and
+            row["details"]["applied_event_count"] == "4", "HOLD inconsistent checkpoint event")
+    print("CHECKPOINT", rid, row["writer_id"], row["record_id"], row["details"])
+
+
+def whole_image(command, launch, target, receipt, verify, history):
+    service = Path(launch["service_eventlog"])
+    with ExitStack() as stack:
+        continuity = fixture_binding(stack, launch)
+        baseline = prior = None
+        original, rebuilt = {}, {}
+        for again in (False, True):
+            continuity()
+            require(socket_id(launch) is None and run_json(verify) == receipt, "HOLD launch binding")
+            if again:
+                prior = previous_logs(service)
+                verify_saved = preserve_group(target, baseline, original)
+                continuity()
+                require(socket_id(launch) is None and run_json(verify) == receipt, "HOLD changed launch")
+            with tempfile.TemporaryFile() as output:
+                host = sp.Popen(command, env=launch["env"], stdout=output, stdin=sp.DEVNULL)
+                try:
+                    readiness(service, "HOST", time.monotonic() + 300, host, prior=prior)
+                    continuity()
+                    require(socket_id(launch) is not None, "HOLD no ordinary listener")
+                    if again:
+                        verify_saved()
+                        recovered = history_test(target, history, restore=baseline, custody=(stack, rebuilt))
+                    else:
+                        baseline = exercise(target, None, "whole-image", history=history, custody=(stack, original))
+                    check(host.poll() is None, "premature host exit")
+                finally:
+                    if host.poll() is None:
+                        host.terminate()
+                    host.wait(timeout=45)
+                    output.seek(0)
+                    started, stopped = map(json.loads, output.readlines())
+                    check(host.returncode == 0 and started["ok"] and not started["degraded"] and
+                          started["operation"] == "service.host_created" and
+                          started["configured_contexts"] == started["contexts"] == 1 and
+                          stopped["ok"] and stopped["operation"] == "service.stopped" and
+                          started["registry_id"] == stopped["registry_id"] == launch["registry_id"] and
+                          socket_id(launch) is None, "ordinary host lifecycle")
+                    print("CLEAN shutdown", "reconstructed" if again else "original")
+            continuity()
+            check_layout(ROOT, live=False)
+            exclusive_fixture()
+            for directory in (service, ROOT / "eventlog"):
+                files, writers = previous_logs(directory)
+                if directory == service:
+                    rid, cp = recovered if again else (baseline[3], baseline[1])
+                    closed_checkpoint(files, target, rid, cp)
+                for writer in writers:
+                    health = json.loads((directory / "health" / f"{writer}.json").read_bytes())
+                    require(health["writer_id"] == writer and health["state"] in ("HEALTHY", "CLOSED") and
+                            health["pending_count"] == "0" and health["error_code"] is None and
+                            health["captured_through"] == health["readable_through"],
+                            "HOLD unsettled logging")
+        verify_saved()
+        restored = settlement(target, baseline, recovered)
+        closed_group(rebuilt, restored[0])
+        check(not os.path.samestat(os.fstat(original[DB]), DB.lstat()), "old image reused")
+        check(run_json(verify) == receipt and signed_history(target, replica=True) == baseline[0] and
+              (ROOT / "instance.identity.json").read_bytes() == baseline[4] and
+              not any((ROOT / ".uddl-wal-stages").iterdir()), "changed binding or residual stage")
+    print("PASS whole-image")
+
+
 def main(mode):
     point = {"replay-before": "BEFORE", "replay-after": "AFTER"}.get(mode)
     interrupted = point is not None or mode == "replay-interrupted"
-    check(interrupted or mode in ("startup", "publication", "replay", "history"), "unknown scenario")
+    check(interrupted or mode in ("startup", "publication", "replay", "history", "whole-image"), "unknown scenario")
     if interrupted:
         require(hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"),
                 "HOLD no descriptor-based child control")
     replay = interrupted or mode == "replay"
-    history = [] if mode == "history" else None
-    command, launch, target, receipt, verify = provision(replay, history)
+    history = [] if mode in ("history", "whole-image") else None
+    command, launch, target, receipt, verify = provision(replay, history, initial_only=mode == "whole-image")
     check(not any((ROOT / "eventlog").glob("*.jsonl")) and
           not any(Path(launch["service_eventlog"]).glob("*.jsonl")), "expected empty log routes")
+    if mode == "whole-image":
+        return whole_image(command, launch, target, receipt, verify, history)
     with ExitStack() as stack, tempfile.TemporaryFile() as output:
         if interrupted:
             continuity = fixture_binding(stack, launch)
