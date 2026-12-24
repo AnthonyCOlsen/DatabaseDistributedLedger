@@ -79,6 +79,27 @@ def package_snapshot(checkout, revision, retained_digest, installed=None):
     return files
 
 
+def selected_hostfxr(base, minimum):
+    # nethost 10.0.16 get_hostfxr_path with an explicit dotnet_root uses
+    # fxr_resolver::get_latest_fxr. A fresh native client can load a newer
+    # resolver than the requested framework. Pin one exact stable host only.
+    versions = {}
+    for child in base.iterdir():
+        info = child.lstat()
+        if stat.S_ISREG(info.st_mode) and not info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            continue
+        inspect(child, True)
+        need(re.fullmatch(r"(?:0|[1-9][0-9]*)(?:[.](?:0|[1-9][0-9]*)){2}", child.name),
+             "undetermined hostfxr version")
+        version = tuple(map(int, child.name.split(".")))
+        need(version not in versions and max(version) <= 2147483647, "ambiguous hostfxr")
+        versions[version] = child
+    need(versions, "missing hostfxr")
+    latest = max(versions)
+    need(latest >= minimum and latest[:2] in ((10, 0), (11, 0)), "unsupported hostfxr")
+    return versions[latest] / "hostfxr.dll"
+
+
 def registered_runtime(package):
     import winreg
     with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\dotnet\Setup\InstalledVersions\x64",
@@ -98,20 +119,32 @@ def registered_runtime(package):
                               ("shared/Microsoft.NETCore.App", "coreclr.dll")):
         base = root / directory
         inspect(base, True)
-        paths = [p / module for p in base.iterdir() if re.fullmatch(r"10\.0\.\d+", p.name)
-                 and tuple(map(int, p.name.split("."))) >= minimum]
+        if module == "hostfxr.dll":
+            paths = [selected_hostfxr(base, minimum)]
+        else:
+            paths = [p / module for p in base.iterdir() if re.fullmatch(r"10\.0\.\d+", p.name)
+                     and tuple(map(int, p.name.split("."))) >= minimum]
         need(paths, "missing registered runtime component")
         candidates[module] = {path: digest(path) for path in paths}
     # A candidate is never proof of actual runtime selection.
     return candidates
 
 
+# One exercise per process, with serialized observations. Only the outer
+# LOG_WRITER failure reports this fixed stage. Never copy any observed values.
+writer_check = "UNKNOWN"
+
+
 def reader_modules(observed, package, snapshot, candidates):
     """Consume actual module paths from one independently owned, live native client."""
+    global writer_check
     for name in ("sqlite3.dll", "nethost.dll", "hostfxr.dll", "coreclr.dll"):
+        module = name.split(".")[0].upper()
+        writer_check = module + "_COUNT"
         hits = [p for p in observed if p.name.casefold() == name]
         need(len(hits) == 1, "missing or ambiguous loaded module")
         path = hits[0]
+        writer_check = module + "_MATCH"
         if name in candidates:
             need(path in candidates[name] and digest(path) == candidates[name][path], "runtime mismatch")
         else:
@@ -158,22 +191,41 @@ def verified_history(root, target, verifier):
 
 def readiness_pair(rows, launched, writer, target=None, location=None, generation=None):
     """Only fresh complete records attributable to the independently bound launched process."""
+    global writer_check
+    writer_check = "READY_CLOCK"
     scope, component, sink = (("HOST", "LEDGER_SERVICE", "SERVICE") if target is None
                               else ("DATABASE", "SQLITE_FORK", "DATABASE"))
     need(writer and 0 <= time.perf_counter() - launched <= 300, "startup deadline or identity")
+    writer_check = "READY_RECORDS"
     start = None
+    missing = "READY_MISSING"
     for row in rows:
         if (row["writer_id"], row["component"], row["sink"], row["evidence_origin"]) != (
                 writer, component, sink, "OBSERVED"):
             continue
         if row["event"] == "COMPONENT_STARTED":
+            writer_check = "READY_START"
             need(start is None, "ambiguous start")
+            writer_check = "READY_SEQUENCE"
             start = int(row["sequence"])
+        writer_check = "READY_RECORDS"
         if row["event"] == "COMPONENT_READY" and row["details"]["ready_scope"] == scope:
             if target is not None and not (location and generation and row["location_id"] == location
                     and row["generation_id"] == generation and row["database_id"] == target["instance_guid"]):
+                # Keep searching exactly as before. Only report the last
+                # unmatched DATABASE readiness if no row passes.
+                if not location or not generation:
+                    missing = "READY_INPUT"
+                elif row["location_id"] != location:
+                    missing = "READY_LOCATION"
+                elif row["generation_id"] != generation:
+                    missing = "READY_GENERATION"
+                else:
+                    missing = "READY_DATABASE"
                 continue
+            writer_check = "READY_ORDER"
             need(start is not None and start < int(row["sequence"]) and time.perf_counter() - launched <= 300,
                  "unattributed or late readiness")
             return start, int(row["sequence"])
+    writer_check = missing
     raise Hold("missing startup observations")
