@@ -1,4 +1,6 @@
 """Offline protocol tests only. No Windows APIs, filesystem fixtures or process starts."""
+import io
+import json
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 from contextlib import nullcontext
@@ -17,6 +19,65 @@ from replay_trial import before_recovery_open, expect
 
 def uid(n):
     return str(UUID(int=n))
+
+
+class Receipt(unittest.TestCase):
+    start = "service.host_created"
+    stop = "service.stopped"
+    healthy = dict(ok=True, operation=start, registry_id="private-id", degraded=False,
+                   contexts=1, configured_contexts=1)
+
+    def read(self, fields, operation=start, *phase):
+        line = (json.dumps(fields) + "\n").encode()
+        replay_host.receipt(SimpleNamespace(stdout=io.BytesIO(line)), operation, "private-id", *phase)
+
+    def test_success_silent(self):
+        with patch("builtins.print") as report:
+            self.read(self.healthy)
+            self.read(dict(ok=True, operation=self.stop, registry_id="private-id"), self.stop, "RECOVERY")
+        report.assert_not_called()
+
+    def test_failure_receipts_without_registry(self):
+        for operation, code, op, label in (
+            (self.start, "EVENT_LOG_PERSISTENCE_FAILED", "OP_MATCH", "CODE_EVENT_LOG"),
+            ("service.run", "IO_ERROR", "OP_MISMATCH_RUN", "CODE_IO"),
+            ("service.run", "INTERNAL_ERROR", "OP_MISMATCH_RUN", "CODE_INTERNAL"),
+            ("service.run", "SERVICE_CONFIGURATION_UNAVAILABLE", "OP_MISMATCH_RUN", "CODE_CONFIGURATION"),
+            ("service.run", "SERVICE_REGISTRY_INVALID", "OP_MISMATCH_RUN", "CODE_REGISTRY"),
+            ("service.run", "SERVICE_IDENTITY_REQUIRED", "OP_MISMATCH_RUN", "CODE_IDENTITY"),
+            ("service.run", "SERVICE_BINDING_MISMATCH", "OP_MISMATCH_RUN", "CODE_BINDING"),
+        ):
+            with self.subTest(code=code), patch("builtins.print") as report:
+                with self.assertRaisesRegex(Hold, "^host receipt$"):
+                    self.read(dict(ok=False, operation=operation, code=code), self.start, "ARMED")
+                report.assert_called_once_with("HOLD HOST_RECEIPT", "ARMED", "EXPECT_HOST_CREATED",
+                                               "OK_FALSE", op, "REGISTRY_ABSENT", label, flush=True)
+
+    def test_distinct_binding_failures_and_redaction(self):
+        for delta, ok, op, registry in (
+            (dict(ok=1), "OK_INVALID", "OP_MATCH", "REGISTRY_MATCH"),
+            (dict(operation="private\nvalue"), "OK_TRUE", "OP_MISMATCH", "REGISTRY_MATCH"),
+            (dict(registry_id="private-path"), "OK_TRUE", "OP_MATCH", "REGISTRY_MISMATCH"),
+        ):
+            with self.subTest(delta=delta), patch("builtins.print") as report:
+                with self.assertRaisesRegex(Hold, "^host receipt$"):
+                    self.read({**self.healthy, **delta, "code": "bad\nHOLD", "message": "private"})
+                report.assert_called_once_with("HOLD HOST_RECEIPT", "PREDECESSOR", "EXPECT_HOST_CREATED",
+                                               ok, op, registry, "CODE_OTHER", flush=True)
+
+    def test_stop_failure_preserves_missing_field(self):
+        with patch("builtins.print") as report, self.assertRaises(KeyError) as caught:
+            self.read(dict(ok=True, operation=self.stop, code=["private"]), self.stop, "RECOVERY")
+        self.assertEqual(caught.exception.args, ("registry_id",))
+        report.assert_called_once_with("HOLD HOST_RECEIPT", "RECOVERY", "EXPECT_STOPPED",
+                                       "OK_TRUE", "OP_MATCH", "REGISTRY_ABSENT", "CODE_OTHER", flush=True)
+
+    def test_reporting_failure_preserves_binding_and_health(self):
+        with patch("builtins.print", side_effect=OSError("sink")):
+            with self.assertRaisesRegex(Hold, "^host receipt$"):
+                self.read(dict(ok=False))
+            with self.assertRaisesRegex(Hold, "^single healthy host required$"):
+                self.read(dict(self.healthy, degraded=True))
 
 
 class Publication(unittest.IsolatedAsyncioTestCase):
@@ -159,6 +220,16 @@ class InterruptionCleanup(unittest.IsolatedAsyncioTestCase):
         self.control.disconnect.assert_called_once_with()
         self.proc.stdout.close.assert_called_once_with()
 
+    async def test_receipt_phase_tracks_armed_and_unarmed_hosts(self):
+        for armed, phase in ((True, "ARMED"), (False, "RECOVERY")):
+            self.proc.returncode = None
+            self.lease.read = AsyncMock(side_effect=["route", None, None])
+            async with replay_host.foreground(self.lease, "route", armed=armed):
+                pass
+            start, stop = self.lease.read.await_args_list[1:]
+            self.assertEqual(start.args, (replay_host.receipt, self.proc, "service.host_created", "id", phase))
+            self.assertEqual(stop.args, (replay_host.receipt, self.proc, "service.stopped", "id", phase))
+
     async def test_explicit_refusal_while_live(self):
         with self.assertRaisesRegex(Hold, "^interruption refused$") as caught:
             await self.attempt()
@@ -167,7 +238,7 @@ class InterruptionCleanup(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.order, ["disconnect", "stop"])
         self.proc.send_signal.assert_called_once_with(1)
         self.wait.assert_awaited_once()
-        self.lease.read.assert_awaited_with(replay_host.receipt, self.proc, "service.stopped", "id")
+        self.lease.read.assert_awaited_with(replay_host.receipt, self.proc, "service.stopped", "id", "ARMED")
         self.check_one_call()
 
     async def test_refusal_and_cleanup_failure_preserve_first_error(self):
