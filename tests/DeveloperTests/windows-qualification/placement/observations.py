@@ -90,11 +90,29 @@ def placement(data_id, roots, observed, final_images):
                 need(parent == data_id and not directory and top in ("ABC.DLDB", "DEF.DLDB"),
                      "unexpected sibling or root drift")
                 if phase == "open":
-                    need(action in (_ADDED, _NEW) and fid == roots[top[:3]].image,
-                         "initial image identity")
+                    try:
+                        need(action in (_ADDED, _NEW) and fid == roots[top[:3]].image,
+                             "initial image identity")
+                    except Incomplete as error:
+                        try:
+                            expected = roots[top[:3]].image
+                            error.transition = (action, len(companions), expected is not None,
+                                                expected == fid, moved is not None, replacement is not None)
+                        except BaseException:
+                            pass  # Preserve the original rejection even if diagnostics fail.
+                        raise
                 else:
-                    need(phase == "cut" and top == "ABC.DLDB" and action == _NEW and
-                         moved == fid and replacement is None, "unexpected image change")
+                    try:
+                        need(phase == "cut" and top == "ABC.DLDB" and action == _NEW and
+                             moved == fid and replacement is None, "unexpected image change")
+                    except Incomplete as error:
+                        try:
+                            expected = moved
+                            error.transition = (action, len(companions), expected is not None,
+                                                expected == fid, moved is not None, replacement is not None)
+                        except BaseException:
+                            pass  # Preserve the original rejection even if diagnostics fail.
+                        raise
                     replacement = fid
                 continue
             need(top in roots, "unknown target")
@@ -121,7 +139,16 @@ def placement(data_id, roots, observed, final_images):
                 need(action == _ADDED and _STAGE.fullmatch(leaf) and fid not in ids, "stage creation")
                 stage = leaf, fid
             elif (leaf, fid) == stage:
-                need(action == _OLD and not companions, "stage departure")
+                try:
+                    need(action == _OLD and not companions, "stage departure")
+                except Incomplete as error:
+                    try:
+                        expected = stage[1]
+                        error.transition = (action, len(companions), expected is not None,
+                                            expected == fid, moved is not None, replacement is not None)
+                    except BaseException:
+                        pass  # Preserve the original rejection even if diagnostics fail.
+                    raise
                 moved = fid
             else:
                 need(leaf in tuple(stage[0] + s for s in ("-wal", "-shm", "-journal")) and
