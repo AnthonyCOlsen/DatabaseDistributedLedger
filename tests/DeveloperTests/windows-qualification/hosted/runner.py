@@ -463,7 +463,15 @@ async def run(mode, outer):
         if mode == "exercise":
             batches = []
             pins = lease.retain()
-            await exercise(lease, batches)
+            try:
+                await exercise(lease, batches)
+            except Exception:
+                if PHASE == "OPEN_WRITER":
+                    try:
+                        await controller.failed_open_status(lease)
+                    except (Exception, asyncio.CancelledError):
+                        pass  # Supplemental evidence cannot replace the original hold.
+                raise
             need(pins == lease.retain() and len(batches) == 2, "changed binding")
             with effects.open("x", encoding="utf-8") as output:
                 json.dump(dict(pins=pins, writer=lease.writer, image=lease.image, history=lease.history,
@@ -484,6 +492,9 @@ if __name__ == "__main__":
         if PHASE == "OPEN_WRITER":
             print("HOLD", PHASE, controller.writer_stage, controller.writer_clock,
                   controller.writer_exit, controller.writer_native)
+            if controller.writer_status or controller.writer_log_suffix:
+                print("OPEN_STATUS", controller.writer_status or "SKIPPED",
+                      "LOG_SUFFIX_1" if controller.writer_log_suffix else "LOG_SUFFIX_0")
         else:
             print("HOLD", PHASE)
         sys.exit(1)
