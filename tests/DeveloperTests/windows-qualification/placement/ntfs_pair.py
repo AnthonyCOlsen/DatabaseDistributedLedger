@@ -11,7 +11,7 @@ from time import monotonic
 from uuid import uuid4
 
 from windows_feed import Native, Feed, D, H, frames, EVENTS
-from observations import need, decode, _HEADER
+from observations import Incomplete, need, decode, _HEADER
 from paired_trace import check, distinct, CUTS, NAMES
 
 ORDER = ("armed",) + CUTS
@@ -27,15 +27,18 @@ def replay(source, fences, work_id, volume, parent, roots, samples):
     cuts, coords, markers = [], [], []
     original = sha256()
     count = 0
+    interval = component = None
 
     def records():
-        nonlocal count
+        nonlocal count, interval, component
         index = start = 0
         phase = sha256()
         for b, buf in enumerate(frames(source)):
             original.update(len(buf).to_bytes(4, "little"))
             original.update(buf)
             for j, (action, fid, base, directory, path) in enumerate(decode(buf)):
+                interval = ORDER[index] if index < len(ORDER) else None
+                component = None
                 count += 1
                 need(count <= EVENTS, "raw event budget")
                 if len(path) == 1:
@@ -50,6 +53,7 @@ def replay(source, fences, work_id, volume, parent, roots, samples):
                     index += 1
                 elif path[0] == "data":
                     need(0 < index < len(ORDER), "data outside fences")
+                    component = path[1]
                     need(fid not in {work_id, *(i for _, _, i in fences)}, "cross-linked marker")
                     name = "\\".join(path[1:]).encode("utf-16-le")
                     part = _HEADER.pack(0, action, 16 if directory else 0, fid, base, len(name)) + name
@@ -61,9 +65,20 @@ def replay(source, fences, work_id, volume, parent, roots, samples):
                     need(path[0] in ("state", "service", "checkpoints") and
                          not any(".dldb" in p.casefold() or p.casefold().startswith(".uddl-projection-")
                                  for p in path), "unexpected work sibling or misplaced image")
+                interval = component = None
         need(index == len(ORDER), "missing marker")
 
-    answer = check(records(), cuts, volume, parent, roots, samples)
+    try:
+        answer = check(records(), cuts, volume, parent, roots, samples)
+    except Incomplete as error:
+        # Context belongs to the suspended record or fence, never a previous record.
+        try:
+            target = ("ABC" if component in ("ABC", "ABC.DLDB") else
+                      "DEF" if component in ("DEF", "DEF.DLDB") else None)
+            error.grade = (interval, target)
+        except BaseException:
+            pass  # Diagnostics cannot replace a failed reduction.
+        raise
     return dict(count=count, raw_digest=original.hexdigest(), fences=markers,
                 cuts=cuts, sources=coords, checked=answer)
 

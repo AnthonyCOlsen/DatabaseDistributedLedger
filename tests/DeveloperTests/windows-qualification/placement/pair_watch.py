@@ -114,6 +114,18 @@ _REASONS = {s: s.upper().replace(" ", "_").replace("-", "_").replace("/", "_") f
     "changed fence", "late drain", "raw drain", "fence identities", "missing marker",
     "root or marker drift", "data outside fences", "unexpected work sibling or misplaced image",
     "unpaired physical snapshot", "ordinary commit changed identity",
+    "repeated watch close", "cross-linked marker", "scope", "aliased directories", "event cap",
+    "unmatched replacement", "unjoined parent change", "foreign support", "support drift",
+    "wrong stage", "stage origin", "foreign stage member", "aliased stage member",
+    "lost stage member", "aliased companion", "lost companion", "unresolved cut",
+    "missing independent target", "control changed", "unsettled closure", "unclassified tail",
+    "different trace", "paired roots required", "ambiguous root binding", "unknown interval",
+    "interval regression", "capture budget", "event budget", "unexpected sibling or root drift",
+    "initial image identity", "unexpected image change", "unknown target",
+    "support or staging root drift", "stage outside staging root", "stage location",
+    "unexpected staging activity", "stage creation", "stage departure", "unknown stage entry",
+    "duplicate companion", "unpaired companion", "unobserved live companions",
+    "unverified final images",
     "stage not settled", "misplaced companion", "probe continuity", "marker identity",
     "terminal identities", "reduction mismatch", "trace scope", "ambiguous fence",
 )}
@@ -145,6 +157,28 @@ def report_cap(feed):
     print("WATCH_TAIL BUFFERS", len(tail), *(v for item in counts.items() for v in item), flush=True)
 
 
+def report_grade(error):
+    grade = getattr(error, "grade", None)
+    if type(grade) is not tuple or len(grade) != 2:
+        return
+    phase, target = grade
+    phase = phase.upper() if type(phase) is str and phase in ORDER else "UNKNOWN"
+    target = target if type(target) is str and target in ("ABC", "DEF") else "UNKNOWN"
+    print("WATCH_GRADE PHASE", phase, "TARGET", target, flush=True)
+    detail = getattr(error, "transition", None)
+    if type(detail) is not tuple or len(detail) != 6:
+        return
+    action, count, expected, match, moved, replaced = detail
+    if (type(action) is not int or type(count) is not int or not 0 <= count <= 3 or
+            not all(type(v) is bool for v in (expected, match, moved, replaced))):
+        return
+    event = {1: "ADDED", 2: "REMOVED", 4: "RENAME_OLD", 5: "RENAME_NEW"}.get(action, "UNKNOWN")
+    print("WATCH_TRANSITION ACTION", event, "COMPANIONS", count,
+          "EXPECTED_ID", ("MATCH" if match else "MISMATCH") if expected else "ABSENT",
+          "DEPARTURE", "PRESENT" if moved else "ABSENT",
+          "PRIOR_REPLACEMENT", "PRESENT" if replaced else "ABSENT", flush=True)
+
+
 def report(watch, phase, operation, error):
     try:
         reason = "OTHER"
@@ -167,6 +201,8 @@ def report(watch, phase, operation, error):
                 "ABORT_DRAIN", "FINISH", "PRESERVE", "ARCHIVE", "CLOSE_ACK"):
             operation = "UNKNOWN"
         print("WATCH_HOLD", cut, operation, source, reason, feed, flush=True)
+        if type(error) is Incomplete:
+            report_grade(error)
         if reason == "OBSERVER_CAP":
             report_cap(watch.feed)
     except BaseException:
