@@ -21,6 +21,12 @@ if (OperatingSystem.IsLinux() && args is ["--wal-pilot" or "--wal-pilot-replay",
     return 0;
 }
 #endif
+if (args is ["--linux-multi-custody", ..])
+{
+    if (args.Length != 1 || !OperatingSystem.IsLinux()) return 2;
+    Tests.Check("three-event original custody across discarded replies", Tests.MultiEventCustody);
+    return Tests.Finish();
+}
 if (args is ["--linux-configuration-recovery", ..])
 {
     if (args.Length != 1 || !OperatingSystem.IsLinux()) return 2;
