@@ -129,6 +129,8 @@ if (args is ["--windows-private-wal-stage"])
     Tests.WindowsRegisteredStageControls();
     return Tests.Finish();
 }
+if ((OperatingSystem.IsLinux() || OperatingSystem.IsWindows()) && args is ["--projection-age"])
+{ ProjectionAgeTests.Run(); return 0; }
 if (args is ["--wal-admission"]) { WalAdmissionTests.Run(); return 0; }
 if (OperatingSystem.IsWindows() && args is ["--projection-push-cost"])
 { Tests.PushCost().GetAwaiter().GetResult(); return 0; }
