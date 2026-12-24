@@ -603,6 +603,21 @@ In a fresh isolated installation with one known target, the trusted supervisor s
 
 Expire the arm and hold automatically at a single nonrenewable 120-second monotonic deadline from arm acceptance. On expiry, disconnect, invalid exchange, controller loss or replay failure, clear test state safely even if channel I/O stalls. Close the channel on termination. Never restore an arm after restart. Resume ordinary replay or recovery without bypassing validation. Require the matching `RELEASED RUN` after the observed refusal for a pass. Verify the original replay completes, then reopen and read the validated generation. The safety bound sets no SQL latency requirement.
 
+#### 19.3.1 Windows test-only interruption at replay publication
+
+Use two separate interruption trials, one per boundary. The admission test above retains its closed exchange, 128-byte limit and required `RELEASED` reply. Only a registered Windows WAL test build with both `UDDL_WIN_REGISTERED_WAL` and `UDDL_REPLAY_TEST` enables the Windows extension. A supervisor owns a disposable foreground `ledgerctl service run --registry ABS` process using the existing private inherited duplex channel, matching native build and isolated synthetic target (Management API section 14.5). Installed Service Control Manager (SCM) qualification remains separate.
+
+1. Start with a verified predecessor. Follow steps 1-3 above through the durable acknowledgment, `HELD`, blocked status and native refusal. In place of step 4, send exactly one `BEFORE RUN` or `AFTER RUN` to let the same authenticated manual replay advance to the selected boundary. Keep the single nonrenewable 120-second monotonic deadline from arm acceptance.
+2. After durable reservation, pause immediately before physical image publication (`BEFORE`) or immediately after it returns successfully and before confirmation (`AFTER`). Send one notice in the following field order. Only this notice may exceed 128 bytes. Its maximum is 640 bytes including LF, with the same ASCII and single-space rules.
+
+   `POINT REPLAY GENERATION CHECKPOINT RECORD WRITER LEAF OLD NEW RUN`
+
+   Match `POINT` to `BEFORE` or `AFTER` as requested and match both `REPLAY` and `RUN` to the original IDs. `GENERATION`, `CHECKPOINT`, `RECORD` and `WRITER` identify the reserved generation, checkpoint, checkpoint log record and writer, using the UUID format above. `LEAF` is the issued stage filename only (`.uddl-projection-`, 32 lowercase hexadecimal digits, `.stage`). `OLD` and `NEW` are the predecessor and candidate image SHA-512 digests, each 128 lowercase hexadecimal digits.
+3. Independently corroborate the target, reservation and sidecar state. Expect the predecessor installed and candidate staged at `BEFORE`, or the candidate installed at `AFTER`. Confirm interruption of only the owned test process at that boundary within the deadline. A notice alone, a graceful stop or uncertain ordering cannot establish the interruption. On cancellation (`CANCEL RUN` / `CANCELED RUN`), expiry, invalid exchange, disconnect, controller loss or replay failure, clear the hold as above without canceling replay. None qualifies as a successful interruption.
+4. Restart without rearming or resubmitting. Verify unchanged signed history, recovery of the original replay, and closed admission until the image, mappings and progress validate. Check the original checkpoint obligation settles once with its record and writer IDs before readiness. Correlate the recovered generation and checkpoint with status and a fresh authenticated query of the expected projection (sections 7.1 and 19.1).
+
+Check cancellation, timeout and channel loss separately. Verify production builds exclude the hook and ignore both test inputs. These trials cover process interruption at replacement only.
+
 ## 20. ARCH-011 — Phase 1 persisted configuration and local archive/recovery acceptance
 
 **Later endpoint refinement.** The following Version 1 remains the accepted limits-only Phase 1 contract. Management API §14.5 describes matching-build disposable endpoint selection separately from this file. Section 0.5 above addresses versioned server settings. Preserve the strict file validation, the original routing of retained requests and the Phase 1 evidence.
