@@ -1,0 +1,288 @@
+"""QAC09. Inactive test helper. Owner supplies already provisioned, exclusive
+hosted workspace and absolute monotonic work and cleanup deadlines.
+No SCM or cleanup authority. Retain originals even if a later check fails.
+"""
+import ctypes as c
+from hashlib import sha256
+import os
+from pathlib import Path
+from threading import Thread, Event, Condition
+from time import monotonic
+from types import SimpleNamespace
+from uuid import uuid4
+
+from windows_feed import Native, Feed, D, H
+from observations import need, decode, _HEADER
+from paired_trace import check, distinct, CUTS, NAMES
+
+ORDER = ("armed",) + CUTS
+HELD = set()    # Prevent freeing unresolved OVERLAPPED or handles on error.
+
+
+def digest(stream):
+    h = sha256()
+    for raw in stream:
+        h.update(len(raw).to_bytes(4, "little"))
+        h.update(raw)
+    return h.hexdigest()
+
+
+def replay(raw, fences, work_id, volume, parent, roots, samples):
+    """Recompute ordered data-relative views from ORIGINAL work-relative buffers.
+    Only the action, type, IDs and relative name are input to the QAC08 parser.
+    Return a source coordinate per derived record, never label a view as raw.
+    """
+    need(raw.state == "drained" and type(raw.buffers) is list and
+         0 < len(raw.buffers) <= 32768 and
+         0 < raw.total == sum(map(len, raw.buffers)) <= 32*1024**2, "raw drain")
+    need(tuple(k for k, _, _ in fences) == ORDER and
+         len(set(n for _, n, _ in fences)) == len(ORDER) and
+         distinct([work_id, parent] + [i for _, _, i in fences] +
+                  [i for v in roots.values() for i in v]), "fence identities")
+    index = start = count = 0
+    parts, cuts, source, markers = [], [], [], []
+    for b, buf in enumerate(raw.buffers):
+        for j, (action, fid, base, directory, path) in enumerate(decode(buf)):
+            count += 1
+            need(count <= 200000, "raw event budget")
+            if len(path) == 1:
+                need(index < len(ORDER) and action == 1 and not directory and
+                     base == work_id and fences[index][1:] == (path[0], fid), "root or marker drift")
+                markers.append((b, j))
+                if index:
+                    cuts.append((ORDER[index], start, len(parts), digest(parts[start:])))
+                start = len(parts)
+                index += 1
+            elif path[0] == "data":
+                need(0 < index < len(ORDER), "data outside fences")
+                need(fid not in {work_id, *(i for _, _, i in fences)}, "cross-linked marker")
+                name = "\\".join(path[1:]).encode("utf-16-le")
+                parts.append(_HEADER.pack(0, action, 16 if directory else 0, fid, base, len(name)) + name)
+                source.append((b, j))
+            else:
+                need(path[0] in ("state", "service", "checkpoints") and
+                     not any(".dldb" in p.casefold() or p.casefold().startswith(".uddl-projection-")
+                             for p in path), "unexpected work sibling or misplaced image")
+    need(index == len(ORDER), "missing marker")
+    view = SimpleNamespace(state="drained", buffers=parts, total=sum(map(len, parts)))
+    answer = check(view, cuts, volume, parent, roots, samples)
+    return dict(count=count, raw_digest=digest(raw.buffers), fences=markers,
+                cuts=cuts, sources=source, checked=answer)
+
+
+class FS:
+    def __init__(self):
+        need(os.name == "nt" and c.sizeof(H) == 8, "Windows x64")
+        from owner_preflight import inspect
+        self.inspect = inspect
+        kernel = c.WinDLL("kernel32", use_last_error=True)
+        def bind(key, restype, *args):
+            fn = getattr(kernel, key)
+            fn.restype, fn.argtypes = restype, list(args)
+            return fn
+        W = c.c_wchar_p
+        self.create = bind("CreateFileW", H, W, D, D, H, D, D, H)
+        self.info = bind("GetFileInformationByHandle", D, H, H)
+        self.final = bind("GetFinalPathNameByHandleW", D, H, W, D, D)
+        self.volume = bind("GetVolumeInformationByHandleW", D, H, W, D, H, H, H, W, D)
+        self.event = bind("CreateEventW", H, H, D, D, W)
+        self.close_api = bind("CloseHandle", D, H)
+
+    def close(self, handle):
+        need(self.close_api(handle), "handle close")
+
+    def open(self, path, directory=False, watch=False):
+        self.inspect(path, directory)
+        h = self.create(str(path), 0x81 if watch else 0x80, 7, None, 3,
+                        0x02200000 | (0x40000000 if watch else 0), None)
+        if h in (None, H(-1).value):
+            raise c.WinError(c.get_last_error())
+        return h
+
+    def identify(self, h, path, directory):
+        fields = (D*13)()
+        full = c.create_unicode_buffer(32768)
+        fs = c.create_unicode_buffer(32)
+        need(self.info(h, fields) and
+             self.volume(h, None, 0, None, None, None, fs, len(fs)) and fs.value == "NTFS" and
+             0 < self.final(h, full, len(full), 0) < len(full) and
+             full.value == "\\\\?\\" + str(path), "unverified local NTFS path")
+        need(not fields[0] & 0x400 and bool(fields[0] & 16) == directory and
+             (directory or fields[10] == 1), "link or file type")
+        key = fields[7], fields[11] << 32 | fields[12]
+        need(all(key), "unbound file ID")
+        return key
+
+    def identity(self, path, directory=False):
+        h = self.open(path, directory)
+        try:
+            return self.identify(h, path, directory)
+        finally:
+            self.close(h)
+
+    def absent(self, path):
+        try:
+            path.lstat()
+        except FileNotFoundError as e:
+            need(e.winerror == 2, "missing ancestor")
+        else:
+            need(False, "unexpected file")
+
+
+def sample(fs, work, active):
+    """Independent handle samples, with exact sibling namespace and sidecar set."""
+    volume, wid = fs.identity(work, True)
+    ids = [wid]
+    def file(path, directory=False):
+        v, i = fs.identity(path, directory)
+        need(v == volume, "volume drift")
+        ids.append(i)
+        return i
+    data = work / "data"
+    parent = file(data, True)
+    wanted = set(NAMES)
+    if active:
+        wanted.update(t+".DLDB" for t in NAMES)
+    need({p.name for p in data.iterdir()} == wanted, "database siblings")
+    roots, seen, extra = {}, {}, {}
+    for t in NAMES:
+        root = data / t
+        stage = root / ".uddl-wal-stages"
+        roots[t] = file(root, True), file(stage, True)
+        need(not any(stage.iterdir()), "stage unsettled")
+        main = data / (t+".DLDB")
+        sides = [root / (main.name+s) for s in ("-wal", "-shm")]
+        need({p.name for p in root.iterdir() if ".dldb" in p.name.casefold()} ==
+             ({s.name for s in sides} if active else set()), "support names")
+        for suffix in ("-wal", "-shm", "-journal"):
+            fs.absent(data / (main.name+suffix))
+        fs.absent(root / (main.name+"-journal"))
+        if active:
+            extra[t] = tuple(file(root / d, True) for d in ("BLK", "STAT", "eventlog"))
+            seen[t] = (volume, file(main), file(sides[0]), file(sides[1]))
+        else:
+            for path in (main, *sides):
+                fs.absent(path)
+    need(distinct(ids), "aliased image or root")
+    return (wid, volume, parent, roots), seen, extra
+
+
+class Watch:
+    """One dedicated serial pump. Owner must always call finish, including abandonment."""
+    def __init__(self, outer, deadline, cleanup):
+        need(outer.name.startswith("UDDL-") and monotonic() < deadline < cleanup, "watch budget")
+        self.work = outer / "work"
+        self.deadline, self.cleanup = deadline, cleanup
+        self.stop, self.cv = Event(), Condition()
+        self.armed, self.failure, self.finished = False, None, False
+        self.seen, self.fences, self.samples, self.probes = [], [], {}, {}
+        self.feed = self.event = self.directory = self.thread = None
+
+    def _pump(self):
+        def fail(error):
+            with self.cv:
+                if self.failure is None:
+                    self.failure = error
+                self.cv.notify_all()
+        try:
+            self.feed.start()
+            with self.cv:
+                self.armed = True
+                self.cv.notify_all()
+            last = 0
+            while not self.stop.is_set():
+                end = self.feed.service()
+                for raw in self.feed.buffers[last:end]:
+                    for action, fid, base, directory, path in decode(raw):
+                        if len(path) == 1:
+                            need(action == 1 and base == self.keys[0] and not directory, "root mutation")
+                            with self.cv:
+                                need(len(self.seen) < len(ORDER), "marker count")
+                                self.seen.append((path[0], fid))
+                                self.cv.notify_all()
+                last = end
+        except BaseException as e:
+            fail(e)
+        finally:
+            try:
+                if self.feed.state in ('armed','waiting'):
+                    self.feed.finish(self.cleanup)
+            except BaseException as e:
+                fail(e)
+
+    def wait(self, predicate):
+        with self.cv:
+            while not self.failure and not predicate():
+                left = self.deadline - monotonic()
+                need(left > 0, "watch wait expired")
+                self.cv.wait(left)
+            if self.failure:
+                raise self.failure
+            need(monotonic() < self.deadline, "late fence")
+
+    def begin(self):
+        need(self.directory is None and not self.finished, "watch reuse")
+        self.fs = FS()
+        self.keys, _, _ = sample(self.fs, self.work, False)
+        HELD.add(self)
+        self.directory = self.fs.open(self.work, True, True)
+        wid, vol = self.keys[:2]
+        need(self.fs.identify(self.directory, self.work, True) == (vol, wid), "watch drift")
+        self.event = self.fs.event(None, 1, 0, None)
+        need(self.event, "manual event")
+        self.feed = Feed(Native(self.directory, self.event), self.deadline)
+        self.thread = Thread(target=self._pump, daemon=True)
+        self.thread.start()
+        self.wait(lambda: self.armed)
+        self.mark("armed")
+
+    def mark(self, phase):
+        n = len(self.fences)
+        need(not self.finished and phase == ORDER[n], "marker order")
+        self.wait(lambda: True)
+        left = sample(self.fs, self.work, n != 0)
+        need(left[0] == self.keys, "root drift")
+        token = self.work / (".pair-" + uuid4().hex)
+        with token.open("xb"):
+            pass
+        v, i = self.fs.identity(token)
+        self.wait(lambda: len(self.seen) >= n + 1)
+        need(self.seen == [(name, k) for _, name, k in self.fences] + [(token.name, i)]
+             and v == self.keys[1] and token.stat().st_size == 0, "unverified marker")
+        right = sample(self.fs, self.work, n != 0)
+        need(right == left and self.fs.identity(token) == (v, i), "unstable marker")
+        self.probes[phase] = (left, right, monotonic())
+        self.fences.append((phase, token.name, i))
+        if n:
+            self.samples[phase] = left[1]
+        self.wait(lambda: True)
+
+    def finish(self, clean, *, abort=False):
+        need(not self.finished, "repeated watch close")
+        self.finished = True
+        self.stop.set()
+        if self.thread and self.thread.ident is not None:
+            self.thread.join(max(0, self.cleanup - monotonic()))
+            need(not self.thread.is_alive(), "observer thread unresolved")
+            need(self.feed.state in ("drained","new","arming","completed"), "observer I/O unresolved")
+        try:
+            if self.event:
+                self.fs.close(self.event)
+        finally:
+            if self.directory:
+                self.fs.close(self.directory)
+        HELD.discard(self)
+        if self.failure:
+            raise self.failure
+        if abort:
+            need(clean is False and self.armed and self.feed.state == "drained" and
+                 self.thread is not None and not self.thread.is_alive() and
+                 monotonic() < self.cleanup, "unconfirmed abort")
+            return None
+        need(clean is True and len(self.fences) == len(ORDER), "abandoned observation")
+        for _, name, i in self.fences:
+            need(self.fs.identity(self.work / name) == (self.keys[1], i) and
+                 (self.work / name).stat().st_size == 0, "changed fence")
+        result = replay(self.feed, self.fences, *self.keys, self.samples)
+        need(monotonic() < self.cleanup, "late drain")
+        return result
