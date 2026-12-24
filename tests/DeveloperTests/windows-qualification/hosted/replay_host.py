@@ -1,0 +1,193 @@
+"""Owned foreground process. No CLI entry point, SCM registration or provisioning."""
+import asyncio
+from contextlib import asynccontextmanager, contextmanager, nullcontext
+import ctypes as c
+from ctypes import wintypes as w
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import time
+
+from owner_preflight import digest, inspect, need, registry_input
+from replay_evidence import document, unique
+from windows_channel import private_channel
+
+
+def check_route(lease):
+    """The separately provisioned Windows fixture is a prerequisite, never created here."""
+    import winreg
+    f = lease.fixture
+    need(os.name == "nt" and f.root == lease.root and f.root.name == "ABC", "disposable root")
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\UDDL\LedgerService", 0,
+                        winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+        raw, kind = winreg.QueryValueEx(key, "DisposableHost")
+    need(kind == winreg.REG_BINARY and len(raw) <= 4096, "disposable machine reservation")
+    profile = json.loads(raw, object_pairs_hook=unique)
+    pipe = profile["pipe_name"]
+    base = Path(profile["root"])
+    inspect(base, True)
+    need(profile["version"] == 1 and profile["scope_id"] == f.registry_id and
+         profile["service_principal"] == f.service_sid and re.fullmatch("[a-z0-9][a-z0-9_-]{0,95}", pipe)
+         and pipe != "uddl-ledger-service-v1", "disposable binding")
+    for path, area in ((f.registry, "registry"), (f.root, "database"), (f.service, "service"),
+                       (f.checkpoint, "checkpoints")):
+        need(base / area in path.parents, "scope mismatch")
+        inspect(path, path != f.registry)
+    expected = registry_input(f.root, f.service, f.checkpoint, lease.target, f.service_sid, f.registry_id)
+    expected.update(version=4, endpoint=dict(pipe_name=pipe))
+    expected["databases"][0]["automatic_first_setup"] = False
+    need(document(f.registry, 2 * 1024 * 1024) == expected, "disposable registry")
+    endpoint = f.root / "ABC.DLDB.uddl-endpoint.json"
+    need(document(endpoint) == dict(version=1, pipe_name=pipe), "disposable client endpoint")
+    need(set(f.root.parent.iterdir()) == {f.root, f.root.with_suffix(".DLDB")}, "adjacent artifacts")
+    return (hashlib.sha256(raw).digest(), digest(f.registry), digest(endpoint),
+            digest(f.root / "instance.identity.json"))
+
+
+def remaining(deadline):
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise TimeoutError("test arm expired")
+    return seconds
+
+
+def receipt(host, operation, expected):
+    line = host.stdout.readline(4097)
+    need(line.endswith(b"\n") and len(line) <= 4096, "host response framing")
+    data = json.loads(line, object_pairs_hook=unique)
+    need(data["ok"] is True and data["operation"] == operation and
+         data["registry_id"] == expected, "host receipt")
+    if operation == "service.host_created":
+        need(data["degraded"] is False and data["contexts"] == data["configured_contexts"] == 1,
+             "single healthy host required")
+
+
+@contextmanager
+def cleanup(primary, label):
+    """A cleanup failure must never replace the original trial failure."""
+    try:
+        yield
+    except BaseException as error:
+        if primary is None:
+            raise
+        primary.add_note(f"{label} failed ({type(error).__name__})")
+
+
+class Foreground:
+    # No caller-supplied PID or process name is accepted as a termination target.
+    def __init__(self, lease, control):
+        self.lease = lease
+        self.control = control
+        self.child = None
+        self.termination = "unused"
+
+    def start(self):
+        env = {k: v for k, v in os.environ.items()
+               if k.upper() not in ("UDDL_TEST_CONFIG", "UDDL_TEST_CONTROL")}
+        options = (self.control.launch_options(self.lease.config, env) if self.control
+                   else nullcontext(dict(env=env, close_fds=True)))
+        with options as kwargs:
+            self.child = subprocess.Popen(
+                [self.lease.package / "ledgerctl.exe", "service", "run", "--registry",
+                 self.lease.fixture.registry], cwd=self.lease.package,
+                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **kwargs)
+
+    async def interrupt(self, deadline):
+        # The retained Popen handle keeps this incarnation bound. Recheck it on
+        # both sides of acquiring the Windows handle. Never issue a second stop.
+        proc = self.child
+        need(self.control and self.termination == "unused" and proc.poll() is None, "not a live trial")
+        kernel = c.WinDLL("kernel32", use_last_error=True)
+        acquire = kernel.OpenProcess
+        acquire.argtypes, acquire.restype = (w.DWORD, w.BOOL, w.DWORD), w.HANDLE
+        terminate = kernel.TerminateProcess
+        terminate.argtypes, terminate.restype = (w.HANDLE, w.UINT), w.BOOL
+        close = kernel.CloseHandle
+        close.argtypes, close.restype = (w.HANDLE,), w.BOOL
+        handle = acquire(1, False, proc.pid)  # PROCESS_TERMINATE on this direct child only
+        need(handle, "owned child unavailable")
+        primary = None
+        try:
+            need(proc.poll() is None, "premature exit")
+            self.control.require_quiet(deadline)
+            # Once the call starts, only a definite FALSE permits normal
+            # shutdown. An exception or delayed exit never permits a retry.
+            self.termination = "unknown"
+            accepted = terminate(handle, 0x5A17)
+            self.termination = "accepted" if accepted else "refused"
+            need(accepted, "interruption refused")
+            await wait_exit(proc, min(deadline, time.monotonic() + 30))
+            remaining(deadline)
+            need(proc.returncode == 0x5A17 and await self.lease.read(proc.stdout.read, 1) == b"", "unexpected host exit")
+            remaining(deadline)
+        except BaseException as error:
+            primary = error
+            raise
+        finally:
+            with cleanup(primary, "termination handle cleanup"):
+                need(close(handle), "owned handle cleanup")
+
+    async def close(self, complete):
+        proc = self.child
+        if proc is None:
+            return
+        primary = None
+        try:
+            if self.termination in ("accepted", "unknown"):
+                # Cleanup can confirm a delayed exit but cannot turn a missed
+                # boundary or unknown API outcome into a successful trial.
+                if proc.poll() is None:
+                    await wait_exit(proc, time.monotonic() + 30)
+                need(proc.poll() == 0x5A17, "uncertain interrupted host")
+                return
+            if proc.poll() is None:
+                proc.send_signal(signal.CTRL_BREAK_EVENT)
+                await wait_exit(proc, time.monotonic() + 30)
+            if complete or self.termination == "refused":
+                need(proc.returncode == 0, "unclean foreground exit")
+                await self.lease.read(receipt, proc, "service.stopped", self.lease.fixture.registry_id)
+        except BaseException as error:
+            primary = error
+            raise
+        finally:
+            with cleanup(primary, "stdout close"):
+                if not self.lease.pending_read:
+                    proc.stdout.close()
+
+
+async def wait_exit(proc, deadline):
+    while proc.poll() is None:
+        await asyncio.sleep(min(0.02, remaining(deadline)))
+    remaining(deadline)
+
+
+@asynccontextmanager
+async def foreground(lease, route, *, armed):
+    need(await lease.read(check_route, lease) == route, "changed scope")
+    await lease.verify_build()
+    await lease.before_host()
+    with private_channel() if armed else nullcontext(None) as channel:
+        owner = Foreground(lease, channel)
+        primary = None
+        try:
+            owner.start()
+            await lease.read(receipt, owner.child, "service.host_created", lease.fixture.registry_id)
+            need(owner.child.poll() is None, "host startup failed")
+            await lease.verify_host(owner.child)
+            yield owner
+        except BaseException as error:
+            primary = error
+            raise
+        finally:
+            try:
+                with cleanup(primary, "control disconnect"):
+                    if channel:
+                        channel.disconnect()
+            finally:
+                with cleanup(primary, "foreground cleanup"):
+                    await owner.close(primary is None)

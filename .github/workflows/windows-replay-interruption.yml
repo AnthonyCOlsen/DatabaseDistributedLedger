@@ -1,0 +1,247 @@
+name: Windows x64 foreground replay interruption (BEFORE only)
+run-name: Windows replay BEFORE publication - one disposable foreground trial
+
+on:
+  workflow_dispatch:
+    inputs:
+      boundary:
+        description: 'One fresh BEFORE trial only. Select main. Do not re-run a job.'
+        required: true
+        type: choice
+        options:
+          - BEFORE
+
+permissions:
+  contents: read
+
+jobs:
+  before:
+    runs-on: windows-2025
+    timeout-minutes: 55
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      SOURCE_SHA: 254cf13d587ac8b8ebf3c3fbf98a21571b700115
+      BASE_SHA: c35d43651b3f92b613e7200b8dbe65670721c2b6
+      PRODUCT_SHA: 5398f220efcfc7c835929eee133386d16b56e1cc
+      FIXTURE: tests/DeveloperTests/windows-qualification/hosted
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+    steps:
+      - name: Require a fresh manual BEFORE dispatch on main
+        env:
+          BOUNDARY: ${{ inputs.boundary }}
+        run: |
+          if ($env:GITHUB_REPOSITORY -cne 'AnthonyCOlsen/DatabaseDistributedLedger' -or
+              $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or $env:GITHUB_REF -cne 'refs/heads/main' -or
+              $env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:BOUNDARY -cne 'BEFORE' -or
+              $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or
+              $env:RUNNER_ARCH -cne 'X64' -or $env:ImageOS -cnotin 'win25','win25-vs2026') {
+            throw 'HOLD dispatch'
+          }
+          "START_TICK=$([Environment]::TickCount64)" >> $env:GITHUB_ENV
+
+      - name: Check out the dispatched commit and its history
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify registered product, foreground source and exact owner inputs
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Pin($spec, $expected) {
+            $actual = git rev-parse --verify $spec
+            if ($LASTEXITCODE -or $actual -cne $expected) { throw 'HOLD revision' }
+          }
+          Pin HEAD $env:GITHUB_SHA
+          Pin "$($env:PRODUCT_SHA)^" '521fadb95e697abcdc97c3f915da50f2d106697f'
+          Pin "$($env:PRODUCT_SHA)^{tree}" '6b2e987661bfc9d31af88ac131e69c0342668665'
+          Pin "$($env:BASE_SHA)^{tree}" '7f0c75c26c396c2d925796fa1e481269fdc877aa'
+          Pin "$($env:SOURCE_SHA)^" $env:BASE_SHA
+          Pin "$($env:SOURCE_SHA)^{tree}" '93031018cac146e60acc7b0f3e2714e87d4b4e42'
+          # The seed is the same blob as c77e39e949549d529bc6f7440bef700207f31efa.
+          Pin 'HEAD:tests/DeveloperTests/windows-qualification/snapshot.c' 'f758c2752402dd5b0424a51019a301164dda1e18'
+          git merge-base --is-ancestor $env:PRODUCT_SHA $env:BASE_SHA
+          if ($LASTEXITCODE) { throw 'HOLD product ancestry' }
+          git merge-base --is-ancestor $env:SOURCE_SHA HEAD
+          if ($LASTEXITCODE) { throw 'HOLD source ancestry' }
+          # Run-ReplayFixture requires the real dispatch SHA. Only this workflow may differ.
+          $delta = @(git diff --no-renames --name-status $env:SOURCE_SHA HEAD)
+          if ($LASTEXITCODE -or $delta.Count -ne 1 -or
+              $delta[0] -cne ("A" + [char]9 + '.github/workflows/windows-replay-interruption.yml')) {
+            throw 'HOLD unreviewed tree'
+          }
+          $pins = @'
+          63d90c0669dc1a068c0a1fe203970d27b54188dd799e0c61e6c60ca1cc839ed8  Directory.Build.props
+          3eba4979d8053d4998c4a6819ae013a1706c5814c369ac0e9ecfdff604a20c74  build/Build-Step2Package.ps1
+          66e0df90fc3e26928c9558f9e928447020d5e5224c292c246a08f412d2cd1a16  build/WindowsWal.mak
+          41e1e017878c51c1c14c1de2151a24c3b303ea644182ad81f9f98a16318a877c  global.json
+          1a1d50edb655bebfd304e100da524aae4f0dbbe4f0ba220b88a1279616786bf0  src/UserDimensions.Ledger/Management/LedgerServiceManagement.cs
+          41474cddd47ef2a33ddb7e6c1b1633d1157671d262c1b097a931d90e6ee42a42  src/UserDimensions.Ledger/Service/MutationDisposableHost.cs
+          9c11e509c4b762b6177c96fa0ddb9c3e5f90d81e7e9a4ec532d8f36f88e71679  src/UserDimensions.Ledger/Storage/MutationServiceStorage.cs
+          353bd8524c6f090be914c8f7c62ee01999da2ed19e0f4e92d23b69df642294fa  src/UserDimensions.Ledger/TestHooks/ReplayTestConfig.cs
+          5c6d6764436aa8db1e4cd730747a0b759151f76c568c24b2bca7ca81670cd0ff  src/UserDimensions.Ledger/TestHooks/ReplayTestHold.cs
+          a5925abf2ef0f10ab179326010c0cc017cbbc64fed8fb0b8a6acdd3162c2e49f  src/UserDimensions.Ledger/TestHooks/ReplayTestLaunch.cs
+          3b34de6830af9838c87990b8314e10b7e379d2cfd39be6b78ec82460fcd3fc5d  src/sqlite/src/sqlite.h.in
+          5878a1d93f6551c7afc0b10df1de93bc29d73a0361ab8658079eae74604da31c  src/sqlite/tool/mksqlite3h.tcl
+          c93e9f4fc83a0dc0c1c4dcc6f27749c5eb48161f0beae9a7f16b44debda61d42  tests/DeveloperTests/installed/client.c
+          996c755fb462360858c8bd1406f938e5a8333182d8de5394476dd288951a46ea  tests/DeveloperTests/windows-qualification/hosted/Build-ReplayFixture.ps1
+          c10a532f9105052224888bbd95e02edbfdaa70132771bd8e3433fbabf9996569  tests/DeveloperTests/windows-qualification/hosted/ClrRundown.cpp
+          3db817efca1c039f490a824ed8b8cace1c5bd18e8c21e91c399d25790e097e2d  tests/DeveloperTests/windows-qualification/hosted/FreshDirectory.cs
+          4c3b958e77b8b911e8a21733079ed97fa7f67eeb284ae676fd66156bb2c2b4a3  tests/DeveloperTests/windows-qualification/hosted/ReplayRundown.cpp
+          f5564bb141f16e8ed7ade0d05184bdb271cc1b7d9a9418e34e0837697d514c78  tests/DeveloperTests/windows-qualification/hosted/Run-ReplayFixture.ps1
+          decff56608f6dfda3f13a43b9938e077ead1e4c345332018f52be733d8510004  tests/DeveloperTests/windows-qualification/hosted/controller.py
+          49aae2d73a69d6e2145b797691d84ad8224b7451e58cee5eab6de58726e6407b  tests/DeveloperTests/windows-qualification/hosted/evidence.py
+          1b0ef20d1a715afea1196edad2832c2337996ae7e64aead45bfd74f6b6c82b54  tests/DeveloperTests/windows-qualification/hosted/owner_preflight.py
+          5bd50546e54f44f8a0312b56140eb157d1739f3f3657e0285ca565134c99fb7a  tests/DeveloperTests/windows-qualification/hosted/replay_case.py
+          8335bc4b51a3869ac1f4ae287e3df4bfc1bbeaa22d359c7e65d59fc633fbbc08  tests/DeveloperTests/windows-qualification/hosted/replay_evidence.py
+          56d8ec73d9d4cfcdb90f616037c59e7b9b26aa86906d7e13e1d377b82047171a  tests/DeveloperTests/windows-qualification/hosted/replay_host.py
+          53c6d550e23a734f6b05ab25dd53faf778523331f9e9bef0396299a7d850121b  tests/DeveloperTests/windows-qualification/hosted/replay_lease.py
+          bebc571319107ae4749c615b57a9c4ce4bd2266c8f56ae3bf20aad2230461149  tests/DeveloperTests/windows-qualification/hosted/replay_owner.py
+          0099a9e480a1c54a5e6794125076078f04a13e43fbe6717cecda3fc6d77829e4  tests/DeveloperTests/windows-qualification/hosted/replay_predecessor.py
+          a0a8f9f9ce8a72d6c4c9adb7c428daac816380fd0baa5f884c69cbadbe93d711  tests/DeveloperTests/windows-qualification/hosted/replay_reservation.py
+          0120d8647a00173787785cbb1a3e4de3798faf335e82c3b8aaf9dcacaa654afa  tests/DeveloperTests/windows-qualification/hosted/replay_trial.py
+          22fc31f4b5e951cffdf20de93597bc9e71d2db210081f116f039b30dd9c1cff8  tests/DeveloperTests/windows-qualification/hosted/runner.py
+          62fb0c550005335c505598555f6ae1e44154993beb1ac9014d7676ca1bf8bf54  tests/DeveloperTests/windows-qualification/hosted/windows_channel.py
+          bc30526f13c327198d97cd2773e23bb58547c3d6ea80c7cd40afacaf6d859238  tests/DeveloperTests/windows-qualification/openssl_verifier.py
+          3ebfbc9f99e6f1aa4d4a6c010d0bd76c23473e8ec5f0a29f22694e575d5486d7  tests/DeveloperTests/windows-qualification/replay_snapshot.c
+          e3d3c92bac38c287888d7e234e5659d085018412047c0aa8ddce30314196bfc5  tests/DeveloperTests/windows-qualification/snapshot.c
+          77c088517c9f04b19352810ee05866693e604d27be938ead53bff8bf0e285f33  tests/UserDimensions.Ledger.Tests/Program.cs
+          3e737d0cc54f5e538a803aeeef4436ba1079a6404847c09b0dfdefcbb432c979  tests/UserDimensions.Ledger.Tests/ReplayHoldControl.cs
+          a77daf639c88bdda6765898137df67e5d5672594672d24d2f98a4b6edbd83c32  tests/UserDimensions.Ledger.Tests/ReplayOwnerChecks.cs
+          6389d82d84b5ab9378c85bfd4457d6a4ce710a5bf5e8b163e7a9502f78251556  tests/UserDimensions.Ledger.Tests/ReplayReservation.cs
+          '@
+          foreach ($line in ($pins -split '\r?\n')) {
+            $hash, $name = $line -split '  ', 2
+            if ((Get-FileHash -LiteralPath $name).Hash.ToLowerInvariant() -cne $hash) { throw 'HOLD input' }
+          }
+          python -IB -c "import struct, sys; sys.exit(0 if sys.version_info >= (3,11) and struct.calcsize('P') == 8 else 1)"
+          if ($LASTEXITCODE) { throw 'HOLD Python' }
+          Write-Host "PASS source $env:SOURCE_SHA dispatch $env:GITHUB_SHA"
+
+      - name: Install the repository SDK
+        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          global-json-file: global.json
+
+      - name: Build and verify registered x64 pair and isolated replay package
+        id: package
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdk = dotnet --version
+          if ($LASTEXITCODE -ne 0 -or $sdk -notmatch '^10\.0\.4\d\d$') { throw 'Expected SDK 10.0.4xx' }
+          $dotnet = (Get-Command dotnet.exe).Source
+          $pack = Join-Path (Split-Path $dotnet) 'packs\Microsoft.NETCore.App.Host.win-x64\10.0.16'
+          if (!(Test-Path -LiteralPath "$pack\runtimes\win-x64\native\nethost.dll" -PathType Leaf)) {
+            throw 'Missing installed win-x64 host pack 10.0.16 or nethost.dll'
+          }
+          dotnet restore UserDimensions.Ledger.slnx --locked-mode --verbosity quiet
+          if ($LASTEXITCODE -ne 0) { throw 'Locked restore failed' }
+
+          $locator = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $locator -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or !$vs) { throw 'Missing Visual Studio x64 C++ tools' }
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64' -or !$env:WindowsSdkDir -or
+              (Get-Command dotnet.exe).Source -ne $dotnet) { throw 'Unexpected x64 toolchain or SDK' }
+          foreach ($tool in 'cl.exe','link.exe','nmake.exe','dumpbin.exe') {
+            Get-Command $tool -CommandType Application -ErrorAction Stop | Out-Null
+          }
+          Write-Host "SDK $sdk, MSVC $env:VCToolsVersion, host pack 10.0.16"
+          # The packager checks x64 PE headers and both export sets using dumpbin.
+          & ./build/Build-Step2Package.ps1 -RegisteredWindowsWal -DotnetHostPack $pack -OutputRoot "$PWD\artifacts\wal-pilot"
+          $root = (Resolve-Path '.\artifacts\wal-pilot').Path
+          $pkg = Join-Path $root 'package'
+          $m = Get-Content -Raw "$root\package-manifest.json" | ConvertFrom-Json
+          $reader = "$pkg\sqlite3.dll"
+          $writer = "$pkg\projector\sqlite3.projector.dll"
+          $compiler = Get-Content "$root\native-build.log"
+          $r = @($compiler | Where-Object { $_ -match '^\s*cl(?:\.exe)?\s' -and $_ -match '\s[-/]c\s+sqlite3\.c\s*$' })
+          $w = @($compiler | Where-Object { $_ -match '^\s*cl(?:\.exe)?\s' -and $_ -match 'RegisteredWalWindowsProjector\.c"\s*$' })
+          if ($r.Count -ne 1 -or $w.Count -ne 1) {throw 'Ambiguous compiler recipe'}
+          if ($r[0] -cnotmatch '\s-DUDDL_WIN_REGISTERED_WAL=1\s' -or $r[0] -cnotmatch '\s-DUDDL_WAL_TARGET_READER=1\s' -or $w[0] -cnotmatch '\s-DUDDL_WIN_REGISTERED_WAL=1\s' -or $w[0] -cmatch 'UDDL_WAL_TARGET_READER') { throw 'Wrong compile flags' }
+          $image = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($reader))
+          if (!$image.Contains("`0WAL_SNAPSHOT_ACQUIRED`0") -or $image.Contains("`0PROJECTION_LEASE_ACQUIRED`0")) {throw 'Wrong DLL marker'}
+          'READER_MARKER WAL COMPILE_FLAGS BOTH'
+          'PROJECTOR_COMPILE REGISTERED_ONLY'
+          $rh = (Get-FileHash $reader).Hash.ToLowerInvariant()
+          $wh = (Get-FileHash $writer).Hash.ToLowerInvariant()
+          $d = Get-Content -Raw "$pkg\projector\projection-engine.v1.json" | ConvertFrom-Json
+          if ($rh -ne (Get-FileHash "$root\native\sqlite3.dll").Hash -or $wh -ne (Get-FileHash "$root\native\sqlite3.projector.dll").Hash -or $wh -ceq $rh -or $wh -cne $m.wal.projector_sha256 -or $rh -cne $m.wal.reader_sha256 -or $d.sqlite_sha256 -cne $wh -or $d.version -ne 1 -or $d.format -cne 'UDDL-PROJECTION-ENGINE') {throw 'Module mismatch'}
+          if (@(Get-ChildItem $pkg -Recurse -File).Count -ne $m.files.Count -or @($m.files.path | Sort-Object -Unique).Count -ne $m.files.Count) {throw 'Incorrect inventory'}
+          foreach($item in $m.files) {
+              $p = Join-Path $pkg $item.path
+              if ((Get-FileHash $p).Hash -ne $item.sha256 -or (Get-Item $p).Length -ne $item.bytes) {throw 'Package mismatch'}
+          }
+          foreach($stage in 'native-build','managed-build','sqlite3.dll-exports','sqlite3.projector.dll-exports') {
+              if ((Get-Content -Raw "$root\$stage.exit").Trim() -ne '0') {throw "Nonzero $stage"}
+          }
+          "PACKAGE_FILES $($m.files.Count) VERIFIED"
+          "READER_SHA256 $rh"
+          "PROJECTOR_SHA256 $wh"
+          "MANIFEST_SHA256 $((Get-FileHash "$root\package-manifest.json").Hash)"
+          "NATIVE_LOG_SHA256 $((Get-FileHash "$root\native-build.log").Hash)"
+          "MANAGED_LOG_SHA256 $((Get-FileHash "$root\managed-build.log").Hash)"
+          "COMPILE_AND_LINK_ONLY $($m.qualification) INSTALLED $($m.installed) SERVICE $($m.serviceStarted)"
+          $writer = $wh
+          function Read-AssemblyPins($path) {
+            $stream = [IO.File]::OpenRead($path)
+            try {
+              $pe = [System.Reflection.PortableExecutable.PEReader]::new($stream)
+              $md = [System.Reflection.Metadata.PEReaderExtensions]::GetMetadataReader($pe)
+              foreach ($handle in $md.GetAssemblyDefinition().GetCustomAttributes()) {
+                $attr = $md.GetCustomAttribute($handle)
+                if ($attr.Constructor.Kind -ne 'MemberReference') { continue }
+                $ctor = $md.GetMemberReference([System.Reflection.Metadata.MemberReferenceHandle]$attr.Constructor)
+                if ($ctor.Parent.Kind -ne 'TypeReference') { continue }
+                $type = $md.GetTypeReference([System.Reflection.Metadata.TypeReferenceHandle]$ctor.Parent)
+                if ($md.GetString($type.Namespace) -cne 'System.Reflection' -or
+                    $md.GetString($type.Name) -cne 'AssemblyMetadataAttribute') { continue }
+                $blob = $md.GetBlobReader($attr.Value)
+                if ($blob.ReadUInt16() -ne 1) { throw 'Invalid assembly attribute' }
+                if ($blob.ReadSerializedString() -ceq 'UddlWindowsProjectorSha256') {
+                  $blob.ReadSerializedString()
+                }
+              }
+            } finally {
+              if ($pe) { $pe.Dispose() }
+              $stream.Dispose()
+            }
+          }
+          $pins = @(Read-AssemblyPins "$pkg\UserDimensions.Ledger.dll")
+          if ($pins.Count -ne 1 -or $pins[0] -cne $writer) { throw 'Managed projector pin mismatch' }
+          if ($m.hostPack -ne $pack -or (Get-FileHash "$pkg\nethost.dll").Hash -ne
+              (Get-FileHash "$pack\runtimes\win-x64\native\nethost.dll").Hash) { throw 'Host pack mismatch' }
+          & "$env:FIXTURE/Build-ReplayFixture.ps1"
+          if (!$?) { throw 'HOLD fixture build' }
+          $out = Join-Path $PWD 'artifacts/replay-foreground'
+          $pin = (Get-FileHash "$out/build.json").Hash.ToLowerInvariant()
+          foreach ($name in 'registered-cli','registered-checks','package','replay-cli','replay-checks') {
+            $record = @(Read-AssemblyPins "$out/$name/UserDimensions.Ledger.dll")
+            if ($record.Count -ne 1 -or $record[0] -cne $wh) { throw 'HOLD assembly pin' }
+          }
+          python -IB "$env:FIXTURE/replay_case.py" CHECK_BUILD $env:GITHUB_SHA $pin
+          if ($LASTEXITCODE) { throw 'HOLD fixture inventory' }
+          "pin=$pin" >> $env:GITHUB_OUTPUT
+
+      - name: Verify reservation and predecessor, interrupt BEFORE publication, recover once
+        timeout-minutes: 38
+        env:
+          BUILD_PIN: ${{ steps.package.outputs.pin }}
+          UDDL_REPLAY_RESERVATION: REVIEWED_DISPOSABLE_ONCE
+          UDDL_REPLAY_CASE: BEFORE
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $elapsed = [Environment]::TickCount64 - [long]$env:START_TICK
+          if (!$env:START_TICK -or $elapsed -lt 0 -or $elapsed -gt 15*60000) { throw 'HOLD time reserve' }
+          if ($env:BUILD_PIN -cnotmatch '^[0-9a-f]{64}$' -or
+              (Get-FileHash 'artifacts/replay-foreground/build.json').Hash.ToLowerInvariant() -cne $env:BUILD_PIN) {
+            throw 'HOLD build continuity'
+          }
+          # The owner bounds reservation through removal to 35 minutes, including cleanup.
+          & "$env:FIXTURE/Run-ReplayFixture.ps1" -Revision $env:GITHUB_SHA -BuildPin $env:BUILD_PIN
+          if (!$? -or $LASTEXITCODE) { throw 'HOLD foreground' }
