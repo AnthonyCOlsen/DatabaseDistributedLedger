@@ -158,10 +158,11 @@ internal static class MutationPipeProtocol
         };
     }
 
-    internal static async Task<byte[]> Read(Stream stream, CancellationToken cancellation)
+    internal static async Task<byte[]> Read(Stream stream, CancellationToken cancellation, byte? firstByte = null)
     {
         var header = new byte[4];
-        await stream.ReadExactlyAsync(header, cancellation).ConfigureAwait(false);
+        if (firstByte is byte prefix) header[0] = prefix;
+        await stream.ReadExactlyAsync(header.AsMemory(firstByte.HasValue ? 1 : 0), cancellation).ConfigureAwait(false);
         int length = BinaryPrimitives.ReadInt32LittleEndian(header);
         Errors.Require(length>0,"RESOURCE_LIMIT",5,"Local frame exceeds its bound.");
         Errors.Within(length,MaxFrameBytes,null,"BYTES","Local frame exceeds its bound.");

@@ -8,16 +8,40 @@ namespace UserDimensions.Ledger;
 [System.Runtime.Versioning.SupportedOSPlatform("windows")]
 internal static class MutationStreamServer
 {
+    internal static async Task<byte[]?> ReadRequest(Stream pipe, bool subscribed, CancellationToken stop)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        byte? firstByte = null;
+#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
+        // Only the established duplex feed may idle between requests. The
+        // first byte starts one deadline for the rest of the entire frame.
+        if (subscribed && pipe is System.Net.Sockets.NetworkStream network)
+        {
+            if (await network.Socket.ReceiveAsync(new byte[1].AsMemory(),
+                System.Net.Sockets.SocketFlags.Peek, stop).ConfigureAwait(false) == 0) return null;
+        }
+        else if (subscribed && pipe is System.IO.Pipes.NamedPipeServerStream)
+        {
+            // Named pipes consume the byte, so keep it as the length prefix.
+            var prefix = new byte[1];
+            if (await pipe.ReadAsync(prefix, stop).ConfigureAwait(false) == 0) return null;
+            firstByte = prefix[0];
+        }
+#endif
+        deadline.CancelAfter(TimeSpan.FromSeconds(30));
+        return await MutationPipeProtocol.Read(pipe, deadline.Token, firstByte).ConfigureAwait(false);
+    }
+
     internal static async Task Serve(MutationHost host, Stream pipe, CancellationToken stop,
         ProjectionPeerLifetime? peer = null, Func<bool>? transportAlive = null)
     {
         MutationHost.Session? session = null;
         ProjectionReadiness.Subscription? subscription = null;
+        Task? sending = null;
 #if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
         using var writes = new SemaphoreSlim(1, 1);
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stop);
         PilotSender? sender = null;
-        Task? sending = null;
         bool identified = false;
 #else
         const SemaphoreSlim? writes = null;
@@ -26,18 +50,8 @@ internal static class MutationStreamServer
         {
             while (!stop.IsCancellationRequested)
             {
-                using var readDeadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
-#if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
-                // A subscribed session can be idle. Keep the existing per-frame
-                // bound once the first byte arrives. No keepalive requests.
-                if (sending is not null && pipe is System.Net.Sockets.NetworkStream network)
-                {
-                    if (await network.Socket.ReceiveAsync(new byte[1].AsMemory(),
-                        System.Net.Sockets.SocketFlags.Peek, stop).ConfigureAwait(false) == 0) return;
-                }
-#endif
-                readDeadline.CancelAfter(TimeSpan.FromSeconds(30));
-                var bytes = await MutationPipeProtocol.Read(pipe, readDeadline.Token).ConfigureAwait(false);
+                var bytes = await ReadRequest(pipe, sending is not null, stop).ConfigureAwait(false);
+                if (bytes is null) return;
                 MutationPipeProtocol.Call? call = null;
                 bool mayHaveBeenSubmitted = false;
                 byte[] reply;
