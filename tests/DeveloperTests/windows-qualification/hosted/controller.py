@@ -343,8 +343,12 @@ async def startup_window(deadline):
         raise StartupIncomplete("controller timed out awaiting startup evidence") from error
 
 
+# One exercise per process. Preserve the first failed boundary across client teardown.
+append_stage = "READER_WINDOW"
+
+
 async def exercise(lease, batches):
-    global writer_stage
+    global writer_stage, append_stage
     check(os.name == "nt" and lease.root.is_absolute() and lease.package.is_absolute() and
           lease.client.is_absolute() and lease.root.name == "ABC", "Windows synthetic ABC only")
     check(lease.target["instance_root"] == str(lease.root) and
@@ -387,24 +391,40 @@ async def exercise(lease, batches):
                 check(await message(reader, timeout=startup_remaining(deadline)) == "pinned",
                       "active cursor required")
                 await lease.require_client("reader", reader, old["generation"])
+            append_stage = "INITIAL_LAYOUT"
             original = await lease.read(inventory, lease.root, True)
+            append_stage = "APPEND_COMMIT"
             check(await message(writer, "append") == "committed", "append failed")
+            append_stage = "APPEND_HISTORY"
             history = await lease.verified_history()
+            append_stage = "APPEND_EFFECTS"
             batches.append(await lease.read(row_effects, before, history))
+            append_stage = "APPEND_STATUS"
             updated = await ready(lease, len(history) - 1)
+            append_stage = "APPEND_CHECKPOINT"
             check(updated["generation"] == old["generation"] and
                   updated["history_revision"] != old["history_revision"], "append replaced snapshot")
+            append_stage = "SNAPSHOTS"
             check(await message(reader, "appended") == "snapshots", "old and fresh snapshot mismatch")
+            append_stage = "COMMIT_LAYOUT"
             check(await lease.read(inventory, lease.root, True) == original, "ordinary COMMIT replaced image")
+            append_stage = "REPLAY_REQUEST"
             rid = str(uuid4())
             ack = await manage(lease, "instance", "replay", "--replay-id", rid)
+            append_stage = "REPLAY_ACK"
             check(ack["request_durable"] and ack["replay_id"] == rid, "replay ACK")
+            append_stage = "RETIRE"
             check(await message(reader, "retire") == "retired", "old reader not retired")
+            append_stage = "REPLAY_STATUS"
             replayed = await ready(lease, len(history) - 1, rid)
+            append_stage = "REPLAY_CHECKPOINT"
             check(replayed["generation"] != updated["generation"] and
                   replayed["history_revision"] == updated["history_revision"], "replay continuity")
+            append_stage = "FRESH_READ"
             check(await message(reader, "reopen") == "reopened", "fresh typed read failed")
+            append_stage = "REPLAY_LAYOUT"
             check(await lease.read(inventory, lease.root, True) != original, "replay did not replace image")
+            append_stage = "REPLAY_HISTORY"
             check(await lease.verified_history() == history, "changed signed history")
             await lease.verify_reopened(replayed, history, rid)
             check(await message(reader, "close") == "closed", "reader close")

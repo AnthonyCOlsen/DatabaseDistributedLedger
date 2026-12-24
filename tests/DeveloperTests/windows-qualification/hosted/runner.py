@@ -499,12 +499,44 @@ async def run(mode, outer):
         lease.grade(json.loads(effects.read_bytes()))
 
 
+def append_reason(error):
+    # Only return fixed labels. Never copy a message, exception name or path.
+    if isinstance(error, (TimeoutError, controller.StartupIncomplete)):
+        return "TIMEOUT"
+    if isinstance(error, (BrokenPipeError, ConnectionResetError)):
+        return "CLIENT_PIPE"
+    if isinstance(error, OSError):
+        return "IO"
+    if isinstance(error, (ValueError, KeyError, TypeError)):
+        return "FORMAT"
+    if type(error) is RuntimeError and len(error.args) == 1 and type(error.args[0]) is str:
+        return {
+            "incomplete client signal": "CLIENT_SIGNAL",
+            "management failure, do not retry mutations": "MANAGEMENT",
+            "management binding": "TARGET",
+            "projection failed": "PROJECTION_FAILED",
+            "replay failed": "REPLAY_FAILED",
+            "unexpected database sibling": "SIBLINGS",
+            "redirected path": "REDIRECTION",
+            "invalid file kind or link": "FILE_KIND",
+            "ambiguous file identity": "IDENTITY",
+            "unresolved stage": "STAGING",
+            "rollback journal": "JOURNAL",
+            "incomplete companion pair": "COMPANIONS",
+            "schema history changed": "PRIOR_HISTORY",
+            "expected three new signed row effects": "EFFECT_COUNT",
+            "invalid signed payload": "PAYLOAD",
+            "expected INSERT_ROW": "EVENT_KIND",
+        }.get(error.args[0], "ASSERTION")
+    return "OTHER"
+
+
 if __name__ == "__main__":
     try:
         with redirect_stdout(io.StringIO()):
             asyncio.run(run(sys.argv[1], Path(sys.argv[2])))
         print("VERIFIED", sys.argv[1].upper())
-    except Exception:
+    except Exception as error:
         if PHASE == "OPEN_WRITER":
             print("HOLD", PHASE, controller.writer_stage, controller.writer_clock,
                   controller.writer_exit, controller.writer_native)
@@ -517,4 +549,6 @@ if __name__ == "__main__":
             print("HOLD", PHASE)
             if PHASE == "LOG_WRITER":
                 print("WRITER_CHECK", checks.writer_check)
+            elif PHASE == "APPEND_REPLAY":
+                print("APPEND_CHECK", controller.append_stage, append_reason(error))
         sys.exit(1)

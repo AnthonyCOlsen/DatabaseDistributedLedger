@@ -78,14 +78,14 @@ jobs:
           $pins=@{
             'OpenTrace.c' = '8E1F1CD413FD603C09232F4B9756163F89F0018D68BF735DCDA79A09F7D4FD05'
             'ClrRundown.cpp' = 'C10A532F9105052224888BBD95E02EDBFDAA70132771BD8E3433FBABF9996569'
-            'controller.py' = 'CA7336623D224CD3A233A0D6E873CBE1AB8B0492EE5210FDF9C9377017D35DE7'
+            'controller.py' = 'CC50A86816E6269DB5DD4DF3848361B3A41F34577A4BA89ABC0B8F9B23FCD87E'
             'evidence.py' = '49AAE2D73A69D6E2145B797691D84AD8224B7451E58CEE5EAB6DE58726E6407B'
             'FreshDirectory.cs' = '3DB817EFCA1C039F490A824ED8B8CACE1C5BD18E8C21E91C399D25790E097E2D'
-            'HostedFixture.ps1' = 'AA78B657873A2AD3ABE99F07356864E9BB5519DCBA13531CE37E9E54ED56F9B6'
+            'HostedFixture.ps1' = '5F47F223752B077577EEFB2AC69CD08EDDC0B052B0AA4D18ED0AFA71C6B7CE90'
             'Observe.ps1' = '8E2E4037586739099627333A4975A26FEDC066F0BA5290E6E72FA86C8E3BA7A4'
             'OfflineSetup.cs' = '99D07FA7FB569763D8FEB257643FA6E35EED839A04A08D86DDB76A6AAE07AD5A'
             'owner_preflight.py' = '7BACE5996704E3E2680D02B850723EF6B5BAD73BF534B34B17D959ED0ECF9A39'
-            'runner.py' = 'E888BB12E202353E97DE42BE923D448C20285E808EF9BA4A849EECF18C5898BD'
+            'runner.py' = '55164599061183B10AA4344E0DDB43F621E2DD1E34C6B1812419CB1CBF2B1786'
           }
           foreach ($leaf in $pins.Keys) {
             if ((git -C "$env:GITHUB_WORKSPACE\testsuite" rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Harness checkout' }
@@ -321,6 +321,6 @@ jobs:
         run: |
           $ErrorActionPreference='Stop'
           $controller=Join-Path $env:GITHUB_WORKSPACE 'testsuite\tests\DeveloperTests\windows-qualification\hosted\HostedFixture.ps1'
-          if ((Get-FileHash -LiteralPath $controller).Hash -cne 'AA78B657873A2AD3ABE99F07356864E9BB5519DCBA13531CE37E9E54ED56F9B6') { throw 'Controller drift' }
+          if ((Get-FileHash -LiteralPath $controller).Hash -cne '5F47F223752B077577EEFB2AC69CD08EDDC0B052B0AA4D18ED0AFA71C6B7CE90') { throw 'Controller drift' }
           & $controller -Package (Join-Path $PWD 'artifacts\wal-pilot\package') -ManifestSha $env:MANIFEST_PIN -ClientSha $env:CLIENT_PIN
           if ($LASTEXITCODE -ne 0) { throw 'HOLD lifecycle' }
