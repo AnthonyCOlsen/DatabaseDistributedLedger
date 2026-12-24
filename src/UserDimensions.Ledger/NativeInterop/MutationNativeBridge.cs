@@ -566,8 +566,11 @@ public static class MutationNativeBridge
         {
             try
             {
+                // Only a previously granted lease can pin a snapshot.
+                // The provisional entry for this call still contains null.
                 if (generation is null ||
-                    connection.Client.LocalRead(connection.Projection, lease, generation.Value, stop) is not { } local)
+                    connection.Client.LocalRead(connection.Projection, lease, generation.Value, stop,
+                        snapshotPinned: connection.ProjectionReads.ContainsValue(generation)) is not { } local)
                 {
                     return UnavailableProjection(connection.Projection, result);
                 }

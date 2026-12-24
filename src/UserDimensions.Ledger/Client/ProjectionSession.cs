@@ -4,8 +4,8 @@ using State = UserDimensions.Ledger.ProjectionReadiness.State;
 namespace UserDimensions.Ledger;
 
 // Owned by one native connection. Serialized with the connection's other
-// calls. Only an explicit revalidation signal can refresh the registration
-// in place, always authenticated for the same opened generation.
+// calls. A withdrawal or a newer registered WAL checkpoint can require
+// reauthentication, always for the same opened generation.
 [SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
 internal sealed class ProjectionSession(MutationDatabaseTarget target) : IDisposable
@@ -26,6 +26,10 @@ internal sealed class ProjectionSession(MutationDatabaseTarget target) : IDispos
 #if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
     internal PilotReceiver? Feed { get; set; }
 #endif
+#if UDDL_WAL_TARGET_READER
+    // A push invalidates cached admission. It never supplies a snapshot digest.
+    private PilotPosition registeredAt;
+#endif
     internal bool Retired { get; private set; }
 
     internal async Task<MutationPipeReply> Open(MutationPipeClient pipe, Guid request, CancellationToken stop)
@@ -45,6 +49,11 @@ internal sealed class ProjectionSession(MutationDatabaseTarget target) : IDispos
             fenceId ??= FenceIdentity();
             Errors.Require(fenceId == FenceIdentity(), "PROJECTION_FENCE_UNAVAILABLE", 4,
                 "The original physical fence is unavailable.");
+#if UDDL_WAL_TARGET_READER
+            // Sample before requesting the grant. A notice racing the reply
+            // must remain outstanding for the next unpinned admission.
+            var before = Feed?.Current ?? default;
+#endif
             var reply = await pipe.ProjectionRead(request, original, false, MutationCallBinding.SubscribePinned, stop)
                 .ConfigureAwait(false);
             if (original.HasValue && reply.ProjectionRefreshAnswered && !reply.Retrieved && !reply.PossibleSubmission &&
@@ -82,6 +91,7 @@ internal sealed class ProjectionSession(MutationDatabaseTarget target) : IDispos
                 Errors.Require(imageId is null || imageId == observed, "REPLAY_REOPEN_REQUIRED", 4,
                     "The pinned WAL file set changed.");
                 imageId = observed;
+                registeredAt = before;
 #else
                 imageId = ImageIdentity();
 #endif
@@ -141,7 +151,7 @@ internal sealed class ProjectionSession(MutationDatabaseTarget target) : IDispos
     // and all subsequent pager access. Poll last, including when re-entering
     // a retained cursor. An already admitted reader prevents exclusive swap.
     internal MutationRoutedProjectionRead? Acquire(Guid request, Guid generation, Action verifyOriginal,
-        Func<MutationPipeClient>? refresh = null, CancellationToken stop = default)
+        Func<MutationPipeClient>? refresh = null, CancellationToken stop = default, bool snapshotPinned = false)
     {
         bool retain = false;
         try
@@ -151,9 +161,16 @@ internal sealed class ProjectionSession(MutationDatabaseTarget target) : IDispos
             if (state == State.Replay) { Retired = true; return null; }
             if (state == State.Unknown) return null;
             verifyOriginal();
+#if UDDL_WAL_TARGET_READER
+            // A live cursor, explicit transaction or direct WAL reader owns
+            // its original lease. Defer only ordinary checkpoint advances.
+            if (state == State.Ready && !snapshotPinned && Feed?.Current is { } position &&
+                position.Generation == generation && position != registeredAt)
+                state = State.Revalidate;
+#endif
             if (state == State.Revalidate)
             {
-                // A withdrawal is neither retirement nor a grant. While still
+                // Revalidation is neither retirement nor a grant. While still
                 // physically pinned, reauthenticate once for the SAME generation.
                 // No transparent refresh on EOF or other ambiguous state.
                 Dispose();
@@ -180,6 +197,12 @@ internal sealed class ProjectionSession(MutationDatabaseTarget target) : IDispos
             if (state == State.Unknown || !installed || grant.ValidBeforeUtcMs is not long until ||
                 DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() >= until) return null;
             retain = true;
+#if UDDL_WAL_TARGET_READER
+            // An intervening advance cannot certify this grant. Do not loop
+            // or consume the notice on behalf of a still-pinned snapshot.
+            if (Feed?.Current is not { } current || current.Generation != generation ||
+                (!snapshotPinned && current != registeredAt)) return null;
+#endif
             // Another withdrawal raced this check. Do not loop or use old data.
             return state == State.Ready ? grant with { Correlation = request } : null;
         }
