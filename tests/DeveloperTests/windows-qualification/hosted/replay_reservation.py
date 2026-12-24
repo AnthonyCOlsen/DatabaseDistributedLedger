@@ -11,7 +11,7 @@ from uuid import UUID
 
 from owner_preflight import inspect, digest, need
 from replay_evidence import document, unique
-from replay_host import cleanup
+from replay_host import cleanup, profile_bytes as value
 from replay_owner import inputs, helper_inventory, package_binding
 from runner import Fixture, bind_target, command, published, target_digest
 
@@ -19,25 +19,16 @@ from runner import Fixture, bind_target, command, published, target_digest
 def verify_profile(response, raw, root):
     need(len(raw) <= 4096 and len(response) <= 1024, "profile bound")
     expected = json.loads(response, object_pairs_hook=unique)
-    profile = json.loads(raw, object_pairs_hook=unique)
+    profile = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
     scope = UUID(expected["scope_id"])
     need(scope.version == 4 and expected["scope_id"] == str(scope)
          and expected["pipe_name"] == "uddl-replay-" + scope.hex
          and expected["profile_sha256"] == hashlib.sha256(raw).hexdigest()
          and set(expected) == {"scope_id", "pipe_name", "service_principal", "profile_sha256"}
          and isinstance(expected["service_principal"], str) and expected["service_principal"], "reservation")
-    need(profile == dict(version=1, root=str(root), scope_id=str(scope), pipe_name=expected["pipe_name"],
+    need(type(profile["version"]) is int and profile == dict(version=1, root=str(root), scope_id=str(scope), pipe_name=expected["pipe_name"],
                          service_principal=expected["service_principal"]), "wrong reservation")
     return profile
-
-
-def value():
-    import winreg
-    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\UDDL\LedgerService", 0,
-                        winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
-        raw, kind = winreg.QueryValueEx(key, "DisposableHost")
-    need(kind == winreg.REG_BINARY, "reservation type")
-    return raw
 
 
 def build(checkout, package, checks, config, approval):
@@ -85,38 +76,12 @@ def config_failure(rc, out, err, empty_header):
     return None
 
 
-def key_failure(rc, out, err, empty_header):
-    # A failed pre-ownership reservation is never a successful owner handshake.
-    if not empty_header or rc != 1 or out or len(err) > 1024:
-        return ()
-    lines = err.split(b"\r\n")
-    if (len(lines) not in (4, 5) or lines[0] != b"HOLD PRIMARY KEY_PROTECTION"
-            or lines[-2:] != [b"HOLD RESERVATION KEY_PROTECTION", b""]):
-        return ()
-    absent = b"VERIFIED KEY_PROTECTION KEYS_ABSENT"
-    if len(lines) == 5 and lines[2] not in (absent, b"HOLD RESERVATION_CLEANUP"):
-        return ()
-    fields = lines[1].split(b" ")
-    if len(fields) != 5 or fields[:2] != [b"HOLD", b"KEY"]:
-        return ()
-    role, point, category = fields[2:]
-    shared = b"""OPEN SECURITY_READ DESCRIPTOR OWNER DACL_NULL DACL_PRESENT ACE_TABLE
-        ACE_TYPE ACE_QUALIFIER WRITE_ALLOW WRITE_ALLOW_INHERITED WRITE_ALLOW_INHERIT_ONLY
-        WRITE_ALLOW_INHERITED_ONLY""".split()
-    allowed = {b"MACHINE": [b"OPEN"], b"SOFTWARE": [b"OPEN"], b"PRODUCT": shared,
-               b"SERVICE": shared + b"VALUE_NAMES PROFILE_READ PROFILE_DECODE PROFILE_ABSENT NO_SUBKEYS NO_VALUES".split()}
-    if point not in allowed.get(role, ()) or category not in b"ACCESS_DENIED SECURITY REJECTED IO OTHER".split():
-        return ()
-    result = (lines[1].decode("ascii"),)
-    return result + (absent.decode("ascii"),) if lines[2] == absent else result
-
-
 async def finish_holder(proc, ready, *, empty_header=False):
     rc = await proc.wait()
     out = await proc.stdout.read(1)
     err = await proc.stderr.read(1025)
     stages = {"ADMISSION", "CONFIG", "FRESH_AREAS", "PROTECTED_ROOTS", "ACCOUNT_NTFS",
-              "REGISTRY_ACCESS", "HOST_VACANCY", "FRESH_KEYS", "KEY_PROTECTION", "PROFILE_READBACK",
+              "HOST_VACANCY", "PROFILE_VACANCY", "PROFILE_PUBLISH", "PROFILE_READBACK",
               "OWNER_CHANNEL", "ROUTE", "STOP_BARRIER", "CLEANUP"}
     messages = {f"HOLD {prefix} {stage}".encode() for prefix in ("PRIMARY", "RESERVATION")
                 for stage in stages} | {b"HOLD RESERVATION_CLEANUP"}
@@ -126,9 +91,7 @@ async def finish_holder(proc, ready, *, empty_header=False):
     detail = config_failure(rc, out, err, empty_header and not ready)
     if detail:
         print(detail, flush=True)
-        print("HOLDER EXITED_BEFORE_OWNERSHIP REGISTRY_NOT_REACHED", flush=True)
-    for line in key_failure(rc, out, err, empty_header and not ready):
-        print(line, flush=True)
+        print("HOLDER EXITED_BEFORE_OWNERSHIP PROFILE_NOT_REACHED", flush=True)
     need(ready and rc == 0 and out == err == b"", "reservation cleanup HOLD")
 
 

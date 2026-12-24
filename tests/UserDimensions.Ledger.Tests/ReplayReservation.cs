@@ -4,9 +4,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Cryptography;
-using System.Security.Principal;
 using System.Text.Json;
-using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 using UserDimensions.Ledger;
 
@@ -18,20 +16,17 @@ internal static class ReplayReservation
     static string stage = "ADMISSION";
     static string predicate = "OPEN", reason = "REJECTED";
     static void Mark(string code) => predicate = code;
-    const string Value = "DisposableHost";
     const string Normal = "machine-ledger-service-v1", Trial = "machine-ledger-disposable-v1";
-    const uint View64 = 0x0100, ReadKey = 0x20019, CreateChild = 4, SetValue = 2, Delete = 0x10000;
     const int Missing = 2;
     static readonly string[] Areas = ["database", "registry", "service", "checkpoints"];
 
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
-    static extern int RegCreateKeyExW(SafeRegistryHandle parent, string name, uint reserved, IntPtr cls,
-        uint options, uint rights, IntPtr defaults, out SafeRegistryHandle child, out uint disposition);
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
-    static extern int RegOpenKeyExW(SafeRegistryHandle parent, string name, uint options, uint rights,
-        out SafeRegistryHandle child);
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
-    static extern int RegDeleteKeyExW(SafeRegistryHandle parent, string name, uint view, uint reserved);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    static extern bool CreateDirectoryW(string path, IntPtr security);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(string path, uint access, FileShare share, IntPtr security,
+        FileMode creation, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    static extern bool SetFileInformationByHandle(SafeFileHandle handle, int kind, ref byte value, uint size);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
     static extern bool WaitNamedPipeW(string name, uint timeout);
 
@@ -40,35 +35,183 @@ internal static class ReplayReservation
         if (!ok) throw new InvalidOperationException();
     }
 
-    static void Absent(RegistryKey parent, string leaf)
+    // Keep both parent directories and the exact file pinned across both
+    // foreground hosts. The shared UDDL directory is never removed.
+    sealed class ReservationFile : IDisposable
     {
-        int rc = RegOpenKeyExW(parent.Handle, leaf, 0, View64 | ReadKey, out var handle);
-        using (handle) Check(rc == Missing);
-    }
+        readonly string path;
+        readonly byte[] bytes;
+        readonly string identity;
+        readonly SafeFileHandle common, parent;
+        readonly FileStream held;
 
-    static RegistryKey Fresh(RegistryKey parent, string leaf, uint rights)
-    {
-        Absent(parent, leaf);
-        // Volatile key with OS defaults. Never replace an existing key, set
-        // descriptors, request backup/restore access or recurse into a tree.
-        int rc = RegCreateKeyExW(parent.Handle, leaf, 0, IntPtr.Zero, 1, View64 | ReadKey | Delete | rights,
-            IntPtr.Zero, out var handle, out uint created);
-        if (rc != 0 || created != 1)
+        public ReservationFile(string path, byte[] bytes)
         {
-            handle.Dispose();
-            throw new InvalidOperationException();
+            this.path = path;
+            this.bytes = bytes;
+            string directory = Path.GetDirectoryName(path)!;
+            common = MutationDisposableHost.PinDirectory(Path.GetDirectoryName(directory)!);
+            try
+            {
+                if (!Paths.ExistsOrRefuse(directory))
+                    Check(CreateDirectoryW(directory, IntPtr.Zero)); // new leaf only, OS defaults
+                parent = MutationDisposableHost.PinDirectory(directory);
+                Check(!Paths.ExistsOrRefuse(path));
+                stage = "PROFILE_PUBLISH";
+                string temporary = Path.Combine(directory, ".uddl-" + Guid.NewGuid().ToString("N") + ".tmp");
+                using var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write,
+                    FileShare.None, 4096, FileOptions.WriteThrough);
+                stream.Write(bytes);
+                stream.Flush(flushToDisk: true);
+                // Keep a metadata handle to the original object through the move.
+                // NTFS can tunnel creation times when a recently retired name
+                // is reused, so take the published identity on that same handle.
+                using var across = CreateFileW(temporary, 0, FileShare.ReadWrite | FileShare.Delete,
+                    IntPtr.Zero, FileMode.Open, 0x00200000, IntPtr.Zero);
+                Check(MutationDisposableHost.PhysicalFileIdentity(stream.SafeFileHandle) ==
+                    MutationDisposableHost.PhysicalFileIdentity(across));
+                stream.Dispose();
+                // Both parents are pinned. A collision or uncertain move retains
+                // evidence and never authorizes removing an existing destination.
+                new DurableFiles().Move(temporary, path, replace: false);
+                stage = "PROFILE_READBACK";
+                identity = MutationDisposableHost.PhysicalFileIdentity(across);
+                held = OpenOriginal(remove: false);
+                Verify();
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
         }
-        return RegistryKey.FromHandle(handle, RegistryView.Registry64);
+
+        FileStream OpenOriginal(bool remove)
+        {
+            var handle = CreateFileW(path, remove ? 0x80010000u : 0x80000000u,
+                remove ? FileShare.None : FileShare.Read, IntPtr.Zero, FileMode.Open, 0x00200000, IntPtr.Zero);
+            try
+            {
+                Check(MutationDisposableHost.PhysicalFileIdentity(handle) == identity);
+                var stream = new FileStream(handle, FileAccess.Read);
+                Check(stream.Length == bytes.Length);
+                var actual = new byte[bytes.Length];
+                stream.ReadExactly(actual);
+                Check(actual.AsSpan().SequenceEqual(bytes));
+                return stream;
+            }
+            catch { handle.Dispose(); throw; }
+        }
+
+        public void Verify()
+        {
+            Check(MutationDisposableHost.PhysicalFileIdentity(held.SafeFileHandle) == identity &&
+                MutationDisposableHost.PhysicalFileIdentity(path) == identity &&
+                MutationDisposableHost.ReadProfileBytes(path) is { } raw && raw.AsSpan().SequenceEqual(bytes));
+        }
+
+        public void Remove()
+        {
+            Verify();
+            held.Dispose();
+            // Reacquire exclusively with DELETE, compare the original identity
+            // and bytes again on that handle, and retire only that object.
+            using (var original = OpenOriginal(remove: true))
+            {
+                byte delete = 1;
+                Check(SetFileInformationByHandle(original.SafeFileHandle, 4, ref delete, 1));
+            }
+            Check(!Paths.ExistsOrRefuse(path));
+        }
+
+        public void Dispose()
+        {
+            held?.Dispose();
+            parent?.Dispose();
+            common.Dispose();
+        }
     }
 
-    static void Empty(RegistryKey key) => Check(key.SubKeyCount == 0 && key.ValueCount == 0);
-
-    static void RemoveEmpty(RegistryKey parent, string leaf, RegistryKey held)
+    // Offline, test-build only. Never resolve the machine profile, take host
+    // leases, start actors or change permissions. Each path is synthetic.
+    internal static int FileChecks()
     {
-        Empty(held); // held original key, never a recursively opened replacement
-        Check(RegDeleteKeyExW(parent.Handle, leaf, View64, 0) == 0);
-        held.Dispose();
-        Absent(parent, leaf);
+        var root = Directory.CreateTempSubdirectory("uddl-profile-").FullName;
+        var folder = Path.Combine(root, "UDDL");
+        string Leaf(string name) => Path.Combine(folder, name);
+        var path = Leaf("disposable-host.json");
+        var scope = Guid.NewGuid();
+        const string sid = "S-1-5-21-12345-23456-34567-45678", pipe = "uddl-synthetic";
+        byte[] bytes = StrictJson.Write(new { version = 1, scope_id = scope,
+            pipe_name = pipe, service_principal = sid, root });
+        var expected = new MutationDisposableHost(scope, pipe, sid, root);
+        byte[]? Read(string file) => MutationDisposableHost.ReadProfileBytes(file);
+
+        Tests.Check("absent directory and absent leaf do not provision a profile", () =>
+        {
+            Check(Read(path) is null && !Directory.Exists(folder));
+            Directory.CreateDirectory(folder);
+            Check(Read(path) is null && !File.Exists(path));
+        });
+        Tests.Check("missing known parent and invalid objects are not absence", () =>
+        {
+            void Reject(string file) => Tests.Throws("SERVICE_CONFIGURATION_UNAVAILABLE", () => Read(file));
+            Reject(Path.Combine(root, "missing", "UDDL", "profile"));
+            Reject(Directory.CreateDirectory(Leaf("wrong-type")).FullName);
+            File.WriteAllBytes(Leaf("empty"), []);
+            Reject(Leaf("empty"));
+            File.WriteAllBytes(Leaf("oversize"), new byte[4097]);
+            Reject(Leaf("oversize"));
+            using var locked = new FileStream(Leaf("locked"), FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            locked.Write(bytes);
+            Reject(locked.Name);
+        });
+        Tests.Check("exact 4096 byte profile and strict UTF-8 schema", () =>
+        {
+            var text = System.Text.Encoding.UTF8.GetString(bytes);
+            byte[] Full(string value) => System.Text.Encoding.UTF8.GetBytes(value);
+            File.WriteAllBytes(Leaf("limit"), Full(text + new string(' ', 4096 - bytes.Length)));
+            Check(MutationDisposableHost.Decode(Read(Leaf("limit"))!) == expected);
+            foreach (var bad in new[] { text.Replace("{", "{\"scope_id\":null,"),
+                text.Replace("{", "{\"extra\":1,"), text.Replace(scope.ToString(), Guid.Empty.ToString()),
+                text.Replace("\"version\":1", "\"version\":2"), text.Replace(pipe, MutationPipeEndpoint.Default),
+                text.Replace(pipe, "remote/address"), text + "{}" })
+            {
+                try { MutationDisposableHost.Decode(Full(bad)); throw new InvalidOperationException(); }
+                catch (LedgerException) { }
+            }
+            Tests.Throws("IDENTITY_MISMATCH", () => MutationDisposableHost.Decode([0xff]));
+        });
+        Tests.Check("held profile survives repeated opens, collision and scoped cleanup", () =>
+        {
+            var sibling = Leaf("unrelated");
+            File.WriteAllBytes(sibling, [1, 2]);
+            using var original = new ReservationFile(path, bytes);
+            for (int i = 0; i < 2; i++)
+            {
+                original.Verify();
+                Check(MutationDisposableHost.Decode(Read(path)!) == expected);
+            }
+            bool refused = false;
+            try { using var collision = new ReservationFile(path, [1]); }
+            catch (InvalidOperationException) { refused = true; }
+            Check(refused);
+            original.Remove();
+            Check(Read(path) is null && File.ReadAllBytes(sibling).AsSpan().SequenceEqual(new byte[] { 1, 2 }));
+        });
+        Tests.Check("uncertain cleanup preserves the original file", () =>
+        {
+            using (var owned = new ReservationFile(path, bytes))
+            using (var blocker = File.OpenRead(path))
+            {
+                bool refused = false;
+                try { owned.Remove(); }
+                catch (LedgerException) { refused = true; }
+                Check(refused);
+            }
+            Check(Read(path)!.AsSpan().SequenceEqual(bytes));
+        });
+        return Tests.Finish();
     }
 
     static void NoHost(string pipe)
@@ -134,14 +277,6 @@ internal static class ReplayReservation
         throw new InvalidDataException();
     }
 
-    static void VerifyValue(RegistryKey product, RegistryKey service, byte[] bytes)
-    {
-        Check(product.ValueCount == 0 && product.GetSubKeyNames() is ["LedgerService"] &&
-            service.SubKeyCount == 0 && service.GetValueNames() is [Value] &&
-            service.GetValueKind(Value) == RegistryValueKind.Binary &&
-            service.GetValue(Value) is byte[] actual && actual.SequenceEqual(bytes));
-    }
-
     static void VerifyRoute(MutationDisposableHost profile, string digest)
     {
         var root = profile.Root;
@@ -156,25 +291,6 @@ internal static class ReplayReservation
             row.CheckpointRoot == Path.Combine(root, "checkpoints", "instance") &&
             MutationPipeEndpoint.ReadSelection(row.Target.DatabasePath) == profile.PipeName &&
             Hash(Paths.ReadBounded(registry, 2 * 1024 * 1024)) == digest);
-    }
-
-    // No exception message, registry data or caller-supplied string is rendered.
-    static void KeyFailure(MutationDisposableHost.KeyProbe probe, Exception error)
-    {
-        try
-        {
-            string kind = error switch
-            {
-                UnauthorizedAccessException => "ACCESS_DENIED",
-                System.Security.SecurityException => "SECURITY",
-                LedgerException or InvalidOperationException => "REJECTED",
-                IOException => "IO",
-                _ => "OTHER"
-            };
-            if (Enum.IsDefined(probe.Key) && Enum.IsDefined(probe.Step))
-                Console.Error.WriteLine($"HOLD KEY {probe.Key} {probe.Step} {kind}");
-        }
-        catch { /* Preserve the primary exception. */ }
     }
 
     static void Own(string root)
@@ -192,44 +308,20 @@ internal static class ReplayReservation
         Check(bytes.Length is > 0 and <= 4096);
         var profile = MutationDisposableHost.Decode(bytes);
         Check(profile == new MutationDisposableHost(id, pipe, principal, root));
-        stage = "REGISTRY_ACCESS";
-        using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
-        using var software = machine.OpenSubKey("SOFTWARE",
-            System.Security.AccessControl.RegistryRights.ReadKey |
-            System.Security.AccessControl.RegistryRights.CreateSubKey) ?? throw new InvalidOperationException();
         stage = "HOST_VACANCY";
         using var normal = new IdentityLease(Normal);
         using var input = Console.OpenStandardInput();
-        RegistryKey? product = null, service = null;
-        bool writeStarted = false, written = false, exposed = false, stopped = false;
+        ReservationFile? reservation = null;
+        bool exposed = false, stopped = false;
         string? registryPin = null;
-        var keyProbe = new MutationDisposableHost.KeyProbe();
         try
         {
             using (new IdentityLease(Trial))
             {
                 NoHost(pipe);
-                stage = "FRESH_KEYS";
-                Absent(software, "UDDL");
-                product = Fresh(software, "UDDL", CreateChild);
-                Empty(product);
-                service = Fresh(product, "LedgerService", SetValue);
-                Empty(service);
-                // Read requires both existing key descriptors to pass product
-                // policy even when the named value has not been written yet.
-                stage = "KEY_PROTECTION";
-                var existing = MutationDisposableHost.Read(keyProbe);
-                keyProbe.At(MutationDisposableHost.KeyProbe.Role.SERVICE, MutationDisposableHost.KeyProbe.Point.PROFILE_ABSENT);
-                Check(existing is null);
-                keyProbe.At(MutationDisposableHost.KeyProbe.Point.NO_SUBKEYS);
-                Check(service.SubKeyCount == 0);
-                keyProbe.At(MutationDisposableHost.KeyProbe.Point.NO_VALUES);
-                Check(service.ValueCount == 0);
-                stage = "PROFILE_READBACK";
-                writeStarted = true;
-                service.SetValue(Value, bytes, RegistryValueKind.Binary);
-                written = true;
-                VerifyValue(product, service, bytes);
+                stage = "PROFILE_VACANCY";
+                Check(MutationDisposableHost.Read() is null);
+                reservation = new ReservationFile(MutationDisposableHost.ProfilePath, bytes);
                 profile.RequireService();
                 Check(ids.SequenceEqual(Identities(root)));
                 NoHost(pipe);
@@ -249,7 +341,7 @@ internal static class ReplayReservation
                 using (new IdentityLease(Trial))
                 {
                     NoHost(pipe);
-                    VerifyValue(product, service, bytes);
+                    reservation.Verify();
                     Check(ids.SequenceEqual(Identities(root)));
                     VerifyRoute(profile, registryPin);
                 }
@@ -264,35 +356,24 @@ internal static class ReplayReservation
             stopped = true;
             stage = "CLEANUP";
         }
-        catch (Exception primary)
+        catch
         {
             Console.Error.WriteLine("HOLD PRIMARY " + stage);
-            if (stage == "KEY_PROTECTION") KeyFailure(keyProbe, primary);
             throw;
         }
         finally
         {
             try
             {
-                if (product is not null)
+                if (reservation is not null)
                 {
                     Check(!exposed || stopped);
                     using var trial = new IdentityLease(Trial);
                     NoHost(pipe);
                     Check(ids.SequenceEqual(Identities(root)));
-                    if (service is not null)
-                    {
-                        Check(!writeStarted || written);
-                        if (written)
-                        {
-                            profile.RequireService();
-                            if (registryPin is not null) VerifyRoute(profile, registryPin);
-                            VerifyValue(product, service, bytes);
-                            service.DeleteValue(Value, throwOnMissingValue: true);
-                        }
-                        RemoveEmpty(product, "LedgerService", service);
-                    }
-                    RemoveEmpty(software, "UDDL", product);
+                    profile.RequireService();
+                    if (registryPin is not null) VerifyRoute(profile, registryPin);
+                    reservation.Remove();
                     Check(MutationDisposableHost.Read() is null);
                 }
             }
@@ -301,14 +382,7 @@ internal static class ReplayReservation
                 Console.Error.WriteLine("HOLD RESERVATION_CLEANUP");
                 throw;
             }
-            finally { service?.Dispose(); product?.Dispose(); }
-            // Only reachable after both RemoveEmpty/Absent checks, final
-            // profile absence and disposal. Never substitute for REMOVED.
-            if (stage == "KEY_PROTECTION" && product != null && service != null && !writeStarted && !exposed)
-            {
-                try { Console.Error.WriteLine("VERIFIED KEY_PROTECTION KEYS_ABSENT"); }
-                catch { /* The primary failure still wins. */ }
-            }
+            finally { reservation?.Dispose(); }
         }
         Console.WriteLine($"REMOVED {id:D}");
         Console.Out.Flush();
