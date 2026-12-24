@@ -214,6 +214,8 @@ def provision(replay, history=None, initial_only=False):
         sp.run(["install", "-o", "app", "-g", "app", "-m", "0600", PKG / "projector" / name,
                 Path("/data/service/ledger") / name], check=True)
     launch = receipt["launch"]
+    if os.environ.get("UDDL_TEST_VISIBILITY") == "1":
+        check(Path(launch["service_eventlog"]) == VISIBILITY_LOG, "unexpected visibility log binding")
     flags += ["--expect", receipt["configuration_id"], "--expect-launch-sha256", launch["launch_sha256"]]
     check(run_json([*installer, "isolated-verify", *flags]) == receipt, "installation binding")
     hook = INSTALL / "launch-replay-test.py"
@@ -355,6 +357,153 @@ def exchange(client, command, expected, end):
     check(line(client.stdout, end) == expected, f"native {command}")
 
 
+VISIBILITY_LOG = Path("/data/state/eventlog")
+
+
+def pending_scan(service, target, revision, seconds, end):
+    # Status evaluates age independently. Wait for the projector's own scan
+    # before changing the delay, or it may never observe the pending cohort.
+    while remaining(end):
+        for path in service.glob("*.jsonl"):
+            with path.open("rb") as stream:
+                for line in stream:
+                    if not line.endswith(b"\n"):
+                        break
+                    row = json.loads(line)
+                    if (row["event"] == "PROJECTION_ELIGIBILITY_EVALUATED" and
+                            row["database_id"] == target["instance_guid"] and
+                            row["details"]["history_revision"] == revision and
+                            row["details"]["delay_seconds"] == seconds and row["details"]["pending_age"] == "3"):
+                        return
+        time.sleep(min(0.25, remaining(end)))
+
+
+def visibility(client, target, history, checkpoint, effects, end, service):
+    batches = [effects]
+    scans = []
+
+    def delay(seconds):
+        cfg = manage("config", "set", "--name", "projection_delay_seconds", "--value",
+                     str(seconds), timeout=min(40, remaining(end)))
+        check(cfg["target"] == target and cfg["durable"] and
+              cfg["projection"]["projection_delay_seconds"] == seconds, "delay update")
+
+    def observe(seconds, pending, stamps=()):
+        p, _ = status(target, end)
+        age = p["age_evaluation"]
+        # Report only fixed field labels, never the response body.
+        check(p["state"] == "ready", "visibility state application_offline"
+              if (p.get("projector") or {}).get("availability") == "application_offline" else "visibility state")
+        check(p["read_gate"]["state"] == "open", "visibility read_gate")
+        check(p["generation"] == checkpoint["generation"], "visibility generation")
+        check(p["applied_checkpoint"] == checkpoint, "visibility applied_checkpoint")
+        check(p["applied_count"] == checkpoint["applied_event_count"], "visibility applied_count")
+        check(p["projection_delay_seconds"] == seconds, "visibility projection_delay_seconds")
+        check(age is not None and age["delay_seconds"] == seconds, "visibility age_evaluation")
+        check(p["pending"]["by_age"] == pending, "visibility pending_by_age")
+        cutoff = int(age["cutoff_utc_ms"])
+        check(cutoff == int(age["evaluated_at_utc_ms"]) - seconds * 1000 and
+              all((stamp > cutoff) == bool(pending) for stamp in stamps), "signed age boundary")
+        print("AGE", seconds, cutoff, pending, checkpoint["id"])
+        return age["history_revision"]
+
+    exchange(client, "rollback", "verified", end)
+    check(signed_history(target) == history, "rollback changed history")
+    observe(0, 0)
+    for seconds in (2592000, 30):
+        delay(seconds)
+        observe(seconds, 0)
+        exchange(client, "stage", "staged", end)
+        check(signed_history(target) == history, "inner RELEASE published")
+        observe(seconds, 0)
+        exchange(client, "commit", "committed", end)
+        after = signed_history(target)
+        added = row_effects(history, after)
+        batches.append(added)
+        stamps = [int.from_bytes(after[k][50:58], "big", signed=True) for k in added]
+        revision = observe(seconds, 3, stamps)
+        pending_scan(service, target, revision, seconds, end)
+        exchange(client, "pending", "verified", end)
+        check(observe(seconds, 3, stamps) == revision, "history changed during pending read")
+        if seconds == 2592000:
+            delay(0)
+        # In the second round there is no configuration change or further write.
+        prior = checkpoint
+        checkpoint = projected(target, prior["applied_event_count"] + len(added), end)
+        check(checkpoint["id"] != prior["id"] and checkpoint["generation"] == prior["generation"],
+              "unexpected append checkpoint")
+        final_delay = 0 if seconds == 2592000 else seconds
+        check(observe(final_delay, 0, stamps) == revision, "changed signed cutoff history")
+        scans.append((revision, seconds, final_delay))
+        exchange(client, "visible", "verified", end)
+        check(signed_history(target) == after, "visibility changed history")
+        history = after
+    delay(2592000)
+    observe(2592000, 0)
+    exchange(client, "increased", "verified", end)
+    observe(2592000, 0)
+    exchange(client, "close", "closed", end)
+    return batches, history, scans
+
+
+def closed_writer(directory, component, sink, scope, event, target):
+    # Both routes began empty. Qualify the actual writer after its clean drain.
+    rows = []
+    for path in directory.glob("*.jsonl"):
+        check(stat.S_ISREG(path.lstat().st_mode), "unexpected log file")
+        with path.open("rb") as stream:
+            for line in stream:
+                check(line.endswith(b"\n"), "incomplete event")
+                row = json.loads(line)
+                check(row["component"] == component and row["sink"] == sink, "wrong log route")
+                rows.append(row)
+    writers = {r["writer_id"] for r in rows if r["event"] == "COMPONENT_READY" and
+               r["details"]["ready_scope"] == scope and r["evidence_origin"] == "OBSERVED"}
+    writer, = writers
+    check(str(UUID(writer)) == writer, "invalid writer")
+    ordered = sorted((r for r in rows if r["writer_id"] == writer), key=lambda r: int(r["sequence"]))
+    check(all(r["schema_version"] == 4 and r["sequence"] == str(i)
+              for i, r in enumerate(ordered, 1)) and
+          ordered[0]["event"] == "COMPONENT_STARTED" and ordered[-1]["event"] == "COMPONENT_STOPPED"
+          and ordered[-1]["details"]["reason"] == "CLEAN_SHUTDOWN", "writer stream incomplete")
+    receipt = directory / "health" / (writer + ".json")
+    check(stat.S_ISREG(receipt.lstat().st_mode), "invalid health receipt")
+    h = json.loads(receipt.read_bytes())
+    check(h["schema_version"] == 2 and h["writer_id"] == writer and h["state"] == "CLOSED" and
+          int(h["revision"]) > 0 and h["pending_count"] == h["retention_revision"] == "0" and
+          h["oldest_retained_sequence"] == "1" and h["error_code"] is None and
+          h["captured_through"] == h["readable_through"] == str(len(ordered)), "unqualified log health")
+    facts = [r for r in rows if r["event"] == event]
+    check(facts and all(r["writer_id"] == writer and r["database_id"] == target["instance_guid"] and
+                        r["evidence_origin"] == "OBSERVED" for r in facts), "unexpected publication source")
+    print("CLOSED", component, writer, h["revision"], len(ordered))
+    return facts, ordered
+
+
+def visibility_receipts(target, service, result):
+    batches, history, scans = result
+    frozen, _ = closed_writer(ROOT / "eventlog", "SQLITE_FORK", "DATABASE", "DATABASE", "MUTATION_FROZEN", target)
+    durable, stream = closed_writer(service, "LEDGER_SERVICE", "SERVICE", "HOST", "PUBLICATION_DURABLE", target)
+    for revision, initial, final in scans:
+        events = [r["details"] for r in stream if r["event"] == "PROJECTION_ELIGIBILITY_EVALUATED"
+                  and r["database_id"] == target["instance_guid"] and r["evidence_origin"] == "OBSERVED"
+                  and r["details"]["history_revision"] == revision]
+        trigger = "CONFIG_CHANGED" if initial != final else "PERIODIC"
+        check(any(d["delay_seconds"] == initial and d["pending_age"] == "3" and
+                  any(e["delay_seconds"] == final and e["pending_age"] == "0" and e["trigger"] == trigger
+                      for e in events[i+1:]) for i, d in enumerate(events)), "missing eligibility transition")
+        print("ELIGIBLE", revision, trigger)
+    requests = {r["request_id"] for r in frozen}
+    check(len(requests) == len(frozen) == 1 + len(batches) and None not in requests and
+          requests == {r["request_id"] for r in durable}, "unexpected frozen or durable request")
+    signed = {k for k, v in history.items() if hashlib.sha512(v).hexdigest() != target["genesis_sha512"]}
+    check(signed_history(target) == history and signed == {r["details"]["event_guid"] for r in durable},
+          "unexpected durable event or signed original")
+    for batch in batches:
+        publication_test(target, service, batch)
+    print("PASS rollback, savepoints, delayed visibility, rescan and periodic eligibility")
+
+
 def seed(client, target, publication):
     print("SETUP signed history")
     cfg = manage("config", "set", "--name", "projection_delay_seconds", "--value", "0")
@@ -399,6 +548,8 @@ def seed(client, target, publication):
             print("PASS MCP checkpoint and signed history unchanged")
             check(client.poll() is None, "native client exited during MCP")
         exchange(client, "read", "verified", end)
+        if os.environ.get("UDDL_TEST_VISIBILITY") == "1":
+            return visibility(client, target, after, original, effects, end, VISIBILITY_LOG)
         return effects
     exchange(client, "read", "prepared", end)
     return original, after
@@ -1537,7 +1688,8 @@ def main(mode):
     if mode == "publication":
         # ACK_SENT can be appended after the fork returns. Inspect both drained
         # writers, never compare clocks or assume delivery from a send alone.
-        publication_test(target, Path(launch["service_eventlog"]), effects)
+        verify_publication = visibility_receipts if os.environ.get("UDDL_TEST_VISIBILITY") == "1" else publication_test
+        verify_publication(target, Path(launch["service_eventlog"]), effects)
     if mode == "history":
         check(signed_history(target, replica=True) == effects, "signed history after host shutdown")
     if mode == "replay":

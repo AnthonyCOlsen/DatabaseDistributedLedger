@@ -14,6 +14,9 @@ fi
 test -f UserDimensions.Ledger.slnx
 image=$(docker image inspect --format '{{.Id}}' -- "$1")
 revision=$(git rev-parse HEAD)
+# UDDL_TEST_VISIBILITY=1 bash tests/DeveloperTests/installed/run-linux.sh IMAGE publication
+visibility=${UDDL_TEST_VISIBILITY:-0}
+[[ $visibility == 0 || ( $visibility == 1 && "$2" == publication && -z $cache ) ]] || exit 2
 echo "BUILD $2 $revision $image"
 # Only the five pinned signed archives may supplement the tracked inputs.
 extra=()
@@ -74,7 +77,10 @@ git archive "${extra[@]}" "$revision" -- "${sources[@]}" src build scripts docs/
             install -m 0755 client /data/client
             exec python3 -IBu tests/DeveloperTests/installed/optional.py "${1#optional}"
         fi
-        as_app gcc-13 -Wall -Wextra -Werror -I/data/package tests/DeveloperTests/installed/client.c \
+        source_file=client.c
+        export UDDL_TEST_VISIBILITY="$3"
+        if [[ "$3" == 1 ]]; then source_file=visibility.c; fi
+        as_app gcc-13 -Wall -Wextra -Werror -I/data/package "tests/DeveloperTests/installed/$source_file" \
             -L/data/package -Wl,-rpath,/data/package -l:libsqlite3-uddl.so -o client
         install -m 0755 client /data/client
         unset UDDL_TEST_MCP
@@ -105,4 +111,4 @@ git archive "${extra[@]}" "$revision" -- "${sources[@]}" src build scripts docs/
         fi
         echo "SETUP $1"
         exec python3 -Iu tests/DeveloperTests/installed/scenario.py "$1"
-    ' test "$2" "${#extra[@]}"
+    ' test "$2" "${#extra[@]}" "$visibility"
