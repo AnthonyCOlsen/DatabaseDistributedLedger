@@ -79,19 +79,25 @@ static sqlite3_stmt *prepare(sqlite3 *db) {
     return query;
 }
 
-static void read_rows(sqlite3 *db) {
+static void read_expected(sqlite3 *db, int first, const char *label) {
     sqlite3_stmt *s = prepare(db);
     for (int i = 0; i < 3; ++i) {
+        const char *text = i == 0 ? label : labels[i];
         CHECK(sqlite3_step(s) == SQLITE_ROW);
-        CHECK(sqlite3_column_type(s, 0) == SQLITE_INTEGER && sqlite3_column_int64(s, 0) == base_value + i + 1);
+        CHECK(sqlite3_column_type(s, 0) == SQLITE_INTEGER &&
+              sqlite3_column_int64(s, 0) == (i == 0 ? first : base_value + i + 1));
         CHECK(sqlite3_column_type(s, 1) == SQLITE_TEXT);
-        CHECK(sqlite3_column_bytes(s, 1) == (int)strlen(labels[i]));
-        CHECK(memcmp(sqlite3_column_text(s, 1), labels[i], strlen(labels[i])) == 0);
+        CHECK(sqlite3_column_bytes(s, 1) == (int)strlen(text));
+        CHECK(memcmp(sqlite3_column_text(s, 1), text, strlen(text)) == 0);
         CHECK(sqlite3_column_type(s, 2) == SQLITE_BLOB && sqlite3_column_bytes(s, 2) == 3);
         CHECK(memcmp(sqlite3_column_blob(s, 2), values[i], 3) == 0);
     }
     CHECK(sqlite3_step(s) == SQLITE_DONE);
     CHECK(sqlite3_finalize(s) == SQLITE_OK);
+}
+
+static void read_rows(sqlite3 *db) {
+    read_expected(db, base_value + 1, labels[0]);
 }
 
 static void seed(const char *path) {
@@ -150,14 +156,28 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     int interrupt = strcmp(argv[2], "replay-interrupted") == 0;
     int recover = strcmp(argv[2], "recover") == 0;
-    sqlite3 *db = open_mode(argv[1], 1, !recover, interrupt || recover);
+    int missing = strcmp(argv[2], "missing") == 0;
+    int catchup = strcmp(argv[2], "catchup") == 0;
+    int late = strcmp(argv[2], "late") == 0;
+    int history = missing || catchup || late;
+    int create = !recover && !history;
+    sqlite3 *db = open_mode(argv[1], 1, create, interrupt || recover || history);
     if (!db) {
         puts("reconstruct");
         expect("ready\n");
-        db = open_mode(argv[1], 0, !recover, 0);
+        db = open_mode(argv[1], 0, create, 0);
     }
+    /* No successful empty placeholder or stale generation on reconstruction.
+     * For ordinary suffix catch-up, wait for the verified checkpoint first. */
+    if (missing) read_expected(db, -1, "old");
+    if (late) read_rows(db);
     puts("opened");
-    if (recover) {
+    if (history) {
+        expect("verify\n");
+        if (catchup) read_expected(db, 0, "red");
+        CHECK(sqlite3_close(db) == SQLITE_OK);
+        puts("verified");
+    } else if (recover) {
         expect("verify\n");
         read_rows(db);
         CHECK(sqlite3_close(db) == SQLITE_OK);
