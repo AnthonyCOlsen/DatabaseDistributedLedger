@@ -401,6 +401,9 @@ internal static partial class ProjectionStagingWriter
                     receipts.Reserve(next);
                     Named();
                     RequireWal(owner.Connected);
+#if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+                    reconstruction.ObserveWalTest("BEFORE", target, next, stop);
+#endif
                     committing = true;
                     db.Execute("COMMIT");
                     transaction = false;
@@ -409,6 +412,9 @@ internal static partial class ProjectionStagingWriter
                     LinuxDurableFiles.ConfirmWalParent(paths.Wal);
 #endif
                     var observed = Read(next);
+#if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+                    reconstruction.ObserveWalTest("AFTER", target, next, stop);
+#endif
                     Current = receipts.ConfirmReserved(next.ReplayId, observed);
                     return Current;
                 }, proof);

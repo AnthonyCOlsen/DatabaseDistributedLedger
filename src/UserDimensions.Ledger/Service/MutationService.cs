@@ -44,6 +44,13 @@ internal sealed partial class MutationService : IDisposable
     private readonly LedgerInstance ledger;
     private readonly MutationDatabaseTarget databaseTarget;
     private readonly ProjectionReconstruction reconstruction;
+#if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+    internal void BindCustodyTest(ReplayTestHold hook) => ledger.CustodyObserver = hook;
+#endif
+#if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+    internal void BindWalTest(ReplayTestHold hook, Guid location)
+        => reconstruction.WalTest = (hook, location);
+#endif
     private readonly ProjectionReadLeases projectionReads;
 #if UDDL_WAL_PILOT
     private ProjectionStagingWriter.PilotWriter? pilotWriter;
@@ -652,6 +659,10 @@ internal sealed partial class MutationService : IDisposable
             journal.Prepare(intent, permission);
             preparation?.Complete(EventDiagnostics.StateDetails("PREPARATION_CONFIRMED",required:intent.Count));
             EventDiagnostics.RequireHealthy();
+#if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+            if (!management && EventDiagnostics.Current?.Correlation.LocationId is Guid location)
+                ledger.CustodyObserver?.Mark("PREPARED", databaseTarget, intent, location);
+#endif
             return ObserveCore(journal.Read(intent.Request));
         }
         finally { entered = false; }
@@ -1144,6 +1155,10 @@ internal sealed partial class MutationService : IDisposable
             PublicationEventLog.Durable(request,e.BlockId,position,stored.Intent.Count,retainedPublication,publicationObservation);
             journal.RecordPublication(acceptance, position, hash);
             currentPublicationReceipts.Remove((request, position));
+#if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+            if (EventDiagnostics.Current?.Correlation.LocationId is Guid location)
+                ledger.CustodyObserver?.Mark("PARTIAL", databaseTarget, stored.Intent, location);
+#endif
             return ObserveCore(journal.Read(request));
             }
             catch
@@ -1274,6 +1289,9 @@ internal sealed partial class MutationService : IDisposable
             for (int offset = 0; offset < ids.Length; offset++)
             {
                 var id = ids[(start + offset) % ids.Length];
+#if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+                if (ledger.CustodyObserver?.Paused(databaseTarget, id) == true) continue;
+#endif
                 recoveryCursor = id;
                 if (cancellations.TryGetValue(id, out var canceled))
                 {

@@ -68,7 +68,8 @@ internal static partial class WalWriterComponent
         Console.WriteLine("PASS scoped empty WAL stage read, unscoped open and aggregate refused");
     }
 
-    internal static void Run(string module, string expectedHash, string reader, string readerHash, string? boundary = null)
+    internal static void Run(string module, string expectedHash, string reader, string readerHash, string? boundary = null,
+        bool initialStat = false)
     {
         string root = Directory.GetCurrentDirectory();
         Check(Path.GetFileName(root).StartsWith("writer-case-", StringComparison.Ordinal) &&
@@ -134,7 +135,8 @@ internal static partial class WalWriterComponent
         var create = Sign(2, new(0x10, table, Name: "items", Columns: [field]));
         var insert = Sign(3, new(1, table, Guid.NewGuid(), Fields: [new(field.Id, LedgerValue.Integer(7))]));
         var second = Sign(4, new(1, table, Guid.NewGuid(), Fields: [new(field.Id, LedgerValue.Integer(9))]));
-        var seed = ProjectionReplayPlan.Create(target, [insert, genesis, create], 3, new());
+        var seed = ProjectionReplayPlan.Create(target,
+            initialStat ? [insert, second, genesis, create] : [insert, genesis, create], 3, new());
         var manifest = new InstanceManifest(target.InstanceId, signer, new(signer, target.GenesisHash));
         byte[] credential = boundary is null ? RandomNumberGenerator.GetBytes(32) :
             Convert.FromBase64String(Console.ReadLine() ?? throw new EndOfStreamException());
@@ -164,6 +166,16 @@ internal static partial class WalWriterComponent
             stage.MapHash, stage.ProgressHash, Path.GetFileName(stage.Path), true) { WalReplacement = true };
         Check(Path.GetDirectoryName(stage.Path) == ProjectionStagingWriter.WalStageRoot(target) &&
             ProjectionInstallEvidence.Decode(original.Encode(target), target) == original);
+        if (initialStat)
+        {
+            Check(boundary is null);
+            InitialStat(target, service, store, manifest, credential, engine, hash, receipts, checkpoints,
+                stage, original, [create, insert, second, genesis]);
+            context.RequireHealthy();
+            logger.Complete();
+            Console.WriteLine("PASS first reserved image and individual STAT publication recovery");
+            return;
+        }
         using (ProjectionReadFence.AcquireWriter(target, files))
         {
             receipts.Reserve(original);

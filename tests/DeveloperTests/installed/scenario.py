@@ -118,7 +118,16 @@ def history_events():
     yield update + b"\x01" + t + b"\x03\x03red"
 
 
-def prepare_history(history, identity, initial_only):
+def unsupported_schema():
+    # Valid signed CREATE_TABLE. All physical row address aliases are hidden,
+    # so ProjectionStagingWriter.PhysicalRowId refuses this replay before install.
+    columns = sorted(uuid4().bytes for _ in range(3))
+    return b"\x10" + uuid4().bytes + b"\x07samples\x03" + b"".join(
+        guid + bytes([len(name)]) + name + b"\x07INTEGER\x01\x00"
+        for guid, name in zip(columns, (b"rowid", b"_rowid_", b"oid")))
+
+
+def prepare_history(history, identity, initial_only, failed=False):
     # Generate only synthetic originals with the packaged standalone master
     # before installation. No second server, copied private key or clock override.
     source = Path("/data/src/origin")
@@ -134,7 +143,7 @@ def prepare_history(history, identity, initial_only):
     original, = (source / "BLK").rglob("*.BLK")
     history.append((original, original.read_bytes()))
     event = source.parent / "input.event"
-    for body in history_events():
+    for body in ((unsupported_schema(),) if failed else history_events()):
         if initial_only and len(history) == 5:
             break
         sp.run(["tee", event], input=body, stdout=sp.DEVNULL, check=True, timeout=10, **APP)
@@ -153,7 +162,7 @@ def prepare_history(history, identity, initial_only):
     return joined
 
 
-def provision(replay, history=None, initial_only=False):
+def provision(replay, history=None, initial_only=False, failed=False):
     # This scenario is never an installer for the developer's own system.
     check(Path("/.dockerenv").exists() and os.getuid() == 0 and UID != 0, "container only")
     check(READER.pw_uid not in (0, UID) and READER.pw_gid > 0, "distinct non-root reader required")
@@ -167,7 +176,7 @@ def provision(replay, history=None, initial_only=False):
     Path("/data/deployment").mkdir()
     identity = manage("instance", "init")
     if history is not None:
-        genesis = prepare_history(history, identity, initial_only)
+        genesis = prepare_history(history, identity, initial_only, failed)
     else:
         genesis = manage("ledger", "init")
         check(identity["durable"] and genesis["binding_durable"] and genesis["durable"] and
@@ -278,6 +287,96 @@ def status(target, end, rid=None):
         check(item and item["replay_id"] == rid and item["state"] != "failed", "replay status")
         return state["projection"], item
     return state["projection"], None
+
+
+def failed_status(target, rid, end):
+    # check_output enforces exit zero. Require the explicit success envelope too.
+    reply = run_json([DOTNET, CLI, "--instance-root", ROOT, "status", "--replay-id", rid],
+                     timeout=min(40, remaining(end)), **APP)
+    state = reply["data"]
+    check(reply["ok"] is True and reply["error"] is None and state["operation"] == "status"
+          and state["schema_version"] == 2 and state["target"] == target, "failure status envelope")
+    lookup, p = state["replay_lookup"], state["projection"]
+    item = lookup["replay"]
+    check(lookup["result"] == "found" and lookup["replay_id"] == item["replay_id"] == rid and
+          item == p["replay"] and item["reason"] == "manual", "wrong failed request")
+    if item["state"] == "running":
+        check(p["read_gate"] == dict(state="blocked", reason="REPLAY_IN_PROGRESS"), "lost running gate")
+        return None
+    failure = dict(code="PROJECTION_SCHEMA_UNSUPPORTED", phase="failed", retryable=False,
+                   native_primary_code=None, native_extended_code=None,
+                   message="Replay failed before validated completion.")
+    check(item["state"] == item["phase"] == p["state"] == "failed" and
+          item["failure"] == p["failure"] == failure and item["failure"]["retryable"] is False and
+          all(isinstance(item[k], str) and item[k].isascii() and item[k].isdigit()
+              for k in ("started_at_utc_ms", "completed_at_utc_ms")), "wrong terminal failure")
+    check(item["result_generation"] is None and p["generation"] is None and
+          p["last_completed_generation"] is None and p["applied_checkpoint"] is None and
+          p["read_gate"] == dict(state="blocked", reason="REPLAY_FAILED") and
+          p["projector"]["reconstruction_required"] is True, "failed admission evidence")
+    return item
+
+
+def failed_replay(target, history, channel):
+    end = time.monotonic() + 300
+    genesis, (path, block) = history
+    originals = {str(UUID(bytes=b[34:50])): b for b in (genesis[1], block)}
+    check(len(originals) == 2 and path.read_bytes() == block and not os.path.lexists(DB), "source history")
+    cfg = manage("config", "set", "--name", "projection_delay_seconds", "--value", "0", timeout=remaining(end))
+    check(cfg["target"] == target and cfg["durable"] and cfg["projection"]["projection_delay_seconds"] == 0,
+          "failure eligibility")
+    check_import(manage("block", "import", "--input", path, timeout=remaining(end)),
+                 str(UUID(bytes=block[34:50])), block)
+    check(signed_history(target, replica=True) == originals, "original signed schema")
+    run, rid = str(uuid4()), str(uuid4())
+    hold = min(end, time.monotonic() + 120)
+
+    def frame(expected, command=None):
+        if command:
+            channel.settimeout(remaining(hold))
+            channel.sendall((f"{command} {run}" + (f" {rid}" if command == "ARM" else "") + "\n").encode("ascii"))
+        for byte in f"{expected} {run}\n".encode("ascii"):
+            channel.settimeout(remaining(hold))
+            check(channel.recv(1) == bytes([byte]), "failure hold protocol")
+
+    frame("ARMED", "ARM")
+    ack = manage("instance", "replay", "--replay-id", rid, timeout=remaining(hold))
+    check(ack["target"] == target and ack["request_durable"] is True and ack["replay_id"] == rid and
+          ack["disposition"] == "admitted", "failure request admission")
+    client = sp.Popen(["/data/client", DB, "failed-replay"], stdin=sp.PIPE, stdout=sp.PIPE, bufsize=0, **CLIENT)
+    try:
+        check(line(client.stdout, hold) == "blocked", "unexpected initial OPEN")
+        frame("HELD")
+        p, item = status(target, hold, rid)
+        check(item["state"] == "running" and p["read_gate"] == dict(state="blocked", reason="REPLAY_IN_PROGRESS"),
+              "expected held request")
+        frame("RELEASED", "RELEASE")
+        while (terminal := failed_status(target, rid, end)) is None:
+            time.sleep(min(0.1, remaining(end)))
+        check(client.poll() is None, "lost application owner")
+        client.stdin.write(b"close\n")
+        check(client.wait(timeout=remaining(end)) == 0, "application shutdown")
+        check(failed_status(target, rid, end) == terminal, "changed terminal after application exit")
+        return rid, originals
+    finally:
+        if client.poll() is None:
+            client.terminate()
+            client.wait(timeout=30)
+
+
+def failed_receipts(target, service, result):
+    rid, originals = result
+    failures, rows = closed_writer(service, "LEDGER_SERVICE", "SERVICE", "HOST", "REPLAY_FAILED", target)
+    events = [r for r in rows if r["event"] in
+              ("REPLAY_REQUESTED", "REPLAY_STARTED", "REPLAY_FAILED", "REPLAY_COMPLETED")]
+    check([r["event"] for r in events] == ["REPLAY_REQUESTED", "REPLAY_STARTED", "REPLAY_FAILED"] and
+          all(r["evidence_origin"] == "OBSERVED" and r["database_id"] == target["instance_guid"]
+              and r["replay_id"] == rid for r in events), "repeated or mismatched replay")
+    failure, = failures
+    check(failure["details"]["phase"] == "REBUILDING" and
+          failure["details"]["error"]["code"] == "PROJECTION_SCHEMA_UNSUPPORTED" and
+          not os.path.lexists(DB) and signed_history(target, replica=True) == originals, "failure evidence")
+    print("PASS failed replay status, original terminal retained and admission blocked", rid)
 
 
 def projected(target, count, end, rid=None):
@@ -692,8 +791,65 @@ def settled(service, target, rid, cut, current):
           "wrong recovered checkpoint attribution")
 
 
+def replay_ack(data, target, rid, disposition):
+    check(data["schema_version"] == 2 and data["operation"] == "instance.replay" and
+          data["target"] == target and data["replay_id"] == rid and data["request_durable"] is True and
+          data["disposition"] == disposition and data["replay"]["replay_id"] == rid and
+          data["replay"]["reason"] == "manual" and data["replay"]["state"] in ("pending", "running"),
+          "wrong durable replay acknowledgment")
+    return data["correlation_id"]
+
+
+def held_requests(target, rid, ack, end):
+    first = replay_ack(ack, target, rid, "admitted")
+    joined = manage("instance", "replay", "--replay-id", rid, timeout=remaining(end))
+    second = replay_ack(joined, target, rid, "existing")
+    other = str(uuid4())
+    result = sp.run([DOTNET, CLI, "--instance-root", ROOT, "instance", "replay", "--replay-id", other],
+                    stdin=sp.DEVNULL, capture_output=True, timeout=remaining(end), **APP)
+    response = json.loads(result.stdout)
+    error = response["error"]
+    check(result.returncode == 4 and response["ok"] is False and response["data"] is None and
+          error["code"] == "REPLAY_BUSY", "competing replay not refused")
+    details = error["details"]
+    check(details["schema_version"] == 2 and details["target"] == target and
+          details["replay_id"] == other and details["active_replay_id"] == rid and
+          details["possible_effect"] is False, "wrong active replay or uncertain effect")
+    ids = (rid, other, first, second, details["correlation_id"])
+    check(len(set(ids)) == len(ids) and all(UUID(x).int and str(UUID(x)) == x for x in ids),
+          "ambiguous replay correlation")
+    summary = manage("status", "--replay-id", other, timeout=remaining(end))
+    current = summary["projection"]
+    check(summary["target"] == target and summary["replay_lookup"] ==
+          dict(replay_id=other, result="not_found", replay=None) and
+          current["replay"]["replay_id"] == rid and current["replay"]["state"] == "running" and
+          current["generation"] is None and current["read_gate"] ==
+          dict(state="blocked", reason="REPLAY_IN_PROGRESS"), "competing request changed held replay")
+    print("JOIN existing", rid, "REPLAY_BUSY", other, "not recorded", flush=True)
+
+
+def retained_result(target, previous, rid, current, end):
+    old = previous["replay_id"]
+    summary = manage("status", "--replay-id", old, timeout=remaining(end))
+    p = summary["projection"]
+    check(summary["target"] == target and summary["replay_lookup"] ==
+          dict(replay_id=old, result="found", replay=previous) and old != rid and
+          p["state"] == "ready" and p["read_gate"]["state"] == "open" and
+          p["applied_checkpoint"] == current and p["generation"] == current["generation"] and
+          p["replay"]["replay_id"] == rid and p["replay"]["state"] == "completed" and
+          p["replay"]["result_generation"] == current["generation"] != previous["result_generation"],
+          "historical result lost or reported as current")
+    print("HISTORICAL", old, previous["result_generation"], "CURRENT", rid, current["generation"])
+
+
 def replay_test(client, channel, target, interruption, point):
     original, history = seed(client, target, publication=False)
+    if not interruption:
+        # The initial reconstruction supplies a real completed request. Do not
+        # initiate another rebuild just to manufacture a historical result.
+        previous = status(target, time.monotonic() + 40)[0]["replay"]
+        check(previous and previous["state"] == "completed" and
+              previous["result_generation"] == original["generation"], "no completed predecessor")
 
     run, rid = str(uuid4()), str(uuid4())
     print("REPLAY", rid, "original generation", original["generation"])
@@ -741,6 +897,8 @@ def replay_test(client, channel, target, interruption, point):
           "no matching held replay with unavailable generation")
     print("HELD", rid, p["read_gate"]["reason"], "no admitted generation")
     exchange(client, "probe", "busy", hold)
+    if not interruption:
+        held_requests(target, rid, ack, hold)
     # HELD follows reader drain and STAT rotation, before the new stage is built.
     # Inspect the live predecessor without opening an image or taking a lock.
     check_layout(ROOT)
@@ -809,10 +967,11 @@ def replay_test(client, channel, target, interruption, point):
     check(current["generation"] != original["generation"] and
           current["history_revision"] == original["history_revision"], "reconstructed checkpoint")
     check_layout(ROOT)
+    retained_result(target, previous, rid, current, end)
     exchange(client, "recovered", "verified", end)
     check(signed_history(target) == history, "replay changed signed originals")
     print("Reconstructed generation", current["generation"], "three typed rows, signed history unchanged")
-    return rid, original["generation"], current["generation"]
+    return rid, original["generation"], current["generation"], history
 
 
 def publication_records(directory, sink, component, events):
@@ -826,11 +985,18 @@ def publication_records(directory, sink, component, events):
                     yield row
 
 
-def replay_admissions(target, rid, old, fresh, location):
-    # One serial client, one held replay. Ignore any bootstrap OPEN refusal
-    # before retirement. Fork decisions carry attempt IDs, not replay IDs.
-    rows = list(publication_records(ROOT / "eventlog", "DATABASE", "SQLITE_FORK",
-                                    {"SQL_ADMISSION_DECIDED", "COMPONENT_READY"}))
+def replay_admissions(target, service, rid, old, fresh, history, location):
+    # The two seed COMMITs are the only submissions. Check both closed routes,
+    # including the unsubmitted transaction's refusal and deferred cleanup.
+    frozen, rows = closed_writer(ROOT / "eventlog", "SQLITE_FORK", "DATABASE", "DATABASE",
+                                 "MUTATION_FROZEN", target)
+    durable, _ = closed_writer(service, "LEDGER_SERVICE", "SERVICE", "HOST",
+                               "PUBLICATION_DURABLE", target)
+    signed = {k for k, v in history.items() if hashlib.sha512(v).hexdigest() != target["genesis_sha512"]}
+    requests = {r["request_id"] for r in frozen}
+    check(signed_history(target) == history and len(frozen) == len(requests) == 2 and None not in requests and
+          requests == {r["request_id"] for r in durable} and len(durable) == len(signed) and
+          {r["details"]["event_guid"] for r in durable} == signed, "unexpected replay publication")
     ready = [r for r in rows if r["event"] == "COMPONENT_READY" and r["location_id"] == location
              and r["database_id"] == target["instance_guid"] and r["evidence_origin"] == "OBSERVED"]
     writers = {r["writer_id"] for r in ready}
@@ -840,19 +1006,21 @@ def replay_admissions(target, rid, old, fresh, location):
     decisions = sorted((r for r in rows if r["event"] == "SQL_ADMISSION_DECIDED" and
                         r["writer_id"] == writer), key=lambda r: int(r["sequence"]))
     retired = [r for r in decisions if r["details"]["disposition"] == "REFUSE_RETIRED"]
-    check(len(retired) == 2, "missing or ambiguous retired decisions")
-    prepare, step = retired
-    i, j = decisions.index(prepare), decisions.index(step)
-    check(i > 0 and j == i + 2 and j + 1 < len(decisions), "unexpected replay admission order")
-    prior, busy, reopened = decisions[i-1], decisions[i+1], decisions[j+1]
-    window = decisions[i-1:j+2]
-    check(len({int(r["sequence"]) for r in window}) == 5 and
+    check(len(retired) == 5, "missing or ambiguous retired decisions")
+    prepare, invalidated, reset, held, step = retired
+    i = decisions.index(prepare)
+    check(i > 0 and decisions[i:i+4] == [prepare, invalidated, reset, held] and
+          decisions.index(step) == i + 5 and i + 6 < len(decisions), "unexpected replay admission order")
+    prior, busy, reopened = decisions[i-1], decisions[i+4], decisions[i+6]
+    window = decisions[i-1:i+7]
+    check(len({int(r["sequence"]) for r in window}) == 8 and
           all(r["evidence_origin"] == "OBSERVED" and r["database_id"] == target["instance_guid"]
               and r["connection_id"] and r["attempt_id"] for r in window) and
-          len({r["attempt_id"] for r in window}) == 5, "ambiguous fork decisions")
-    check(prior["connection_id"] == prepare["connection_id"] == step["connection_id"] and
-          len({r["connection_id"] for r in (prepare, busy, reopened)}) == 3 and step["statement_id"],
-          "wrong retained reader, probe or fresh connection")
+          len({r["attempt_id"] for r in window}) == 8, "ambiguous fork decisions")
+    check(all(r["connection_id"] == prior["connection_id"] for r in (prepare, reset, held, step)) and
+          len({r["connection_id"] for r in (prepare, invalidated, busy, reopened)}) == 4 and
+          step["statement_id"] and reset["statement_id"] and step["statement_id"] != reset["statement_id"],
+          "wrong retained reader, transaction, probe or fresh connection")
     for r, op, generation in ((prior, "PREPARE", old), (reopened, "OPEN", fresh)):
         d = r["details"]
         check(r["location_id"] == location and r["generation_id"] == generation and
@@ -860,6 +1028,11 @@ def replay_admissions(target, rid, old, fresh, location):
               d["generation_available"] is True, "wrong admission generation")
     for r, op, code, reason, diagnostic in (
             (prepare, "PREPARE", 4, "REFUSE_RETIRED", "REPLAY_CONNECTION_RETIRED"),
+            # The connection gate uses the event contract section 7 mapping.
+            # The separate native transaction result is checked in client.c.
+            (invalidated, "PREPARE", 4, "REFUSE_RETIRED", "REPLAY_CONNECTION_RETIRED"),
+            (reset, "FIRST_STEP", 4, "REFUSE_RETIRED", "REPLAY_CONNECTION_RETIRED"),
+            (held, "PREPARE", 4, "REFUSE_RETIRED", "REPLAY_CONNECTION_RETIRED"),
             (busy, "OPEN", 5, "REFUSE_REPLAY", "REPLAY_IN_PROGRESS"),
             (step, "FIRST_STEP", 4, "REFUSE_RETIRED", "REPLAY_CONNECTION_RETIRED")):
         check(r["details"]["generation_available"] is False and r["generation_id"] is None and
@@ -1101,6 +1274,222 @@ def history_test(target, history, initial_only=False, restore=None, custody=None
     return expected
 
 
+def custody_frozen(target, request, destination):
+    root = Path(READER.pw_dir) / ".local/share/UDDL/ClientRequests" / destination
+    key = request.hex
+    binding = (root / "binding").read_bytes()
+    owner = (root / "owners" / key).read_bytes()
+    manifest = (root / "intents" / key / "manifest").read_bytes()
+    payload = (root / "intents" / key / "payload").read_bytes()
+    send = (root / "transmissions" / key / "send").read_bytes()
+    check(owner == b"UDDLCOR3" + request.bytes + hashlib.sha256(binding).digest() and
+          send == b"UDDLSND1" + request.bytes + bytes.fromhex(destination) + hashlib.sha256(manifest).digest(),
+          "original route and durable send intent")
+    check(manifest[:8] in (b"UDDLFIM1", b"UDDLFIM2") and manifest[8:24] == request.bytes and
+          UUID(bytes=manifest[24:40]).int and manifest[40:56] == UUID(target["instance_guid"]).bytes and
+          manifest[56:184] == bytes.fromhex(target["public_key_hex"] + target["ledger_id_hex"] +
+                                           target["genesis_sha512"]) and
+          struct.unpack_from("<I", manifest, 192)[0] == 3, "original frozen binding")
+    size = 53 if manifest[:8] == b"UDDLFIM2" else 52
+    check(len(manifest) == 196 + size * 3, "frozen size")
+    entries = {}
+    offset = 0
+    for pos in range(196, len(manifest), size):
+        guid = str(UUID(bytes=manifest[pos:pos+16]))
+        n = struct.unpack_from("<I", manifest, pos+16)[0]
+        body = payload[offset:offset+n]
+        compression = manifest[pos+52] if size == 53 else 0
+        check(guid not in entries and len(body) == n and body[:1] == b"\x01" and compression in (0, 1) and
+              hashlib.sha256(body).digest() == manifest[pos+20:pos+52], "frozen effect")
+        entries[guid] = body, compression
+        offset += n
+    check(offset == len(payload), "trailing payload")
+    return manifest, payload, entries, binding, owner, send
+
+
+def custody_originals(schema, history, frozen):
+    check(schema.items() <= history.items(), "changed schema originals")
+    subset = {}
+    for guid in history.keys() - schema.keys():
+        check(guid in frozen[2], "unknown event")
+        body, compression = frozen[2][guid]
+        block = history[guid]
+        data = block[163:-64]
+        check(block[162] == compression and len(data) == int.from_bytes(block[154:162], "big") and
+              hashlib.sha512(data).digest() == block[90:154], "signed effect")
+        if compression:
+            check(data[:1] == b"\x14", "compression")
+            dec = lzma.LZMADecompressor(format=lzma.FORMAT_RAW,
+                                        filters=[dict(id=lzma.FILTER_LZMA2, dict_size=4 << 20)])
+            data = dec.decompress(data[1:], max_length=65537)
+            check(dec.eof and not dec.unused_data, "compressed body")
+        check(data == body, "signed body mismatch")
+        subset[guid] = hashlib.sha512(block).digest()
+    return subset
+
+
+def custody_evidence(point, request, frozen, subset):
+    # Check raw correspondence only. The service authenticates its own
+    # private journal and independent witnesses on final exact lookup.
+    slot = Path("/data/service/ledger/requests") / request.hex
+    store = Path("/data/checkpoints/local/requests") / request.hex
+    if point == "POSSIBLE":
+        check(not subset and not slot.exists() and not store.exists(), "unexpected prior preparation")
+        return ()
+    terminal = point == "FINAL"
+    n = len(subset)
+    check((point == "PREPARED" and n == 0) or (point == "PARTIAL" and 0 < n < 3) or
+          (terminal and n == 3), "wrong durable subset")
+    count = 1 if point == "PREPARED" else 2 + n
+    records = sorted(store.glob("*.checkpoint"))
+    check(len(records) == count * 2, "checkpoint count")
+    previous = bytes(32)
+    digests = []
+    for i, path in enumerate(records):
+        raw = path.read_bytes()
+        check(path.name == f"{i:04}.checkpoint" and len(raw) == 166 and raw[:8] == b"UDDLMCP1" and
+              raw[40] == 0 and raw[41:57] == request.bytes and
+              struct.unpack_from("<IBQ", raw, 57) == (i, i % 2, i // 2) and
+              raw[102:134] == previous, "checkpoint chain")
+        if i % 2:
+            check(digests[-1] == raw[70:102], "witness disagreement")
+        else:
+            digests.append(raw[70:102])
+        previous = hashlib.sha256(raw).digest()
+    packet = slot / "intent"
+    if packet.exists():
+        data = packet.read_bytes()
+        manifest, payload = frozen[:2]
+        check(data[:8] == b"UDDLMRQ1" and hashlib.sha256(data).digest() == digests[0] and
+              data[24:32] == manifest[184:192] and data[68+struct.unpack_from("<I", data, 32)[0]:-32] ==
+              struct.pack("<I", len(manifest)) + manifest + struct.pack("<I", len(payload)) + payload,
+              "original service packet")
+    else:
+        packed = (slot / "packed-intent").read_bytes()
+        check(terminal and packed[:56] == b"UDDLMPK1" + request.bytes + digests[0], "packed original")
+    if point == "PREPARED":
+        check(not (slot / "head").exists() and not list(slot.glob("*.event")) and
+              not (slot / "completed").exists(), "advanced before A")
+        return tuple(digests)
+    completed = slot / "completed"
+    if completed.exists():
+        data = completed.read_bytes()
+        check(terminal and data[:60] == b"UDDLMTC1" + request.bytes + digests[0] + struct.pack("<I", n)
+              and len(data) == 124 + 84*n and data[60:92] == digests[-1], "terminal receipt")
+        entries = [data[i:i+84] for i in range(92, len(data)-32, 84)]
+    else:
+        entries = []
+        prev = bytes(32)
+        for i in range(n):
+            event = (slot / f"{i:04}.event").read_bytes()
+            check(len(event) == 208 and event[:60] == b"UDDLMRC1" + request.bytes + digests[0] +
+                  struct.pack("<I", i) and event[144:176] == prev, "original publication receipt")
+            entries.append(event[60:144])
+            prev = hashlib.sha256(event).digest()
+        head = (slot / "head").read_bytes()
+        check(head[:-32] == b"UDDLMHD1" + request.bytes + digests[0] + struct.pack("<I", n) + prev and
+              hashlib.sha256(head).digest() == digests[-1], "confirmed acceptance and progress")
+    expected = {struct.pack("<I", i) + UUID(guid).bytes + subset[guid]
+                for i, guid in enumerate(frozen[2]) if guid in subset}
+    check(set(entries) == expected and len(entries) == len(expected), "receipt positions and signed bytes")
+    return tuple(digests)
+
+
+def custody_trial(client, channel, target, point, location):
+    end = time.monotonic() + 300
+    config = manage("config", "set", "--name", "projection_delay_seconds", "--value", "0")
+    check(config["target"] == target and config["durable"], "delay")
+    exchange(client, "schema", "schema", end)
+    schema = signed_history(target)
+    old = projected(target, len(schema)-1, end)
+    receipt = json.loads(WAL_CURRENT.read_bytes())
+    check(receipt["checkpoint"] == old["id"], "schema receipt")
+    destination = receipt["target"]
+    identity = (ROOT / "instance.identity.json").read_bytes()
+    run, rid = str(uuid4()), str(uuid4())
+    hold = time.monotonic() + 120
+
+    def frame(verb, command=None):
+        if command:
+            channel.settimeout(remaining(hold))
+            channel.sendall((command + "\n").encode("ascii"))
+        data = bytearray()
+        while len(data) < 128:
+            channel.settimeout(remaining(hold))
+            b = channel.recv(1)
+            check(b, "custody channel closed")
+            data += b
+            if b == b"\n":
+                check(data == f"{verb} {run}\n".encode() if verb != "CUSTODY_HELD" else
+                      data == f"{verb} {run} {point} {request}\n".encode(), "custody notice")
+                return
+        raise RuntimeError("oversize custody notice")
+
+    frame("ARMED", f"ARM_CUSTODY {run} {target['instance_guid']} {point}")
+    client.stdin.write(b"write\n")
+    lost = line(client.stdout, hold)
+    check(re.fullmatch(r"lost [0-9a-f]{32}", lost), "missing native uncertainty")
+    request = UUID(hex=lost[5:])
+    check(request.int and request not in (UUID(run), UUID(rid)), "custody identity")
+    frame("CUSTODY_HELD")
+    frozen = custody_frozen(target, request, destination)
+    held = signed_history(target)
+    subset = custody_originals(schema, held, frozen)
+    witnesses = custody_evidence(point, request, frozen, subset)
+    print("CUSTODY", run, point, request, "manifest", hashlib.sha256(frozen[0]).hexdigest(),
+          "held originals", sorted(subset), flush=True)
+    ack = manage("instance", "replay", "--replay-id", rid, timeout=remaining(hold))
+    check(ack["target"] == target and ack["request_durable"] and ack["replay_id"] == rid, "replay receipt")
+    exchange(client, "retire", "retired", hold)
+    replaced = projected(target, len(held)-1, hold, rid)
+    check(replaced["generation"] != old["generation"], "generation unchanged")
+    exchange(client, "replaced", "replaced", hold)
+    check(signed_history(target) == held and custody_frozen(target, request, destination) == frozen and
+          custody_evidence(point, request, frozen, subset) == witnesses, "custody changed during retirement")
+    frame("RELEASED", f"RELEASE {run}")
+    remaining(hold)
+    end = time.monotonic() + 300
+    current = projected(target, len(schema)+2, end)
+    check(current["generation"] == replaced["generation"], "unexpected second replay")
+    exchange(client, "verify", "verified", end)
+    check(client.wait(timeout=30) == 0, "custody client exit")
+    final = signed_history(target)
+    check(held.items() <= final.items() and custody_frozen(target, request, destination) == frozen and
+          (ROOT / "instance.identity.json").read_bytes() == identity, "changed original bytes")
+    full = custody_originals(schema, final, frozen)
+    return run, request, full, final, location, old["generation"], current["generation"], frozen, witnesses
+
+
+def custody_drain(service, target, effects, report):
+    run, original, full, history, location, old, fresh, frozen, witnesses = effects
+    # Inspect the terminal receipt after drain so compaction cannot race these reads.
+    chain = custody_evidence("FINAL", original, frozen, full)
+    check(chain[:len(witnesses)] == witnesses, "rewritten original witness")
+    request, events = str(original), set(full)
+    lines = [s for s in report.splitlines() if s.startswith(b"TEST_CUSTODY ")]
+    check(lines == [f"TEST_CUSTODY {run} {request} 1 1 1 1 0".encode()], "sign or submission count")
+    frozen, fork = closed_writer(ROOT / "eventlog", "SQLITE_FORK", "DATABASE", "DATABASE", "MUTATION_FROZEN", target)
+    durable, stream = closed_writer(service, "LEDGER_SERVICE", "SERVICE", "HOST", "PUBLICATION_DURABLE", target)
+    check(len(frozen) == 2 and len({r["request_id"] for r in frozen}) == 2 and
+          sum(r["request_id"] == request for r in frozen) == 1, "unexpected SQL resubmission")
+    published = [r["details"]["event_guid"] for r in durable if r["request_id"] == request]
+    check(len(published) == 3 and set(published) == events and signed_history(target) == history,
+          "publication set")
+    states = [r for r in stream if r["event"] == "SERVICE_REQUEST_STATE" and r["request_id"] == request]
+    check(states and states[0]["details"]["phase"] == "AUTHENTICATED_RECEIVED" and
+          all(r["location_id"] == location for r in states), "authenticated request location")
+    decisions = [r for r in fork if r["event"] == "SQL_ADMISSION_DECIDED"]
+    refused = [r for r in decisions if r["details"]["disposition"] == "REFUSE_RETIRED"]
+    check(len(refused) == 2 and refused[0]["connection_id"] == refused[1]["connection_id"] and
+          [r["details"]["operation"] for r in refused] == ["PREPARE", "FIRST_STEP"] and
+          all(r["details"]["native_primary"] == r["details"]["native_extended"] == 4 and
+              r["details"]["diagnostic"] == "REPLAY_CONNECTION_RETIRED" for r in refused), "peer retirement")
+    for generation, op, connection in [(old, "PREPARE", refused[0]["connection_id"]), (fresh, "OPEN", None)]:
+        check(any(r["details"]["operation"] == op and r["generation_id"] == generation and
+                  r["details"]["disposition"] == "ADMIT" and r["location_id"] == location and
+                  (connection is None or r["connection_id"] == connection) for r in decisions), "admission")
+
+
 def exercise(target, channel, mode, interruption=None, point=None, history=None, custody=None):
     print("SETUP authenticated client")
     receipt = run_json([DOTNET, CLI, "service", "client-provision", "--database", DB], **CLIENT)
@@ -1127,6 +1516,10 @@ def exercise(target, channel, mode, interruption=None, point=None, history=None,
         effects = None
         if mode == "publication":
             effects = seed(client, target, publication=True)
+        elif mode.startswith("custody-"):
+            effects = custody_trial(client, channel, target, mode.split("-")[1].upper(), location)
+        elif mode in ("wal-before", "wal-after"):
+            effects = wal_trial(client, channel, target, interruption, point, location)
         elif mode == "replay" or interruption:
             effects = replay_test(client, channel, target, interruption, point)
             effects = (*effects, location)
@@ -1225,6 +1618,431 @@ def previous_logs(directory):
     return files, writers
 
 
+# Only used by wal-before and wal-after. Observe immutable evidence while
+# the single installed writer is stopped at its private control boundary.
+WAL_CURRENT = Path("/data/service/ledger/projection-install.v1.json")
+WAL_NEXT = WAL_CURRENT.with_suffix(".next")
+
+
+def wal_notice(data, run, point, generation):
+    check(len(data) <= 256 and data.endswith(b"\n"), "WAL frame length")
+    fields = data[:-1].decode("ascii").split(" ")
+    check(len(fields) == 7 and fields[:4] == ["WAL_HELD", run, point, generation], "WAL correlation")
+    ids = [run, *fields[3:]]
+    check(len(set(ids)) == len(ids) and all(UUID(v).int and str(UUID(v)) == v for v in ids), "WAL IDs")
+    return point, *fields[3:]
+
+
+def wal_files():
+    check_layout(ROOT)
+    check(not any((ROOT / ".uddl-wal-stages").iterdir()), "unexpected replacement")
+    return tuple((p.stat().st_dev, p.stat().st_ino) for p in
+                 (DB, ROOT / (DB.name + "-wal"), ROOT / (DB.name + "-shm")))
+
+
+def wal_image(expected):
+    # Read the Linux x64 WAL index copies at quiescence. Ignore spill pages
+    # past mxFrame. Compare the entire transaction view to the independent
+    # install witness. Never attach a second SQLite engine to the fixture.
+    def bounded(path):
+        check(path.stat().st_size <= 64 << 20, "fixture file bound")
+        return path.read_bytes()
+
+    main = bounded(DB)
+    wal = bounded(ROOT / (DB.name + "-wal"))
+    shm = ROOT / (DB.name + "-shm")
+    with shm.open("rb") as f:
+        headers = f.read(96)
+        check(len(headers) == 96 and headers[:48] == headers[48:] and headers[12] == 1, "WAL index")
+        count, pages = struct.unpack_from("<II", headers, 16)
+        if count:
+            size = int.from_bytes(wal[8:12], "big")
+            check(size in (512, 1024, 2048, 4096, 8192, 16384, 32768, 65536) and
+                  0 < pages * size <= 64 << 20 and 32 + count * (24 + size) <= len(wal) and
+                  headers[32:40] == wal[16:24], "WAL range or epoch")
+            image = bytearray(main[:pages * size].ljust(pages * size, b"\0"))
+            for i in range(count):
+                offset = 32 + i * (24 + size)
+                page, commit = struct.unpack_from(">II", wal, offset)
+                check(page and wal[offset+8:offset+16] == wal[16:24], "WAL frame")
+                if page <= pages:
+                    image[(page-1)*size:page*size] = wal[offset+24:offset+24+size]
+                if i == count - 1:
+                    check(commit == pages, "WAL commit frame")
+        else:
+            image = main
+        f.seek(0)
+        check(f.read(96) == headers and hashlib.sha512(image).hexdigest() == expected["image_sha512"],
+              "changed or mismatched committed image")
+    print("WAL view", count, expected["checkpoint"], expected["image_sha512"], flush=True)
+
+
+def wal_witness(target, current, pending=None):
+    # Corroborate the digest chain without reading any signing credential.
+    # Authentication and map/progress validation remain the installed owner's job.
+    instance = UUID(target["instance_guid"])
+    slot = Path("/data/checkpoints/local/projection-install") / instance.hex
+    files = sorted(slot.glob("*.checkpoint"))
+    check(len(files) >= 2 and len(files) % 2 == int(pending is not None), "install witness count")
+    previous = bytes(32)
+    for i, path in enumerate(files):
+        raw = path.read_bytes()
+        check(path.name == f"{i:04}.checkpoint" and len(raw) == 166 and raw[:8] == b"UDDLMCP1" and
+              raw[41:57] == instance.bytes and int.from_bytes(raw[57:61], "little") == i and
+              raw[102:134] == previous, "install witness chain")
+        previous = hashlib.sha256(raw).digest()
+    index = len(files) - 1 - int(pending is not None)
+    last = files[index].read_bytes()
+    check(last[61] == 1 and last[70:102] == hashlib.sha256(current).digest(), "confirmed witness")
+    if pending is not None:
+        check(raw[61] == 0 and raw[70:102] == hashlib.sha256(pending).digest() and
+              int.from_bytes(raw[62:70], "little") == int.from_bytes(last[62:70], "little") + 1,
+              "pending witness")
+    return previous.hex()
+
+
+def wal_trial(client, channel, target, interruption, point, location):
+    host, launch, endpoint, continuity, (pid, descriptor), output, receipt = interruption
+    end = time.monotonic() + 300
+
+    def delay(value):
+        cfg = manage("config", "set", "--name", "projection_delay_seconds", "--value", str(value),
+                     timeout=min(40, remaining(end)))
+        check(cfg["target"] == target and cfg["durable"] and
+              cfg["projection"]["projection_delay_seconds"] == value, "delay update")
+
+    delay(0)
+    exchange(client, "seed", "schema", end)
+    schema = signed_history(target)
+    original = projected(target, len(schema) - 1, end)
+    generation = original["generation"]
+    identity = (ROOT / "instance.identity.json").read_bytes()
+    delay(2592000)
+    exchange(client, "insert", "inserted", end)
+    history = signed_history(target)
+    row_effects(schema, history)
+    state, _ = status(target, end)
+    check(state["pending"]["by_age"] == 3 and state["applied_checkpoint"] == original, "pending cohort")
+    revision = state["age_evaluation"]["history_revision"]
+    pending_scan(Path(launch["service_eventlog"]), target, revision, 2592000, end)
+    files = wal_files()
+    old = WAL_CURRENT.read_bytes()
+    prior = json.loads(old)
+    check(prior["checkpoint"] == original["id"] and prior["generation"] == generation and
+          not WAL_NEXT.exists(), "baseline receipt")
+    wal_witness(target, old)
+    wal_image(prior)
+    run = str(uuid4())
+    hold = time.monotonic() + 120
+
+    def frame(limit):
+        data = bytearray()
+        while len(data) < limit:
+            channel.settimeout(remaining(hold))
+            b = channel.recv(1)
+            check(b, "WAL control closed")
+            data += b
+            if b == b"\n":
+                return bytes(data)
+        raise RuntimeError("oversize WAL frame")
+
+    channel.settimeout(remaining(hold))
+    channel.sendall(f"ARM_WAL {run} {target['instance_guid']} {generation} {point}\n".encode("ascii"))
+    check(frame(128) == f"ARMED {run}\n".encode(), "WAL arm")
+    end = hold
+    delay(0)
+    cut = wal_notice(frame(256), run, point, generation)
+    candidate = WAL_NEXT.read_bytes()
+    new = json.loads(candidate)
+    check(new["version"] == 4 and new["stage_leaf"] is None and new["checkpoint"] == cut[2] and
+          all(new[k] == prior[k] for k in ("target", "generation", "replay_id")) and
+          all(new[k] != prior[k] for k in ("checkpoint", "image_sha512", "map_sha512", "progress_sha512")),
+          "ordinary append reservation")
+    service = Path(launch["service_eventlog"])
+    wal_debt(service, target, cut, new, location)
+    observed = prior if point == "BEFORE" else new
+    check(wal_files() == files and WAL_CURRENT.read_bytes() == old, "WAL identities")
+    witness = wal_witness(target, old, candidate)
+    wal_image(observed)
+    print("WAL_HELD", run, *cut, "witness", witness, "originals",
+          hashlib.sha256(b"".join(sorted(history.values()))).hexdigest(), flush=True)
+    startup_receipt(output, receipt)
+    continuity()
+    require(client.poll() is None and ledger_pid(host, launch) == pid and socket_id(launch) == endpoint and
+            not select.select([channel, descriptor], [], [], 0)[0], "HOLD WAL ownership")
+    remaining(hold)
+    signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+    require(select.select([descriptor], [], [], min(30, remaining(hold)))[0], "HOLD WAL child exit")
+    code = host.wait(timeout=min(30, remaining(hold)))
+    require(code == 128 + signal.SIGKILL and time.monotonic() < hold and socket_id(launch) is None,
+            "HOLD WAL interruption")
+    print("WAL exit", pid, code, flush=True)
+    channel.close()
+    continuity()
+    exchange(client, "abandon", "abandoned", time.monotonic() + 30)
+    check(client.wait(timeout=30) == 0, "interrupted client exit")
+    check(wal_files() == files and WAL_CURRENT.read_bytes() == old and WAL_NEXT.read_bytes() == candidate and
+          wal_witness(target, old, candidate) == witness and signed_history(target) == history, "changed cut")
+    wal_image(observed)
+    wal_debt(service, target, cut, new, location)
+    return original, history, revision, identity, cut, location, candidate, (old, witness)
+
+
+def wal_debt(service, target, cut, new, location):
+    _, generation, checkpoint, record, writer = cut
+    state = json.loads((service / "custody.v3" / writer / "state.v3.json").read_bytes())
+    ticket = state["Prepared"][record]
+    correlation = ticket["Correlation"]
+    check(state["Writer"] == writer and ticket["Record"] == record and
+          ticket["Event"] == "PROJECTION_CHECKPOINT_COMMITTED" and
+          correlation["DatabaseId"] == target["instance_guid"] and correlation["GenerationId"] == generation and
+          UUID(location).int and correlation["LocationId"] == location and
+          ticket["Recovery"] == dict(Version=3, TargetDigest=new["target"], InstallReplay=new["replay_id"],
+                                     Generation=generation, Checkpoint=checkpoint, ImageHash=new["image_sha512"],
+                                     MapHash=new["map_sha512"], ProgressHash=new["progress_sha512"]),
+          "checkpoint ticket binding")
+    return correlation["LocationId"]
+
+
+def wal_accounting(service, original_writer):
+    # A missing row alone is not evidence of rollback. An interrupted writer
+    # can retain RECOVERING health even after its precise obligation settles.
+    streams = {}
+    for path in service.glob("*.jsonl"):
+        for raw in path.read_bytes().splitlines(keepends=True):
+            check(raw.endswith(b"\n"), "partial service evidence")
+            row = json.loads(raw)
+            check(row["component"] == "LEDGER_SERVICE" and row["sink"] == "SERVICE", "wrong route")
+            streams.setdefault(row["writer_id"], []).append(int(row["sequence"]))
+    check(original_writer in streams and len(streams) == 2, "service incarnations")
+    for writer, numbers in streams.items():
+        check(str(UUID(writer)) == writer, "service writer identity")
+        custody = json.loads((service / "custody.v3" / writer / "state.v3.json").read_bytes())
+        health = json.loads((service / "health" / (writer + ".json")).read_bytes())
+        check(sorted(numbers) == list(range(1, len(numbers) + 1)) and
+              custody["Writer"] == health["writer_id"] == writer and
+              not custody["Prepared"] and not custody["Deleting"] and
+              all(item["Readable"] for item in custody["Pending"].values()) and
+              custody["Allocated"] == custody["Captured"] == custody["Readable"] == len(numbers) and
+              health["captured_through"] == health["readable_through"] == str(len(numbers)) and
+              health["pending_count"] == health["retention_revision"] == "0", "incomplete service accounting")
+        if writer != original_writer:
+            check(health["state"] == "CLOSED" and health["error_code"] is None, "restart drain")
+        print("WAL writer accounting", writer, health["state"], len(numbers))
+
+
+def wal_slot(target):
+    return Path("/data/checkpoints/local/projection-install") / UUID(target["instance_guid"]).hex
+
+
+def wal_decision(target, effects, records, custody):
+    # Extend the exact chain pinned at the cut. Commit and abandonment both
+    # name the reserved version+digest. Neither a missing file nor a later
+    # catch-up checkpoint proves the interrupted obligation was resolved.
+    original, _, _, _, cut, _, candidate, (old, witness) = effects
+    point, generation, checkpoint, record, writer = cut
+    matches = [i for i, raw in enumerate(records) if hashlib.sha256(raw).hexdigest() == witness]
+    require(len(matches) == 1 and 0 < matches[0] < len(records)-1, "INCOMPLETE original WAL decision")
+    n, = matches
+    before, pending, outcome = records[n-1:n+2]
+    for i, raw in enumerate((before, pending, outcome), n-1):
+        require(len(raw) == 166 and raw[:8] == b"UDDLMCP1" and
+                raw[41:57] == UUID(target["instance_guid"]).bytes and
+                int.from_bytes(raw[57:61], "little") == i, "INCOMPLETE WAL witness identity")
+    require(point in ("BEFORE", "AFTER") and n % 2 == 0 and before[61] == 1 and before[70:102] == hashlib.sha256(old).digest() and
+            pending[61] == 0 and pending[70:102] == hashlib.sha256(candidate).digest() and
+            pending[102:134] == hashlib.sha256(before).digest() and
+            outcome[102:134] == bytes.fromhex(witness) and outcome[62:102] == pending[62:102] and
+            outcome[61] == (2 if point == "BEFORE" else 1), "INCOMPLETE WAL disposition")
+    require(custody["Writer"] == writer and custody["Prepared"] == {} and
+            custody["Deleting"] == [] and all(t["Readable"] is True for t in custody["Pending"].values()) and
+            custody["Allocated"] == custody["Captured"] == custody["Readable"],
+            "INCOMPLETE original WAL writer")
+    return n + 1
+
+
+def wal_resolved(service, target, effects):
+    original, _, _, _, cut, location, candidate, _ = effects
+    point, generation, checkpoint, record, writer = cut
+    files = sorted(wal_slot(target).glob("*.checkpoint"))
+    require(all(p.name == f"{i:04}.checkpoint" and stat.S_ISREG(p.lstat().st_mode)
+                for i, p in enumerate(files)), "INCOMPLETE WAL chain")
+    state = service / "custody.v3" / writer / "state.v3.json"
+    require(stat.S_ISREG(state.lstat().st_mode), "INCOMPLETE WAL custody")
+    custody = json.loads(state.read_bytes())
+    index = wal_decision(target, effects, [p.read_bytes() for p in files], custody)
+    if point == "AFTER":
+        # The old writer must have made this exact record readable, not
+        # merely dropped it from Prepared. Recheck its full body at drain.
+        rows = [r for r in publication_records(service, "SERVICE", "LEDGER_SERVICE",
+                                               {"PROJECTION_CHECKPOINT_COMMITTED"})
+                if r["record_id"] == record]
+        require(len(rows) == 1 and rows[0]["writer_id"] == writer and
+                rows[0]["evidence_origin"] == "RECOVERED" and
+                rows[0]["location_id"] == location and rows[0]["generation_id"] == generation and
+                rows[0]["database_id"] == target["instance_guid"] and
+                rows[0]["details"]["checkpoint_id"] == checkpoint and
+                0 < int(rows[0]["sequence"]) <= custody["Readable"] and
+                WAL_CURRENT.read_bytes() == candidate and not WAL_NEXT.exists(),
+                "INCOMPLETE original WAL record")
+    return files[index].name
+
+
+def wal_pins(old, slot):
+    # If a decision was already durable before the new process existed,
+    # retain its identity and bytes instead of inferring that from silence.
+    result = {}
+    for path in [old / "state.v3.json", *slot.glob("*.checkpoint")]:
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "INCOMPLETE WAL evidence identity")
+        with path.open("rb") as stream:
+            require(os.path.samestat(info, os.fstat(stream.fileno())), "INCOMPLETE WAL pin changed")
+            result[path.name] = (info.st_dev, info.st_ino, hashlib.file_digest(stream, "sha256").digest())
+    return result
+
+
+def wal_order(events, watches, decision, writer, before, after):
+    # One kernel queue. Only the old writer and original decision count,
+    # never a later independent catch-up or another client's receipt.
+    old, slot, health = watches
+    seen = set()
+    bound = -1
+    first = None
+    for i, (wd, mask, _, name) in enumerate(events):
+        require(wd in watches and i < 16384, "INCOMPLETE WAL watch")
+        if (wd, name) in ((old, "state.v3.json"), (slot, decision)):
+            require(mask in (MOVED_TO, CREATE), "INCOMPLETE WAL replacement")
+            seen.add(name)
+            bound = i
+        if wd == health and name == writer + ".json":
+            require(mask in (MOVED_TO, CREATE), "INCOMPLETE fork health change")
+            if first is None:
+                first = i
+    require(all(k in after and (k in seen or before.get(k) == after[k]) for k in ("state.v3.json", decision)) and
+            first is not None and bound < first, "INCOMPLETE ambiguous WAL OPEN ordering")
+    print("WAL admission fence", writer, decision, bound, first, flush=True)
+
+
+def wal_admission(target, effects, prior):
+    # The native client is waiting for verify. Its first successful OPEN
+    # synchronously emits ADMIT and DATABASE READY before returning.
+    _, _, _, _, cut, location, _, _ = effects
+    rows = [r for r in publication_records(ROOT / "eventlog", "DATABASE", "SQLITE_FORK",
+            {"COMPONENT_STARTED", "COMPONENT_READY", "SQL_ADMISSION_DECIDED"}) if r["writer_id"] not in prior[1]]
+    rows.sort(key=lambda r: int(r["sequence"]))
+    require([r["event"] for r in rows] ==
+            ["COMPONENT_STARTED", "SQL_ADMISSION_DECIDED", "COMPONENT_READY"], "INCOMPLETE fresh OPEN")
+    start, admit, ready = rows
+    writer = start["writer_id"]
+    d = admit["details"]
+    require(UUID(writer).int and str(UUID(writer)) == writer and
+            all(r["writer_id"] == writer and r["evidence_origin"] == "OBSERVED" for r in rows) and
+            int(start["sequence"]) < int(admit["sequence"]) < int(ready["sequence"]) and
+            all(r["database_id"] == target["instance_guid"] and r["location_id"] == location and
+                r["generation_id"] == cut[1] for r in (admit, ready)) and
+            admit["connection_id"] == ready["connection_id"] and admit["connection_id"] and
+            admit["attempt_id"] and d["operation"] == "OPEN" and d["disposition"] == "ADMIT" and
+            d["gate_state"] == "OPEN" and d["generation_available"] is True and
+            ready["details"]["ready_scope"] == "DATABASE", "INCOMPLETE wrong WAL OPEN")
+    receipt = ROOT / "eventlog" / "health" / (writer + ".json")
+    require(stat.S_ISREG(receipt.lstat().st_mode), "INCOMPLETE fresh health identity")
+    health = json.loads(receipt.read_bytes())
+    require(health["writer_id"] == writer and int(health["readable_through"]) >= int(ready["sequence"])
+            and health["retention_revision"] == "0", "INCOMPLETE fork health coverage")
+    return writer
+
+
+def wal_settlement(service, target, effects, current):
+    original, history, revision, identity, cut, location, candidate, _ = effects
+    wal_resolved(service, target, effects)
+    point, generation, checkpoint, record, writer = cut
+    confirmed = WAL_CURRENT.read_bytes()
+    data = json.loads(confirmed)
+    check(not WAL_NEXT.exists() and data["version"] == 4 and data["generation"] == generation and
+          current["generation"] == generation and current["id"] == data["checkpoint"] != original["id"] and
+          current["history_revision"] == revision and current["applied_event_count"] == len(history)-1 and
+          data["target"] == json.loads(candidate)["target"] and
+          data["replay_id"] == json.loads(candidate)["replay_id"], "unsettled append")
+    wal_witness(target, confirmed)
+    matches = []
+    for path in service.glob("*.jsonl"):
+        check(stat.S_ISREG(path.lstat().st_mode), "unexpected log type")
+        for raw in path.read_bytes().splitlines(keepends=True):
+            check(raw.endswith(b"\n"), "incomplete service record")
+            row = json.loads(raw)
+            if row["event"] == "PROJECTION_CHECKPOINT_COMMITTED" and (
+                    row["details"]["checkpoint_id"] in (checkpoint, current["id"]) or row["record_id"] == record):
+                matches.append(row)
+    check(len(matches) == 1, "missing or duplicate checkpoint event")
+    row = matches[0]
+    check(row["component"] == "LEDGER_SERVICE" and row["sink"] == "SERVICE" and
+          row["database_id"] == target["instance_guid"] and row["generation_id"] == generation and
+          row["location_id"] == location and row["details"]["checkpoint_id"] == current["id"] and
+          row["details"]["history_revision"] == revision and
+          int(row["details"]["applied_event_count"]) == len(history)-1, "checkpoint attribution")
+    if point == "AFTER":
+        check(confirmed == candidate and row["record_id"] == record and row["writer_id"] == writer and
+              row["evidence_origin"] == "RECOVERED", "original committed obligation")
+    else:
+        check(current["id"] != checkpoint and row["record_id"] != record, "rolled-back attempt credited")
+
+
+def wal_recovered(target, effects, prior, end, service):
+    original, history, revision, identity, cut, location, candidate, _ = effects
+    state, _ = status(target, end)
+    ready = state["read_gate"]["state"] == "open"
+    print("WAL pre-OPEN", state["state"], state["read_gate"]["state"], flush=True)
+    if ready:
+        check(state["state"] == "ready", "inconsistent admission")
+        wal_resolved(service, target, effects)
+        if cut[0] == "BEFORE" and state["applied_checkpoint"] == original:
+            check(state["generation"] == original["generation"] and
+                  state["applied_count"] == original["applied_event_count"], "wrong predecessor")
+            print("WAL verified predecessor; catch-up still required", original["id"], flush=True)
+        else:
+            wal_settlement(service, target, effects, state["applied_checkpoint"])
+    else:
+        check(state["read_gate"]["state"] == "blocked" and state["state"] != "ready", "ambiguous gate")
+    with ExitStack() as scope:
+        if not ready:
+            old, slot = service / "custody.v3" / cut[4], wal_slot(target)
+            fd, watches = scope.enter_context(watch_directories(old, slot, ROOT / "eventlog" / "health"))
+            pins = wal_pins(old, slot)
+        client = sp.Popen(["/data/client", DB, "recover"], stdin=sp.PIPE, stdout=sp.PIPE, bufsize=0, **CLIENT)
+        try:
+            opened = line(client.stdout, end)
+            check(opened in ("reconstruct", "opened"), "unexpected recovered OPEN")
+            if not ready and opened == "opened":
+                # No projected() polling before proving this OPEN. The last
+                # relevant atomic publication must precede even the first
+                # fresh fork health publication, not just eventual readback.
+                try:
+                    decision = wal_resolved(service, target, effects)
+                    writer = wal_admission(target, effects, prior)
+                    wal_order(replay_events(fd), watches, decision, writer, pins, wal_pins(old, slot))
+                except (OSError, ValueError, RuntimeError, KeyError, struct.error):
+                    require(False, "INCOMPLETE WAL admission evidence")
+            current = projected(target, len(history)-1, end)
+            wal_settlement(service, target, effects, current)
+            wal_image(json.loads(WAL_CURRENT.read_bytes()))
+            if opened == "reconstruct":
+                # Native refusal, independently verified settlement, then
+                # permission for the existing bounded fresh OPEN.
+                remaining(end)
+                exchange(client, "ready", "opened", end)
+            readiness(ROOT / "eventlog", "DATABASE", end, client, target, current["generation"], prior, location)
+            exchange(client, "verify", "verified", end)
+            check(client.wait(timeout=30) == 0 and signed_history(target) == history and
+                  (ROOT / "instance.identity.json").read_bytes() == identity, "restart changed signed input")
+            print("WAL recovered", cut[0], current["id"], "three typed rows", flush=True)
+            return current
+        finally:
+            client.stdin.close()
+            if client.poll() is None:
+                client.terminate()
+                client.wait(timeout=30)
+
+
 def read_recovered(target, effects, prior, end):
     original, history, rid, identity, cut, location = effects
     state = manage("status", "--replay-id", rid, timeout=min(40, remaining(end)))
@@ -1275,14 +2093,14 @@ def read_recovered(target, effects, prior, end):
             client.wait(timeout=30)
 
 
-def restart(command, launch, target, receipt, verify, effects, continuity, original_socket):
+def restart(command, launch, target, receipt, verify, effects, continuity, original_socket, wal=False):
     try:
         endpoint = socket_id(launch)
         print("Post-exit endpoint", endpoint)
         require(endpoint is None, "HOLD endpoint retained; no remediation or restart")
-        check_layout(ROOT, live=False)
+        check_layout(ROOT, live=wal)
         cut = effects[4]
-        if cut:
+        if cut and not wal:
             inspect_publication(cut)
         else:
             require(not any((ROOT / ".uddl-wal-stages").iterdir()), "HOLD unexpected stage")
@@ -1311,7 +2129,10 @@ def restart(command, launch, target, receipt, verify, effects, continuity, origi
             require(endpoint is not None and endpoint != (os.fstat(original_socket).st_dev,
                                                          os.fstat(original_socket).st_ino),
                     "HOLD missing fresh restart socket")
-            current = read_recovered(target, effects, old_database, time.monotonic() + 300)
+            if wal:
+                current = wal_recovered(target, effects, old_database, time.monotonic() + 300, service)
+            else:
+                current = read_recovered(target, effects, old_database, time.monotonic() + 300)
             startup_receipt(output, receipt)
             require(socket_id(launch) == endpoint and host.poll() is None, "HOLD restarted host changed")
         finally:
@@ -1326,7 +2147,12 @@ def restart(command, launch, target, receipt, verify, effects, continuity, origi
                        receipt_row.get("registry_id") == launch["registry_id"])
             print("Restart shutdown", host.returncode, bool(stopped))
             check(stopped and socket_id(launch) is None, "restart shutdown")
-    if cut:
+    if wal:
+        wal_accounting(service, cut[4])
+        wal_settlement(service, target, effects, current)
+        check(signed_history(target) == effects[1] and (ROOT / "instance.identity.json").read_bytes() == effects[3],
+              "changed history or identity after stop")
+    elif cut:
         settled(service, target, effects[2], cut, current)
     check_layout(ROOT, live=False)
     check(not any((ROOT / ".uddl-wal-stages").iterdir()), "residual stopped staging")
@@ -1564,13 +2390,20 @@ def whole_image(command, launch, target, receipt, verify, history):
     with ExitStack() as stack:
         continuity = fixture_binding(stack, launch)
         baseline = prior = None
+        case = os.environ.get("UDDL_TEST_UNSAFE", "none")
+        unsafe = case != "none"
         original, rebuilt = {}, {}
         for again in (False, True):
             continuity()
             require(socket_id(launch) is None and run_json(verify) == receipt, "HOLD launch binding")
             if again:
                 prior = previous_logs(service)
+                if unsafe:
+                    prepare = runpy.run_path(str(Path(__file__).with_name("unsafe.py")))["prepare"]
+                    place, probe = prepare(sys.modules[__name__], stack, target, baseline, case)
                 verify_saved = preserve_group(target, baseline, original)
+                if unsafe:
+                    verify_specimen = place()
                 continuity()
                 require(socket_id(launch) is None and run_json(verify) == receipt, "HOLD changed launch")
             with tempfile.TemporaryFile() as output:
@@ -1581,7 +2414,10 @@ def whole_image(command, launch, target, receipt, verify, history):
                     require(socket_id(launch) is not None, "HOLD no ordinary listener")
                     if again:
                         verify_saved()
-                        recovered = history_test(target, history, restore=baseline, custody=(stack, rebuilt))
+                        if unsafe:
+                            verify_refusals = probe(host, service, prior)
+                        else:
+                            recovered = history_test(target, history, restore=baseline, custody=(stack, rebuilt))
                     else:
                         baseline = exercise(target, None, "whole-image", history=history, custody=(stack, original))
                     check(host.poll() is None, "premature host exit")
@@ -1597,14 +2433,14 @@ def whole_image(command, launch, target, receipt, verify, history):
                           stopped["ok"] and stopped["operation"] == "service.stopped" and
                           started["registry_id"] == stopped["registry_id"] == launch["registry_id"] and
                           socket_id(launch) is None, "ordinary host lifecycle")
-                    print("CLEAN shutdown", "reconstructed" if again else "original")
+                    print("CLEAN shutdown", ("refusal" if unsafe else "reconstructed") if again else "original")
             continuity()
             check_layout(ROOT, live=False)
             exclusive_fixture()
             for directory in (service, ROOT / "eventlog"):
                 files, writers = previous_logs(directory)
                 if directory == service:
-                    rid, cp = recovered if again else (baseline[3], baseline[1])
+                    rid, cp = recovered if again and not unsafe else (baseline[3], baseline[1])
                     closed_checkpoint(files, target, rid, cp)
                 for writer in writers:
                     health = json.loads((directory / "health" / f"{writer}.json").read_bytes())
@@ -1613,6 +2449,12 @@ def whole_image(command, launch, target, receipt, verify, history):
                             health["captured_through"] == health["readable_through"],
                             "HOLD unsettled logging")
         verify_saved()
+        if unsafe:
+            verify_refusals()
+            verify_specimen()
+            require(run_json(verify) == receipt, "HOLD changed launch after refusal")
+            print("PASS unsafe", case, "two refused OPENs and unchanged settlement")
+            return
         restored = settlement(target, baseline, recovered)
         closed_group(rebuilt, restored[0])
         check(not os.path.samestat(os.fstat(original[DB]), DB.lstat()), "old image reused")
@@ -1623,15 +2465,19 @@ def whole_image(command, launch, target, receipt, verify, history):
 
 
 def main(mode):
-    point = {"replay-before": "BEFORE", "replay-after": "AFTER"}.get(mode)
+    wal = mode in ("wal-before", "wal-after")
+    point = {"replay-before": "BEFORE", "replay-after": "AFTER",
+             "wal-before": "BEFORE", "wal-after": "AFTER"}.get(mode)
+    custody_cut = mode in ("custody-possible", "custody-prepared", "custody-partial")
     interrupted = point is not None or mode == "replay-interrupted"
-    check(interrupted or mode in ("startup", "publication", "replay", "history", "whole-image"), "unknown scenario")
+    failed = mode == "failed-replay"
+    check(interrupted or custody_cut or failed or mode in ("startup", "publication", "replay", "history", "whole-image"), "unknown scenario")
     if interrupted:
         require(hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"),
                 "HOLD no descriptor-based child control")
-    replay = interrupted or mode == "replay"
-    history = [] if mode in ("history", "whole-image") else None
-    command, launch, target, receipt, verify = provision(replay, history, initial_only=mode == "whole-image")
+    replay = interrupted or custody_cut or failed or mode == "replay"
+    history = [] if failed or mode in ("history", "whole-image") else None
+    command, launch, target, receipt, verify = provision(replay, history, initial_only=mode == "whole-image", failed=failed)
     check(not any((ROOT / "eventlog").glob("*.jsonl")) and
           not any(Path(launch["service_eventlog"]).glob("*.jsonl")), "expected empty log routes")
     if mode == "whole-image":
@@ -1649,7 +2495,8 @@ def main(mode):
                 env.update(UDDL_TEST_CONFIG=str(config), UDDL_TEST_CONTROL=str(child.fileno()))
             print("STARTUP HOST", mode)
             end = time.monotonic() + 300
-            host = sp.Popen(command, env=env, stdout=output, stdin=sp.DEVNULL,
+            report = stack.enter_context(tempfile.TemporaryFile()) if custody_cut else None
+            host = sp.Popen(command, env=env, stdout=output, stdin=sp.DEVNULL, stderr=report,
                             pass_fds=(child.fileno(),) if replay else ())
             child.close()
             try:
@@ -1668,10 +2515,11 @@ def main(mode):
                     stack.callback(os.close, descriptor)
                     require(ledger_pid(host, launch) == pid, "HOLD child changed while pinning")
                     print("Pinned Ledger child", pid, "launcher", host.pid)
-                    effects = exercise(target, parent, "replay-interrupted",
+                    effects = exercise(target, parent, mode if wal else "replay-interrupted",
                                        (host, launch, endpoint, continuity, (pid, descriptor), output, receipt), point)
                 else:
-                    effects = exercise(target, parent, mode, history=history)
+                    effects = (failed_replay(target, history, parent) if failed else
+                               exercise(target, parent, mode, history=history))
                     check(host.poll() is None, "premature host exit")
             finally:
                 parent.close()
@@ -1679,11 +2527,16 @@ def main(mode):
                     host.terminate()
                 host.wait(timeout=45)
             if interrupted:
-                restart(command, launch, target, receipt, verify, effects, continuity, original_socket)
+                restart(command, launch, target, receipt, verify, effects, continuity, original_socket, wal)
                 return
+            if custody_cut:
+                report.seek(0)
+                custody_drain(Path(launch["service_eventlog"]), target, effects, report.read())
             output.seek(0)
             check(host.returncode == 0 and json.loads(output.readlines()[-1])["operation"] == "service.stopped"
                   and not Path(launch["socket_path"]).exists(), "service shutdown")
+    if failed:
+        return failed_receipts(target, Path(launch["service_eventlog"]), effects)
     check_layout(ROOT, live=False)
     if mode == "publication":
         # ACK_SENT can be appended after the fork returns. Inspect both drained
@@ -1693,7 +2546,7 @@ def main(mode):
     if mode == "history":
         check(signed_history(target, replica=True) == effects, "signed history after host shutdown")
     if mode == "replay":
-        replay_admissions(target, *effects)
+        replay_admissions(target, Path(launch["service_eventlog"]), *effects)
     print("PASS", mode)
 
 

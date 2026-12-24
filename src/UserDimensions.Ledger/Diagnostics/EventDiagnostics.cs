@@ -92,6 +92,9 @@ internal sealed class EventDiagnosticObligation(EventDiagnosticContext context,E
 {
     private bool completed;
     internal Guid RecordId=>ticket.Record;
+#if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+    internal EventLogCustody.Ticket WalTestTicket => ticket;
+#endif
     internal void ResolveNotOccurred()
     {
         if(completed)throw new InvalidOperationException("Logging obligation already completed.");

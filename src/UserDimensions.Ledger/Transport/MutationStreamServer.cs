@@ -64,6 +64,10 @@ internal static class MutationStreamServer
                     call = MutationPipeProtocol.Decode(bytes);
                     using var diagnosticCall=EventCallCorrelation.Enter(call.Diagnostic);
                     session ??= host.Connect(call.Target, peer, transportAlive);
+#if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+                    if (OperatingSystem.IsLinux() && host.ReplayTest is not null)
+                        session.TestTransport = pipe as System.Net.Sockets.NetworkStream;
+#endif
                     object data;
                     if (call.Challenge)
                         data = session.Challenge(call.Target, call.Operation, call.Request, call.Intent, call.Position, call.Consent, call.HistoryInput, call.Configuration, call.ReplayId, call.ProjectionGeneration);
@@ -136,6 +140,9 @@ internal static class MutationStreamServer
                             MutationCallOperation.ReadBarrier => await session.ReadBarrier(call.Target, call.Proof!, call.Request).ConfigureAwait(false),
                             _ => throw new LedgerException("INVALID_ARGUMENT", 2, "Unsupported operation.")
                         };
+#if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+                        if (session.LostTestReply) return;
+#endif
                         if (call.Operation is MutationCallOperation.AcquireProjectionRead or MutationCallOperation.ReleaseProjectionRead)
                             mayHaveBeenSubmitted = true;
                     }

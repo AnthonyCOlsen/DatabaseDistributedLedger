@@ -6,6 +6,7 @@
 #include <stdio.h>
 typedef int (__cdecl *CheckSession)(const unsigned char*, unsigned char*);
 static CheckSession check;
+static int retiredPrepare;
 static int prepares, steps, refusals, acquired, released, retired, interrupted, aborted;
 static int capture(const void *input,int length,void *warning,int kind){
   const char *json;
@@ -14,7 +15,11 @@ static int capture(const void *input,int length,void *warning,int kind){
   if( strstr(json,"\"event\":\"CONNECTION_RETIRED\"") ) retired++;
   if( strstr(json,"READER_INTERRUPTED") ) interrupted++;
   if( strstr(json,"SQL_ADMISSION_DECIDED") ){
-    if( strstr(json,"REFUSE_RETIRED") ) aborted++;
+    if( strstr(json,"REFUSE_RETIRED") ){
+      aborted++;
+      if( strstr(json,"\"operation\":\"PREPARE\"") &&
+          strstr(json,"\"diagnostic\":\"REPLAY_CONNECTION_RETIRED\"") ) retiredPrepare++;
+    }
     if( strstr(json,"\"disposition\":\"ADMIT\"") ){
       if( strstr(json,"\"operation\":\"PREPARE\"") ) prepares++;
       if( strstr(json,"\"operation\":\"FIRST_STEP\"") ) steps++;
@@ -89,7 +94,9 @@ __declspec(dllexport) int __cdecl ProjectionControl(
     const u8 *hash,CheckSession callback,int mode){
   sqlite3 *db=0;
   sqlite3_stmt *stmt=0;
-  int rc=0,load;
+  int rc=0,load,finalCode;
+  sqlite3_stmt *denied=0;
+  int fault=mode==7 || mode==8;
   const char *sql="SELECT v FROM sample";
   check=callback;
   REQUIRE(InitOnceExecuteOnce(&uddlHostOnce,testHost,0,0));
@@ -116,8 +123,8 @@ __declspec(dllexport) int __cdecl ProjectionControl(
   REQUIRE(sqlite3_prepare_v2(db,sql,-1,&stmt,0)==SQLITE_OK);
   REQUIRE(sqlite3_step(stmt)==SQLITE_ROW && sqlite3_column_int(stmt,0)==(mode==5 ? 84 : 42));
   REQUIRE(sqlite3_step(stmt)==SQLITE_DONE);
-  REQUIRE(sqlite3_finalize(stmt)==SQLITE_OK);
-  stmt=0;
+  finalCode=sqlite3_finalize(stmt); stmt=0;
+  REQUIRE(finalCode==SQLITE_OK);
   REQUIRE(prepares==1 && steps==1 && acquired>=2 && acquired==released);
   REQUIRE(!db->pUddlProjectionFence);
   if(mode==5)goto done;
@@ -127,8 +134,72 @@ __declspec(dllexport) int __cdecl ProjectionControl(
     REQUIRE(sqlite3_step(stmt)==SQLITE_ROW && sqlite3_column_int(stmt,0)==42);
     REQUIRE(db->pUddlProjectionFence);
   }
-  puts("NATIVE_READY"); fflush(stdout);
+  if(fault){
+    /* This process holds only the isolated component connection. No change
+    ** to OS limits. Refuse an existing SQLite budget rather than relax it. */
+    sqlite3_int64 used,cap,prior,seen;
+    int stepCode,extended,before,after;
+    REQUIRE(sqlite3_prepare_v2(db,
+      "SELECT v FROM sample UNION ALL SELECT v || ?1 FROM sample",
+      -1,&stmt,0)==SQLITE_OK);
+    /* No application SQL functions. A bound zero blob stays compact until
+    ** OP_Concat expands its right operand in the second SELECT. */
+    REQUIRE(sqlite3_bind_zeroblob(stmt,1,4194304)==SQLITE_OK);
+    REQUIRE(sqlite3_stmt_readonly(stmt) && sqlite3_step(stmt)==SQLITE_ROW);
+    REQUIRE(sqlite3_column_int(stmt,0)==42 && sqlite3_stmt_busy(stmt));
+    REQUIRE(sqlite3_get_autocommit(db) && sqlite3_txn_state(db,"main")==SQLITE_TXN_READ);
+    REQUIRE(db->pUddlProjectionFence && !db->uddlProjectionRetired);
+    REQUIRE(sqlite3_hard_heap_limit64(-1)==0 && sqlite3_soft_heap_limit64(-1)==0);
+    used=sqlite3_memory_used();
+    REQUIRE(used>0 && used<3*1024*1024);
+    cap=used+1024*1024;
+    before=sqlite3_stmt_status(stmt,SQLITE_STMTSTATUS_VM_STEP,0);
+    prior=sqlite3_hard_heap_limit64(cap);
+    stepCode=sqlite3_step(stmt);
+    extended=sqlite3_extended_errcode(db);
+    seen=sqlite3_hard_heap_limit64(prior);
+    sqlite3_soft_heap_limit64(0);
+    after=sqlite3_stmt_status(stmt,SQLITE_STMTSTATUS_VM_STEP,0);
+    REQUIRE(prior==0 && seen==cap && sqlite3_hard_heap_limit64(-1)==0 &&
+            sqlite3_soft_heap_limit64(-1)==0);
+    REQUIRE(stepCode==SQLITE_NOMEM && extended==stepCode && after>before);
+    REQUIRE(sqlite3_get_autocommit(db) && sqlite3_txn_state(db,"main")==SQLITE_TXN_NONE);
+    REQUIRE(!sqlite3_stmt_busy(stmt) && !db->pUddlProjectionFence && acquired==released);
+    REQUIRE(!retired && !interrupted && !db->uddlProjectionRetired && !sqlite3UddlHasRequest(db));
+    puts("NATIVE_NOMEM_READY");
+  }else{
+    puts("NATIVE_READY");
+  }
+  fflush(stdout);
   REQUIRE(getchar()=='x');
+  if(fault){
+    int cleanupCode,closeCode;
+    /* A separate, genuinely denied prepare observes the pushed retirement
+    ** before cleanup. Never step the failed statement a second time. */
+    REQUIRE(sqlite3_prepare_v2(db,sql,-1,&denied,0)==SQLITE_ABORT && !denied);
+    REQUIRE(db->uddlProjectionRetired && retired==1 && aborted==1 && !interrupted);
+    REQUIRE(sqlite3_extended_errcode(db)==SQLITE_ABORT && retiredPrepare==1);
+    if(mode==7){
+      cleanupCode=sqlite3_reset(stmt);
+      REQUIRE(!sqlite3_stmt_busy(stmt));
+    }else{
+      cleanupCode=sqlite3_finalize(stmt); stmt=0;
+    }
+    REQUIRE(cleanupCode==SQLITE_NOMEM && sqlite3_extended_errcode(db)==cleanupCode);
+    REQUIRE(sqlite3_get_autocommit(db) && sqlite3_txn_state(db,"main")==SQLITE_TXN_NONE);
+    if(stmt){
+      finalCode=sqlite3_finalize(stmt); stmt=0;
+      REQUIRE(finalCode==SQLITE_OK);
+    }
+    REQUIRE(!sqlite3_next_stmt(db,0) && db->uddlProjectionRetired &&
+            !db->pUddlProjectionFence && acquired==released && !sqlite3UddlHasRequest(db));
+    closeCode=sqlite3_close(db);
+    db=0; /* Never probe or retry after the terminal close attempt. */
+    REQUIRE(closeCode==SQLITE_OK);
+    puts(mode==7 ? "NOMEM_RESET_CLOSED" : "NOMEM_FINALIZE_CLOSED");
+    fflush(stdout);
+    return 0;
+  }
   if(mode==1 || mode==2){
     int expected=mode==2 ? SQLITE_INTERRUPT : SQLITE_ABORT;
     REQUIRE(sqlite3_step(stmt)==expected);
@@ -154,6 +225,7 @@ __declspec(dllexport) int __cdecl ProjectionControl(
   }
   REQUIRE(!db->pUddlProjectionFence);
 done:
+  if(denied)sqlite3_finalize(denied);
   if(rc && db)fprintf(stderr,"component line=%d rc=%d msg=%s prepare=%d step=%d refused=%d retired=%d interrupt=%d aborted=%d\n",rc,sqlite3_errcode(db),sqlite3_errmsg(db),prepares,steps,refusals,retired,interrupted,aborted);
   if(stmt)sqlite3_finalize(stmt);
   if(db)sqlite3_close(db);

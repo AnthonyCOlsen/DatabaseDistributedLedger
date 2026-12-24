@@ -15,6 +15,13 @@ if (args is ["--windows-replay-owner", ..])
 #endif
     return 2;
 }
+#if UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+if (OperatingSystem.IsLinux() && args is ["--installed-subscribers"])
+{
+    await Tests.InstalledSubscribers();
+    return 0;
+}
+#endif
 #if UDDL_WAL_PILOT
 if (args is ["--wal-pilot-restart", ..])
 {
@@ -145,14 +152,14 @@ if (args is ["--wal-append-interruption" or "--wal-append-child", "before" or "a
     return 0;
 }
 #endif
-if (args is ["--wal-writer-component", ..])
+if (args is ["--wal-writer-component" or "--wal-initial-stat", ..])
 {
 #if UDDL_WIN_REGISTERED_WAL
     Console.Error.WriteLine("This writer fixture requires the Linux projector.");
     return 2;
 #else
     if (!OperatingSystem.IsLinux() || args.Length != 5) return 2;
-    WalWriterComponent.Run(args[1], args[2], args[3], args[4]);
+    WalWriterComponent.Run(args[1], args[2], args[3], args[4], initialStat: args[0] == "--wal-initial-stat");
     return 0;
 #endif
 }
