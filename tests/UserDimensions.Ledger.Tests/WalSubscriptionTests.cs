@@ -117,7 +117,11 @@ internal static class WalSubscriptionTests
         Check(!overflow.CanRead);
         Console.WriteLine("PASS queue overflow closes stream without stale grant");
 #if UDDL_WIN_REGISTERED_WAL
-        if (OperatingSystem.IsWindows()) await WindowsPipes();
+        if (OperatingSystem.IsWindows())
+        {
+            await Tests.RetainedWalReader();
+            await WindowsPipes();
+        }
 #endif
     }
 
