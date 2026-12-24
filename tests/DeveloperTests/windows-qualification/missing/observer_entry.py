@@ -1,9 +1,68 @@
-"""Not used by installed qualification. No grant or service control here."""
+"""Missing-image observer. No grant or service control here."""
 import asyncio
 from contextlib import redirect_stdout
 import io
 import sys
 from pathlib import Path
+
+
+PHASES = frozenset((
+    "ADMISSION VERIFIER LEASE JOB PROBE_PIN OWNER REGISTRY RESERVE BINDINGS CLIENTS "
+    "CLIENT_PROVISION MODULE_SERVICE LOG_SERVICE OPEN_WRITER MODULE_WRITER LOG_WRITER "
+    "BASE_COMMIT OPEN_READER MODULE_READER LOG_READER APPEND_REPLAY REOPEN MCP POST_MCP "
+    "CLIENT_CLOSE BASELINE REPLAY_LOOKUP REPLAY_STATE REPLAY_GENERATION FINAL_CHECKPOINT "
+    "BATCH_COUNT FINAL_BINDINGS FINAL_HISTORY SPOOL RESULT_ENCODE RESULT_EXCLUSIVE "
+    "PRE_STOP LIVE_GROUP UNKNOWN "
+).split())
+WRITER = frozenset((
+    "LAUNCH CLOCK_READ CLOCK_CHECK FIRST_RESPONSE PROJECTOR_UNAVAILABLE RECONSTRUCT_STATUS "
+    "REOPEN_RESPONSE OPEN_CHECK INITIAL_STATUS CLIENT_EXIT DLL_LOAD DLL_PATH PATH_ENCODING "
+    "QPC ARGUMENTS STATUS_REPLY PROJECTION_FAILED "
+).split())
+APPEND = frozenset((
+    "READER_WINDOW INITIAL_LAYOUT APPEND_COMMIT APPEND_HISTORY APPEND_EFFECTS "
+    "APPEND_STATUS APPEND_CHECKPOINT SNAPSHOTS COMMIT_LAYOUT REPLAY_REQUEST REPLAY_ACK "
+    "RETIRE REPLAY_STATUS REPLAY_CHECKPOINT FRESH_READ REPLAY_LAYOUT REPLAY_HISTORY "
+).split())
+REASONS = frozenset((
+    "TIMEOUT CLIENT_PIPE IO FORMAT CLIENT_SIGNAL MANAGEMENT TARGET PROJECTION_FAILED "
+    "REPLAY_FAILED SIBLINGS REDIRECTION FILE_KIND IDENTITY STAGING JOURNAL COMPANIONS "
+    "PRIOR_HISTORY EFFECT_COUNT PAYLOAD EVENT_KIND ASSERTION OTHER "
+).split())
+
+# Only fixed categories leave this process. Do not stringify errors or dump frames.
+def incomplete(observer, error):
+    try:
+        from binding import Hold
+        stage = observer.PHASE
+        if type(stage) is str and stage == "STOP1":
+            return "HOLD INCOMPLETE", 1  # Later lifecycle holds keep the original protocol.
+        if type(stage) is not str or stage not in PHASES:
+            stage = "UNKNOWN"
+        reason = observer.append_reason(error)
+        if type(reason) is not str or reason not in REASONS:
+            reason = "OTHER"
+        detail = "NONE"
+        if stage in ("OPEN_WRITER", "APPEND_REPLAY"):
+            value, allowed = ((observer.controller.writer_stage, WRITER) if stage == "OPEN_WRITER"
+                              else (observer.controller.append_stage, APPEND))
+            detail = value if type(value) is str and value in allowed else "UNKNOWN"
+        elif type(error) is Hold and len(error.args) == 1 and type(error.args[0]) is str:
+            reason = "PREDICATE"
+            detail = {
+                "unknown mapped companion": "MAPPED_NAMES",
+                "foreign sibling": "MAIN_NAMES",
+                "unbound live group": "LIVE_IDS",
+                "unexpected member": "UNEXPECTED_MEMBER",
+                "not a missing leaf": "MISSING_LEAF",
+                "changed deployment": "DEPLOYMENT",
+                "wrong receipt configuration": "CONFIGURATION",
+                "wrong retained installation": "REGISTRATION",
+                "preflight drift": "INITIAL_PINS",
+            }.get(error.args[0], "UNKNOWN")
+        return f"HOLD INCOMPLETE {stage} {detail} {reason}", 1
+    except Exception:
+        return "HOLD INCOMPLETE", 1
 
 
 def session(observer, root, channel):
@@ -20,8 +79,8 @@ def session(observer, root, channel):
         return "HOLD PRESENT_BEFORE_OPEN",1
     except EarlierEpisode:
         return "HOLD ACTIVITY_BEFORE_OPEN",1
-    except Exception:
-        return "HOLD INCOMPLETE",1
+    except Exception as error:
+        return incomplete(observer, error)
 
 
 if __name__=="__main__":

@@ -54,7 +54,9 @@ class WholeParent(HostedParent):
         if verb=="STOP1":
             require(self.index==0 and hasattr(self,"previous") and not hasattr(self,"live"),
                     "wrong live interval")
+            self.runner.phase("LIVE_GROUP")
             self.live = await self.old.read(group.live_ids,self.old)
+            self.runner.phase("STOP1")
         if verb=="RESTART":
             require(self.index==4 and self.moved and self.completed==3 and
                     self.current is self.old and not self.old.pending_read,"incomplete set")
@@ -128,6 +130,7 @@ class WholeParent(HostedParent):
 
 
 async def observe(runner,root,channel):
+    runner.phase("ADMISSION")
     if not released(root):
         raise Hold("INACTIVE")
     require(os.name=="nt" and sys.version_info[:2]==(3,12) and sys.maxsize>2**32 and
@@ -137,12 +140,17 @@ async def observe(runner,root,channel):
             root.parent==Path(os.environ["RUNNER_TEMP"]),"out of scope")
     deadline = asyncio.get_running_loop().time()+900
     runner.checks.inspect(root,True)
+    runner.phase("VERIFIER")
     verifier = runpy.run_path(str(Path.cwd()/"tests/DeveloperTests/windows-qualification/openssl_verifier.py"))["bound_tool"]()
     verifier.check_vector()
+    runner.phase("LEASE")
     lease = new_lease(runner,root,verifier,deadline)
+    runner.phase("JOB")
     require(root.name=="UDDL-"+lease.fixture.registry_id.replace("-",""),"wrong job")
+    runner.phase("PROBE_PIN")
     digest = os.environ["RECONSTRUCTION_PIN"]
     exeid = pin(lease,runner.checks,digest)
+    runner.phase("OWNER")
     parent = WholeParent(runner,runner.controller,lease,digest,exeid,channel)
     try:
         await case(RecoveryOwner(parent,runner),runner,runner.controller)

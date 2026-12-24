@@ -28,6 +28,10 @@ def empty(path):
     need(path.stat().st_size == 0, "mailbox format")
 
 
+class WatchAckTimeout(TimeoutError):
+    pass
+
+
 async def mark(root, phase):
     need(phase in ORDER[1:-1], "wrong live phase")
     directory = box(root)
@@ -36,9 +40,15 @@ async def mark(root, phase):
     need(not os.path.lexists(response), "stale reply")
     with (directory / (phase + ".req")).open("xb"):
         pass
-    async with asyncio.timeout(30):
-        while not os.path.lexists(response):
-            await asyncio.sleep(.025)
+    ack = asyncio.timeout(30)
+    try:
+        async with ack:
+            while not os.path.lexists(response):
+                await asyncio.sleep(.025)
+    except TimeoutError as error:
+        if ack.expired():
+            raise WatchAckTimeout() from error
+        raise
     empty(response)
 
 
