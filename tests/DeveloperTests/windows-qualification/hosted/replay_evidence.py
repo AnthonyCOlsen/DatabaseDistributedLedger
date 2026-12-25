@@ -58,9 +58,11 @@ def read(path, limit=4096):
     identity = inspect(path)
     with path.open("rb") as f:
         st = os.fstat(f.fileno())
-        need(st.st_ino and (st.st_dev, st.st_ino) == identity and st.st_size <= limit, "file binding")
+        need(st.st_ino and (st.st_dev, st.st_ino) == identity, "file binding")
+        need(st.st_size <= limit, "file size")
         data = f.read(limit + 1)
-        need(len(data) == st.st_size and inspect(path) == identity, "file changed")
+        need(len(data) == st.st_size, "file length changed")
+        need(inspect(path) == identity, "file changed")
         return data
 
 
@@ -252,18 +254,21 @@ def original_checkpoint(rows, identity, cut, location, progress):
     matches = [r for r in rows if r["record_id"] == cut.record or
                (r["event"] == "PROJECTION_CHECKPOINT_COMMITTED" and
                 (r["replay_id"] == cut.replay or r["details"]["checkpoint_id"] == cut.checkpoint))]
-    need(len(matches) == 1, "ambiguous settlement")
+    need(len(matches) == 1, "multiple checkpoints" if matches else "missing checkpoint")
     row = matches[0]
-    need(row["event"] == "PROJECTION_CHECKPOINT_COMMITTED" and row["evidence_origin"] == "RECOVERED"
-         and row["component"] == "LEDGER_SERVICE" and row["sink"] == "SERVICE"
-         and row["database_id"] == identity and row["replay_id"] == cut.replay
-         and row["writer_id"] == cut.writer and row["record_id"] == cut.record
-         and row["location_id"] == location
-         and row["generation_id"] == progress["generation"] == cut.generation
-         and row["details"]["checkpoint_id"] == progress["id"] == cut.checkpoint
-         and row["details"]["history_revision"] == progress["history_revision"]
-         and number(row["details"]["applied_event_count"]) == progress["applied_event_count"],
-         "original checkpoint not settled")
+    need(row["event"] == "PROJECTION_CHECKPOINT_COMMITTED", "checkpoint event")
+    need(row["evidence_origin"] == "RECOVERED", "checkpoint origin")
+    need(row["component"] == "LEDGER_SERVICE", "checkpoint component")
+    need(row["sink"] == "SERVICE", "checkpoint sink")
+    need(row["database_id"] == identity, "checkpoint database")
+    need(row["replay_id"] == cut.replay, "checkpoint replay")
+    need(row["writer_id"] == cut.writer, "checkpoint writer")
+    need(row["record_id"] == cut.record, "checkpoint record")
+    need(row["location_id"] == location, "checkpoint location")
+    need(row["generation_id"] == progress["generation"] == cut.generation, "checkpoint generation")
+    need(row["details"]["checkpoint_id"] == progress["id"] == cut.checkpoint, "checkpoint id")
+    need(row["details"]["history_revision"] == progress["history_revision"], "checkpoint history")
+    need(number(row["details"]["applied_event_count"]) == progress["applied_event_count"], "checkpoint count")
     # This single-use target has one recoverable obligation. Another recovered
     # fact would make the uncorrelated count increment ambiguous.
     need([r for r in rows if r["evidence_origin"] == "RECOVERED"] == [row], "competing recovery")
@@ -272,10 +277,12 @@ def original_checkpoint(rows, identity, cut, location, progress):
 def completion(rows, identity, cut, location, writer):
     completed = [r for r in rows if r["event"] == "REPLAY_COMPLETED" and
                  (r["replay_id"] == cut.replay or r["details"]["checkpoint_id"] == cut.checkpoint)]
-    need(len(completed) == 1 and completed[0]["replay_id"] == cut.replay
-         and completed[0]["generation_id"] == cut.generation and completed[0]["database_id"] == identity
-         and completed[0]["location_id"] == location
-         and completed[0]["details"]["checkpoint_id"] == cut.checkpoint, "wrong completion")
+    need(len(completed) == 1, "multiple completions" if completed else "missing completion")
+    need(completed[0]["replay_id"] == cut.replay, "completion replay")
+    need(completed[0]["generation_id"] == cut.generation, "completion generation")
+    need(completed[0]["database_id"] == identity, "completion database")
+    need(completed[0]["location_id"] == location, "completion location")
+    need(completed[0]["details"]["checkpoint_id"] == cut.checkpoint, "completion checkpoint")
     return observed(completed[0], writer)
 
 
