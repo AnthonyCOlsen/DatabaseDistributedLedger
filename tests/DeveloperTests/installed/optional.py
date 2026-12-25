@@ -596,5 +596,27 @@ def clean_restart(count, reg, digest, lock_fd):
     print("PASS shared restart" if shared else "PASS restart retained both", "independent publication ACK and log custody", count)
 
 
+def registered_logs(mode):
+    # Use the normal two-target installer and the packaged assembly, without a
+    # service launch or a SQL workload. Never reuse a case's private outbox.
+    check(mode in ("exchange", "enclosing", "ambient-cancel", "outer-deadline", "context-deadline",
+                   "exhausted", "write-failure", "nested", "flush", "restart"), "unknown logging mode")
+    reg, digest = install(2)
+    targets = [row["target"] for row in reg["databases"]]
+    ids = [t["instance_id"] for t in targets]
+    check(len(set(ids)) == 2 and not endpoint.exists(), "fresh registered pair")
+    result = sp.run([DOTNET, "/data/observer/UserDimensions.Ledger.Tests.dll",
+                     "--installed-logs", mode, *ids], stdin=sp.DEVNULL, stdout=sp.PIPE,
+                    timeout=90, check=True, **CLIENT)
+    marker = f"PASS registered logs {mode}".encode()
+    check(result.stdout.splitlines().count(marker) == 1, "missing registered log verdict")
+    check(not endpoint.exists() and invoke("verify") == digest and
+          json.loads(out.read_bytes()) == reg, "installation changed")
+    print(marker.decode())
+
+
 if __name__ == "__main__":
-    main(1 if shared else int(sys.argv[1]))
+    if len(sys.argv) == 3 and sys.argv[1] == "registered-logs":
+        registered_logs(sys.argv[2])
+    else:
+        main(1 if shared else int(sys.argv[1]))

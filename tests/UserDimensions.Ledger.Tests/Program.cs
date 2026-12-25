@@ -1,6 +1,14 @@
 using System.Security.Cryptography;
 using UserDimensions.Ledger;
 
+if (args is ["--installed-logs", ..])
+{
+#if UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
+    if (args.Length == 4 && OperatingSystem.IsLinux())
+        return Tests.InstalledLogs(args[1], args[2], args[3]);
+#endif
+    return 2;
+}
 if (args is ["--windows-file-profile-checks", ..])
 {
 #if UDDL_REPLAY_TEST && UDDL_WIN_REGISTERED_WAL

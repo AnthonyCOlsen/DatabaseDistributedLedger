@@ -400,25 +400,39 @@ internal static class EventLogTimerTests
         // Do not read or initialize a user's per-process native singleton.
         string staging=EventLogReaderTests.Fresh();
         string first=EventLogReaderTests.Fresh(),second=EventLogReaderTests.Fresh();
+        CheckDestinations(first,second,staging,null,null);
+    }
+
+    internal static void RegisteredDestinations(MutationDatabaseTarget north, MutationDatabaseTarget south, string staging) =>
+        CheckDestinations(Path.Combine(north.InstanceRoot,"eventlog"),Path.Combine(south.InstanceRoot,"eventlog"),
+            staging,north,south);
+
+    private static void CheckDestinations(string first,string second,string staging,
+        MutationDatabaseTarget? north,MutationDatabaseTarget? south)
+    {
         var clock=new Clock();
         int calls=0, notices=0;
         using var writer=new EventLogWriter("SQLITE_FORK",null,_=>notices++,
             flushClock:clock,synchronize:h=>{if(++calls==1)throw new IOException();RandomAccess.FlushToDisk(h);});
         Check(clock.Armed && clock.Due==60,"fork default armed at one minute");
-        var store=new EventLogCustody(staging,writer.WriterId,eventVersion:4);
-        typeof(EventLogWriter).GetField("custody",System.Reflection.BindingFlags.Instance|
-            System.Reflection.BindingFlags.NonPublic)!.SetValue(writer,store);
-        EventLogSchema.Correlation Register(string root)
+        // Only the standalone synthetic case supplies its own store.
+        if(north is null)
+        {
+            var store=new EventLogCustody(staging,writer.WriterId,eventVersion:4);
+            typeof(EventLogWriter).GetField("custody",System.Reflection.BindingFlags.Instance|
+                System.Reflection.BindingFlags.NonPublic)!.SetValue(writer,store);
+        }
+        EventLogSchema.Correlation Register(string root, MutationDatabaseTarget? registered)
         {
             var instance=Path.GetDirectoryName(root)!;
-            var target=new MutationDatabaseTarget(instance+".DLDB",instance,Guid.NewGuid(),
+            var target=registered ?? new MutationDatabaseTarget(instance+".DLDB",instance,Guid.NewGuid(),
                 new string('0',64),new string('a',64),new string('b',128));
             var c=new EventLogSchema.Correlation(DatabaseId:target.InstanceId,LocationId:Guid.NewGuid(),
                 GenerationId:Guid.NewGuid(),ConnectionId:Guid.NewGuid());
-            Check(writer.RegisterTarget(target,c.ConnectionId)==root,"validated synthetic database path");
+            Check(writer.RegisterTarget(target,c.ConnectionId)==root,"validated database path");
             return c;
         }
-        var a=Register(first); var b=Register(second);
+        var a=Register(first,north); var b=Register(second,south);
         writer.Emit("COMPONENT_STARTED",new{reason="MODULE_INITIALIZED"},new(),NativeEventLog.UserSink,"DATABASE");
         Check(Directory.GetFiles(staging,"*.jsonl").Length==0 && !Directory.Exists(Path.Combine(staging,"health")),
             "unbound fork staging does not claim readability");

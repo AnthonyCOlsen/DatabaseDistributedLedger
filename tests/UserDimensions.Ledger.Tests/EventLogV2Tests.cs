@@ -19,14 +19,14 @@ internal static partial class Tests
         ticket=custody.Capture(ticket,assigned=>bytes=CustodyLine(assigned));
         return bytes;
     }
-    public static void RunNativeEventLogV2()
+    public static void RunNativeEventLogV2(MutationDatabaseTarget? registered = null)
     {
         Check("v2 fork completion producer retains nested ordering and resolves unused override",()=>{
             Guid connection=Guid.NewGuid(),attempt=Guid.NewGuid(),statement=Guid.NewGuid();
             void Send(string name,object details) => NativeEventLog.Receive(JsonSerializer.SerializeToUtf8Bytes(new {
                 @event=name,connection_id=connection,statement_id=statement,attempt_id=attempt,
                 request_id=(Guid?)null,generation_id=(Guid?)null,details
-            },EventLogSchema.Json),IntPtr.Zero,null);
+            },EventLogSchema.Json),IntPtr.Zero,registered);
             Send("COMMIT_STARTED",new{boundary="EXPLICIT_COMMIT"});
             Send("OPERATION_STARTED",new{operation_id=attempt,operation="VALIDATE",budget_ms="1000"});
             Send("OPERATION_FINISHED",new{operation_id=attempt,operation="VALIDATE",result="SUCCESS",
@@ -79,13 +79,15 @@ internal static partial class Tests
             Send("COMMIT_FINISHED",detail);
             Send("@COMMIT_RETURN",new{native_primary=101,native_extended=101,overridden=false,
                 publication_state="NOT_SUBMITTED",possible_submission=(bool?)false,next_action="WAIT_REPAIR"});
-            string root=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"UDDL","eventlog");
+            string root=registered is null
+                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"UDDL","eventlog")
+                : Path.Combine(registered.InstanceRoot,"eventlog");
             var rows=Directory.GetFiles(root,"*.jsonl").SelectMany(LiveLogLines)
                 .Select(l=>JsonDocument.Parse(l).RootElement.Clone())
                 .Where(v=>v.GetProperty("attempt_id").ValueKind!=JsonValueKind.Null &&
                     v.GetProperty("attempt_id").GetGuid()==attempt).ToArray();
-            Assert(rows.Length==4 && rows[0].GetProperty("event").GetString()=="COMMIT_STARTED" &&
-                rows[^1].GetProperty("event").GetString()=="COMMIT_FINISHED");
+            Assert(rows.Select(row=>row.GetProperty("event").GetString()).SequenceEqual(
+                new[]{"COMMIT_STARTED","OPERATION_STARTED","OPERATION_FINISHED","COMMIT_FINISHED"}));
             Assert(!rows.Any(v=>v.GetProperty("event").GetString()=="COMMIT_RETURN_OVERRIDDEN"));
             var sequences=rows.Select(v=>long.Parse(v.GetProperty("sequence").GetString()!)).ToArray();
             Assert(sequences.SequenceEqual(sequences.Order()) && sequences.Distinct().Count()==4);
