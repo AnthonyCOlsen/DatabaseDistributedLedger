@@ -1,6 +1,9 @@
-"""Offline settlement evidence. No host, storage or native client required."""
+"""Offline settlement evidence. Only inert temporary JSONL files, no host or native client."""
+import asyncio
 import copy
 import json
+import os
+from tempfile import TemporaryDirectory
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -10,6 +13,7 @@ from uuid import UUID
 import replay_case
 import replay_evidence as ev
 import replay_trial
+from replay_lease import ReplayLease
 from owner_preflight import Hold
 
 
@@ -56,15 +60,16 @@ class Settlement(unittest.IsolatedAsyncioTestCase):
             segments = {historic: self.live, live: [self.old]}
 
         def read(path, *args):
-            if path in segments:
-                return b"".join(json.dumps(r).encode() + b"\n" for r in segments[path])
             if path.name.endswith(".checkpoint"):
                 return b"x" * 166
             return self.evidence.raw
 
+        def segment(path, *args):
+            return (10, 20), self.encode(segments[path])
+
         with patch.object(ev, "inspect", return_value=(10, 20)), patch.object(ev, "read", read), \
                 patch.object(ev, "witness", return_value=(4, None)), \
-                patch.object(Path, "iterdir", return_value=()), patch.object(Path, "glob", return_value=sorted(segments)):
+                patch.object(Path, "iterdir", return_value=sorted(segments)), patch.object(ev, "segment", segment):
             ev.settled(self.fixture, self.target, self.cut, self.evidence, self.progress, self.restart)
 
     def refused(self, label, reason="REFUSED"):
@@ -192,7 +197,8 @@ class Settlement(unittest.IsolatedAsyncioTestCase):
 
     def test_capture_labels(self):
         log, entry = MagicMock(), MagicMock()
-        log.glob.return_value = [entry]
+        log.iterdir.return_value = [entry]
+        entry.name = "001.jsonl"
         stream = entry.open.return_value.__enter__.return_value
         with patch.object(ev, "inspect") as inspect, patch.object(ev.os, "fstat") as stat:
             for error, reason in (("local path", "PATH"), ("redirected path", "REDIRECTED"),
@@ -212,13 +218,13 @@ class Settlement(unittest.IsolatedAsyncioTestCase):
                     (b'{"a":1,"a":2}\n', 14, identity, identity, "DUPLICATE_MEMBER"),
                     (b"{}\n", 3, identity, identity, None)):
                 with self.subTest(reason=reason):
-                    inspect.side_effect = [identity, before, after]
+                    inspect.side_effect = [identity, before, after, identity]
                     stat.return_value = SimpleNamespace(st_dev=1, st_ino=2, st_size=size)
                     stream.read.return_value = data
                     if reason:
                         self.expect_hold("CHECKPOINT", reason, ev.service_rows, log)
                     else:
-                        self.assertEqual(ev.service_rows(log), [{}])
+                        self.assertEqual(ev.service_rows(log)[0], [{}])
 
     async def test_failed_order_never_allows_reopen(self):
         self.live[4]["details"]["recovered_count"] = "7"
@@ -231,11 +237,11 @@ class Settlement(unittest.IsolatedAsyncioTestCase):
     async def refused_before_reopen(self, site, reason):
         async def observe(fn, *args):
             self.assertIs(fn, ev.settled)
-            self.assertIs(args[-1], self.restart)
+            self.assertIs(args[-3], self.restart)
             self.verify()
 
         lease = SimpleNamespace(read=observe, fixture=self.fixture, target=self.target,
-                                restart=self.restart, require_client=AsyncMock())
+                                restart=self.restart, recovery_log=None, require_client=AsyncMock())
         with patch.object(replay_trial, "message", AsyncMock(return_value="reconstruct")) as msg, \
                 patch.object(replay_trial, "startup_remaining", return_value=5), \
                 patch.object(replay_trial, "ready", AsyncMock(return_value=self.progress)):
@@ -247,6 +253,193 @@ class Settlement(unittest.IsolatedAsyncioTestCase):
                 self.fail("unexpected recovery success")
             msg.assert_awaited_once_with(None, timeout=5)
             lease.require_client.assert_not_awaited()
+
+    @staticmethod
+    def encode(rows):
+        return b"".join(json.dumps(row).encode() + b"\n" for row in rows)
+
+    def log_fixture(self):
+        scratch = TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        parent = Path(scratch.name).resolve()
+        self.fixture.registry = parent / "registry.json"
+        self.log = parent / "eventlog"
+        self.log.mkdir()
+        self.current = self.log / "2026-12-25 001.jsonl"
+        self.history = self.log / "2026-12-25 002.jsonl"
+        self.rotated = self.log / "2026-12-25 003.jsonl"
+        self.current.write_bytes(self.encode(self.live))
+        self.history.write_bytes(self.encode([self.old]))
+        self.next_row = dict(self.live[2], sequence="8", record_id=uid(108), event="OPERATION_STARTED")
+        lease = SimpleNamespace(fixture=self.fixture, target=self.target, restart=self.restart,
+                                recovery_log=None, pending_read=False, require_client=AsyncMock(),
+                                deadline=asyncio.get_running_loop().time() + 30)
+        lease.read = ReplayLease.read.__get__(lease)
+        self.enterContext(patch.object(ev, "committed_candidate"))
+        self.enterContext(patch.object(ev, "confirmation"))
+        return lease
+
+    async def open_recovered(self, lease, failure=None):
+        with patch.object(replay_trial, "message", AsyncMock(side_effect=["reconstruct", "opened", "verified"])) as msg, \
+                patch.object(replay_trial, "startup_remaining", return_value=5), \
+                patch.object(replay_trial, "ready", AsyncMock(return_value=self.progress)):
+            trial = replay_trial.open_actor(lease, None, 5, [1], self.cut.replay, self.cut, self.evidence)
+            if failure is None:
+                self.assertEqual(await trial, self.progress)
+                self.assertEqual(msg.await_count, 3)
+                self.assertEqual(msg.await_args_list[1].args[1], "ready")
+            else:
+                previous = lease.recovery_log
+                with self.assertRaises(failure) as caught:
+                    await trial
+                msg.assert_awaited_once_with(None, timeout=5)
+                lease.require_client.assert_not_awaited()
+                self.assertIs(lease.recovery_log, previous)
+                return caught.exception
+
+    def during_read(self, action):
+        # Inject an actual file change after measuring this open handle.
+        original = os.fstat
+        key = self.current.stat().st_ino
+        self.injected = False
+
+        def measure(fd):
+            st = original(fd)
+            if st.st_ino == key and not self.injected:
+                self.injected = True
+                action()
+            return st
+
+        return patch.object(ev.os, "fstat", measure)
+
+    def append(self, data):
+        with self.current.open("ab") as stream:
+            stream.write(data)
+
+    async def test_complete_append_rotation_and_final_collection(self):
+        lease = self.log_fixture()
+        suffix = self.encode([self.next_row])
+        original = self.current.read_bytes()
+        with self.during_read(lambda: self.append(suffix)):
+            await self.open_recovered(lease)
+            self.assertTrue(self.injected)
+        self.assertEqual(lease.recovery_log.segments[self.current.name][1], original + suffix)
+        rotated = self.encode([dict(self.next_row, sequence="9", record_id=uid(109))])
+        self.rotated.write_bytes(rotated)
+        await replay_trial.check_settlement(lease, self.cut, self.evidence, self.progress, closed=True)
+        self.assertEqual(lease.recovery_log.segments[self.rotated.name][1], rotated)
+        self.assertEqual(len(lease.recovery_log.segments), 3)
+
+    async def test_live_rotation(self):
+        lease = self.log_fixture()
+        with self.during_read(lambda: self.rotated.write_bytes(self.encode([self.next_row]))):
+            await self.open_recovered(lease)
+        self.assertIn(self.rotated.name, lease.recovery_log.segments)
+
+    async def test_late_mandatory_evidence_never_rescues_first_capture(self):
+        for missing in ("checkpoint", "completion"):
+            with self.subTest(missing=missing):
+                lease = self.log_fixture()
+                if missing == "completion":
+                    self.current.write_bytes(self.encode(self.live[:-1]))
+                    late = self.encode(self.live[-1:])
+                else:
+                    self.history.write_bytes(b"")
+                    late = self.encode([self.old])
+                with self.during_read(lambda: self.append(late)):
+                    error = await self.open_recovered(lease, Hold)
+                self.assertTrue(self.injected)
+                self.assertEqual(str(error), "missing " + missing)
+
+    async def test_suffix_refused_before_open(self):
+        for data, failure in ((self.encode([self.old]), "multiple checkpoints"),
+                              (self.encode([self.live[-1]]), "multiple completions"),
+                              (self.encode([dict(self.old, event="OTHER", record_id=uid(251))]), "competing recovery"),
+                              (b'{"a":1,"a":2}\n', "duplicate evidence member"),
+                              (b'{"event":', "partial log"), (b"invalid\n", "invalid log record"),
+                              (b'{"item":NaN}\n', "invalid log record"),
+                              (b'[]\n', "invalid log record")):
+            with self.subTest(failure=failure):
+                lease = self.log_fixture()
+                with self.during_read(lambda: self.append(data)):
+                    error = await self.open_recovered(lease, Hold)
+                self.assertTrue(self.injected)
+                self.assertEqual(str(error), failure)
+
+    async def test_initial_partial_even_if_finished_during_read(self):
+        lease = self.log_fixture()
+        self.append(b"{")
+        with self.during_read(lambda: self.append(b"}\n")):
+            error = await self.open_recovered(lease, Hold)
+        self.assertEqual(str(error), "partial log")
+
+    async def test_live_continuity_and_final_refusals(self):
+        for change, reason in (("missing", "missing log segment"), ("replacement", "file changed"),
+                               ("shrink", "shorter segment"), ("rewrite", "changed log prefix"),
+                               ("duplicate", "multiple checkpoints")):
+            with self.subTest(change=change):
+                lease = self.log_fixture()
+                await replay_trial.check_settlement(lease, self.cut, self.evidence, self.progress)
+                if change == "missing":
+                    self.history.rename(self.log / "held")
+                elif change == "replacement":
+                    self.rotated.write_bytes(self.history.read_bytes())
+                    self.rotated.replace(self.history)
+                elif change == "shrink":
+                    self.current.write_bytes(self.encode(self.live[:-1]))
+                elif change == "rewrite":
+                    self.current.write_bytes(self.current.read_bytes().replace(b"STARTED", b"CHANGED"))
+                else:
+                    self.append(self.encode([self.old]))
+                error = await self.open_recovered(lease, Hold)
+                self.assertEqual(str(error), reason)
+                with self.assertRaisesRegex(Hold, reason):
+                    await replay_trial.check_settlement(lease, self.cut, self.evidence, self.progress, closed=True)
+
+    async def test_unstable_second_cut_never_opens(self):
+        lease = self.log_fixture()
+        original = ev.service_rows
+
+        def capture(log, previous, stable):
+            if not stable:
+                return original(log, previous, stable)
+            with self.during_read(lambda: self.append(self.encode([self.next_row]))):
+                return original(log, previous, stable)
+
+        with patch.object(ev, "service_rows", capture):
+            error = await self.open_recovered(lease, Hold)
+        self.assertEqual(str(error), "unstable segment")
+
+    async def test_final_collection_requires_live_capture_and_rechecks_new_suffix(self):
+        lease = self.log_fixture()
+        with self.assertRaisesRegex(Hold, "missing live capture"):
+            await replay_trial.check_settlement(lease, self.cut, self.evidence, self.progress, closed=True)
+        await self.open_recovered(lease)
+        self.rotated.write_bytes(self.encode([self.old]))
+        with self.assertRaisesRegex(Hold, "multiple checkpoints"):
+            await replay_trial.check_settlement(lease, self.cut, self.evidence, self.progress, closed=True)
+
+    async def test_short_read_size_limit_and_deadline(self):
+        for size, reason in ((1, "file length changed"), (64 * 1024 * 1024 + 1, "file size")):
+            with self.subTest(size=size):
+                lease = self.log_fixture()
+                info = self.current.stat()
+                reported = SimpleNamespace(st_ino=info.st_ino, st_dev=info.st_dev,
+                                           st_size=info.st_size + size)
+                original = os.fstat
+
+                def measure(fd):
+                    st = original(fd)
+                    return reported if st.st_ino == info.st_ino else st
+
+                with patch.object(ev.os, "fstat", measure):
+                    error = await self.open_recovered(lease, Hold)
+                self.assertEqual(str(error), reason)
+        lease = self.log_fixture()
+        lease.deadline = asyncio.get_running_loop().time() - 1
+        with patch.object(ev, "service_rows") as scan:
+            await self.open_recovered(lease, TimeoutError)
+            scan.assert_not_called()
 
 
 if __name__ == "__main__":

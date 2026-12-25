@@ -240,14 +240,66 @@ def confirmation(fixture, identity, evidence):
          "expected exactly one original confirmation")
 
 
-def service_rows(log):
-    inspect(log, True)
+@dataclass(frozen=True)
+class ServiceLog:
+    directory: tuple
+    segments: dict  # exact name -> (file identity, complete bytes)
+
+
+def segment(entry, previous, stable):
+    identity = inspect(entry)
+    if previous is not None:
+        need(identity == previous[0], "file changed")
+    with entry.open("rb", buffering=0) as stream:
+        st = os.fstat(stream.fileno())
+        need(st.st_ino and (st.st_dev, st.st_ino) == identity, "file binding")
+        need(0 <= st.st_size <= 64 * 1024 * 1024, "file size")
+        # The live writer may append while we read. Capture only the measured
+        # bytes, without reading ahead into a subsequent record.
+        data = stream.read(st.st_size)
+        need(len(data) == st.st_size, "file length changed")
+        if previous is not None:
+            need(len(data) >= len(previous[1]), "shorter segment")
+            need(data.startswith(previous[1]), "changed log prefix")
+        if stable:
+            need(os.fstat(stream.fileno()).st_size == len(data), "unstable segment")
+        need(inspect(entry) == identity, "file changed")
+    return identity, data
+
+
+def invalid_constant(_):
+    raise ValueError("non-JSON constant")
+
+
+def service_rows(log, previous=None, stable=False):
+    directory = inspect(log, True)
+    if previous is not None:
+        need(directory == previous.directory, "file changed")
+    prior = previous.segments if previous is not None else {}
+    segments = {}
     rows = []
-    for entry in log.glob("*.jsonl"):
-        lines = read(entry, 64 * 1024 * 1024)
+    for entry in log.iterdir():
+        if not entry.name.casefold().endswith(".jsonl"):
+            continue
+        need(entry.name not in segments, "ambiguous segment")
+        item = segment(entry, prior.get(entry.name), stable)
+        segments[entry.name] = item
+        lines = item[1]
         need(not lines or lines.endswith(b"\n"), "partial log")
-        rows.extend(json.loads(line, object_pairs_hook=unique) for line in lines.splitlines())
-    return rows
+        for line in lines.split(b"\n")[:-1]:
+            need(b"\r" not in line, "invalid log record")
+            try:
+                row = json.loads(line.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_constant)
+            except ValueError:
+                need(False, "invalid log record")
+            need(isinstance(row, dict), "invalid log record")
+            rows.append(row)
+    need(prior.keys() <= segments.keys(), "missing log segment")
+    if stable:
+        current = {p.name: inspect(p) for p in log.iterdir() if p.name.casefold().endswith(".jsonl")}
+        need(current == {name: item[0] for name, item in segments.items()}, "segment inventory")
+    need(inspect(log, True) == directory, "file changed")
+    return rows, ServiceLog(directory, segments)
 
 
 def original_checkpoint(rows, identity, cut, location, progress):
@@ -312,11 +364,19 @@ def settlement_order(rows, identity, cut, location, restart, completed):
          < phase("COMPLETE") < completed, "checkpoint must precede completion")
 
 
-def settled(fixture, target, cut, evidence, progress, restart):
+def settled(fixture, target, cut, evidence, progress, restart, previous=None, closed=False):
     identity = target["instance_guid"]
     committed_candidate(fixture, evidence)
     confirmation(fixture, identity, evidence)
-    rows = service_rows(fixture.registry.parent / "eventlog")
-    original_checkpoint(rows, identity, cut, evidence.location, progress)
-    completed = completion(rows, identity, cut, evidence.location, restart.writer)
-    settlement_order(rows, identity, cut, evidence.location, restart, completed)
+    log = fixture.registry.parent / "eventlog"
+    if closed:
+        need(previous is not None, "missing live capture")
+    # The initial live cut must already prove settlement. Only after it passes
+    # collect once more for concurrent append/rotation. Never wait for evidence.
+    # After confirmed exit, take one final stable cut including all suffixes.
+    for stable in ((True,) if closed else (False, True)):
+        rows, previous = service_rows(log, previous, stable)
+        original_checkpoint(rows, identity, cut, evidence.location, progress)
+        completed = completion(rows, identity, cut, evidence.location, restart.writer)
+        settlement_order(rows, identity, cut, evidence.location, restart, completed)
+    return previous
