@@ -1,28 +1,66 @@
 # Step 4 | Shared UDDL MCP server and local telemetry
 
-**Planned for Part 4 (Step 4), after Part 3 testing and repairs wrap up.**
-The [current MCP adapter](../../tools/ai/uddl-mcp/README.md) uses a local
-stdio session with one configured database. This plan leaves that interface,
-Step 3 acceptance and the separate Step 4 peer synchronization work unchanged.
+**Step 4 design direction.** The [current MCP adapter](../../tools/ai/uddl-mcp/README.md)
+serves one configured database over stdio. Its [request handler](../../tools/ai/uddl-mcp/Program.cs)
+returns `BUSY` when another query is in flight. The shared design below
+leaves the current interface, Step 3 acceptance and peer synchronization
+requirements unchanged.
 
-## Agreed direction
+## Hosting and responsibility
 
-An operator can enable **one optional UDDL MCP server per computer**. It
-starts and stops in coordination with the Ledger Service. Ledger continues
-to operate when MCP is absent, stopped or unavailable. Each AI client sets
-up one connection to the shared server and can use it across multiple
-registered `.DLDB` databases. Multiple clients can work concurrently.
+The operator can enable **one optional MCP server per computer**, initially
+as a module inside the Ledger Service. Each AI client configures one local
+endpoint for multiple registered databases. Coordinate module startup and
+shutdown with Ledger, and allow the module to start and stop independently
+while Ledger runs. Ledger can start and continue serving without MCP or
+telemetry. Starting MCP need not open any databases.
 
-The server makes registered databases discoverable as they become available.
-Each query identifies its intended database unambiguously, even when two
-registrations have the same filename. If the target becomes unavailable,
-report that outcome to the caller. Never silently select another database.
-Independent databases can remain available.
+Use narrow read-only internal interfaces for Ledger's registration list,
+per-registration projection status, peer activity and other relevant operational
+observations. The module can read these directly without maintaining another
+registry or adding an IPC service. An observation describes what Ledger knows
+at that time. It neither authorizes a query nor guarantees that a target is
+still available. These interfaces give MCP no control over signing, publication,
+replay or peer synchronization. A separate host remains a future option.
 
-Read-only queries go through the UDDL SQL Engine and its normal admission,
-snapshot and replay rules. Ledger retains authority over signed history and
-projection. MCP does not open a managed database with upstream SQLite.
-Coordinating server startup does not require opening every database at boot.
+## Routing and independent queries
+
+Discover registered databases as they become available. Each query explicitly
+selects a physical registration. A filename, Ledger ID or shared signing
+identity alone cannot distinguish copies. Resolve the selection against the
+current registration and preserve the binding through execution. Refuse
+missing, ambiguous or stale selections. If the selected target becomes
+unavailable, report that outcome without redirecting the query.
+
+Read-only SQL goes through the UDDL SQL Engine with its existing target
+validation, admission, snapshot, replay and error handling. Preserve typed
+results and query limits. Ledger retains authority over signed history and
+projection. MCP never opens a managed database with upstream SQLite.
+The [per-call helper](../../tools/ai/uddl-mcp/Query.cs) remains an
+option. Embedding MCP requires neither persistent database connections nor
+loading the SQL Engine into the Ledger process.
+
+Bound work per registration and across the module. Provide enough total
+capacity for independent queries to execute concurrently. A single busy
+registration must not consume every slot or force unrelated work through
+one global query gate. Preserve necessary coordination for shared state.
+Report overload explicitly and keep each result and cancellation associated
+with its own request.
+
+## Lifecycle and failure handling
+
+Contain recoverable startup and request errors within the affected component.
+Bound concurrent work, memory and waiting time. Keep module work from holding
+Ledger registration locks while waiting for clients or query helpers.
+Ledger operations and ordinary MCP reads must not wait for telemetry writes.
+When stopping MCP, stop accepting calls, drain or cancel work
+within bounds and account for owned helpers. Do not report unresolved cleanup
+as complete. Do not restart Ledger to handle an ordinary MCP failure.
+
+An embedded module shares the process. A fatal crash or process-wide resource
+exhaustion can interrupt Ledger too. Resource limits reduce that risk without
+guaranteeing process isolation. Reconsider separate hosting if surviving those
+faults independently becomes a requirement.
 
 ## Local telemetry
 
@@ -40,6 +78,12 @@ activity. Missing values are unknown. Repeated calls alone do not establish
 a retry. Keep reporting calls separate from the query workload they measure.
 Telemetry availability must not gate Ledger operations or ordinary MCP reads.
 
+UDDL does not automatically configure agents or enable their exports.
+[OpenTelemetry context](https://opentelemetry.io/docs/concepts/context-propagation/)
+can cross process boundaries when propagated. [OTLP](https://opentelemetry.io/docs/specs/otlp/)
+transports telemetry. Sharing a process cannot supply missing token counts
+or establish a link between unrelated observations.
+
 ## Proposed sequence for review
 
 1. Use Codex CLI as the first interoperability example. Establish which
@@ -56,12 +100,22 @@ Telemetry availability must not gate Ledger operations or ordinary MCP reads.
 7. Check concurrent routing, measurement accuracy and independent operation
    when a target or telemetry is unavailable.
 
-For example, two agents can query different registered databases through
-one server. When one database enters a replay state that blocks new reads,
-its query reports unavailability. The other agent can still query its
-independent database. Both clients keep the same server configuration.
+## Proposed acceptance checks
 
-The transport, discovery mechanism, tool schemas, packaging and ingestion
-details remain open for Owner review. Codex CLI is the first test client.
-Other client trials and optional dashboards are future possibilities only.
+- Register independent `North/ABC.DLDB` and `South/ABC.DLDB` with distinct
+  typed values. Through one shared endpoint, hold a North read open after
+  it starts. From another client, require South to return its own typed
+  rows **before North completes**. Release North and verify its own rows.
+- During a replay that blocks new reads on North, require a fresh North
+  query to report unavailability. Verify that South still returns its own
+  rows. Keep both client configurations unchanged and reject silent fallback.
+- Check disabled MCP, failed module startup, slow clients, overload and
+  shutdown with work in flight. Verify independent Ledger operations continue
+  through recoverable failures. With telemetry unavailable, verify ordinary
+  MCP reads still succeed. With agent measurements absent, verify that their
+  values remain unknown.
+
+The shared transport, registration selector, tool schemas, resource and
+shutdown limits, packaging and telemetry ingestion remain open for Owner
+review. Other client trials and optional dashboards are future possibilities only.
 Any scope addition requires explicit Owner approval.

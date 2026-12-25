@@ -67,7 +67,7 @@ Independent contexts may progress concurrently. Operations sharing an intent, le
 
 Opening a database establishes or reuses a local service connection as specified in section 0.5. Database-key possession establishes the calling database identity; a separate application-enrollment allowlist is not the source of mutation permission. Canonical master authority and all event/publication gates remain required. Native SQLite API compatibility, Option A, signed Protocol 1.03, durability/recovery requirements and projector-only official writes are unchanged.
 
-**Step 4 plan.** After Step 3 testing and repairs, the [optional machine-wide MCP server and local telemetry](UDDL_STEP4_MCP_AND_TELEMETRY.md) will let concurrent clients query registered databases through the UDDL SQL Engine. The Ledger Service operates independently of MCP and telemetry.
+**Step 4 plan.** The Ledger Service will host an [optional machine-wide MCP module](UDDL_STEP4_MCP_AND_TELEMETRY.md) with its own start and stop lifecycle. Independent registrations can serve concurrent read-only queries through the UDDL SQL Engine. Ledger operations do not depend on MCP or local telemetry. The embedded module shares the service process and its process-wide failure modes.
 
 ### 0.5 Database identity, active locations and automatic reconstruction (R)
 
