@@ -943,7 +943,12 @@ internal sealed partial class MutationService : IDisposable
             }
             // A reserved replacement cannot be confirmed from a closed predecessor.
             // Retain its original ticket for the authenticated projector only.
-            if (OperatingSystem.IsLinux() && outstanding.Length == 1 && !sqlEngine.HasWriter &&
+#if UDDL_WIN_REGISTERED_WAL
+            if (OperatingSystem.IsWindows() &&
+#else
+            if (OperatingSystem.IsLinux() &&
+#endif
+                outstanding.Length == 1 && !sqlEngine.HasWriter &&
                 !reconstruction.Observe().Ready && checkpointsToVerify[0].Correlation.ReplayId is Guid id &&
                 receipts.ReadRecovery(id) is { PendingWitness:true, CandidatePresent:true } pending)
             {

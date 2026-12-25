@@ -22,8 +22,8 @@ jobs:
       run:
         shell: pwsh
     env:
-      SOURCE_SHA: 2eb5d1532de5b8ac54f1b856e482f1001d0a46cc
-      SOURCE_PARENT: bf7dc254de07f5424b00d0573f18b5996d61ff94
+      SOURCE_SHA: b692804c390bc15b83962f0db455a749c948d326
+      SOURCE_PARENT: f47eeb7389b03152d4a0b90f360da274a71b7a87
       B07_SHA: 254cf13d587ac8b8ebf3c3fbf98a21571b700115
       BASE_SHA: c35d43651b3f92b613e7200b8dbe65670721c2b6
       PRODUCT_SHA: 5398f220efcfc7c835929eee133386d16b56e1cc
@@ -65,9 +65,9 @@ jobs:
           Pin "$($env:BASE_SHA)^{tree}" '7f0c75c26c396c2d925796fa1e481269fdc877aa'
           Pin "$($env:B07_SHA)^" $env:BASE_SHA
           Pin "$($env:B07_SHA)^{tree}" '93031018cac146e60acc7b0f3e2714e87d4b4e42'
-          Pin "$($env:SOURCE_PARENT)^{tree}" 'b507b386c383652bd8217d4dcf622c71993bf529'
+          Pin "$($env:SOURCE_PARENT)^{tree}" '46b1166c15d228d7d6bfc5a8413298aa42472ab8'
           Pin "$($env:SOURCE_SHA)^1" $env:SOURCE_PARENT
-          Pin "$($env:SOURCE_SHA)^{tree}" '245028377356140932eb7ff85d707ce3e73f9054'
+          Pin "$($env:SOURCE_SHA)^{tree}" '1f89497967f531f277effd2ca4e0b3b86abd00c7'
           git merge-base --is-ancestor $env:B07_SHA $env:SOURCE_PARENT
           if ($LASTEXITCODE) { throw 'HOLD foreground ancestry' }
           # The seed is the same blob as c77e39e949549d529bc6f7440bef700207f31efa.
@@ -102,7 +102,7 @@ jobs:
           3db817efca1c039f490a824ed8b8cace1c5bd18e8c21e91c399d25790e097e2d  tests/DeveloperTests/windows-qualification/hosted/FreshDirectory.cs
           4c3b958e77b8b911e8a21733079ed97fa7f67eeb284ae676fd66156bb2c2b4a3  tests/DeveloperTests/windows-qualification/hosted/ReplayRundown.cpp
           cf739c7b018713af371115e3b5fd1fc37f4a1918323706d8e6fdf5d218128895  tests/DeveloperTests/windows-qualification/hosted/Run-ReplayFixture.ps1
-          decff56608f6dfda3f13a43b9938e077ead1e4c345332018f52be733d8510004  tests/DeveloperTests/windows-qualification/hosted/controller.py
+          5cdce56a3d3a266cdcd7391799239f9ca2a137e7cf7b9b01ddffd37e6b329473  tests/DeveloperTests/windows-qualification/hosted/controller.py
           49aae2d73a69d6e2145b797691d84ad8224b7451e58cee5eab6de58726e6407b  tests/DeveloperTests/windows-qualification/hosted/evidence.py
           1b0ef20d1a715afea1196edad2832c2337996ae7e64aead45bfd74f6b6c82b54  tests/DeveloperTests/windows-qualification/hosted/owner_preflight.py
           eea97b5b0747c75d3858121262b423625baa4e4cef3845ef4482d3b1e64ce6bd  tests/DeveloperTests/windows-qualification/hosted/replay_case.py
@@ -118,7 +118,7 @@ jobs:
           bc30526f13c327198d97cd2773e23bb58547c3d6ea80c7cd40afacaf6d859238  tests/DeveloperTests/windows-qualification/openssl_verifier.py
           9613abe6a9cb6473656cd6de6fc547a58810918f47a5fbd6bf8b7450ac6343ba  tests/DeveloperTests/windows-qualification/replay_snapshot.c
           e3d3c92bac38c287888d7e234e5659d085018412047c0aa8ddce30314196bfc5  tests/DeveloperTests/windows-qualification/snapshot.c
-          806d9796461df7571a1fe1ddcdde7794df7fc1cee1db152bf4667240545181dd  tests/UserDimensions.Ledger.Tests/Program.cs
+          76b0654b0ba0c5f682224159e33c8930707cff52b71ba88a4dcaa801c23d4f7f  tests/UserDimensions.Ledger.Tests/Program.cs
           3e737d0cc54f5e538a803aeeef4436ba1079a6404847c09b0dfdefcbb432c979  tests/UserDimensions.Ledger.Tests/ReplayHoldControl.cs
           a77daf639c88bdda6765898137df67e5d5672594672d24d2f98a4b6edbd83c32  tests/UserDimensions.Ledger.Tests/ReplayOwnerChecks.cs
           aa39f019458e87e535d235f738d52e7c1ff1d5fc75dc6c4cdc2ed5ffbafb82dd  tests/UserDimensions.Ledger.Tests/ReplayReservation.cs
@@ -235,6 +235,87 @@ jobs:
           python -IB "$env:FIXTURE/replay_case.py" CHECK_BUILD $env:GITHUB_SHA $pin
           if ($LASTEXITCODE) { throw 'HOLD fixture inventory' }
           "pin=$pin" >> $env:GITHUB_OUTPUT
+          "startup=$((Get-FileHash "$out/registered-checks/UserDimensions.Ledger.Tests.dll").Hash)" >> $env:GITHUB_OUTPUT
+
+      - name: Require four registered interrupted replacement startup cases and clean component exit
+        timeout-minutes: 4
+        env:
+          BUILD_PIN: ${{ steps.package.outputs.pin }}
+          STARTUP_PIN: ${{ steps.package.outputs.startup }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = @'
+          import hashlib, json, os, re, shutil, subprocess, sys, tempfile
+          from pathlib import Path
+
+          expected = (
+              b'PASS registered replacement startup before',
+              b'PASS registered replacement startup after',
+              b'PASS registered replacement startup missing-witness',
+              b'PASS registered replacement startup conflicting-ticket',
+              b'Developer regressions: 4 passed, 0 failed',
+          )
+          def accepted(code, out, err):
+              return (code == 0 and err == b'' and
+                      out in (b'\r\n'.join(expected) + b'\r\n', b'\n'.join(expected) + b'\n'))
+
+          def sha(path):
+              return hashlib.sha256(path.read_bytes()).hexdigest()
+
+          def require(ok, label):
+              if not ok:
+                  raise SystemExit('HOLD STARTUP ' + label)
+
+          def check():
+              out = Path('artifacts/replay-foreground').resolve(strict=True)
+              stock = Path('artifacts/wal-pilot').resolve(strict=True)
+              build, manifest = out / 'build.json', stock / 'package-manifest.json'
+              require(sha(build) == os.environ['BUILD_PIN'] and
+                      sha(manifest) == json.loads(build.read_bytes())['manifest'], 'BUILD')
+              files = {item['path'].replace('\\', '/'): item['sha256'].lower()
+                       for item in json.loads(manifest.read_bytes())['files']}
+              # The test locates local/ from the nearest solution. Keep every synthetic
+              # database in one fresh workspace, separate from the foreground owner.
+              parent = out.parent
+              root = Path(tempfile.mkdtemp(prefix='startup-', dir=parent))
+              try:
+                  solution = Path('UserDimensions.Ledger.slnx')
+                  shutil.copyfile(solution, root / solution.name)
+                  checks = shutil.copytree(out / 'registered-checks', root / 'checks')
+                  driver = checks / 'UserDimensions.Ledger.Tests.dll'
+                  ledger = 'UserDimensions.Ledger.dll'
+                  require(sha(driver) == os.environ['STARTUP_PIN'].lower() and
+                          sha(checks / ledger) == files[ledger], 'REGISTERED')
+                  (checks / 'projector').mkdir()
+                  for leaf in ('sqlite3.projector.dll', 'projection-engine.v1.json'):
+                      name = 'projector/' + leaf
+                      shutil.copyfile(stock / 'package' / name, checks / name)
+                      require(sha(checks / name) == files[name], 'PROJECTOR')
+                  result = subprocess.run(['dotnet', str(driver), '--registered-replay-startup'],
+                                          cwd=root, stdin=subprocess.DEVNULL, capture_output=True, timeout=180)
+                  require(accepted(result.returncode, result.stdout, result.stderr), 'RESULT')
+                  roots = list((root / 'local').iterdir())
+                  require(len(roots) == 4 and all(p.is_dir() and re.fullmatch(r'eventlog-[0-9a-f]{32}', p.name)
+                                                  for p in roots), 'INVENTORY')
+              finally:
+                  require(root.resolve(strict=True) == root and root.parent == parent and
+                          root.name.startswith('startup-'), 'OWNER')
+                  shutil.rmtree(root)
+                  require(not os.path.lexists(root), 'CLEANUP')
+              for line in expected:
+                  print(line.decode('ascii'))
+              print('PASS REGISTERED STARTUP CLEANUP')
+
+          try:
+              check()
+          except subprocess.TimeoutExpired:
+              sys.exit('HOLD STARTUP TIMEOUT')
+          except Exception:
+              sys.exit('HOLD STARTUP COMPONENT OR CLEANUP')
+          '@ | python -IB -
+          if ($LASTEXITCODE -ne 0 -or @($evidence).Count -ne 6 -or
+              $evidence[-1] -cne 'PASS REGISTERED STARTUP CLEANUP') { throw 'HOLD registered startup preflight' }
+          $evidence
 
       - name: Verify reservation and predecessor, interrupt BEFORE publication, recover once
         timeout-minutes: 38

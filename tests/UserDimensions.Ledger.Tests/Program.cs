@@ -312,6 +312,19 @@ if (args is ["--installation-sinks"])
     Tests.InstallationSinks();
     return Tests.Finish();
 }
+#if UDDL_WAL_TARGET_READER
+if (args is ["--registered-replay-startup", ..])
+{
+#if UDDL_WIN_REGISTERED_WAL
+    if (args.Length != 1 || !OperatingSystem.IsWindows()) return 2;
+    Tests.CheckRegisteredStartup(null);
+#else
+    if (args.Length != 2 || !OperatingSystem.IsLinux()) return 2;
+    Tests.CheckRegisteredStartup(args[1]);
+#endif
+    return Tests.Finish();
+}
+#endif
 if (args is ["--checkpoint-stop-order"])
 {
     if (!OperatingSystem.IsLinux() && !OperatingSystem.IsWindows()) return 2;

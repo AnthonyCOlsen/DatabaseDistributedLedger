@@ -303,9 +303,13 @@ async def manage(lease, *args, timeout=45):
     if proc.returncode or not reply.get("ok"):
         if writer_stage in ("INITIAL_STATUS", "RECONSTRUCT_STATUS"):
             writer_stage = "STATUS_REPLY"
-        code = reply.get("code")
-        print(args[0], code if code in ("REPLAY_IN_PROGRESS", "PROJECTOR_UNAVAILABLE",
-              "SERVICE_OPERATION_REQUIRED", "PROJECTION_RECOVERY_REQUIRED") else "REDACTED")
+        # Management.Run nests the code under error. Never forward messages or details.
+        error = reply.get("error") if isinstance(reply, dict) and reply.get("ok") is False else None
+        code = error.get("code") if isinstance(error, dict) else None
+        print(args[0], code if isinstance(code, str) and code in (
+            "REPLAY_IN_PROGRESS", "PROJECTOR_UNAVAILABLE", "SERVICE_OPERATION_REQUIRED",
+            "PROJECTION_RECOVERY_REQUIRED", "EVENT_LOG_PERSISTENCE_FAILED", "IO_ERROR",
+            "INTERNAL_ERROR", "DURABILITY_UNCERTAIN") else "REDACTED")
         raise RuntimeError("management failure, do not retry mutations")
     check(reply["ok"] and reply["data"]["target"] == lease.target, "management binding")
     return reply["data"]
