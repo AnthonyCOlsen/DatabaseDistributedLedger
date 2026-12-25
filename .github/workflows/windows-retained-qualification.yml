@@ -12,9 +12,9 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 55
     env:
-      BASE_SHA: 54abd54c2b3b39fa6a1a5f4624972427b915d4ae
-      SOURCE_TREE: 9c6c9f337302aeef7ec8bd5ce127bef12fbbac20
-      SOURCE_SHA: d40a7ca463933731ba9fe479288e366b0e1ee721
+      BASE_SHA: bf7dc254de07f5424b00d0573f18b5996d61ff94
+      SOURCE_TREE: d987f427d7fb20cd3273c79fc37b742bb54d1b2c
+      SOURCE_SHA: 7028e872a59335b2f095fc8c009731ea30cd3ae9
       HARNESS_SHA: c651607769f318e467cd94fc95a236c0b5a1a18a
     defaults:
       run:
@@ -54,7 +54,7 @@ jobs:
           if ((git -C $harness rev-parse 'HEAD^{tree}') -cne 'f75c8e7ca3006b08cb021b5e8a0a04eb35b0e7a3' -or
               (git -C $harness rev-parse 'HEAD~1^{tree}') -cne '5124a056aaa5da1f0f475b35de43bd28fc838252' -or
               (git -C $harness rev-parse 'HEAD~2^{tree}') -cne '78028f6a281c8e5ca65fa1c3daac547aecc9b7e4' -or
-              (git -C $harness rev-parse 'HEAD~3') -cne $env:SOURCE_SHA) { throw 'Companion ancestry' }
+              (git -C $harness rev-parse 'HEAD~3') -cne 'd40a7ca463933731ba9fe479288e366b0e1ee721') { throw 'Companion ancestry' }
           $expected = @{
             'tests/DeveloperTests/windows-qualification/retained/snapshot.c' = 'e3c9ae663832a129744fb410ac3c1517cec77c0b'
             'tests/DeveloperTests/installed/client.c' = '4c12b2ca6f8d2297d19b19c3de74d8df288ca1eb'
@@ -71,7 +71,7 @@ jobs:
           $path='build/installation/windows/Install-EventLog.ps1'
           if ((git rev-parse 'HEAD^{tree}') -cne $env:SOURCE_TREE -or
               (git rev-parse 'HEAD^1') -cne $env:BASE_SHA -or
-              (git rev-parse 'HEAD^1^{tree}') -cne 'c252a4922d66ead27a5621185ea2b871e06b81f9' -or
+              (git rev-parse 'HEAD^1^{tree}') -cne 'b507b386c383652bd8217d4dcf622c71993bf529' -or
               (git rev-parse "HEAD:$path") -cne '83f8c77676a44720b93c6d27d91e031dcf4f3ff5' -or
               (git rev-parse 'HEAD:tests/DeveloperTests/windows-qualification/openssl_verifier.py') -cne 'a3100db7a1696d43cfb1d64cd37f3cecc0a6ab8f' -or
               (git rev-parse 'HEAD:tools/ai/uddl-mcp/tests/stdio.py') -cne '60f5946d346462a473a37cda5fcf06c7f996f69a' -or
@@ -100,9 +100,18 @@ jobs:
             $folder=if ($leaf -cin 'controller.py','append_session.py','owner_preflight.py') { 'retained' } else { 'hosted' }
             $relative="tests/DeveloperTests/windows-qualification/$folder/$leaf"
             $inputBlob=git -C $harness rev-parse "HEAD:$relative"
-            if ($LASTEXITCODE -or !$inputBlob -or (git -C "$env:GITHUB_WORKSPACE\testsuite" rev-parse "HEAD:$relative") -cne $inputBlob) { throw 'Fixture revision drift' }
+            if ($LASTEXITCODE -or !$inputBlob) { throw 'Missing fixture blob' }
+            $suite = Join-Path $env:GITHUB_WORKSPACE 'testsuite'
+            $comparison = if ($leaf -ceq 'owner_preflight.py') { $PWD.Path } else { $suite }
+            if ((git -C $comparison rev-parse "HEAD:$relative") -cne $inputBlob -or $LASTEXITCODE) { throw 'Fixture revision drift' }
             git -C $harness cat-file blob "HEAD:$relative" > (Join-Path $tests $leaf)
             if ($LASTEXITCODE -or (Get-FileHash -LiteralPath (Join-Path $tests $leaf)).Hash -cne $pins[$leaf]) { throw 'Harness drift' }
+            if ($leaf -ceq 'owner_preflight.py') {
+              # The historical harness and product agree above. Stage the independently pinned current tree check.
+              if ((git -C $suite rev-parse "HEAD:$relative") -cne '9966784a5244e7f1f9fcb6341e7bc9a5764ef827' -or $LASTEXITCODE) { throw 'Preflight source drift' }
+              git -C $suite cat-file blob "HEAD:$relative" > (Join-Path $tests $leaf)
+              if ($LASTEXITCODE -or (Get-FileHash -LiteralPath (Join-Path $tests $leaf)).Hash -cne '3F9C82CF026185DEF8203AFA002270824EA8D5EEF90AD7CAD26816E6AC0091CE') { throw 'Preflight drift' }
+            }
           }
 
       - name: Select repository SDK
@@ -333,5 +342,18 @@ jobs:
           $ErrorActionPreference='Stop'
           $controller=Join-Path $env:GITHUB_WORKSPACE 'testsuite\retained-fixture\HostedFixture.ps1'
           if ((Get-FileHash -LiteralPath $controller).Hash -cne '2D968BEA923D9A2C90CD3BF5CEA47C0E92C45CA8C9E78BEB674410E937D7A56E') { throw 'Controller drift' }
+          function Assert-UnreservedHost {
+            $common = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData, [Environment+SpecialFolderOption]::DoNotVerify)
+            if (![IO.Path]::IsPathFullyQualified($common)) { throw 'Unknown common application data' }
+            $folder = [IO.Path]::Combine($common, 'UDDL')
+            $mask = [IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint
+            if (([IO.File]::GetAttributes($common) -band $mask) -ne [IO.FileAttributes]::Directory) { throw 'Unexpected common directory' }
+            try {
+              if (([IO.File]::GetAttributes($folder) -band $mask) -ne [IO.FileAttributes]::Directory) { throw 'Unexpected profile directory' }
+              $null = [IO.File]::GetAttributes([IO.Path]::Combine($folder, 'disposable-host.json'))
+            } catch [IO.FileNotFoundException] { return }
+            throw 'Disposable profile present'
+          }
+          Assert-UnreservedHost
           & $controller -Package (Join-Path $PWD 'artifacts\wal-pilot\package') -ManifestSha $env:MANIFEST_PIN -ClientSha $env:CLIENT_PIN
           if ($LASTEXITCODE -ne 0) { throw 'HOLD lifecycle' }
