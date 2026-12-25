@@ -61,6 +61,30 @@ _PREDICATES = {
     "unsettled trial": "UNSETTLED", "lost holder": "HOLDER_LOST",
 }
 
+# Exact, local refusal reasons only. Never print exception text or record fields.
+_SETTLEMENT_REASONS = {
+    "local path": "PATH", "redirected path": "REDIRECTED", "directory required": "DIRECTORY",
+    "ordinary distinct file required": "FILE_TYPE", "file binding": "FILE_BINDING",
+    "file size": "FILE_SIZE", "file length changed": "LENGTH_CHANGED", "file changed": "IDENTITY_CHANGED",
+    "partial log": "INCOMPLETE_LINE", "duplicate evidence member": "DUPLICATE_MEMBER",
+    "missing checkpoint": "MISSING", "multiple checkpoints": "MULTIPLE",
+    "checkpoint event": "EVENT", "checkpoint origin": "ORIGIN", "checkpoint component": "COMPONENT",
+    "checkpoint sink": "SINK", "checkpoint database": "DATABASE", "checkpoint replay": "REPLAY",
+    "checkpoint writer": "WRITER", "checkpoint record": "RECORD", "checkpoint location": "LOCATION",
+    "checkpoint generation": "GENERATION", "checkpoint id": "CHECKPOINT_ID",
+    "checkpoint history": "HISTORY_REVISION", "checkpoint count": "APPLIED_VALUE",
+    "competing recovery": "COMPETING_RECOVERY",
+    "missing completion": "MISSING", "multiple completions": "MULTIPLE",
+    "completion replay": "REPLAY", "completion generation": "GENERATION", "completion database": "DATABASE",
+    "completion location": "LOCATION", "completion checkpoint": "CHECKPOINT_ID",
+    "restart writer": "RESTART_WRITER", "restart start": "START_CARDINALITY",
+    "initial recovery count": "BASELINE_CARDINALITY",
+    "restart attribution": "ATTRIBUTION", "sequence": "SEQUENCE", "counter": "COUNTER_FORMAT",
+    "ambiguous restart sequence": "AMBIGUOUS_SEQUENCE", "changed restart": "START_CHANGED",
+    "ambiguous recovery report": "RECOVERY_REPORT", "recovery count": "RECOVERY_COUNT",
+    "recovery phase": "RECOVERY_PHASE", "checkpoint must precede completion": "PHASE_ORDER",
+}
+
 
 def first_failure(error):
     site = "TRIAL"
@@ -84,6 +108,10 @@ def first_failure(error):
         reason = "REFUSED"
         if len(error.args) == 1 and type(error.args[0]) is str and len(error.args[0]) <= 64:
             reason = _PREDICATES.get(error.args[0], reason)
+            if type(error) is Hold and site in ("CHECKPOINT", "COMPLETION", "ORDER"):
+                if site == "CHECKPOINT" and error.args[0] == "counter":
+                    return site, "APPLIED_FORMAT"
+                reason = _SETTLEMENT_REASONS.get(error.args[0], reason)
     else:
         reason = {KeyError: "FIELD", ValueError: "VALUE", TypeError: "TYPE", AttributeError: "ATTRIBUTE",
                   EOFError: "EOF"}.get(type(error), "OTHER")
