@@ -396,19 +396,90 @@ class Settlement(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(Hold, reason):
                     await replay_trial.check_settlement(lease, self.cut, self.evidence, self.progress, closed=True)
 
-    async def test_unstable_second_cut_never_opens(self):
+    def live_measurements(self, first=None, second=None, end=None):
+        # For this segment the first pass measures once. The second pass
+        # measures the beginning and end of its read, with no EOF polling.
+        original = os.fstat
+        key = self.current.stat().st_ino
+        self.measurements = []
+
+        def measure(fd):
+            st = original(fd)
+            if st.st_ino != key:
+                return st
+            self.measurements.append(fd)
+            action = (first, second, end)[len(self.measurements) - 1]
+            return action(st) if action else st
+
+        return patch.object(ev.os, "fstat", measure)
+
+    def grow(self, data):
+        def action(st):
+            self.append(data)
+            return st
+
+        return action
+
+    async def test_growth_during_both_passes_and_after_second_measurement(self):
         lease = self.log_fixture()
-        original = ev.service_rows
+        original = self.current.read_bytes()
+        first, second, later = [self.encode([dict(self.next_row, sequence=str(n), record_id=uid(100+n))])
+                                for n in (8, 9, 10)]
+        with self.live_measurements(self.grow(first), self.grow(second), self.grow(later)):
+            await self.open_recovered(lease)
+        self.assertEqual(len(self.measurements), 3)
+        self.assertEqual(self.measurements[1], self.measurements[2])
+        self.assertEqual(lease.recovery_log.segments[self.current.name][1], original + first + second)
+        await replay_trial.check_settlement(lease, self.cut, self.evidence, self.progress, closed=True)
+        self.assertEqual(lease.recovery_log.segments[self.current.name][1], original + first + second + later)
 
-        def capture(log, previous, stable):
-            if not stable:
-                return original(log, previous, stable)
-            with self.during_read(lambda: self.append(self.encode([self.next_row]))):
-                return original(log, previous, stable)
+    async def test_second_suffix_must_pass_full_settlement_before_open(self):
+        for data, reason in ((self.encode([self.old]), "multiple checkpoints"),
+                             (self.encode([self.live[-1]]), "multiple completions"),
+                             (self.encode([dict(self.old, event="OTHER", record_id=uid(251))]), "competing recovery"),
+                             (self.encode([dict(self.live[2], sequence="9", record_id=uid(109))]), "ambiguous restart sequence"),
+                             (b'{"event":', "partial log"), (b'{"a":1,"a":2}\n', "duplicate evidence member"),
+                             (b'broken\n', "invalid log record")):
+            with self.subTest(reason=reason):
+                lease = self.log_fixture()
+                with self.live_measurements(second=self.grow(data)):
+                    error = await self.open_recovered(lease, Hold)
+                self.assertEqual(str(error), reason)
 
-        with patch.object(ev, "service_rows", capture):
+    async def test_second_partial_not_completed_by_suffix(self):
+        lease = self.log_fixture()
+        record = self.encode([self.next_row])
+        with self.live_measurements(self.grow(record[:-1]), self.grow(record[-1:])):
             error = await self.open_recovered(lease, Hold)
-        self.assertEqual(str(error), "unstable segment")
+        self.assertEqual(str(error), "partial log")
+
+    async def test_second_extent_refusals(self):
+        def truncate(st):
+            with self.current.open("r+b") as stream:
+                stream.truncate(st.st_size - 1)
+            return self.current.stat()
+
+        def report(st, size, ino=None):
+            return SimpleNamespace(st_dev=st.st_dev, st_ino=ino or st.st_ino, st_size=size)
+
+        for action, reason in ((truncate, "shorter segment"),
+                               (lambda st: report(st, st.st_size + 1), "file length changed"),
+                               (lambda st: report(st, 64 * 1024 * 1024 + 1), "file size"),
+                               (lambda st: report(st, st.st_size, st.st_ino + 1), "file binding")):
+            with self.subTest(reason=reason):
+                lease = self.log_fixture()
+                with self.live_measurements(end=action):
+                    error = await self.open_recovered(lease, Hold)
+                self.assertEqual(str(error), reason)
+
+    async def test_growth_during_closed_collection_still_refused(self):
+        lease = self.log_fixture()
+        await self.open_recovered(lease)
+        previous = lease.recovery_log
+        with self.during_read(lambda: self.append(self.encode([self.next_row]))):
+            with self.assertRaisesRegex(Hold, "unstable segment"):
+                await replay_trial.check_settlement(lease, self.cut, self.evidence, self.progress, closed=True)
+        self.assertIs(lease.recovery_log, previous)
 
     async def test_final_collection_requires_live_capture_and_rechecks_new_suffix(self):
         lease = self.log_fixture()
