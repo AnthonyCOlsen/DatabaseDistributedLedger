@@ -104,6 +104,9 @@ def pending_ticket(log, target, cut, receipt):
     need(state["Writer"] == cut.writer, "checkpoint writer")
     ticket = state["Prepared"][cut.record]
     corr = ticket["Correlation"]
+    need(canonical(corr["LocationId"]) and
+         [key for key, value in state["Prepared"].items() if value.get("Recovery") is not None] == [cut.record],
+         "ambiguous recovery debt")
     need(ticket["Record"] == cut.record and ticket["Event"] == "PROJECTION_CHECKPOINT_COMMITTED"
          and corr["DatabaseId"] == target["instance_guid"] and corr["ReplayId"] == cut.replay
          and corr["GenerationId"] == cut.generation and ticket["Recovery"] == dict(
@@ -111,6 +114,7 @@ def pending_ticket(log, target, cut, receipt):
              Generation=cut.generation, Checkpoint=cut.checkpoint, ImageHash=cut.new,
              MapHash=receipt["map_sha512"], ProgressHash=receipt["progress_sha512"]),
          "checkpoint obligation")
+    return corr["LocationId"]
 
 
 def image(path, expected):
@@ -159,34 +163,92 @@ def paused(fixture, target, predecessor, cut):
                          progress_sha512=receipt["progress_sha512"])
          and digest512(receipt["map_sha512"]) and digest512(receipt["progress_sha512"]),
          "wrong reserved installation")
-    pending_ticket(fixture.registry.parent / "eventlog", target, cut, receipt)
+    location = pending_ticket(fixture.registry.parent / "eventlog", target, cut, receipt)
     chain = witness(fixture, target["instance_guid"], raw, False)
     slot = fixture.checkpoint / "projection-install" / UUID(target["instance_guid"]).hex
     need(chain[0] == old_count + 1 and read(slot / f"{old_count:04}.checkpoint", 166)[102:134] == previous_link,
          "predecessor witness changed")
-    return candidate, raw, chain
+    return Reservation(candidate, raw, chain, location)
 
 
-def settled(fixture, target, cut, evidence, progress):
-    candidate, raw, (count, prior_link) = evidence
-    need(inspect(fixture.root.with_suffix(".DLDB")) == candidate and
-         read(fixture.service / "projection-install.v1.json") == raw and
+@dataclass(frozen=True)
+class Reservation:
+    candidate: tuple
+    raw: bytes
+    chain: tuple
+    location: str
+
+
+@dataclass(frozen=True)
+class Restart:
+    writer: str
+    baseline: dict
+    started: dict
+
+
+def number(value):
+    need(isinstance(value, str) and re.fullmatch(r"0|[1-9][0-9]{0,18}", value)
+         and int(value) < 1 << 63, "counter")
+    return int(value)
+
+
+def observed(row, writer):
+    need(row["writer_id"] == writer and row["component"] == "LEDGER_SERVICE"
+         and row["sink"] == "SERVICE" and row["evidence_origin"] == "OBSERVED"
+         and canonical(row["record_id"]), "restart attribution")
+    sequence = number(row["sequence"])
+    need(sequence > 0, "sequence")
+    return sequence
+
+
+def resumed_count(row):
+    # The cumulative historical reconciliation report deliberately leaves
+    # completeness unknown. A current-writer recovery report is not this proof.
+    details = row["details"]
+    need(details["completeness"] == "UNKNOWN" and details["unresolved_count"] is None,
+         "ambiguous recovery report")
+    return number(details["recovered_count"])
+
+
+def restart_baseline(cut, writer, rows):
+    # These are the rows already read during independent foreground host
+    # verification. Initialize reconciles prior custody before COMPONENT_STARTED.
+    need(canonical(writer) and writer != cut.writer, "restart writer")
+    starts = [r for r in rows if r["event"] == "COMPONENT_STARTED"]
+    need(len(starts) == 1, "restart start")
+    start = observed(starts[0], writer)
+    first = [r for r in rows if r["event"] == "EVENT_LOG_RESUMED" and observed(r, writer) < start]
+    need(len(first) == 1, "initial recovery count")
+    resumed_count(first[0])
+    return Restart(writer, first[0], starts[0])
+
+
+def committed_candidate(fixture, evidence):
+    need(inspect(fixture.root.with_suffix(".DLDB")) == evidence.candidate and
+         read(fixture.service / "projection-install.v1.json") == evidence.raw and
          "projection-install.v1.next" not in {p.name.casefold() for p in fixture.service.iterdir()},
          "original candidate not committed")
-    identity = target["instance_guid"]
-    total, _ = witness(fixture, identity, raw, True)
+
+
+def confirmation(fixture, identity, evidence):
+    count, prior_link = evidence.chain
+    total, _ = witness(fixture, identity, evidence.raw, True)
     slot = fixture.checkpoint / "projection-install" / UUID(identity).hex
     need(total == count + 1 and read(slot / f"{count:04}.checkpoint", 166)[102:134] == prior_link,
          "expected exactly one original confirmation")
-    # Compare append order across process incarnations, never sequence numbers
-    # belonging to different writers. This fresh trial admits no retention.
-    log = fixture.registry.parent / "eventlog"
+
+
+def service_rows(log):
     inspect(log, True)
     rows = []
-    for entry in sorted(log.glob("*.jsonl")):
+    for entry in log.glob("*.jsonl"):
         lines = read(entry, 64 * 1024 * 1024)
         need(not lines or lines.endswith(b"\n"), "partial log")
         rows.extend(json.loads(line, object_pairs_hook=unique) for line in lines.splitlines())
+    return rows
+
+
+def original_checkpoint(rows, identity, cut, location, progress):
     matches = [r for r in rows if r["record_id"] == cut.record or
                (r["event"] == "PROJECTION_CHECKPOINT_COMMITTED" and
                 (r["replay_id"] == cut.replay or r["details"]["checkpoint_id"] == cut.checkpoint))]
@@ -196,13 +258,58 @@ def settled(fixture, target, cut, evidence, progress):
          and row["component"] == "LEDGER_SERVICE" and row["sink"] == "SERVICE"
          and row["database_id"] == identity and row["replay_id"] == cut.replay
          and row["writer_id"] == cut.writer and row["record_id"] == cut.record
+         and row["location_id"] == location
          and row["generation_id"] == progress["generation"] == cut.generation
          and row["details"]["checkpoint_id"] == progress["id"] == cut.checkpoint
          and row["details"]["history_revision"] == progress["history_revision"]
-         and int(row["details"]["applied_event_count"]) == progress["applied_event_count"],
+         and number(row["details"]["applied_event_count"]) == progress["applied_event_count"],
          "original checkpoint not settled")
-    completed = [r for r in rows if r["event"] == "REPLAY_COMPLETED" and r["replay_id"] == cut.replay]
-    need(len(completed) == 1 and rows.index(row) < rows.index(completed[0]) and
-         completed[0]["generation_id"] == cut.generation and completed[0]["database_id"] == identity
-         and completed[0]["details"]["checkpoint_id"] == cut.checkpoint and
-         completed[0]["evidence_origin"] == "OBSERVED", "checkpoint must precede completion")
+    # This single-use target has one recoverable obligation. Another recovered
+    # fact would make the uncorrelated count increment ambiguous.
+    need([r for r in rows if r["evidence_origin"] == "RECOVERED"] == [row], "competing recovery")
+
+
+def completion(rows, identity, cut, location, writer):
+    completed = [r for r in rows if r["event"] == "REPLAY_COMPLETED" and
+                 (r["replay_id"] == cut.replay or r["details"]["checkpoint_id"] == cut.checkpoint)]
+    need(len(completed) == 1 and completed[0]["replay_id"] == cut.replay
+         and completed[0]["generation_id"] == cut.generation and completed[0]["database_id"] == identity
+         and completed[0]["location_id"] == location
+         and completed[0]["details"]["checkpoint_id"] == cut.checkpoint, "wrong completion")
+    return observed(completed[0], writer)
+
+
+def settlement_order(rows, identity, cut, location, restart, completed):
+    # Allocation order of segments is not event order. Read only this host's
+    # sequence. MarkReadable on the historical ticket precedes the increment.
+    writer = restart.writer
+    current = [r for r in rows if r["writer_id"] == writer]
+    seq = [observed(r, writer) for r in current]
+    need(sorted(seq) == list(range(1, len(current) + 1)) and
+         len({r["record_id"] for r in current}) == len(current), "ambiguous restart sequence")
+    need([r for r in current if r["event"] == "COMPONENT_STARTED"] == [restart.started], "changed restart")
+    reports = sorted((r for r in current if r["event"] == "EVENT_LOG_RESUMED"),
+                     key=lambda r: number(r["sequence"]))
+    need(len(reports) == 2 and reports[0] == restart.baseline and
+         resumed_count(reports[1]) == resumed_count(restart.baseline) + 1, "recovery count")
+
+    def phase(name):
+        matches = [r for r in rows if r["event"] == "REPLAY_PHASE_CHANGED" and
+                   r["replay_id"] == cut.replay and r["details"]["phase"] == name]
+        need(len(matches) == 1 and matches[0]["generation_id"] == cut.generation
+             and matches[0]["database_id"] == identity and matches[0]["location_id"] == location,
+             "recovery phase")
+        return observed(matches[0], writer)
+
+    need(observed(restart.started, writer) < phase("RECONCILING") < observed(reports[1], writer)
+         < phase("COMPLETE") < completed, "checkpoint must precede completion")
+
+
+def settled(fixture, target, cut, evidence, progress, restart):
+    identity = target["instance_guid"]
+    committed_candidate(fixture, evidence)
+    confirmation(fixture, identity, evidence)
+    rows = service_rows(fixture.registry.parent / "eventlog")
+    original_checkpoint(rows, identity, cut, evidence.location, progress)
+    completed = completion(rows, identity, cut, evidence.location, restart.writer)
+    settlement_order(rows, identity, cut, evidence.location, restart, completed)

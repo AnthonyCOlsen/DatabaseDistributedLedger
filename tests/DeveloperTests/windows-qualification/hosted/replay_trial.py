@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from controller import client, inventory, manage, message, ready, startup_remaining
 from owner_preflight import need
-from replay_evidence import parse_notice, paused, predecessor_evidence, settled
+from replay_evidence import parse_notice, paused, predecessor_evidence, restart_baseline, settled
 from replay_host import check_route, foreground, remaining
 
 CASES = ("RELEASE", "CANCEL", "DISCONNECT", "TIMEOUT", "BEFORE", "AFTER")
@@ -76,7 +76,7 @@ async def before_recovery_open(lease, cut, evidence):
         need(projection["read_gate"]["state"] == "open" and projection["state"] == "ready" and
              item["result_generation"] == projection["generation"] == cut.generation,
              "completion before confirmed recovery")
-        await lease.read(settled, lease.fixture, lease.target, cut, evidence, projection["applied_checkpoint"])
+        await lease.read(settled, lease.fixture, lease.target, cut, evidence, projection["applied_checkpoint"], lease.restart)
         return True
     need(projection["read_gate"]["state"] == "blocked" and projection["state"] != "ready"
          and projection["generation"] is None and item["result_generation"] is None, "early admission")
@@ -89,7 +89,7 @@ async def open_actor(lease, actor, startup, history, replay=None, cut=None, evid
     need(not cut or completed or first == "reconstruct", "unconfirmed recovery ordering")
     position = await ready(lease, len(history) - 1, replay, startup_deadline=startup)
     if cut:
-        await lease.read(settled, lease.fixture, lease.target, cut, evidence, position)
+        await lease.read(settled, lease.fixture, lease.target, cut, evidence, position, lease.restart)
     if first == "reconstruct":
         need(await message(actor, "ready", timeout=startup_remaining(startup)) == "opened", "fresh OPEN")
     await lease.require_client("recover" if cut else "hold", actor, position["generation"])
@@ -135,14 +135,15 @@ async def trial(lease, case):
              await lease.verified_history() == history, "retained boundary changed")
         async with foreground(lease, route, armed=False) as second:
             need(second.child is not first.child and second.control is None, "restart scope")
+            lease.restart = restart_baseline(cut, lease.service_writer, lease.service_start)
             completed = await before_recovery_open(lease, cut, evidence)
             async with client(lease, "recover") as (actor, startup):
                 recovered = await open_actor(lease, actor, startup, history, rid, cut, evidence, completed)
                 need(recovered["history_revision"] == original["history_revision"] and
-                     await lease.read(inventory, lease.root, True) == evidence[0], "replacement changed")
+                     await lease.read(inventory, lease.root, True) == evidence.candidate, "replacement changed")
                 await finish(actor, "close")
-        await lease.read(settled, lease.fixture, lease.target, cut, evidence, recovered)
-        need(await lease.read(inventory, lease.root, False) == evidence[0]
+        await lease.read(settled, lease.fixture, lease.target, cut, evidence, recovered, lease.restart)
+        need(await lease.read(inventory, lease.root, False) == evidence.candidate
              and await lease.verified_history() == history and await lease.read(check_route, lease) == route,
              "post-recovery continuity")
         await lease.verify_build()
