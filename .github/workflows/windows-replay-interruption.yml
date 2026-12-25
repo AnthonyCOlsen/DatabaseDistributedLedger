@@ -1,27 +1,29 @@
-name: Windows x64 foreground replay interruption (BEFORE only)
-run-name: Windows replay BEFORE publication - one disposable foreground trial
+name: Windows x64 foreground replay interruption and controls
+run-name: Windows foreground replay - ${{ inputs.boundary }}
 
 on:
   workflow_dispatch:
     inputs:
       boundary:
-        description: 'One fresh BEFORE trial only. Select main. Do not re-run a job.'
+        description: 'Main only. BEFORE runs one trial. REMAINING runs five isolated cases. No reruns.'
         required: true
         type: choice
         options:
           - BEFORE
+          - REMAINING
 
 permissions:
   contents: read
 
 jobs:
   before:
+    if: ${{ inputs.boundary != 'REMAINING' }}
     runs-on: windows-2025
     timeout-minutes: 55
     defaults:
       run:
         shell: pwsh
-    env:
+    env: &sourcePins
       SOURCE_SHA: 4b52cb66c3c88ca1466181e0e4b0fed70a0f3c50
       SOURCE_PARENT: df594b7f2be4cd659baa19465ee8fbf062daff19
       B07_SHA: 254cf13d587ac8b8ebf3c3fbf98a21571b700115
@@ -45,14 +47,16 @@ jobs:
           }
           "START_TICK=$([Environment]::TickCount64)" >> $env:GITHUB_ENV
 
-      - name: Check out the dispatched commit and its history
+      - &checkout
+        name: Check out the dispatched commit and its history
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Verify registered product, foreground source and exact owner inputs
+      - &verify
+        name: Verify registered product, foreground source and exact owner inputs
         run: |
           $ErrorActionPreference = 'Stop'
           function Pin($spec, $expected) {
@@ -131,12 +135,14 @@ jobs:
           if ($LASTEXITCODE) { throw 'HOLD Python' }
           Write-Host "PASS source $env:SOURCE_SHA dispatch $env:GITHUB_SHA"
 
-      - name: Install the repository SDK
+      - &sdk
+        name: Install the repository SDK
         uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
         with:
           global-json-file: global.json
 
-      - name: Build and verify registered x64 pair and isolated replay package
+      - &packageBuild
+        name: Build and verify registered x64 pair and isolated replay package
         id: package
         run: |
           $ErrorActionPreference = 'Stop'
@@ -237,7 +243,8 @@ jobs:
           "pin=$pin" >> $env:GITHUB_OUTPUT
           "startup=$((Get-FileHash "$out/registered-checks/UserDimensions.Ledger.Tests.dll").Hash)" >> $env:GITHUB_OUTPUT
 
-      - name: Require four registered interrupted replacement startup cases and clean component exit
+      - &startupChecks
+        name: Require four registered interrupted replacement startup cases and clean component exit
         timeout-minutes: 4
         env:
           BUILD_PIN: ${{ steps.package.outputs.pin }}
@@ -334,3 +341,122 @@ jobs:
           # The owner bounds reservation through removal to 35 minutes, including cleanup.
           & "$env:FIXTURE/Run-ReplayFixture.ps1" -Revision $env:GITHUB_SHA -BuildPin $env:BUILD_PIN
           if (!$? -or $LASTEXITCODE) { throw 'HOLD foreground' }
+
+  remaining:
+    if: ${{ inputs.boundary == 'REMAINING' }}
+    name: Foreground replay / ${{ matrix.trial }}
+    runs-on: windows-2025
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        trial: [AFTER, RELEASE, CANCEL, TIMEOUT, DISCONNECT]
+    defaults:
+      run:
+        shell: pwsh
+    env: *sourcePins
+    steps:
+      - name: Require reviewed BEFORE proof and a fresh suite on main
+        env:
+          BOUNDARY: ${{ inputs.boundary }}
+          TRIAL: ${{ matrix.trial }}
+        run: |
+          if ($env:GITHUB_REPOSITORY -cne 'AnthonyCOlsen/DatabaseDistributedLedger' -or
+              $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or $env:GITHUB_REF -cne 'refs/heads/main' -or
+              $env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:BOUNDARY -cne 'REMAINING' -or
+              $env:TRIAL -cnotin 'AFTER','RELEASE','CANCEL','TIMEOUT','DISCONNECT' -or
+              $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or
+              $env:RUNNER_ARCH -cne 'X64' -or $env:ImageOS -cnotin 'win25','win25-vs2026') {
+            throw 'HOLD suite dispatch'
+          }
+          "START_TICK=$([Environment]::TickCount64)" >> $env:GITHUB_ENV
+          # Fixed by independent review of the successful BEFORE job. No user-supplied proof.
+          $source = '4b52cb66c3c88ca1466181e0e4b0fed70a0f3c50'
+          $passed = '3548ff84fcc6035442a0a35b34b36cb33e135a23'
+          $workflow = '62164672f3213b633122a93c2b99a53fcdd182ce'
+          $run = '51719704537'
+          $job = '159883167723'
+          if ($source -cne $env:SOURCE_SHA -or $passed -cnotmatch '^[0-9a-f]{40}$' -or
+              $workflow -cnotmatch '^[0-9a-f]{40}$' -or $run -cnotmatch '^[1-9][0-9]*$' -or
+              $job -cnotmatch '^[1-9][0-9]*$') { throw 'HOLD missing BEFORE review' }
+          "BEFORE_MAIN=$passed" >> $env:GITHUB_ENV
+          "BEFORE_WORKFLOW=$workflow" >> $env:GITHUB_ENV
+          Write-Host "Reviewed BEFORE run $run job $job"
+      - *checkout
+      - *verify
+      - name: Match the reviewed BEFORE revision and workflow
+        run: |
+          git merge-base --is-ancestor $env:SOURCE_SHA $env:BEFORE_MAIN
+          if ($LASTEXITCODE) { throw 'HOLD prior source' }
+          git merge-base --is-ancestor $env:BEFORE_MAIN HEAD
+          if ($LASTEXITCODE) { throw 'HOLD prior main' }
+          $path = '.github/workflows/windows-replay-interruption.yml'
+          $prior = git rev-parse --verify "$($env:BEFORE_MAIN):$path"
+          if ($LASTEXITCODE -or $prior -cne $env:BEFORE_WORKFLOW) { throw 'HOLD prior workflow' }
+          $delta = @(git diff --no-renames --name-status $env:BEFORE_MAIN HEAD)
+          if ($LASTEXITCODE -or $delta.Count -ne 1 -or $delta[0] -cne ("M" + [char]9 + $path)) {
+            throw 'HOLD suite tree'
+          }
+      - *sdk
+      - *packageBuild
+      - *startupChecks
+      - name: Run one foreground case and require its own terminal evidence
+        timeout-minutes: 38
+        env:
+          BUILD_PIN: ${{ steps.package.outputs.pin }}
+          UDDL_REPLAY_RESERVATION: REVIEWED_DISPOSABLE_ONCE
+          UDDL_REPLAY_CASE: ${{ matrix.trial }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $elapsed = [Environment]::TickCount64 - [long]$env:START_TICK
+          if (!$env:START_TICK -or $elapsed -lt 0 -or $elapsed -gt 15*60000) { throw 'HOLD time reserve' }
+          if ($env:BUILD_PIN -cnotmatch '^[0-9a-f]{64}$' -or
+              (Get-FileHash 'artifacts/replay-foreground/build.json').Hash.ToLowerInvariant() -cne $env:BUILD_PIN) {
+            throw 'HOLD build continuity'
+          }
+          # The owner bounds reservation through removal to 35 minutes, including cleanup.
+          $markers = [System.Collections.Generic.List[string]]::new()
+          $held = $false
+          $lines = & "$env:FIXTURE/Run-ReplayFixture.ps1" -Revision $env:GITHUB_SHA -BuildPin $env:BUILD_PIN
+          $ok = $?
+          $code = $LASTEXITCODE
+          foreach ($item in $lines) {
+            $line = [string]$item
+            if ($line -match '^\s*HOLD') {
+              # controller.diagnostics and supervise use the lowercase client role.
+              $normal = $line -cmatch '\Ahold exit 0\z'
+              $codePair = "'[0-9]{1,5}/[0-9]{1,5}'"
+              $token = "'(?:PROJECTOR_UNAVAILABLE|REPLAY_IN_PROGRESS|REPLAY_CONNECTION_RETIRED|EVENT_LOG_UNAVAILABLE)'"
+              $pattern = "\Ahold stderr bytes (0|[1-9][0-9]{0,17}) truncated (True|False) codes \[(?:$codePair(?:, $codePair){0,15})?\] tokens \[((?:$token(?:, $token){0,3})?)\]\z"
+              if ($line -cmatch $pattern) {
+                $normal = (([long]$Matches[1] -gt 8192) -eq ($Matches[2] -ceq 'True'))
+                $names = @("'PROJECTOR_UNAVAILABLE'", "'REPLAY_IN_PROGRESS'", "'REPLAY_CONNECTION_RETIRED'", "'EVENT_LOG_UNAVAILABLE'")
+                $previous = -1
+                foreach ($name in ($Matches[3] -csplit ', ')) {
+                  if ($name.Length -eq 0) { continue }
+                  $index = [array]::IndexOf($names, $name)
+                  if ($index -le $previous) { $normal = $false }
+                  $previous = $index
+                }
+              }
+              if (!$normal) { $held = $true }
+            }
+            if ($line -match '^\s*PASS') {
+              $markers.Add($line)
+            }
+            Write-Host $line
+          }
+          if (!$ok -or $code -ne 0) { throw 'HOLD foreground' }
+          $tag = $env:UDDL_REPLAY_CASE
+          $expected = @('PASS BUILD_INVENTORY', "PASS $tag VERIFIED_PREDECESSOR ORIGINAL_REPLAY TYPED_6 HISTORY_UNCHANGED SCOPE_REMOVED")
+          if ($tag -ceq 'AFTER') {
+            $expected += 'PASS AFTER OWNED_EXIT VERIFIED_RESTART ORIGINAL_CHECKPOINT_ONCE'
+          }
+          if ($held -or $markers.Count -ne $expected.Count) { throw 'HOLD case marker count' }
+          for ($i=0; $i -lt $expected.Count; $i++) {
+            if (![string]::Equals($markers[$i], $expected[$i], [StringComparison]::Ordinal)) {
+              throw 'HOLD case marker identity'
+            }
+          }
+          Write-Host "VERIFIED FOREGROUND $tag"
