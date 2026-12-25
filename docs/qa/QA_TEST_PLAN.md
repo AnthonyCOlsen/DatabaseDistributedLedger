@@ -112,6 +112,8 @@ historical authority before accepting them. No valid replacement means no claim 
 complete authoritative history. Corrupted pinned-genesis and archived-XBLK recovery
 need appropriate future coverage; do not invent Step 1 automatic retrieval duties.
 
+The headings in §§3.1–3.2 preserve the original planning status. See [§3.3](#33-step-3-acceptance) for the accepted results and deferrals.
+
 ### 3.1 Step 3 application/projector lifecycle observations (planned, NOT RUN)
 
 Owner direction dated 2026-12-07 extends the existing P-01–P-06 / X-01–X-04 coverage; it does not replace historical results or claim new execution. Controlling clauses: Technical Design sections 0.4–0.5, Management API sections 0.5–0.6/12.1, and SQLite Plan sections 0.6/19.1–19.2. QA retains ownership of executable cases and detailed ID mapping.
@@ -147,6 +149,25 @@ Extend P-01–P-06 / X-01–X-04 and the related existing configuration/recovery
 | Deterministic timing and public verification | Internal automated tests alone inject projection time at cutoff minus 1 ms/equality/plus 1 ms; production exposes no time control and signing/authority clocks are unaffected. Black-box integration uses real signed fixtures, delay 0/setting rescans, supported status/SQL and finite test deadlines to observe progress; no private implementation inspection or arbitrary sleep is required as proof. Physical durability still needs actual adapter evidence. |
 
 Record the loaded native/managed modules, exact candidate, caller/API result, authenticated actual block subset, status/checkpoint and independently queried rows separately. A state assertion or process kill alone is not power-loss certification. Request/event omission-reporting serialization and private duplex framing remain explicit qualification dependencies, not assumed implemented interfaces. This plan is not an independent implementation grant; the scoped Owner assignment in AGENTS.md governs Step 3 implementation and validation. These observations remain NOT RUN until supported by exact-candidate evidence.
+
+### 3.3 Step 3 acceptance
+
+On 2026-12-24, the Project Owner accepted Step 3 development and testing as complete within the scope below at [`d3d01715a24de7be49102c8ad52d8a6931e865b6`](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/commit/d3d01715a24de7be49102c8ad52d8a6931e865b6). The evidence covers synthetic data at the linked revisions. Earlier runs retain their original results and revision limits.
+
+| Scope | Accepted observations | Evidence |
+| --- | --- | --- |
+| Linux x64 | Installed WAL publication, snapshots, file placement, read-only MCP, restart, reconstruction and interrupted replay. Ordinary append recovery passed before and after SQLite commit. | [Placement](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/pull/121) · [MCP](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/pull/122) · [Replay](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/pull/119) · [Reconstruction](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/pull/140) · [Readers and custody](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/pull/164) · [Append recovery](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/pull/172) |
+| Windows Server 2025 x64, installed service | Signed publication and acknowledgments, reader snapshots and refresh, replay and typed reopen, live read-only MCP, two-database placement and missing-image reconstruction. | [Installed WAL and MCP](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/actions/runs/51699870332/job/159818442157) · [Placement](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/actions/runs/51672443755/job/159727885640) · [Reconstruction](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/actions/runs/51652034973/job/159660186619) |
+| Windows Server 2025 x64, foreground replay | Both interruptions recovered the original replay after restart, settled its checkpoint once and preserved signed history. All six cases verified blocked admission, a fresh typed six-row read and cleanup. | [Run 16 · BEFORE](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/actions/runs/51726261543/job/159904516045) · [Run 17 · AFTER, RELEASE, CANCEL, TIMEOUT and DISCONNECT](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/actions/runs/51728940578) |
+
+The two foreground runs used [source `49652e7f`](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/commit/49652e7f7835264dbe9469e39961d5ea54baaccf). Their interruption points bracket **physical image replacement** under [SQLite Plan §19.3.1](../architecture/SQLite_Architecture_and_Implementation_Plan.md#1931-windows-test-only-interruption-at-replay-publication). The four controls let the original replay finish without a process interruption.
+
+**Deferred and unqualified on Windows.** The Owner deferred two interruption cases for an ordinary WAL append to the existing image under [Step 3 guide §8](../development/UDDL_STEP3_IMPLEMENTATION_GUIDE.md#8-qualify-observable-behavior-and-hand-off).
+
+1. **BEFORE** — after durable reservation and before SQLite `COMMIT`.
+2. **AFTER** — after SQLite `COMMIT` and before receipt confirmation.
+
+Neither case counts as a pass or failure. No product defect was established. Linux results do not qualify Windows recovery at these points. This milestone leaves full cross-platform recovery, Windows desktop and physical power-loss qualification outside the accepted scope. Release approval remains separate.
 
 ## 4. Fault qualification dispositions (historical outcomes preserved)
 

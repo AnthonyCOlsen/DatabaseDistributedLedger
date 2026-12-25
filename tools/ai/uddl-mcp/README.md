@@ -88,7 +88,11 @@ The client receives fixed error codes. Native diagnostic text stays private.
 
 ## Windows x64 package and component checks
 
-Windows runtime qualification is pending. In the same x64 developer shell
+The [installed Windows Server 2025 x64 check](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/actions/runs/51699870332/job/159818442157)
+verified live typed reads and write refusal with synthetic data. See the
+[Step 3 acceptance record](../../../docs/qa/QA_TEST_PLAN.md#33-step-3-acceptance) for qualification limits.
+
+In the same x64 developer shell
 as the verified registered WAL build, run
 `./build-windows-package.ps1 -WalRoot <build-root> -ReaderSha256 <verified-reader-digest> -OutputRoot <fresh-absolute-directory>`.
 Use the independently verified registered pair and its original build receipt.
