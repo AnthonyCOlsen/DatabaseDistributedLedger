@@ -91,6 +91,9 @@ class ReplayLease:
         writer, = {r["writer_id"] for r in rows if r["event"] == "COMPONENT_STARTED"} - self.previous
         checks.readiness_pair(rows, self.started, writer)
         self.service_writer = writer
+        # Preserve the restart baseline from the same verified process observation.
+        self.service_start = tuple(r for r in rows if r["writer_id"] == writer and
+                                   r["event"] in ("EVENT_LOG_RESUMED", "COMPONENT_STARTED"))
 
     async def before_client(self, role):
         need(role in ("hold", "recover") and role not in self.clients and self.proc.poll() is None,

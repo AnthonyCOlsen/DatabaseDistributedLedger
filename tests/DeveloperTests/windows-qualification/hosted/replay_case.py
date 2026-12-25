@@ -44,7 +44,11 @@ _TRIAL_SITES = {
     "controller": {"client": "CLIENT_LAUNCH", "message": "CLIENT_SIGNAL",
                    "manage": "MANAGEMENT", "ready": "READINESS", "inventory": "INVENTORY"},
     "replay_evidence": {"parse_notice": "NOTICE", "predecessor_evidence": "PREDECESSOR",
-                        "paused": "PAUSED", "settled": "SETTLED", "witness": "WITNESS"},
+                        "paused": "PAUSED", "settled": "SETTLED", "witness": "WITNESS",
+                        "committed_candidate": "CANDIDATE", "confirmation": "WITNESS",
+                        "pending_ticket": "CHECKPOINT", "service_rows": "CHECKPOINT",
+                        "original_checkpoint": "CHECKPOINT", "completion": "COMPLETION",
+                        "restart_baseline": "ORDER", "settlement_order": "ORDER"},
 }
 _PREDICATES = {
     "not the pinned synthetic predecessor": "HISTORY_CHANGED", "changed scope": "ROUTE_CHANGED",
