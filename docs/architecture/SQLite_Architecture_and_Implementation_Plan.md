@@ -618,6 +618,29 @@ Use two separate interruption trials, one per boundary. The admission test above
 
 Check cancellation, timeout and channel loss separately. Verify production builds exclude the hook and ignore both test inputs. These trials cover process interruption at replacement only.
 
+#### 19.3.2 Linux test-only controls for ordinary WAL append and request custody
+
+Only the registered Linux WAL test build (`UDDL_REPLAY_TEST` and `UDDL_WAL_TARGET_READER` defined, `UDDL_WIN_REGISTERED_WAL` undefined) accepts these alternative first commands. Use section 19.3’s opt-in configuration, private inherited channel and rules for ASCII lines and UUIDs. Default and production builds exclude the controls and ignore both test inputs.
+
+Use one fresh supervisor-owned installed service, one verified synthetic target and one arm per trial. Match `INSTANCE` to the installed instance. Use distinct command UUIDs and a fresh `RUN`. Wait for `ARMED RUN` before initiating the selected work through normal authenticated interfaces. The first matching boundary produces one notice. Match its `RUN` and `POINT`. The 128-byte line limit including LF applies except to `WAL_HELD` (256 bytes). Control messages cannot authorize work.
+
+**Ordinary WAL append — interrupt the service.** Send `ARM_WAL RUN INSTANCE GENERATION POINT` for the current generation. Match `WAL_HELD RUN POINT GENERATION CHECKPOINT RECORD WRITER` to the reserved successor checkpoint and original log record and writer. Independently verify target, location, signed history, reservation, log obligation, committed image and sidecars. While held, use the retained pidfd to interrupt only the owned Ledger process and verify abrupt exit within the deadline. Restart normally without rearming.
+
+- `BEFORE` holds after reservation and final checks, immediately before SQLite `COMMIT`. Verify the intact predecessor, abandonment of the unused reservation and no committed event for that attempt. Verify subsequent catch-up at a distinct checkpoint with a new record.
+- `AFTER` holds after successful `COMMIT` and verified WAL readback, immediately before receipt confirmation. Verify the committed successor, confirmation of the original reservation and exactly one readable recovered checkpoint event with the original record and writer IDs.
+
+For both points, verify settlement of the original obligation before fresh admission. Later catch-up alone cannot establish settlement. Check unchanged identity and signed originals, consistent image, mappings, receipt and applied progress, and agreement between status and a fresh authenticated typed read.
+
+**Three-event custody — retire connections during replay.** Send `ARM_CUSTODY RUN INSTANCE POINT` for one new native three-event commit. Bind the first matching authenticated submission to its request, frozen manifest and payload, target and location. Observe actual reply loss and native uncertainty before retirement. Match `CUSTODY_HELD RUN POINT REQUEST` to that request.
+
+- `POSSIBLE` holds after authentication, before queuing preparation. Verify that the request has no preparation record or signed effects.
+- `PREPARED` holds after irreversible preparation (P), before checkpoint-confirmed acceptance (A). No signing may precede A.
+- `PARTIAL` holds after A with a nonempty proper subset durably published. Verify the actual signed originals by event identity and content without assuming a prefix.
+
+Keep the service running. Hold only the selected request across foreground and autonomous advancement while replay proceeds. Verify native results, diagnostics, handle and transaction state, peer retirement and a new generation. Recheck unchanged frozen bytes, custody evidence and signed subset before sending `RELEASE RUN`. Require `RELEASED RUN`. Reconcile the same request, verify all three effects signed once each and read the resulting projection through a fresh connection. Neither exchange permits SQL resubmission or request substitution.
+
+**Control lifetime.** Keep control independent of held work. One nonrenewable 120-second monotonic deadline covers the arm and hold from arm acceptance. `CANCEL RUN` disarms or releases the hold with reply `CANCELED RUN`. Expiry, invalid exchange or channel loss clears the hold even if I/O stalls. Close the channel on termination. Never restore an arm. A notice alone, cancellation, timeout, disconnect or ambiguous ordering cannot establish success. See [QA §3.3](../qa/QA_TEST_PLAN.md#33-step-3-acceptance) for the accepted scope. Ordinary authorization, admission, logging and recovery rules remain unchanged.
+
 ## 20. ARCH-011 — Phase 1 persisted configuration and local archive/recovery acceptance
 
 **Later endpoint refinement.** The following Version 1 remains the accepted limits-only Phase 1 contract. Management API §14.5 describes matching-build disposable endpoint selection separately from this file. Section 0.5 above addresses versioned server settings. Preserve the strict file validation, the original routing of retained requests and the Phase 1 evidence.
