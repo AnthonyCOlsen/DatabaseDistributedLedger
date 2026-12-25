@@ -189,22 +189,29 @@ internal static partial class Tests
 
     // Real private fork custody and public diagnostic sink; no transport or SQL.
     [System.Runtime.Versioning.SupportedOSPlatform("linux")]
-    internal static void CheckTerminalCapture(string mode)
+    internal static void CheckTerminalCapture(string mode, MutationDatabaseTarget? registered = null)
     {
-        string parent=Path.GetDirectoryName(LogRoot())!;
-        string profile=Path.Combine(parent,"profile"),support=Path.Combine(parent,"data");
         var files=new DurableFiles();
-        files.Directory(profile);
-        files.Directory(support);
         var previous=Environment.GetEnvironmentVariable("XDG_DATA_HOME");
-        Environment.SetEnvironmentVariable("XDG_DATA_HOME",profile);
+        var target=registered;
+        string profile;
+        if(target is null)
+        {
+            string parent=Path.GetDirectoryName(LogRoot())!;
+            profile=Path.Combine(parent,"profile");
+            string support=Path.Combine(parent,"data");
+            files.Directory(profile);
+            files.Directory(support);
+            target=new MutationDatabaseTarget(support+".DLDB",support,Guid.NewGuid(),
+                new string('a',64),new string('b',64),new string('c',128));
+            Environment.SetEnvironmentVariable("XDG_DATA_HOME",profile);
+        }
+        else profile=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         try
         {
             Assert(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)==profile);
             var notices=new System.Collections.Concurrent.ConcurrentQueue<string>();
             using var writer=new EventLogWriter("SQLITE_FORK","c1",notices.Enqueue);
-            var target=new MutationDatabaseTarget(support+".DLDB",support,Guid.NewGuid(),
-                new string('a',64),new string('b',64),new string('c',128));
             var call=new EventCallCorrelation(Guid.NewGuid(),Guid.NewGuid(),null);
             var request=Guid.NewGuid();
             var binding=MutationCallBinding.Create(target,MutationCallOperation.Lookup,request) with {Diagnostic=call};
@@ -222,6 +229,13 @@ internal static partial class Tests
                 using var state=JsonDocument.Parse(File.ReadAllBytes(Path.Combine(custody,"state.v3.json")));
                 return state.RootElement.GetProperty("Prepared").Clone();
             }
+            void RequireOriginal(Guid recordId)
+            {
+                var ticket=Prepared().GetProperty(recordId.ToString("D"));
+                Assert(ticket.GetProperty("Record").GetGuid()==recordId &&
+                    ticket.GetProperty("Event").GetString()=="OPERATION_FINISHED" &&
+                    ticket.GetProperty("Destination").GetString()==MutationCallBinding.TargetDigest(target));
+            }
             if(mode=="exhausted")
             {
                 var ticket=writer.Prepare("OPERATION_FINISHED",context.Correlation,sink,"DATABASE");
@@ -233,7 +247,7 @@ internal static partial class Tests
                     elapsed_ms="5000",limit=new EventLogSchema.Limit("UNKNOWN"),error=new EventLogSchema.Error("CALL_INTERRUPTED")};
                 try { owed.Complete(details,null,CancellationToken.None); throw new Exception("Exhausted ticket accepted."); }
                 catch(EventLogFailure e) { Assert(e.Token=="EVENT_LOG_UNAVAILABLE" && context.Failure==e); }
-                Assert(Prepared().GetProperty(ticket.Record.ToString("D")).GetProperty("Event").GetString()=="OPERATION_FINISHED");
+                RequireOriginal(ticket.Record);
                 Assert(TriggerRows(sink,"OPERATION_FINISHED").Length==0);
                 Console.WriteLine("PASS charged 5000 ms: original reservation retained, zero finishes.");
                 return;
@@ -247,6 +261,7 @@ internal static partial class Tests
             using var op=EventOperation.Client(target,binding,budget,exchange);
             var entry=Prepared().EnumerateObject().Single(p=>p.Value.GetProperty("Event").GetString()=="OPERATION_FINISHED");
             Guid record=Guid.Parse(entry.Name);
+            RequireOriginal(record);
             if(mode=="enclosing")caller.Cancel();
             var cause=OperationDeadline.Interrupted(CanceledToken(exchange.Token),outer.Token,exchange);
             if(mode=="ambient-cancel")ambient.Cancel();
@@ -274,14 +289,14 @@ internal static partial class Tests
             }
             else
             {
-                Assert(rows.Length==0 && context.Failure is not null &&
-                    Prepared().TryGetProperty(entry.Name,out _));
+                Assert(rows.Length==0 && context.Failure is not null);
+                RequireOriginal(record);
                 if(mode=="write-failure")Assert(notices.Contains("EVENT_LOG_PERSISTENCE_FAILED"));
             }
             Console.WriteLine($"PASS {mode}: origin={cause.Scope} starts={starts.Length} finishes={rows.Length} " +
                 $"secondary={context.Failure?.Message??"none"}");
         }
-        finally { Environment.SetEnvironmentVariable("XDG_DATA_HOME",previous); }
+        finally { if(registered is null) Environment.SetEnvironmentVariable("XDG_DATA_HOME",previous); }
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("linux")]

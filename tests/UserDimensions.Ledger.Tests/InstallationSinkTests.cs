@@ -74,26 +74,9 @@ internal static partial class Tests
             }
             var intended = NewTarget();
             var other = NewTarget();
-            var old = Guid.NewGuid();
             string staging = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "UDDL", "eventlog");
-            byte[] line;
-            var c = new EventLogSchema.Correlation(DatabaseId:intended.InstanceId);
-            using (var prior = new EventLogCustody(staging, old))
-            {
-                var ticket = prior.Reserve("COMPONENT_FAILED", c, destination: MutationCallBinding.TargetDigest(intended));
-                var details = EventLogSchema.Capture("COMPONENT_FAILED", new { error = new EventLogSchema.Error("IO_ERROR") }, c);
-                line = EventLogSchema.Encode(new("COMPONENT_FAILED", EventLogSchema.Severity("COMPONENT_FAILED", details),
-                    123, 1, 1, c, details, ticket.Record), "SQLITE_FORK", "test", old, "DATABASE");
-                prior.Capture(ticket, line);
-            }
-            using var restarted = new EventLogWriter("SQLITE_FORK", "test", _ => {});
-            string wrong = restarted.RegisterTarget(other), right = restarted.RegisterTarget(intended);
-            restarted.Check(new(DatabaseId:other.InstanceId), wrong, "DATABASE");
-            Assert(TriggerRows(wrong, "COMPONENT_FAILED").Length == 0);
-            restarted.Check(new(DatabaseId:intended.InstanceId), right, "DATABASE");
-            Assert(Directory.EnumerateFiles(right, "*.jsonl").Count(f => File.ReadAllBytes(f).AsSpan().SequenceEqual(line)) == 1);
-            Assert(TriggerRows(wrong, "COMPONENT_FAILED").Length == 0);
+            CheckRestartDestination(intended, other, staging, 2);
         });
         Check("pre-target terminal failure cannot claim readability or select an unrelated target", () =>
         {
@@ -107,5 +90,32 @@ internal static partial class Tests
             string saved = Path.Combine(staging,"custody.v3",writer.WriterId.ToString("D"));
             Assert(Directory.EnumerateFiles(saved,"*.record").Count() == 1);
         });
+    }
+
+    [SupportedOSPlatform("linux")]
+    private static void CheckRestartDestination(MutationDatabaseTarget intended,
+        MutationDatabaseTarget other, string staging, int version)
+    {
+        var old = Guid.NewGuid();
+        byte[] line;
+        var c = new EventLogSchema.Correlation(DatabaseId:intended.InstanceId);
+        using (var prior = new EventLogCustody(staging, old, eventVersion: version))
+        {
+            var ticket = prior.Reserve("COMPONENT_FAILED", c, destination: MutationCallBinding.TargetDigest(intended),
+                recordVersion: version);
+            var details = EventLogSchema.Capture("COMPONENT_FAILED", new { error = new EventLogSchema.Error("IO_ERROR") }, c);
+            line = EventLogSchema.Encode(new("COMPONENT_FAILED", EventLogSchema.Severity("COMPONENT_FAILED", details),
+                123, 1, 1, c, details, ticket.Record), "SQLITE_FORK", "test", old, "DATABASE", version);
+            prior.Capture(ticket, line);
+        }
+        using var restarted = new EventLogWriter("SQLITE_FORK", "test", _ => {});
+        string wrong = restarted.RegisterTarget(other), right = restarted.RegisterTarget(intended);
+        restarted.Check(new(DatabaseId:other.InstanceId), wrong, "DATABASE");
+        Assert(TriggerRows(wrong, "COMPONENT_FAILED").Length == 0);
+        restarted.Check(new(DatabaseId:intended.InstanceId), right, "DATABASE");
+        restarted.Check(new(DatabaseId:intended.InstanceId), right, "DATABASE");
+        Assert(TriggerRows(right, "COMPONENT_FAILED").Length == 1);
+        Assert(Directory.EnumerateFiles(right, "*.jsonl").Count(f => File.ReadAllBytes(f).AsSpan().SequenceEqual(line)) == 1);
+        Assert(TriggerRows(wrong, "COMPONENT_FAILED").Length == 0);
     }
 }

@@ -2,6 +2,17 @@
 # From the repository root: bash tests/DeveloperTests/installed/run-linux.sh IMAGE startup|publication|history|whole-image|failed-replay|replay|replay-interrupted|replay-before|replay-after|wal-before|wal-after|custody-possible|custody-prepared|custody-partial|optional0|optional1|optional2|shared
 set -euo pipefail
 # Opt in with: bash tests/DeveloperTests/installed/run-linux.sh IMAGE publication /absolute/nuget/packages
+# One fresh pair per mode. A refused completion can leave real private custody debt.
+# bash tests/DeveloperTests/installed/run-linux.sh CACHED_IMAGE registered-logs MODE
+log_case=
+if [[ $# == 3 && $2 == registered-logs ]]; then
+    case "$3" in
+        exchange|enclosing|ambient-cancel|outer-deadline|context-deadline|exhausted|write-failure|nested|flush|restart)
+            log_case=$3 ;;
+        *) echo "Unknown registered logging case" >&2; exit 2 ;;
+    esac
+    set -- "$1" optional2
+fi
 cache=
 if [[ $# == 3 && $2 == publication && $3 == /* ]]; then
     cache=$3
@@ -23,11 +34,12 @@ unsafe_case=${UDDL_TEST_UNSAFE:-none}
 # UDDL_TEST_SUBSCRIBERS=1 bash tests/DeveloperTests/installed/run-linux.sh IMAGE optional2
 subscribers=${UDDL_TEST_SUBSCRIBERS:-0}
 [[ $subscribers == 0 || ( $subscribers == 1 && "$2" == optional2 ) ]] || exit 2
+[[ -z $log_case || $subscribers == 0 ]] || exit 2
 echo "BUILD $2 $revision $image"
 # Only the five pinned signed archives may supplement the tracked inputs.
 extra=()
 sources=()
-if [[ $subscribers == 1 ]]; then sources=(tests/UserDimensions.Ledger.Tests); fi
+if [[ $subscribers == 1 || -n $log_case ]]; then sources=(tests/UserDimensions.Ledger.Tests); fi
 if [[ -n $cache ]]; then
     pins=$(git show "$revision:tests/DeveloperTests/installed/mcp.sha512")
     while read -r digest file; do
@@ -82,7 +94,7 @@ git archive "${extra[@]}" "$revision" -- "${sources[@]}" src build scripts docs/
                 tests/DeveloperTests/installed/optional.c -L/data/package/managed \
                 -Wl,-rpath,/data/package/managed -l:libsqlite3-uddl.so -o client
             install -m 0755 client /data/client
-            if [[ "$5" == 1 ]]; then
+            if [[ "$5" == 1 || -n "$6" ]]; then
                 (
                     export HOME=/app/eventlog/home DOTNET_CLI_HOME=/app/eventlog/home
                     export NUGET_PACKAGES=/app/eventlog/packages DOTNET_NOLOGO=1 DOTNET_CLI_TELEMETRY_OPTOUT=1
@@ -93,6 +105,9 @@ git archive "${extra[@]}" "$revision" -- "${sources[@]}" src build scripts docs/
                 install -m 0644 observer/UserDimensions.Ledger.Tests.{dll,deps.json,runtimeconfig.json} /data/observer/
                 install -m 0644 /data/package/managed/{UserDimensions.Ledger,BouncyCastle.Cryptography,SharpCompress}.dll /data/observer/
                 cmp /data/package/managed/UserDimensions.Ledger.dll /data/observer/UserDimensions.Ledger.dll
+            fi
+            if [[ -n "$6" ]]; then
+                exec python3 -IBu tests/DeveloperTests/installed/optional.py registered-logs "$6"
             fi
             export UDDL_TEST_SUBSCRIBERS="$5"
             exec python3 -IBu tests/DeveloperTests/installed/optional.py "${1#optional}"
@@ -131,4 +146,4 @@ git archive "${extra[@]}" "$revision" -- "${sources[@]}" src build scripts docs/
         fi
         echo "SETUP $1"
         exec python3 -Iu tests/DeveloperTests/installed/scenario.py "$1"
-    ' test "$2" "${#extra[@]}" "$visibility" "$unsafe_case" "$subscribers"
+    ' test "$2" "${#extra[@]}" "$visibility" "$unsafe_case" "$subscribers" "$log_case"
