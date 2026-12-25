@@ -6,7 +6,7 @@ import time
 
 import owner_preflight as checks
 from owner_preflight import need
-from controller import client, message, ready
+from controller import client, message, ready, startup_remaining
 from runner import Lease as Installed, records, starts
 
 
@@ -96,7 +96,8 @@ class ReplayLease:
                                    r["event"] in ("EVENT_LOG_RESUMED", "COMPONENT_STARTED"))
 
     async def before_client(self, role):
-        need(role in ("hold", "recover") and role not in self.clients and self.proc.poll() is None,
+        need(role in ("hold", "recover", "control") and role not in self.clients
+             and not ({"recover", "control"} & self.clients.keys()) and self.proc.poll() is None,
              "unexpected native client")
         await self.verify_build()
         self.prior[role] = starts(await self.read(records, self.root / "eventlog"))
@@ -122,11 +123,19 @@ class ReplayLease:
             need(location == self.location, "location changed")
 
     async def verify_fresh_read(self, position, rid):
-        async with client(self, "recover") as (actor, deadline):
-            need(await message(actor, timeout=deadline - time.perf_counter()) == "opened",
-                 "fresh OPEN after control")
+        # The original application has exited. Keep this new worker alive across
+        # the one exact projector-unavailable handshake, on its first OPEN clock.
+        async with client(self, "control") as (actor, deadline):
+            first = await message(actor, timeout=startup_remaining(deadline))
+            need(first in ("opened", "reconstruct"), "fresh OPEN after control")
             need(await ready(self, len(self.original_history) - 1, rid, startup_deadline=deadline)
                  == position, "control recovery position")
-            await self.require_client("recover", actor, position["generation"])
+            if first == "reconstruct":
+                need(await message(actor, "ready", timeout=startup_remaining(deadline)) == "opened",
+                     "control OPEN after readiness")
+                need(await ready(self, len(self.original_history) - 1, rid, startup_deadline=deadline)
+                     == position, "control post-OPEN position")
+            startup_remaining(deadline)
+            await self.require_client("control", actor, position["generation"])
             need(await message(actor, "verify") == "verified" and
                  await message(actor, "close") == "closed", "control projection")

@@ -246,14 +246,15 @@ class ServiceLog:
     segments: dict  # exact name -> (file identity, complete bytes)
 
 
-def segment(entry, previous, stable):
+def segment(entry, previous, second, closed):
     identity = inspect(entry)
     if previous is not None:
         need(identity == previous[0], "file changed")
     with entry.open("rb", buffering=0) as stream:
         st = os.fstat(stream.fileno())
         need(st.st_ino and (st.st_dev, st.st_ino) == identity, "file binding")
-        need(0 <= st.st_size <= 64 * 1024 * 1024, "file size")
+        limit = 64 * 1024 * 1024
+        need(0 <= st.st_size <= limit, "file size")
         # The live writer may append while we read. Capture only the measured
         # bytes, without reading ahead into a subsequent record.
         data = stream.read(st.st_size)
@@ -261,8 +262,22 @@ def segment(entry, previous, stable):
         if previous is not None:
             need(len(data) >= len(previous[1]), "shorter segment")
             need(data.startswith(previous[1]), "changed log prefix")
-        if stable:
+        if closed:
             need(os.fstat(stream.fileno()).st_size == len(data), "unstable segment")
+        elif second:
+            # Keep the first measured boundary complete even if a later LF
+            # arrives. Include exactly one measured suffix on this same handle.
+            # Further appends belong to the next collection after this cut.
+            need(not data or data.endswith(b"\n"), "partial log")
+            end = os.fstat(stream.fileno())
+            need((end.st_dev, end.st_ino) == identity, "file binding")
+            need(end.st_size >= len(data), "shorter segment")
+            need(end.st_size <= limit, "file size")
+            extra = end.st_size - len(data)
+            if extra:
+                suffix = stream.read(extra)
+                need(len(suffix) == extra, "file length changed")
+                data += suffix
         need(inspect(entry) == identity, "file changed")
     return identity, data
 
@@ -271,7 +286,7 @@ def invalid_constant(_):
     raise ValueError("non-JSON constant")
 
 
-def service_rows(log, previous=None, stable=False):
+def service_rows(log, previous=None, *, second=False, closed=False):
     directory = inspect(log, True)
     if previous is not None:
         need(directory == previous.directory, "file changed")
@@ -282,7 +297,7 @@ def service_rows(log, previous=None, stable=False):
         if not entry.name.casefold().endswith(".jsonl"):
             continue
         need(entry.name not in segments, "ambiguous segment")
-        item = segment(entry, prior.get(entry.name), stable)
+        item = segment(entry, prior.get(entry.name), second, closed)
         segments[entry.name] = item
         lines = item[1]
         need(not lines or lines.endswith(b"\n"), "partial log")
@@ -295,7 +310,7 @@ def service_rows(log, previous=None, stable=False):
             need(isinstance(row, dict), "invalid log record")
             rows.append(row)
     need(prior.keys() <= segments.keys(), "missing log segment")
-    if stable:
+    if second or closed:
         current = {p.name: inspect(p) for p in log.iterdir() if p.name.casefold().endswith(".jsonl")}
         need(current == {name: item[0] for name, item in segments.items()}, "segment inventory")
     need(inspect(log, True) == directory, "file changed")
@@ -374,8 +389,8 @@ def settled(fixture, target, cut, evidence, progress, restart, previous=None, cl
     # The initial live cut must already prove settlement. Only after it passes
     # collect once more for concurrent append/rotation. Never wait for evidence.
     # After confirmed exit, take one final stable cut including all suffixes.
-    for stable in ((True,) if closed else (False, True)):
-        rows, previous = service_rows(log, previous, stable)
+    for second in ((False,) if closed else (False, True)):
+        rows, previous = service_rows(log, previous, second=second, closed=closed)
         original_checkpoint(rows, identity, cut, evidence.location, progress)
         completed = completion(rows, identity, cut, evidence.location, restart.writer)
         settlement_order(rows, identity, cut, evidence.location, restart, completed)

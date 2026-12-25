@@ -9,7 +9,8 @@
 int wmain(int argc, wchar_t **argv) {
     CHECK(argc == 4);
     int recovery = !wcscmp(argv[2], L"recover");
-    CHECK(recovery || !wcscmp(argv[2], L"hold"));
+    int control = !wcscmp(argv[2], L"control");
+    CHECK(recovery || control || !wcscmp(argv[2], L"hold"));
     wchar_t module[32768];
     HMODULE loaded = GetModuleHandleW(L"sqlite3.dll");
     CHECK(loaded != NULL);
@@ -24,11 +25,11 @@ int wmain(int argc, wchar_t **argv) {
        context alive while the supervisor checks the original request. */
     sqlite3 *db = NULL;
     int rc = first_open(path, &db, SQLITE_OPEN_READWRITE);
-    if (rc == SQLITE_BUSY || (!recovery && rc == SQLITE_CANTOPEN)) {
+    if ((!control && rc == SQLITE_BUSY) || (!recovery && rc == SQLITE_CANTOPEN)) {
         if (rc == SQLITE_BUSY) {
             result(db, rc, SQLITE_BUSY, "REPLAY_IN_PROGRESS");
         } else {
-            /* Only the initial hold may await restoration of its verified predecessor.
+            /* The initial hold and separate control reader may await projector readiness.
                Keep the application worker and the original OPEN clock alive. */
             result(db, rc, SQLITE_CANTOPEN, "PROJECTOR_UNAVAILABLE");
             CHECK(strcmp(sqlite3_errmsg(db), "UDDL: PROJECTOR_UNAVAILABLE. Close the failed handle and "
@@ -44,7 +45,7 @@ int wmain(int argc, wchar_t **argv) {
     puts("opened");
     expect("verify\n");
     finish(prepare(db), 0, 6);
-    if (!recovery) {
+    if (!recovery && !control) {
         sqlite3_stmt *old = prepare(db);
         puts("prepared");
         expect("retire\n");
