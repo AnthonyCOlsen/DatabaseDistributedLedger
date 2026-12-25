@@ -66,6 +66,12 @@ async def exchange(lease, host, actor, original, prior, case, route):
     return replay, None, None
 
 
+async def check_settlement(lease, cut, evidence, progress, *, closed=False):
+    # Publish the new snapshot only after the bounded worker has succeeded.
+    lease.recovery_log = await lease.read(settled, lease.fixture, lease.target, cut, evidence,
+                                          progress, lease.restart, lease.recovery_log, closed)
+
+
 async def before_recovery_open(lease, cut, evidence):
     state = await manage(lease, "status", "--replay-id", cut.replay)
     projection, lookup = state["projection"], state["replay_lookup"]
@@ -76,7 +82,7 @@ async def before_recovery_open(lease, cut, evidence):
         need(projection["read_gate"]["state"] == "open" and projection["state"] == "ready" and
              item["result_generation"] == projection["generation"] == cut.generation,
              "completion before confirmed recovery")
-        await lease.read(settled, lease.fixture, lease.target, cut, evidence, projection["applied_checkpoint"], lease.restart)
+        await check_settlement(lease, cut, evidence, projection["applied_checkpoint"])
         return True
     need(projection["read_gate"]["state"] == "blocked" and projection["state"] != "ready"
          and projection["generation"] is None and item["result_generation"] is None, "early admission")
@@ -89,7 +95,7 @@ async def open_actor(lease, actor, startup, history, replay=None, cut=None, evid
     need(not cut or completed or first == "reconstruct", "unconfirmed recovery ordering")
     position = await ready(lease, len(history) - 1, replay, startup_deadline=startup)
     if cut:
-        await lease.read(settled, lease.fixture, lease.target, cut, evidence, position, lease.restart)
+        await check_settlement(lease, cut, evidence, position)
     if first == "reconstruct":
         need(await message(actor, "ready", timeout=startup_remaining(startup)) == "opened", "fresh OPEN")
     await lease.require_client("recover" if cut else "hold", actor, position["generation"])
@@ -136,13 +142,14 @@ async def trial(lease, case):
         async with foreground(lease, route, armed=False) as second:
             need(second.child is not first.child and second.control is None, "restart scope")
             lease.restart = restart_baseline(cut, lease.service_writer, lease.service_start)
+            lease.recovery_log = None
             completed = await before_recovery_open(lease, cut, evidence)
             async with client(lease, "recover") as (actor, startup):
                 recovered = await open_actor(lease, actor, startup, history, rid, cut, evidence, completed)
                 need(recovered["history_revision"] == original["history_revision"] and
                      await lease.read(inventory, lease.root, True) == evidence.candidate, "replacement changed")
                 await finish(actor, "close")
-        await lease.read(settled, lease.fixture, lease.target, cut, evidence, recovered, lease.restart)
+        await check_settlement(lease, cut, evidence, recovered, closed=True)
         need(await lease.read(inventory, lease.root, False) == evidence.candidate
              and await lease.verified_history() == history and await lease.read(check_route, lease) == route,
              "post-recovery continuity")
