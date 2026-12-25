@@ -19,23 +19,20 @@ may become visible later. **The signed history is the source of truth.**
 
 ## Current status
 
-**2026-12-21** · [Source through PR #76](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/tree/f53f751dfe3f1a736d0c7472037e20bea15bc0f0)
+**2026-12-24** · [Step 3 accepted revision `d3d01715`](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/tree/d3d01715a24de7be49102c8ad52d8a6931e865b6)
 
 | Component | What works and what remains open | Evidence |
 | --- | --- | --- |
 | Standalone signed ledger · Step 1 | Accepted on Windows 11 on 2026-11-18 for the recorded revision. A later Windows fix distinguishes an absent service from an inconclusive status check. | [QA-016](docs/qa/reports/qa016/QA016_REPORT.md) · [Windows regression](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/pull/76) |
 | SQLite interception · Step 2 | Implemented in the maintained SQLite fork. Installed Linux tests matched committed changes to signed blocks and acknowledgments. Formal acceptance remains separate. | [Implementation guide](docs/development/UDDL_STEP2_IMPLEMENTATION_GUIDE.md) · [Publication checks](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/pull/74) |
-| WAL projection and replay · Step 3 | The standard Linux package uses SQLite write-ahead logging (WAL). Fresh installs demonstrated restart and replay of one database while another stayed readable. Full Step 3 acceptance remains open. | [Linux package](build/installation/package-linux.sh) · [Installed checks](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/pull/74) |
+| WAL projection and replay · Step 3 | **Development and testing complete within the accepted scope.** Linux x64 and Windows Server 2025 x64 passed the recorded checks. Two Windows WAL interruption cases remain deferred. | [Acceptance and evidence](docs/qa/QA_TEST_PLAN.md#33-step-3-acceptance) |
 | Peer synchronization · Step 4 | Planned. Today, operators can transfer signed blocks by export and import. Automatic peer discovery, reconciliation and repair are future work. | [SQLite plan](docs/architecture/SQLite_Architecture_and_Implementation_Plan.md) |
-| Read-only MCP adapter | Optional local integration tested on Linux x64 with an existing projection and synthetic data. Windows support and production deployment remain unverified. | [Adapter guide](tools/ai/uddl-mcp/README.md) · [Fixture results](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/pull/74) |
-| Shared MCP and telemetry · Step 4 | Planned after Step 3 testing and repairs. One optional server per computer serves multiple clients and registered databases. | [Part 4 plan](docs/architecture/UDDL_STEP4_MCP_AND_TELEMETRY.md) |
+| Read-only MCP adapter | Installed tests on Linux x64 and Windows Server 2025 x64 verified typed reads and write refusal with synthetic data. Production deployment remains unverified. | [Adapter guide](tools/ai/uddl-mcp/README.md) · [Linux](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/pull/122) · [Windows](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/actions/runs/51699870332/job/159818442157) |
+| Shared MCP and telemetry · Step 4 | Planned. One optional server per computer will serve multiple clients and registered databases. | [Part 4 plan](docs/architecture/UDDL_STEP4_MCP_AND_TELEMETRY.md) |
 
-The installed WAL tests covered fresh installations with separate service and reader
-accounts. [PR #73](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/pull/73)
-describes the limits on existing installations and shared accounts. The
-Windows checks in [PR #76](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/pull/76)
-covered the managed standalone regression suite. Windows WAL and MCP still
-need separate qualification.
+Windows passed recovery checks on both sides of **image replacement** during full replay.
+The two deferred cases concern interruption immediately before and after SQLite
+`COMMIT` when an ordinary write-ahead log (WAL) append updates the existing image.
 
 **If a COMMIT times out, check the original request before attempting another
 write.** The [Step 3 preview](https://github.com/AnthonyCOlsen/DatabaseDistributedLedger/pull/62)
@@ -60,7 +57,7 @@ single bounded `SELECT` with typed parameters. It exposes no network listener
 or write tool.
 
 For a provisioned Linux x64 installation, configure the UDDL library, its
-digest and a healthy database as described in the [setup guide](tools/ai/uddl-mcp/README.md#build-and-run).
+digest and a healthy database as described in the [setup guide](tools/ai/uddl-mcp/README.md#linux-build-and-run).
 With the synthetic `samples` table in place, call `uddl_query` with these arguments.
 
 ```json
@@ -136,9 +133,7 @@ and the [authoritative documents](#authoritative-documents) for behavior.
 
 ## Step 3 implementation entry point
 
-Start with the [Step 3 implementation guide](docs/development/UDDL_STEP3_IMPLEMENTATION_GUIDE.md) for the implementation sequence, end-to-end integration checklist and links to controlling contracts.
-
-**Owner decision, 2026-12-10:** An Owner-issued standalone Step 3 task may proceed in its isolated public checkout under the scoped authorization in [AGENTS.md](AGENTS.md#owner-authorized-standalone-step-3-task-2026-12-10), without private Coordinator access. That decision concerns implementation authorization. Acceptance requires separate evidence. Step 4 peer networking remains outside scope.
+Use the [Step 3 implementation guide](docs/development/UDDL_STEP3_IMPLEMENTATION_GUIDE.md) to maintain the integration and trace its requirements. The [original assignment](AGENTS.md#owner-authorized-standalone-step-3-task-2026-12-10) is complete. See the [acceptance record](docs/qa/QA_TEST_PLAN.md#33-step-3-acceptance) for the tested revisions and limits.
 
 Read the [Technical Design](docs/architecture/Database_Distributed_Ledger_Technical_Design.md) for signed history, canonical ordering and relational semantics; [Management API §12.1](docs/architecture/Distributed_Ledger_Management_API_Specification.md#121-step-3-replay-and-public-interface-implementation-contract) for the selected CLI/configuration/JSON/native-error contract; and [SQLite Plan §§19.1–19.2](docs/architecture/SQLite_Architecture_and_Implementation_Plan.md#191-step-3-implementation-contract-and-engineering-qualification) for projector integration, lifecycle and qualification. See the [event log contract](docs/architecture/UDDL_EVENT_LOG_CONTRACT.md) for required diagnostic records and their interpretation.
 

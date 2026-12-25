@@ -1,8 +1,10 @@
 # Step 3 implementation guide
 
-This guide is the starting checklist for an authorized implementation of the UDDL ledger-to-SQLite projector. It organizes the architecture requirements and does not claim that Step 3 has been implemented or accepted. Section 7 records the Owner-approved end-to-end acceptance and publication-progress clarification.
+**Step 3 is complete within the scope the Owner accepted on 2026-12-24.** The [acceptance record](../qa/QA_TEST_PLAN.md#33-step-3-acceptance) identifies the tested revisions and the two deferred Windows WAL append interruption cases.
 
-Follow the scoped assignment and [AGENTS.md](../../AGENTS.md#owner-authorized-standalone-step-3-task-2026-12-10), including applicable nested instructions and [CONTRIBUTING.md](../../CONTRIBUTING.md). Record the starting revision and qualification platform. Use existing dependencies and supported native SQLite APIs. Step 4 peer networking, new public APIs/PRAGMAs, changes to signed Protocol 1.03 and unrelated product policies are outside this implementation scope.
+Use this guide for integration maintenance and regression review. The UDDL SQL Engine applies authenticated events and records progress in one transaction under Ledger’s control. Ordinary commits update the live projection through SQLite WAL. Full replay builds a private replacement, then drains and replaces the old image. These paths have distinct recovery boundaries. Section 7 records the end-to-end acceptance and publication-progress criteria.
+
+For authorized maintenance, follow [AGENTS.md](../../AGENTS.md), including applicable nested instructions and [CONTRIBUTING.md](../../CONTRIBUTING.md). Record the starting revision and qualification platform. Use existing dependencies and supported native SQLite APIs. Step 4 peer networking, new public APIs/PRAGMAs, changes to signed Protocol 1.03 and unrelated product policies are outside this implementation scope.
 
 ## Read first
 
@@ -19,7 +21,7 @@ Resolve a genuine conflict against the owning specification and Owner decision b
 
 ## 1. Establish the existing integration boundaries
 
-Trace the current checkout's native open/prepare/step path, routing of authenticated database requests, frozen-intent custody, signed publication and projection/readiness refusal before replacing the Step 3 stubs. Use the current repository layout rather than old source paths in historical reports.
+Trace the current checkout's native open/prepare/step path, routing of authenticated database requests, frozen-intent custody, signed publication and projection/readiness refusal when diagnosing a regression. Use the current repository layout rather than old source paths in historical reports.
 
 Preserve explicit per-call database path, request-bound database-key proof, Ledger ID and original identity/genesis/destination binding. Rely on the operator-secured machine for local IPC as specified in Management API section 0.6. For local peer identity, rely only on built-in OS and upstream SQLite checks where applicable. Neither side adds a UDDL peer identity test. Preserve exclusive local binding, normal/test isolation and canonical authority validation. Do not make a working projector depend on an unrelated client application or a usable SQL handle that reconstruction itself must first make available.
 
@@ -203,4 +205,4 @@ Fail installation for an invalid supplied manifest, missing required output from
 
 ## Maintaining this guide
 
-Keep this checklist aligned with the owning specifications as reviewed decisions and implementation progress change. Record as-built behavior and exact qualification evidence separately from requirements. After Step 3 is accepted, update this document into an as-built integration/maintenance guide or archive the implementation checklist under `docs/archive/development/`, updating README links and retaining its history. Do not leave a temporary implementation assignment active or relabel unrun requirements as completed.
+Keep this maintenance checklist aligned with the owning specifications as reviewed decisions and implementation progress change. Record as-built behavior and exact qualification evidence separately from requirements. Preserve historical results and identify unrun cases explicitly.
