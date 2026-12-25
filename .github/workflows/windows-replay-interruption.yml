@@ -372,11 +372,11 @@ jobs:
           }
           "START_TICK=$([Environment]::TickCount64)" >> $env:GITHUB_ENV
           # Fixed by independent review of the successful BEFORE job. No user-supplied proof.
-          $source = '4b52cb66c3c88ca1466181e0e4b0fed70a0f3c50'
-          $passed = '3548ff84fcc6035442a0a35b34b36cb33e135a23'
-          $workflow = '62164672f3213b633122a93c2b99a53fcdd182ce'
-          $run = '51719704537'
-          $job = '159883167723'
+          $source = '49652e7f7835264dbe9469e39961d5ea54baaccf'
+          $passed = 'b1a015c66f43973b810be8758cf221644903ee7d'
+          $workflow = '7d30ac8b77faf258a234cf7f07e7b5c15fcece1c'
+          $run = '51726261543'
+          $job = '159904516045'
           if ($source -cne $env:SOURCE_SHA -or $passed -cnotmatch '^[0-9a-f]{40}$' -or
               $workflow -cnotmatch '^[0-9a-f]{40}$' -or $run -cnotmatch '^[1-9][0-9]*$' -or
               $job -cnotmatch '^[1-9][0-9]*$') { throw 'HOLD missing BEFORE review' }
