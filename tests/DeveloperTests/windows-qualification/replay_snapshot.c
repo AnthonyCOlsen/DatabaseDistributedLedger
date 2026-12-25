@@ -24,8 +24,16 @@ int wmain(int argc, wchar_t **argv) {
        context alive while the supervisor checks the original request. */
     sqlite3 *db = NULL;
     int rc = first_open(path, &db, SQLITE_OPEN_READWRITE);
-    if (rc == SQLITE_BUSY) {
-        result(db, rc, SQLITE_BUSY, "REPLAY_IN_PROGRESS");
+    if (rc == SQLITE_BUSY || (!recovery && rc == SQLITE_CANTOPEN)) {
+        if (rc == SQLITE_BUSY) {
+            result(db, rc, SQLITE_BUSY, "REPLAY_IN_PROGRESS");
+        } else {
+            /* Only the initial hold may await restoration of its verified predecessor.
+               Keep the application worker and the original OPEN clock alive. */
+            result(db, rc, SQLITE_CANTOPEN, "PROJECTOR_UNAVAILABLE");
+            CHECK(strcmp(sqlite3_errmsg(db), "UDDL: PROJECTOR_UNAVAILABLE. Close the failed handle and "
+                         "open a fresh connection when the projection is ready.") == 0);
+        }
         CHECK(sqlite3_close(db) == SQLITE_OK);
         puts("reconstruct");
         expect("ready\n");
