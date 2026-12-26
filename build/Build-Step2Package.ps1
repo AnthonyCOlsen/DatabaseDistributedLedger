@@ -4,7 +4,8 @@
 param(
     [Parameter(Mandatory=$true)][string] $OutputRoot,
     [Parameter(Mandatory=$true)][string] $DotnetHostPack,
-    [switch] $RegisteredWindowsWal
+    [switch] $RegisteredWindowsWal,
+    [ValidateNotNullOrEmpty()][string] $DotnetExecutable
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -15,6 +16,21 @@ function Get-AbsolutePath([string] $Value) {
         throw 'Use an absolute local drive path without quotes or newlines.'
     }
     return [IO.Path]::GetFullPath($Value).TrimEnd('\')
+}
+function Resolve-DotnetExecutable([string] $ExplicitPath) {
+    if (!$ExplicitPath) {
+        $hosts = @(Get-Command dotnet.exe -CommandType Application -ErrorAction Stop |
+            Select-Object -ExpandProperty Source -Unique)
+        if ($hosts.Count -ne 1) {
+            throw 'Expected one dotnet.exe. Specify -DotnetExecutable with the absolute path used for restore.'
+        }
+        $ExplicitPath = $hosts[0]
+    }
+    $exe = Get-AbsolutePath $ExplicitPath
+    if ([IO.Path]::GetFileName($exe) -ine 'dotnet.exe' -or !(Test-Path -LiteralPath $exe -PathType Leaf)) {
+        throw 'Expected an existing dotnet.exe file.'
+    }
+    return $exe
 }
 function Assert-Unredirected([string] $Value) {
     $cursor = $Value
@@ -149,7 +165,7 @@ foreach ($project in @('UserDimensions.Ledger', 'ledgerctl')) {
 $cl = (Get-Command cl.exe -CommandType Application -ErrorAction Stop).Source
 $link = (Get-Command link.exe -CommandType Application -ErrorAction Stop).Source
 $nmake = (Get-Command nmake.exe -CommandType Application -ErrorAction Stop).Source
-$dotnet = (Get-Command dotnet.exe -CommandType Application -ErrorAction Stop).Source
+$dotnet = Resolve-DotnetExecutable $DotnetExecutable
 $native = Join-Path $OutputRoot 'native'
 $managed = Join-Path $OutputRoot 'managed'
 $package = Join-Path $OutputRoot 'package'
