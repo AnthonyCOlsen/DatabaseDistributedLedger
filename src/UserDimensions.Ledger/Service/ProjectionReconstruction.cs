@@ -5,12 +5,23 @@ namespace UserDimensions.Ledger;
 internal sealed class ProjectionApplicationContext(Func<bool>? exitObserved = null, Func<bool>? transportAlive = null)
 {
     private int disconnected;
+    private ProjectionChange? observed;
+    internal void Watch(ProjectionChange signal)
+    {
+        // Pair full fences with Disconnect so the two reads cannot both miss.
+        Interlocked.Exchange(ref observed, signal);
+        if (Volatile.Read(ref disconnected) != 0) signal.Invalidate();
+    }
     internal bool Connected => Volatile.Read(ref disconnected) == 0 && (transportAlive?.Invoke() ?? true);
     private readonly CancellationTokenSource lost = new();
     internal CancellationToken Lost => lost.Token;
     internal void Disconnect()
     {
-        if (Interlocked.Exchange(ref disconnected, 1) == 0) lost.Cancel();
+        if (Interlocked.Exchange(ref disconnected, 1) == 0)
+        {
+            Volatile.Read(ref observed)?.Invalidate();
+            lost.Cancel();
+        }
     }
     internal bool ExitConfirmed => !Connected && exitObserved?.Invoke() == true;
 }
@@ -33,6 +44,21 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
     }
 #endif
     private readonly object sync = new();
+    private ProjectionChange? observed;
+
+    // Called only for an already requested status with an attached consumer.
+    // No transport check, storage access or wait for transition ownership.
+    internal ProjectionChange? TrackSample()
+    {
+        if (!Monitor.TryEnter(sync)) return null;
+        try
+        {
+            if (observed is null || observed.Changed) observed = new();
+            (active?.Context ?? installedOwner)?.Watch(observed);
+            return observed;
+        }
+        finally { Monitor.Exit(sync); }
+    }
     private readonly ProjectionGenerationGate admission = new();
     private readonly HashSet<ProjectionReadiness.Subscription> readers = new();
 #if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
@@ -162,6 +188,7 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
             {
                 if (done) return;
                 done = true;
+                parent.observed?.Invalidate();
                 parent.draining = false;
             }
         }
@@ -180,6 +207,7 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
 #if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
             Push.Change(default);
 #endif
+            observed?.Invalidate();
             foreach (var reader in readers) reader.Revoke(reason);
             readers.Clear();
             latestApplied = long.MinValue;
@@ -192,7 +220,17 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
     private bool replayFenced;
     // Target-local transition ownership, not a monitor held across logger I/O.
     // A logging failure leaves admission closed for this coordinator incarnation.
-    private bool diagnosticTransition;
+    // Entry and exit can both supersede the last sample (including a
+    // concurrent status captured while evidence was still being settled).
+    private bool diagnosticTransition
+    {
+        get;
+        set
+        {
+            observed?.Invalidate();
+            field = value;
+        }
+    }
     private EventLogFailure? diagnosticFailure;
     private long reconciliationEpoch;
 
@@ -736,6 +774,7 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
             RequireActive(attempt);
             Errors.Require(!attempt.WriterActive, "PROJECTOR_OWNERSHIP_UNRESOLVED", 4,
                 "The original writer has not released its resources.");
+            observed?.Invalidate();
             admission.Fail(attempt.Rebuild);
             active = null;
         }
@@ -775,6 +814,7 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
             Errors.Require(terminal.State == "failed" && !attempt.HasAdmittedWriter && !attempt.WriterActive &&
                 attempt.WhenDrained.IsCompletedSuccessfully, "PROJECTION_RECOVERY_REQUIRED", 4,
                 "The original failed replay still has unresolved writer effects.");
+            observed?.Invalidate();
             admission.Fail(attempt.Rebuild);
             active = null;
         }

@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using UserDimensions.Ledger;
 
+if (args is ["--projection-observations"]) return Tests.ProjectionObservations();
 if (args is ["--registration-observations"]) return Tests.RegistrationObservations();
 if (args is ["--installed-logs", ..])
 {

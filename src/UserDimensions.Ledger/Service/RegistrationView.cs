@@ -15,8 +15,21 @@ internal sealed record RegistrationSnapshot(Guid HostRun, Guid Feed, long Revisi
 // registration records, file paths or a callback into service operations.
 internal sealed class RegistrationView
 {
-    private RegistrationSnapshot? current;
-    internal RegistrationSnapshot? Current => Volatile.Read(ref current);
+    private sealed record Publication(RegistrationSnapshot Snapshot,
+        Dictionary<RegistrationSelection, ProjectionSamples> Sources);
+    private Publication? current;
+    internal RegistrationSnapshot? Current => Volatile.Read(ref current)?.Snapshot;
+
+    // Require the same inventory at selection and read. A retained sample
+    // can be displayed only as historical after its worker or feed ends.
+    internal ProjectionReading? LastProjection(RegistrationSnapshot snapshot, RegistrationSelection selection)
+    {
+        var publication = Volatile.Read(ref current);
+        if (publication is null || !ReferenceEquals(snapshot, publication.Snapshot) ||
+            !publication.Sources.TryGetValue(selection, out var source)) return null;
+        var sample = source.Last;
+        return IsCurrent(snapshot) ? sample : null;
+    }
 
     // Compare against this source, not a revision from another run/feed.
     internal bool IsCurrent(RegistrationSnapshot? snapshot) =>
@@ -28,7 +41,7 @@ internal sealed class RegistrationView
         internal RegistrationView View { get; } = new();
         private Dictionary<MutationDatabaseRegistration, RegistrationSelection> bindings =
             new(ReferenceEqualityComparer.Instance);
-        private long revision, ordinal;
+        private long revision, ordinal, worker;
         private bool closed;
 
         // Owner side only, serialized with publication. A late observation
@@ -40,11 +53,13 @@ internal sealed class RegistrationView
         // catalog (at most MaxContexts entries) is supplied. A worker reopen
         // reuses its registration object. A replacement gets a fresh identity
         // even if the path and the entire value compare equal.
-        internal void Publish(IEnumerable<MutationDatabaseRegistration> registrations, DateTimeOffset observedAt)
+        internal void Publish(IEnumerable<MutationDatabaseRegistration> registrations, DateTimeOffset observedAt,
+            Func<MutationDatabaseRegistration, RegistrationSelection, long, ProjectionSamples?>? attach = null)
         {
             if (closed) return;
             var next = new Dictionary<MutationDatabaseRegistration, RegistrationSelection>(
                 ReferenceEqualityComparer.Instance);
+            var sources = new Dictionary<RegistrationSelection, ProjectionSamples>();
             var rows = ImmutableArray.CreateBuilder<RegistrationSelection>();
             foreach (var registration in registrations)
             {
@@ -56,10 +71,13 @@ internal sealed class RegistrationView
                     Close();
                     return;
                 }
+                if (attach?.Invoke(registration, selection, ++worker) is { } source && source.Selection == selection)
+                    sources.Add(selection, source);
                 rows.Add(selection);
             }
             bindings = next;
-            Volatile.Write(ref View.current, new(hostRun, feed, ++revision, observedAt, rows.ToImmutable()));
+            var snapshot = new RegistrationSnapshot(hostRun, feed, ++revision, observedAt, rows.ToImmutable());
+            Volatile.Write(ref View.current, new Publication(snapshot, sources));
         }
 
         internal void Close()
