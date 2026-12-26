@@ -8,6 +8,15 @@ A single optional dashboard inside the Ledger Service covers all its physical da
 
 Serve packaged HTML, CSS, JavaScript and other local assets from a separate ASP.NET Core Kestrel endpoint. The browser needs no Internet access. Use read-only JSON snapshots and server-sent events (SSE). Make the port configurable. `http://localhost:8787` is an example. Use the four local [Dashboard management commands](Distributed_Ledger_Management_API_Specification.md#19-step-4-local-dashboard-management) to control delivery and report its state, effective URL and failures even when the page cannot load. The dashboard-capable host keeps a dedicated service-wide control channel available independently of the web listener and database registrations. The browser remains read-only.
 
+**Dashboard settings.** On Windows and Linux, the dashboard-capable host reads one optional, service-wide JSON file beside the selected Ledger Service registry. Append `.dashboard.json` to the registry filename. For `registry.json`, the operator edits `registry.json.dashboard.json` using existing OS permissions. Environment variables do not override these settings. A missing file uses both defaults. An omitted field uses its own default.
+
+| Field | Default | When it takes effect |
+| --- | --- | --- |
+| `port` (integer 1 through 65535) | `8787` | At the next Dashboard activation, including a restart of delivery. Editing the file leaves a running listener unchanged. |
+| `autostart` (boolean) | `false` | At the next Ledger Service startup. An explicit Dashboard `start` or `restart` still works with autostart off. |
+
+If the file is unreadable or invalid, keep Ledger running and report the Dashboard failure through `ledgerctl service dashboard status`. Do not substitute defaults for invalid settings. Dashboard commands never create or rewrite this file.
+
 **Local access.** Keep the dashboard disabled unless selected. Bind explicitly to loopback and never widen the listener after a bind failure. A browser must be able to reach loopback in the listener's network namespace. In Docker, a host browser and a container usually have different loopbacks. Publishing a port alone does not make a container's loopback listener reachable from the host. Headless operation needs no viewer. Access across network namespaces, remote viewing and administrative controls require separate decisions. The dashboard makes no firewall or OS account changes.
 
 Package the dashboard separately from the dependencies required for normal Ledger and CLI startup. Both must work without web assets or an ASP.NET Core runtime.
