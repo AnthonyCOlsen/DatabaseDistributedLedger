@@ -12,6 +12,10 @@ Serve packaged HTML, CSS, JavaScript and other local assets from a separate ASP.
 
 Package the dashboard separately from the dependencies required for normal Ledger and CLI startup. Both must work without web assets or an ASP.NET Core runtime.
 
+**Optional service host.** The dashboard-capable host uses the same Ledger implementation as the standard host and bundles the required web runtime. Prefer a self-contained package for each supported platform. This avoids a machine-wide ASP.NET Core installation, but increases package size and makes the distributor responsible for shipping runtime updates. The standard Ledger and CLI packages remain unchanged.
+
+Adding or removing dashboard capability may require one normal Ledger Service restart per switch. Validate the target package and runtime compatibility before stopping the current host. If validation fails, report the failure and leave the current host running. Retain the standard host for operator-directed recovery. Never switch hosts automatically or allow two hosts to own the same installation. Both hosts preserve existing authorization and recovery rules. Once the dashboard-capable host is running, starting, stopping or restarting the dashboard leaves Ledger running.
+
 The module owns its listener, workers and subscriptions. It can start and stop independently. On stop, refuse new viewers, unsubscribe, drain or cancel within bounds, and release owned resources. Report incomplete cleanup accurately. A missing module, unavailable port, malformed dashboard setting or slow client must leave Ledger, its normal endpoints and other optional components operational. The embedded design shares process-wide crashes and resource exhaustion.
 
 ## 2. Passive observations and registration selection
