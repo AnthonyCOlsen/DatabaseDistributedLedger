@@ -40,7 +40,7 @@ $old = $env:NUGET_HTTP_CACHE_PATH, $env:NUGET_SCRATCH
 Push-Location $root
 try {
     $sdk = dotnet --version
-    if ($LASTEXITCODE -or $sdk -cne '10.0.403') { throw 'Unverified Dashboard packaging SDK' }
+    if ($LASTEXITCODE -or $sdk -cnotmatch '^(10\.0\.4(0[3-9]|[1-9][0-9])|11\.0\.101)$') { throw 'Unverified Dashboard packaging SDK' }
     New-Item -ItemType Directory -Path $Stage | Out-Null
     $env:NUGET_HTTP_CACHE_PATH = "$Stage/http"
     $env:NUGET_SCRATCH = "$Stage/temp"
@@ -54,8 +54,18 @@ try {
         $lock.dependencies["net10.0/$rid"] = [ordered]@{}
         $lock | ConvertTo-Json -Depth 40 | Set-Content -LiteralPath "$Stage/$name.lock.json" -Encoding utf8NoBOM
     }
-    '<Project><PropertyGroup><NuGetLockFilePath>$(MSBuildThisFileDirectory)$(MSBuildProjectName).lock.json</NuGetLockFilePath></PropertyGroup></Project>' |
-        Set-Content -LiteralPath "$Stage/locks.targets"
+    # An installed matching host pack suppresses the SDK's download. Still require
+    # the pinned archive and publish from the template verified below.
+    @'
+<Project>
+  <PropertyGroup>
+    <NuGetLockFilePath>$(MSBuildThisFileDirectory)$(MSBuildProjectName).lock.json</NuGetLockFilePath>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'UDDL.DashboardHost' And Exists('$(NetCoreTargetingPackRoot)/Microsoft.NETCore.App.Host.win-x64/$(RuntimeFrameworkVersion)')">
+    <PackageDownload Include="Microsoft.NETCore.App.Host.win-x64" Version="[$(RuntimeFrameworkVersion)]" />
+  </ItemGroup>
+</Project>
+'@ | Set-Content -LiteralPath "$Stage/locks.targets" -Encoding utf8NoBOM
     $opts = @("-p:RuntimeIdentifier=$rid", '-p:SelfContained=true', "-p:RuntimeFrameworkVersion=$version",
         '-p:DisableTransitiveFrameworkReferenceDownloads=true', "-p:CustomAfterMicrosoftCommonTargets=$Stage/locks.targets",
         "-p:ArtifactsPath=$Stage/artifacts", '-p:RestoreLockedMode=true', "-p:RestorePackagesPath=$Stage/packages")
@@ -78,6 +88,7 @@ try {
     if ($pending.Count) { throw 'Incomplete graph' }
     dotnet restore $entry --locked-mode --source $feed @opts
     if ($LASTEXITCODE) { throw 'Dashboard restore failed' }
+    $template = $null
     $runtimeFiles = @{}
     foreach ($id in $packs.Keys) {
         $lower = $id.ToLowerInvariant()
@@ -102,8 +113,9 @@ try {
             }
         } finally { $zip.Dispose() }
     }
+    if (!$template) { throw 'Missing verified application host' }
     $out = "$Stage/out"
-    dotnet publish $entry -c Release --no-restore --self-contained true -r $rid -o $out @opts
+    dotnet publish $entry -c Release --no-restore --self-contained true -r $rid -o $out "-p:AppHostSourcePath=$template" @opts
     if ($LASTEXITCODE) { throw 'Dashboard publish failed' }
     $bin = "$Stage/artifacts/bin/UDDL.DashboardHost/release_win-x64"
     $manifest = [ordered]@{}

@@ -1,4 +1,9 @@
-<Project>
+<Project InitialTargets="CheckUddlSdk">
+  <!-- global.json prefers a compatible 10.0 patch but cannot cap major roll-forward. -->
+  <Target Name="CheckUddlSdk">
+    <Error Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(NETCoreSdkVersion)', '^(10\.0\.4(0[3-9]|[1-9][0-9])|11\.0\.101)$'))"
+           Text="Unsupported SDK $(NETCoreSdkVersion). Use stable 10.0.403 through 10.0.499 or 11.0.101." />
+  </Target>
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>

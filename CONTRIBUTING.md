@@ -80,6 +80,16 @@ comments that merely repeat statements. Never commit real keys or generated
 instances. Use synthetic fixtures and isolated test roots. Review dependencies,
 licenses and security effects, including concurrency, native interop and recovery.
 
+## Managed build tooling
+
+Run from the checkout so [global.json](global.json) applies. Prefer a stable
+10.0.4xx SDK starting at 10.0.403. Visual Studio SDK 11.0.101 is also supported.
+The [SDK resolver](https://learn.microsoft.com/dotnet/core/tools/global-json)
+prefers the lowest compatible band and its newest patch. If it selects any
+other SDK, the build stops. Check `dotnet --version` and `dotnet --list-sdks`.
+The projects still target `net10.0`. Keep locked restores, the Windows Dashboard
+bundle's 10.0.16 runtime pins and existing CI qualification pins unchanged.
+
 ## Testing and review
 
 Use the [documented build/test commands](docs/development/REPOSITORY_LAYOUT.md#build-and-test).
