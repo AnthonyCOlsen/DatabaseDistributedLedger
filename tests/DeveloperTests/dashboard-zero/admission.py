@@ -1,0 +1,78 @@
+"""Static policy supplied only by a future reviewed approval mechanism."""
+import os, re, sys, subprocess as sp, shutil, hashlib
+from pathlib import Path
+from contracts import need,decode,digest
+
+PRODUCT='daeaa6dac58175932ed3a1f39d3cd191cbc3e253'
+PRODUCT_TREE='d618b8f456637942805f5d5c6e8f6461c6829952'
+REPO='AnthonyCOlsen/DatabaseDistributedLedger'
+FLOW='.github/workflows/dashboard-zero.yml'
+SUITE='tests/DeveloperTests/dashboard-zero/'
+FILES=('controller.py','contracts.py','browser.py','dom.js','roots.ps1','stage.ps1','export.py','admission.py')
+ASSET_PATH='src/UDDL.DashboardHost/Assets/'
+ASSET_ROWS="""8bba241e6f8b8b0de09ec06f253d2093aa1b79292a7d84b69a7bdd4ec2bb6dd7 f488397b344d9a7b83c9d713288828c817f07a04 2826 src/UDDL.DashboardHost/Assets/bootstrap.mjs
+76b962011da66a1c9deba9571a388fb3607d4ea29aa9f585f6ed5a7092021d26 8f3b68e6b3fc8fded794d0b9c119e23ac636236c 3435 src/UDDL.DashboardHost/Assets/client.mjs
+80143a43ce40fa364c36e698791483b9979999a79cfb76d9ee550fc77a75b64e b4def9be862d0f1c98cb1199bb59121206a2fbd5 2786 src/UDDL.DashboardHost/Assets/dashboard.css
+034523b6fd277dac5cb158f1ca4749a9b10fb3dff37d3e642330a7093040a6d9 00ae720c155ade4fd63a8af439607d2248241c1a 3836 src/UDDL.DashboardHost/Assets/index.html
+8bf1469132beed63734aabf3e3f68f6b69c31ee1306f5917e9777df72af2ecec dffa9a114fc1e2aa3bd2452f22a7a9243913d4e8 8180 src/UDDL.DashboardHost/Assets/receiver.mjs
+99eb8ca98b2a54de935a8c29a1fac777da316fa2a1c41cf713e1feec1cf42479 e5d0e2d3b6b750665274bc580d83f6705f83c2e0 1829 src/UDDL.DashboardHost/Assets/wire.mjs"""
+ASSETS={('' if name.endswith('/index.html') else name.split('/')[-1]):sha
+        for sha,oid,size,name in (line.split() for line in ASSET_ROWS.splitlines())}
+
+def admit(policy,env,verify):
+    # The external policy (not committed into its own hash domain) must be
+    # reviewed after the final harness merge. Nothing here grants permission.
+    # No runtime IDs, SIDs, credentials or user-supplied workflow inputs in static policy.
+    need(policy is not None and not set(policy).intersection(('sid','job','run','invocation')),'authority')
+    need(set(policy)==set(('commit tree workflow_sha256 scripts image route public_synthetic_authorized '
+        'locked_restore_authorized sdk runtime chrome chrome_version chrome_sha driver driver_version '
+        'driver_sha dotnet dotnet_sha pwsh pwsh_sha python python_sha').split()),'static-policy-shape')
+    need(os.environ['GITHUB_ACTOR']==os.environ['GITHUB_TRIGGERING_ACTOR']=='AnthonyCOlsen','actor')
+    need(all(env.values()) and env['GITHUB_REPOSITORY']==REPO and env['GITHUB_JOB']=='empty'
+        and env['GITHUB_SHA']==env['GITHUB_WORKFLOW_SHA']==policy['commit']
+        and env['GITHUB_WORKFLOW_REF']==REPO+'/'+FLOW+'@refs/heads/main'
+        and os.environ['GITHUB_REF']=='refs/heads/main' and os.environ['GITHUB_EVENT_NAME']=='workflow_dispatch'
+        and env['GITHUB_RUN_ATTEMPT']=='1' and re.fullmatch('[1-9][0-9]*',env['GITHUB_RUN_ID']) is not None
+        and env['RUNNER_ENVIRONMENT']=='github-hosted' and env['RUNNER_ARCH']=='X64'
+        and env['RUNNER_OS']=='Windows' and env['ImageOS']=='win25'
+        and env['ImageVersion']==policy['image'],'dispatch')
+    need(decode(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes()).get('inputs') in (None,{}),'inputs')
+    need(policy['route']=='public-synthetic' and policy['public_synthetic_authorized'] is True
+         and policy['locked_restore_authorized'] is True,'delivery-or-restore-unapproved')
+    root=Path(os.environ['GITHUB_WORKSPACE']).resolve(strict=True)
+    need(root==Path.cwd() and Path(__file__).resolve().parent==root/SUITE,'checkout')
+    def git(*args):
+        return sp.check_output(['git','--no-replace-objects',*args],cwd=root,timeout=15)
+    need(git('rev-parse','HEAD').decode().strip()==policy['commit'] and
+         git('rev-parse','HEAD^{tree}').decode().strip()==policy['tree'] and
+         git('rev-parse',PRODUCT+'^{tree}').decode().strip()==PRODUCT_TREE,'source')
+    git('merge-base','--is-ancestor',PRODUCT,'HEAD')
+    paths={FLOW:policy['workflow_sha256'],**{SUITE+f:policy['scripts'][f] for f in FILES}}
+    need(set(policy['scripts'])==set(FILES) and git('status','--porcelain')==b'','clean')
+    changes=git('diff','--no-renames','--name-status',PRODUCT,'HEAD').decode().splitlines()
+    need(sorted(changes)==sorted('A\t'+f for f in paths),'additions-only')
+    for name,h in paths.items():
+        b=git('cat-file','blob','HEAD:'+name)
+        need(git('ls-tree','HEAD','--',name).startswith(b'100644 blob ') and
+             verify(root/name,h).read_bytes()==b,'script-or-workflow')
+    need(len(ASSETS)==6,'asset-count')
+    for row in ASSET_ROWS.splitlines():
+        h,oid,size,name=row.split()
+        raw=git('cat-file','blob','HEAD:'+name)
+        need(name.startswith(ASSET_PATH) and git('rev-parse',PRODUCT+':'+name).decode().strip()==oid
+             and git('rev-parse','HEAD:'+name).decode().strip()==oid and b'\r' not in raw
+             and len(raw)==int(size) and hashlib.sha256(raw).hexdigest()==h
+             and verify(root/name,h).read_bytes()==raw,'asset-lf')
+    for tool in ('chrome','driver','dotnet','pwsh','python'):
+        verify(policy[tool],policy[tool+'_sha'])
+    need(Path(sys.executable).resolve()==Path(policy['python']) and sys.version_info>=(3,13)
+         and Path(shutil.which('dotnet.exe')).resolve()==Path(policy['dotnet']),'toolchain')
+    for path,h in policy['runtime'].items():
+        verify(path,h)
+    need(sys.version_info[:2]>=(3,13) and re.fullmatch(r'\d+\.\d+\.\d+\.\d+',policy['chrome_version']) is not None
+         and policy['chrome_version'].split('.')[:3]==policy['driver_version'].split('.')[:3],'pair')
+    sid=sp.check_output([policy['pwsh'],'-NoProfile','-NonInteractive','-Command',
+        '[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value'],timeout=10).decode().strip()
+    need(bool(re.fullmatch('S-1-[0-9]+(?:-[0-9]+)+',sid)),'existing-runner')
+    return dict(policy,sid=sid)
+
