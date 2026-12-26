@@ -676,4 +676,21 @@ The `ledgerctl` command names, UTF-8 JSON response envelopes, error codes, signe
 
 Windows 11 remains the initial required QA qualification. Tests for CLI contracts, crypto, protocol bytes and ordinary error handling should run unchanged on Linux/macOS when those platforms are qualified; filesystem failure injection may require platform adapters. Developers must document platform-specific source files, rationale, portability strategy and unverified limitations. This section introduces no new CLI options, signed protocol fields or platform certification claim.
 
+## 19. Step 4 local Dashboard management
+
+These finite commands control [Dashboard delivery](UDDL_STEP4_LEDGER_DASHBOARD.md#1-hosting-and-lifecycle) on the running local dashboard-capable Ledger Service. They never install or switch hosts, start or stop Ledger, or change MCP or telemetry. Persistent configuration selects autostart at host startup, off by default. An interactive command applies only to the current host lifetime and never rewrites configuration. With autostart off, an explicit start or restart selects delivery.
+
+| Exact command | Observable result |
+| --- | --- |
+| `ledgerctl service dashboard start` | Start delivery and confirm the listener is serving. Already running succeeds without a second listener. |
+| `ledgerctl service dashboard stop` | Stop accepting viewers, unsubscribe, drain or cancel within bounds and release the listener. Already inactive with cleanup complete succeeds without starting anything. |
+| `ledgerctl service dashboard restart` | Complete the stop before starting delivery. If cleanup is incomplete, report failure and do not start another listener. |
+| `ledgerctl service dashboard status` | Return the current observation without starting, stopping or probing the web listener. A successful observation can report a failed dashboard. |
+
+**Local scope.** Use a dedicated local Windows named pipe or Linux Unix-domain socket, separate from database IPC and the read-only browser endpoint. Bind to the selected local service scope and keep normal and disposable hosts separate. No remote target, HTTP control route or fallback to another host. Rely on operator-selected OS permissions without UDDL account or peer identity checks. Control works with zero registrations and takes no database path, database proof or registration. It cannot issue database operations. Existing database authentication, authorization and recovery rules are unchanged.
+
+**Bounded behavior.** Accept only the four forms above. Reject extra arguments or unknown verbs before any effect. Bound message sizes, concurrent work and the time allowed to connect, handle a request and drain. Serialize lifecycle changes without blocking Ledger work. Keep status available during transitions and after a web bind failure. Confirm a change only when its requested outcome is observed. Report incomplete cleanup explicitly and prevent a new listener until cleanup completes.
+
+**Results.** Use the finite UTF-8 JSON envelope and exit groups in §§2–3. For these commands, success returns `data.state`, `data.effective_url` and `data.failure`. Distinguish `disabled` (delivery has not been selected), `stopped`, `starting`, `running`, `stopping` and `failed`. Return the effective loopback URL only while serving and a bounded failure category when applicable. Use JSON null for either absent value. A failed command returns a nonzero exit and the failure in `error`, with the observed state in `error.details.state` when known. If the channel is unreachable or a reply is lost, report the control failure with `error.details.state` set to `unknown`. Never infer a successful stop or retry a change automatically. Use a fresh status request to observe the current state.
+
 END-OF-DOCUMENT: 2026-11-24-Distributed_Ledger_Management_API_Specification-v3
