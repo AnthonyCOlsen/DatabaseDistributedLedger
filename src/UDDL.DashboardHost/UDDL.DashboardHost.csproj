@@ -9,5 +9,9 @@
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <EmbeddedResource Include="Assets/index.html" LogicalName="Dashboard.index.html" />
     <EmbeddedResource Include="Assets/dashboard.css" LogicalName="Dashboard.dashboard.css" />
+    <EmbeddedResource Include="Assets/client.mjs" LogicalName="Dashboard.client.mjs" />
+    <EmbeddedResource Include="Assets/wire.mjs" LogicalName="Dashboard.wire.mjs" />
+    <EmbeddedResource Include="Assets/bootstrap.mjs" LogicalName="Dashboard.bootstrap.mjs" />
+    <EmbeddedResource Include="Assets/receiver.mjs" LogicalName="Dashboard.receiver.mjs" />
   </ItemGroup>
 </Project>

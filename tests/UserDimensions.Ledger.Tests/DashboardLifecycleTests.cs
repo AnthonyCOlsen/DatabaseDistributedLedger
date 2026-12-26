@@ -5,6 +5,16 @@ internal static partial class Tests
 {
     private sealed class SyntheticDashboard : IDashboardModule
     {
+        internal IDashboardActivation Reporter = null!;
+        internal Action<IDashboardActivation> Binding = report => report.ReportServing(8787);
+        internal Func<bool> Ready = null!;
+        internal SyntheticDashboard Bind(IDashboardActivation reporter, Func<bool> ready)
+        {
+            if (ready()) throw new InvalidOperationException("premature factory admission");
+            Ready = ready;
+            Reporter = reporter;
+            return this;
+        }
         internal readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource Draining = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal Action? OnStartupCancellation, OnDispose;
@@ -21,6 +31,7 @@ internal static partial class Tests
             if (OnStartupCancellation != null) cancellation.Register(OnStartupCancellation);
             Reader = reader;
             Queued = reader.Capture();
+            Binding(Reporter);
             Entered.SetResult();
             return StartGate;
         }
@@ -46,6 +57,7 @@ internal static partial class Tests
     internal static int DashboardLifecycle()
     {
         if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return 2;
+        CheckActivation().WaitAsync(TimeSpan.FromSeconds(30)).GetAwaiter().GetResult();
         CheckLifecycle().WaitAsync(TimeSpan.FromSeconds(30)).GetAwaiter().GetResult();
         Console.WriteLine("PASS synthetic Dashboard start, revoke, cleanup, replacement and shutdown");
         return 0;
@@ -62,7 +74,7 @@ internal static partial class Tests
         using var host = new MutationHost([]);
         var failure = new InvalidOperationException("synthetic start failure");
         var module = new SyntheticDashboard { StartGate = Task.FromException(failure) };
-        var owner = new DashboardCoordinator(host, () => module, TimeSpan.FromSeconds(10));
+        var owner = new DashboardCoordinator(host, (report, ready) => module.Bind(report, ready), TimeSpan.FromSeconds(10));
         var failed = await owner.StartAsync();
         Check(failed.Status == DashboardCoordinator.Result.Failed && failed.Failure == failure &&
             module is { Stops: 1, Disposals: 1, Revoked: true, Queued: null }, "partial start cleanup");
@@ -103,7 +115,7 @@ internal static partial class Tests
             StartGate = Task.FromException(failure),
             OnStartupCancellation = () => throw new InvalidOperationException("startup callback fault")
         };
-        var startupFault = new DashboardCoordinator(host, () => module, TimeSpan.FromSeconds(10));
+        var startupFault = new DashboardCoordinator(host, (report, ready) => module.Bind(report, ready), TimeSpan.FromSeconds(10));
         var fault = await startupFault.StartAsync();
         Check(fault.Status == DashboardCoordinator.Result.Failed && fault.Failure == failure &&
             fault.CleanupIncomplete && fault.StartupCallbackFault && module.Disposals == 1 &&
@@ -135,7 +147,7 @@ internal static partial class Tests
         Check(old.Rows.Length == 0 && (await owner.StartAsync()).Status == DashboardCoordinator.Result.Busy,
             "duplicate enable");
         var stopping = owner.StopAsync();
-        Check(module.Reader.Capture() is null && !stopping.IsCompleted, "stop raced startup");
+        Check(!module.Ready() && module.Reader.Capture() is null && !stopping.IsCompleted, "stop raced startup");
         start.SetResult();
         await module.Draining.Task;
         Check(module.Queued is null && (await owner.StopAsync(cancellation: new(true))) ==
@@ -155,7 +167,7 @@ internal static partial class Tests
         module.DisposeGate = drain.Task;
         var shutdown = owner.ShutdownAsync();
         await module.Draining.Task;
-        Check(!owner.IsActive(live.Activation) && module.Reader.Capture() is null &&
+        Check(!module.Ready() && !owner.IsActive(live.Activation) && module.Reader.Capture() is null &&
             (await owner.StartAsync()).Status == DashboardCoordinator.Result.Closed, "shutdown reopened");
         drain.SetResult();
         Check(await shutdown == DashboardCoordinator.Result.Stopped && module.Disposals == 1, "shutdown drain");
@@ -177,7 +189,7 @@ internal static partial class Tests
                 return callback.Task;
             }
         };
-        var faulted = new DashboardCoordinator(host, () => throwing, TimeSpan.FromSeconds(10),
+        var faulted = new DashboardCoordinator(host, (report, ready) => throwing.Bind(report, ready), TimeSpan.FromSeconds(10),
             (_, token) => trigger.Task.WaitAsync(token));
         var partial = faulted.StartAsync();
         await throwing.Draining.Task;
@@ -205,7 +217,7 @@ internal static partial class Tests
                 return stopReturned.Task;
             }
         };
-        var waiting = new DashboardCoordinator(host, () => late, TimeSpan.FromSeconds(10),
+        var waiting = new DashboardCoordinator(host, (report, ready) => late.Bind(report, ready), TimeSpan.FromSeconds(10),
             (_, token) => deadline.Task.WaitAsync(token));
         using var abandon = new CancellationTokenSource();
         var pending = waiting.StartAsync(abandon.Token);
@@ -229,7 +241,7 @@ internal static partial class Tests
             late.Stops == 1, "callback completion did not release ownership");
 
         module = new() { DisposeGate = Task.FromException(failure) };
-        var broken = new DashboardCoordinator(host, () => module, TimeSpan.FromSeconds(10));
+        var broken = new DashboardCoordinator(host, (report, ready) => module.Bind(report, ready), TimeSpan.FromSeconds(10));
         Check((await broken.StartAsync()).Status == DashboardCoordinator.Result.Started &&
             await broken.StopAsync() == DashboardCoordinator.Result.Incomplete &&
             (await broken.StartAsync()).Status == DashboardCoordinator.Result.Busy, "false cleanup success");

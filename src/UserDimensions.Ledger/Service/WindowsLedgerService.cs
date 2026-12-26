@@ -16,6 +16,7 @@ internal sealed class WindowsLedgerService
     private const uint AcceptStop = 1, AcceptShutdown = 4, SpecificError = 1066;
     private readonly string registry;
     private readonly bool provisionOnly;
+    private readonly DashboardBootstrap? dashboard;
     private readonly TextWriter stdout, stderr;
     private readonly CancellationTokenSource stop;
     private readonly object gate = new();
@@ -26,18 +27,21 @@ internal sealed class WindowsLedgerService
     private bool terminal;
     private int exitCode = 6, entered;
 
-    private WindowsLedgerService(string registry, TextWriter stdout, TextWriter stderr, CancellationToken externalStop, bool provisionOnly)
+    private WindowsLedgerService(string registry, TextWriter stdout, TextWriter stderr, CancellationToken externalStop, bool provisionOnly,
+        DashboardBootstrap? dashboard)
     {
         this.registry = registry; this.stdout = stdout; this.stderr = stderr;
         this.provisionOnly = provisionOnly;
+        this.dashboard = provisionOnly ? null : dashboard;
         stop = CancellationTokenSource.CreateLinkedTokenSource(externalStop);
         main = Main;
         handler = Control;
     }
 
-    internal static int Dispatch(string registry, TextWriter stdout, TextWriter stderr, CancellationToken externalStop, bool provisionOnly = false)
+    internal static int Dispatch(string registry, TextWriter stdout, TextWriter stderr, CancellationToken externalStop, bool provisionOnly = false,
+        DashboardBootstrap? dashboard = null)
     {
-        var service = new WindowsLedgerService(registry, stdout, stderr, externalStop, provisionOnly);
+        var service = new WindowsLedgerService(registry, stdout, stderr, externalStop, provisionOnly, dashboard);
         try
         {
             // StartServiceCtrlDispatcher must be reached before slow registry,
@@ -85,7 +89,7 @@ internal sealed class WindowsLedgerService
             else
             {
                 // An installed normal service cannot change role through its registry.
-                LedgerServiceManagement.RunWindows(registry, stdout, stderr, stop.Token, Ready, Progress, installed: true);
+                LedgerServiceManagement.RunWindows(registry, stdout, stderr, stop.Token, Ready, Progress, installed: true, dashboard: dashboard);
                 exitCode = 0;
             }
         }
