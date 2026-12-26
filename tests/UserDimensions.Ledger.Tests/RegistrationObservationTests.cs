@@ -34,6 +34,30 @@ internal static partial class Tests
         }
         catch (LedgerException e) when (e.Code == "SERVICE_BINDING_MISMATCH") { }
 
+        DashboardAttachment active;
+        using (var host = new MutationHost([north, south]))
+        {
+            var initialAttachment = host.TryAttachDashboard()!;
+            var initialReader = initialAttachment.Reader;
+            var snapshot = initialReader.Capture()!;
+            Require(host.TryAttachDashboard() is null && snapshot.Rows.Length == 2 &&
+                snapshot.Rows.All(row => row.LastObservation is null) &&
+                snapshot.Rows[0].Selection != snapshot.Rows[1].Selection, "attachment ownership or initial rows");
+            host.StopRegistrationObservations();
+            active = host.TryAttachDashboard()!;
+            initialAttachment.Dispose();
+            initialAttachment.Dispose();
+            var next = active.Reader.Capture()!;
+            Require(initialReader.Capture() is null && next.HostRun == snapshot.HostRun &&
+                next.Feed != snapshot.Feed && next.Rows.All(row => row.Selection.Feed == next.Feed),
+                "late release crossed feed lifetime");
+            active.Dispose();
+            Require(active.Reader.Capture() is null, "disposed attachment retained membership");
+            active = host.TryAttachDashboard()!;
+        }
+        Require(active.Reader.Capture() is null, "shutdown retained dashboard feed");
+        active.Dispose();
+
         RegistrationView detached;
         RegistrationSnapshot previous;
         using (var host = new MutationHost([north, south]))

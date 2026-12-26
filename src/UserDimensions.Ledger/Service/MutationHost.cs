@@ -57,6 +57,23 @@ internal sealed class MutationHost : IDisposable
     private Guid observationRun;
     private RegistrationView.Publisher? observations;
 
+    // One coordinator per host. Never take over an existing feed.
+    internal DashboardAttachment? TryAttachDashboard()
+    {
+        lock (gate)
+        {
+            if (stopped || observations is not null) return null;
+            var view = StartRegistrationObservations();
+            return new DashboardAttachment(view, () =>
+            {
+                lock (gate)
+                {
+                    if (ReferenceEquals(observations?.View, view)) DetachObservations();
+                }
+            });
+        }
+    }
+
     internal RegistrationView StartRegistrationObservations()
     {
         lock (gate)

@@ -88,8 +88,18 @@ internal static partial class Tests
         Require(observed.Freshness == ProjectionFreshness.ObservedOnly &&
             observed.Historical is { PendingByAge: null, PendingAuthorization: null, PendingDependencies: null },
             "nullable categories or observation label");
+        IDashboardObservations reader = new DashboardObservations(view);
+        var beforeDrain = reader.Capture()!;
         using (coordinator.BeginDrain())
         {
+            var duringDrain = reader.Capture()!;
+            var earlier = beforeDrain.Rows.Single(row => row.Selection == n).LastObservation!;
+            var later = duringDrain.Rows.Single(row => row.Selection == n).LastObservation!;
+            Require(beforeDrain.MembershipRevision == duringDrain.MembershipRevision &&
+                earlier.Freshness == ProjectionFreshness.ObservedOnly &&
+                later.Freshness == ProjectionFreshness.Invalidated &&
+                ReferenceEquals(earlier.Historical, later.Historical),
+                "snapshot missed freshness change without a new sample");
             var stale = view.LastProjection(catalog, n)!;
             Require(stale.Freshness == ProjectionFreshness.Invalidated &&
                 ReferenceEquals(stale.Historical, observed.Historical) && !coordinator.Observe().Ready,

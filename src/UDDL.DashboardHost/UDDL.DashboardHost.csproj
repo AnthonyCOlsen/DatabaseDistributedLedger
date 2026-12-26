@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>UDDL.DashboardHost</AssemblyName>
+    <PublishTrimmed>false</PublishTrimmed>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../UserDimensions.Ledger/UserDimensions.Ledger.csproj" />
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <EmbeddedResource Include="Assets/index.html" LogicalName="Dashboard.index.html" />
+    <EmbeddedResource Include="Assets/dashboard.css" LogicalName="Dashboard.dashboard.css" />
+  </ItemGroup>
+</Project>

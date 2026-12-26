@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Overview · UDDL Ledger Dashboard</title>
+  <link rel="stylesheet" href="dashboard.css">
+</head>
+<body>
+<a class="skip" href="#scope">Skip to registration</a>
+<header>
+  <div class="bar"><h1><span>UDDL</span> Ledger Dashboard</h1>
+    <p role="status" id="status">No observation feed connected</p></div>
+  <dl aria-label="Machine totals">
+    <div><dt>Registrations</dt><dd id="count">Unknown</dd></div>
+    <div><dt>Retained block copies</dt><dd>Unavailable</dd></div>
+    <div><dt>Live peers</dt><dd>Unavailable</dd></div>
+    <div><dt>MCP calls / hour</dt><dd>Unavailable</dd></div>
+  </dl>
+</header>
+<main>
+  <nav aria-label="Overview sections">
+    <a href="#scope">Overview</a><a href="#database">Databases</a>
+    <a href="#recent">Blocks</a><a href="#projection">Projection</a>
+    <a href="#reads">Read gate</a><a href="#availability">Diagnostics</a>
+  </nav>
+  <div class="workspace">
+    <section id="scope" tabindex="-1" aria-label="Selected scope">
+      <label for="database">Physical registration</label>
+      <select id="database" disabled><option value="">Observation unavailable</option></select>
+      <span id="membership">Membership time unknown</span>
+      <button disabled>Refresh</button>
+    </section>
+    <div class="pair">
+      <section id="activity">
+        <h2>Block activity <small>Last 60 s · blocks/s</small></h2>
+        <dl class="rates">
+          <div><dt>Created</dt><dd>Unavailable</dd></div>
+          <div><dt>Received</dt><dd>Unavailable</dd></div>
+          <div><dt>Verified</dt><dd>Unavailable</dd></div>
+        </dl>
+      </section>
+      <section id="projection">
+        <h2>Projection <small id="freshness">Unknown</small></h2>
+        <dl class="rates">
+          <div><dt>Applied events at sample</dt><dd id="applied">Unknown</dd></div>
+          <div><dt>Sample time</dt><dd id="observed">Unknown</dd></div>
+          <div><dt>Applied events/s · 60 s</dt><dd>Unavailable</dd></div>
+        </dl>
+        <p>Pending by age, authority and dependency unknown · Categories may overlap</p>
+      </section>
+    </div>
+    <section id="recent">
+      <div class="bar"><h2>Recent blocks</h2>
+        <span>Coverage and drops unknown</span><button disabled>Filter</button><button disabled>Pause scrolling</button></div>
+      <div class="scroll" tabindex="0" role="region" aria-label="Recent observations">
+        <table>
+          <thead><tr><th>Observed</th><th>Block</th><th>Origin</th><th>Kind</th><th>Block state</th><th>Projection</th></tr></thead>
+          <tbody><tr><td colspan="6">Block observations unavailable</td></tr></tbody>
+        </table>
+      </div>
+      <details><summary>Selected block</summary><p>No selection. Origin, sizes, verification and timeline unavailable.</p></details>
+    </section>
+    <section id="reads" class="bar"><h2>Read gate unknown</h2>
+      <span>Generation, checkpoint and last apply time unavailable</span></section>
+    <section id="availability">
+      <h2>Diagnostics <small>Service state unknown</small></h2>
+      <dl>
+        <div><dt>Peer discovery</dt><dd>Unavailable</dd></div>
+        <div><dt>Network transfers</dt><dd>Unavailable</dd></div>
+        <div><dt>MCP activity</dt><dd>Unavailable</dd></div>
+        <div><dt>AI telemetry</dt><dd id="telemetry">Unavailable</dd></div>
+      </dl>
+    </section>
+  </div>
+</main>
+</body>
+</html>
