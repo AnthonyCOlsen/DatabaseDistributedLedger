@@ -117,5 +117,10 @@ or establish a link between unrelated observations.
 
 The shared transport, registration selector, tool schemas, resource and
 shutdown limits, packaging and telemetry ingestion remain open for Owner
-review. Other client trials and optional dashboards are future possibilities only.
+review. Other client trials remain future possibilities.
 Any scope addition requires explicit Owner approval.
+
+The optional [UDDL Ledger Dashboard](UDDL_STEP4_LEDGER_DASHBOARD.md) shares
+read-only operational observations with MCP. Neither module requires the
+other. The dashboard can display available telemetry through a separate
+read-only reporting interface without generating MCP tool calls.

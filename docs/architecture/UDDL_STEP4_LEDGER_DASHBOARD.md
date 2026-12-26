@@ -1,0 +1,101 @@
+# Step 4 | Optional UDDL Ledger Dashboard
+
+**Step 4 design approved December 26, 2026.** The optional dashboard lets an operator follow a block from local creation or peer receipt through durable publication and projection. It shows what this Ledger Service has observed and where evidence is missing. The initial scope is a local, read-only browser view with live activity and bounded recent history. Implementation and qualification remain future work.
+
+## 1. Hosting and lifecycle
+
+A single optional dashboard inside the Ledger Service covers all its physical database registrations. Dashboard, MCP and telemetry can each run without the other two. The service runs unattended. The operator opens a browser in an interactive session. A Windows service or Linux daemon never launches a browser or needs an interactive desktop. Closing a tab releases that viewer's resources while Ledger keeps running.
+
+Serve packaged HTML, CSS, JavaScript and other local assets from a separate ASP.NET Core Kestrel endpoint. The browser needs no Internet access. Use read-only JSON snapshots and server-sent events (SSE). Make the port configurable. `http://localhost:8787` is an example. Report the effective URL, module state and any startup failure through a local operator channel that works even when the page cannot load. The exact channel remains an engineering choice.
+
+**Local access.** Keep the dashboard disabled unless selected. Bind explicitly to loopback and never widen the listener after a bind failure. A browser must be able to reach loopback in the listener's network namespace. In Docker, a host browser and a container usually have different loopbacks. Publishing a port alone does not make a container's loopback listener reachable from the host. Headless operation needs no viewer. Access across network namespaces, remote viewing and administrative controls require separate decisions. The dashboard makes no firewall or OS account changes.
+
+Package the dashboard separately from the dependencies required for normal Ledger and CLI startup. Both must work without web assets or an ASP.NET Core runtime.
+
+The module owns its listener, workers and subscriptions. It can start and stop independently. On stop, refuse new viewers, unsubscribe, drain or cancel within bounds, and release owned resources. Report incomplete cleanup accurately. A missing module, unavailable port, malformed dashboard setting or slow client must leave Ledger, its normal endpoints and other optional components operational. The embedded design shares process-wide crashes and resource exhaustion.
+
+## 2. Passive observations and registration selection
+
+Use the narrow read-only operational interfaces described in [Shared MCP and local telemetry](UDDL_STEP4_MCP_AND_TELEMETRY.md). As work happens, each owner makes bounded, immutable summaries available. Keep dashboard delivery queues and resource budgets independent of MCP. Manual refresh reads the latest summaries. Where an observation is unavailable, show the reason if known.
+
+The existing advisory status path can inventory and verify history and request reconciliation. Do not invoke it to render or refresh a page. Do not query MCP, open a managed database, scan block folders, tail log files or launch a CLI. A viewer never obtains a database lease, activates an application context, changes configuration, signs, exports, triggers recovery, settles custody, connects to peers, submits SQL or retries work.
+
+**Display scope.** Other local clients able to reach the listener can also request the view. Limit responses to operational summaries, distinguishable registration labels, abbreviated block references and the observations below. Filter and inspect these summaries locally. Keep database paths, payloads, SQL and row contents, credentials and unrestricted diagnostics out of dashboard responses. This display boundary changes neither what agents send nor what telemetry stores.
+
+The [Technical Design §§0.4–0.5](Database_Distributed_Ledger_Technical_Design.md) and [Management API §§0.5–0.6](Distributed_Ledger_Management_API_Specification.md) continue to govern. Ordinary database-targeted IPC calls, including status, still require the explicit database path, exact Ledger ID and request-bound database proof. Browser selection, loopback or a previous session cannot supply that proof. The dashboard cannot proxy those calls or receive private keys. UDDL adds no user or account check.
+
+Select the physical registration, even when North and South both contain `ABC.DLDB` and share the same Ledger ID. Disambiguate their labels. Keep the selection tied to that registration and its lifetime. Removal, re-registration or replacement of a target invalidates stale selections and queued observations for that target. A shared signer or instance GUID cannot uniquely select a location. Preserve Ledger's canonical physical binding and treatment of aliases. A change of projection generation updates the image shown for the same registration. Never redirect to a healthy sibling.
+
+## 3. Views and evidence
+
+### Overview layout
+
+Keep the primary signals on one screen at desktop width. The top strip stays machine-wide. The registration selector scopes the paired activity and projection panes, activity table, detail pane and projection strip below it. Keep the scope visible when switching views. On smaller screens, stack the same panels and keep drilldown available.
+
+**Illustrative layout only.** All names, figures and traces below are fictional. Live views use measured observations only.
+
+```text
+UDDL Ledger Dashboard                                                     Service running
+MACHINE    Registrations 5    Retained blocks 128,492    Live peers 37    MCP calls 24/h
+------------------------------------------------------------------------------------------
+Overview     | North / ABC.DLDB [select]     Live    Updated 14:32:10    Age 1s  [Refresh]
+Databases    | BLOCK ACTIVITY / 60s                   | PROJECTION / 60s
+Blocks       | Created   ▁▂▅▇▃▂▃▆▇▃▂▅▂▅▃▇  12 blocks/s | Applied   ▁▃▅▇▃▂▅▇▆▃▂▅   16 events/s
+Projection   | Received  ▂▅▇▃▂▂▃▅▆▂▃▅▆▂▁▂   7 blocks/s | Pending   Age 3  Authority 1  Dependencies 2
+Peers        | Verified  ▂▂▃▅▇▁▂▅▆▂▃▅▆▂▁▃   6 blocks/s | Ready     8,731 applied events
+Network      |----------------------------------------+-----------------------------------
+MCP          | RECENT BLOCKS                         [Filter] [Pause scrolling]   Drops 0
+Telemetry    | Observed   Block       Origin    Kind     Block state     Projection
+Diagnostics  | 14:32:08   7A3F..82D1  Local     INSERT   Durable         Applied
+             | 14:32:09   9B21..C419  Peer 12   UPDATE   Durable         Unknown
+             | 14:32:10   4E7A..A137  Peer 04   Unknown  Validating      Unknown
+             | Selected block > origin, type, sizes, verification and timeline
+             | READS OPEN    Generation 49C2..    Checkpoint B11D..    Last apply 14:32:09
+```
+
+Select a row to see its available details without losing the feed position. Show event kind, verification and authority results, timing and byte size when observed. Distinguish event time from local observation time. Show delays only for correlated observations on comparable clocks. Label every chart with units, scope and time window. Draw gaps for missing intervals. Show stale, offline and unknown in words even when using color. Count physical copies as such in machine totals. Do not imply those totals count unique network history. When available, show peer connections and transfers from this service's viewpoint and replay stages alongside measured progress.
+
+**Block Explorer history.** Keep a bounded recent window of observed block metadata. Show its coverage, gaps and known drops. A live feed follows observation order. Filter or page the recent window without scanning storage. If an owner supplies inventory-backed recent pages, bind each cursor to the selected registration, filter and stable inventory revision. Use canonical history order for those pages. On late history or revision change, invalidate the cursor and reload the view. If no stable revision is available, show only the bounded observed window. Unrestricted history search, payload inspection and a new persistent index are deferred.
+
+### Page contents
+
+| View | What the operator should see |
+| --- | --- |
+| Overview | Service state, uptime, registration availability and observed activity rates with the measurement window. Distinguish installed, enabled, running, unavailable and unknown where applicable. Show partial coverage for missing sources. |
+| Block explorer | A bounded recent list of locally created and received blocks. For each observation show time, abbreviated reference, origin, kind and processing outcome where established. Expand the summary, filter or pause scrolling locally. Keep full correlation keys internally. Show transient validation only where the source supplies that observation. Never retain unresolved input bytes for display. |
+| Projection and replay | Current read gate and reason, projector availability, current generation and checkpoint, pending categories, replay phase, known progress and historical result. Show unavailable information explicitly. |
+| Peers and network | Separate candidates, live services and confirmed offers for the selected ledger. Distinguish the last inventory comparison from observed transfers and repair. No inference of remote topology or worldwide completeness. Follow the [peer proposal §§3, 5–6](UDDL_STEP4_PEER_DISCOVERY_AND_SYNC.md). |
+| MCP and AI telemetry | Distinguish observed tool calls from client-supplied measurements. Show tokens only when supplied and attributed reliably. Repeated calls alone do not establish retries. Use a bounded read-only reporting interface over the separate local upstream SQLite telemetry store. Keep historical reports separate from the live feed. Dashboard reads must not inflate the workload measured. Users alone configure agent exports. Distinguish disabled, unsupported, unavailable, stale, unknown and measured zero. |
+| Diagnostics | Component state, bounded failure categories, last successful observation and gaps in display coverage. Distinguish a detached viewer from a stopped service and a dashboard failure from a Ledger failure. |
+
+### Reading a block's timeline
+
+A received block can fail validation. Signing alone does not establish durable publication. An acknowledgment sent by Ledger may never reach the client. Recognizing an existing durable block during recovery is not a new creation. Correlate observations using the original physical registration and exact block or event identity. Use request ID, ordinal, generation and checkpoint only where the source establishes those relationships. Never match on a shortened identifier, arrival order or timestamp alone.
+
+A projection checkpoint can cover many events. Show an individual effect as **applied** or **omitted** only with verified evidence for that event and generation. Otherwise show the known block state and an **unknown** projection outcome. Preserve the distinction between historical signing authority, projection dependencies, mandatory logging, recovery settlement and read admission.
+
+A projection checkpoint records logical progress. SQLite checkpoints WAL pages separately. An ordinary append can advance the projection within a generation while a previously admitted reader still sees its older snapshot. Replay can change both the generation and the disposition of earlier events. Label prior outcomes as historical.
+
+Follow [Management API §§12.1.3 and 13.5](Distributed_Ledger_Management_API_Specification.md). A ready database can have pending work. Age, authority and dependency counts may overlap. The retained block count includes archived history. Applied events do not imply a contiguous block prefix. Never subtract these counts to calculate backlog or a synchronization percentage.
+
+Report replay progress against a known finite cut. Show a percentage only with comparable processed and total counts and a positive total. Otherwise show the known counts and phase. When the read gate is closed, the current generation, applied checkpoint and applied count are unavailable. Keep any last completed generation separate. A successful diagnostic request does not establish readiness.
+
+## 4. Keeping a live view accurate
+
+1. Start with a bounded snapshot identifying the current service run, registration lifetime, snapshot revision, observation time and feed position. Distinguish feed restarts even within one service run. Preserve exact 64-bit integers through JSON and browser rendering, including counts above JavaScript’s safe integer range. Carry each source's freshness separately when observations span different times.
+2. Deliver subsequent changes in bounded batches. Cover the interval between snapshot capture and subscription or indicate a gap. Sequence updates within each feed lifetime and deduplicate overlapping deliveries. Prevent late responses from overwriting newer state. Discard observations for superseded selections and lifetimes. Treat unresolved reordering as a gap. A feed position orders display updates only. It cannot establish canonical order, signing authority or a recovery checkpoint.
+3. On loss, overflow, an expired position or a changed feed lifetime, mark the view stale until a fresh owner snapshot arrives. Show a gap even if its size is unknown. Refresh from a new snapshot, retire old callbacks and retain a visible indication of incomplete history. A fresh snapshot restores current state only. A silent or disconnected feed must not keep showing a live indicator indefinitely. An open tab can retain its last observations as stale when Ledger stops. There is no separate persistent offline dashboard.
+4. Keep the recent window in memory. Bound total bytes, items, viewers, per-viewer backlog and work. A slow tab can lose updates or be disconnected. The next successful observation must report any resulting gap, even if the loss notice itself could not be queued. Pausing the display must not create unlimited buffering.
+
+Avoid extrapolating workload rates from an incomplete sample. Never wait for a viewer or buffer space on a Ledger worker. Keep browser delivery and serialization off signing, publication, projection, recovery and mandatory logging paths. Never hold a Ledger lock while waiting on a viewer. No routine dashboard history writes or extra persistence barriers. Disabled modules need no dashboard buffers. The [Event Log Contract §§3, 5–7 and 9.1](UDDL_EVENT_LOG_CONTRACT.md) remains in force, including mandatory capture, failure reporting and the separate Step 4 local IPC logging work. A dropped dashboard notice can never count as a captured event or alter a business result.
+
+## 5. Acceptance scenarios
+
+- **Hosting and lifecycle.** Exercise Windows service and console hosting, Linux service and headless operation, and a container client in the same network namespace. Verify offline assets, loopback-only binding and no automatic desktop launch. Disable each optional component in turn. Check absent dashboard dependencies, invalid settings, an occupied port, stop under load, bounded drain and restart. Verify the failure is visible outside the page and Ledger and any enabled MCP service continue through recoverable dashboard failures.
+- **Selection and snapshots.** Register North and South with the same basename and Ledger ID and distinct typed rows. Include permitted shared identity, aliases, withdrawal, re-registration and late updates. Switch targets during delivery. Verify labels and counts stay with their selected target. Confirm data isolation using independent SQL clients. While North replays, require South to remain responsive without fallback. During ordinary WAL projection, use independent SQL Engine clients to confirm a retained reader finishes its three-row snapshot and a fresh evaluation sees six typed rows in the same generation. The dashboard itself never reads those rows.
+- **Evidence and recovery.** Observe durable publication ahead of projection, duplicate reconciliation, a lost reply, omitted effects and a changed generation. Check original replay, ticket and settlement identities through a clean restart. Exercise late authority changes across a cutoff and stale inventory cursors where paging is supported. Verify a closed gate has no current checkpoint or generation, an offline projector stays offline, and missing correlations remain unknown.
+- **Live delivery.** Interleave snapshot and subscription. Delay a response, duplicate or reorder updates, expire a cursor, fill a small buffer, lose the gap notice, pause a viewer, exceed capacity and reconnect across a restart. Require visible staleness, independent progress for another viewer and refreshed state without claiming uninterrupted history.
+- **Presentation.** Check overlapping categories, integers above the browser's safe range, unknown replay totals, an unreachable candidate, a connected service with no ledger and a confirmed ledger peer. Exercise disabled, unsupported, unavailable and stale telemetry, unattributed tokens and a measured zero. Verify gaps and partial coverage are visible, refreshing the dashboard cannot create MCP workload and unavailable panels leave others usable.
+- **Cost.** Compare the same workload with the dashboard absent, disabled, idle, actively viewed and overloaded. Measure commit latency, replay throughput, memory, disk activity and dropped updates. Check for extra database opens, history scans, persistent writes, unintended control calls, blocked Ledger workers and interference with MCP or mandatory logging.
+
+A buffer of 1,000 summaries and four display updates per second are examples only. Set concrete limits, batch intervals and performance budgets after measurement and review. These are planned acceptance checks. This design records no runtime or platform qualification. The two deferred Windows ordinary WAL interruption cases remain outside the scoped Step 3 results.

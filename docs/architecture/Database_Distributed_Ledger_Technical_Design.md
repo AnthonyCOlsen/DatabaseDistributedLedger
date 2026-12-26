@@ -69,6 +69,8 @@ Opening a database establishes or reuses a local service connection as specified
 
 **Step 4 plan.** The Ledger Service will host an [optional machine-wide MCP module](UDDL_STEP4_MCP_AND_TELEMETRY.md) with its own start and stop lifecycle. Independent registrations can serve concurrent read-only queries through the UDDL SQL Engine. Ledger operations do not depend on MCP or local telemetry. The embedded module shares the service process and its process-wide failure modes.
 
+The optional [UDDL Ledger Dashboard](UDDL_STEP4_LEDGER_DASHBOARD.md) provides a local, read-only overview and a bounded Block Explorer for each registered location. It can operate independently of MCP and telemetry. Ledger operations never wait for a viewer.
+
 ### 0.5 Database identity, active locations and automatic reconstruction (R)
 
 **Owner direction, 2026-12-03:** Tony's direct decisions and instruction to update the local specifications in the Architect conversation control this refinement. This is a documentation candidate for Dot's independent review before Owner-authorized check-in, not implementation or test evidence. It supersedes separate application enrollment as the mutation-permission source and same-host rejection solely because a verified identity has multiple database locations. Protocol 1.03, Option A and historical Step 1 acceptance remain unchanged.
