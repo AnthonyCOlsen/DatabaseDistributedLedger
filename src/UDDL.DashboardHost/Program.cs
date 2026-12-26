@@ -1,7 +1,8 @@
+using UDDL.DashboardHost;
 using UserDimensions.Ledger;
 
 // Only service hosting belongs here. Management and provisioning stay with ledgerctl.
-// Dashboard delivery remains disabled until the service lifecycle integration is ready.
+// The service owns settings and supplies a validated port per activation.
 if (args is not ["service", "run" or "dispatch", "--registry", _])
 {
     Console.Error.WriteLine("Expected service run|dispatch --registry ABS.");
@@ -11,5 +12,9 @@ if (args is not ["service", "run" or "dispatch", "--registry", _])
 using var stop = new CancellationTokenSource();
 ConsoleCancelEventHandler cancel = (_, e) => { e.Cancel = true; stop.Cancel(); };
 Console.CancelKeyPress += cancel;
-try { return LedgerServiceManagement.Run(args, Console.Out, Console.Error, stop.Token); }
+try
+{
+    return LedgerServiceManagement.RunDashboardHost(args, Console.Out, Console.Error, stop.Token,
+        static (activation, ready, port) => DashboardWeb.Factory(port)(activation, ready));
+}
 finally { Console.CancelKeyPress -= cancel; }

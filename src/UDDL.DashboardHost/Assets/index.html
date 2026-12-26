@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Overview · UDDL Ledger Dashboard</title>
   <link rel="stylesheet" href="dashboard.css">
+  <script type="module" src="./client.mjs"></script>
 </head>
 <body>
 <a class="skip" href="#scope">Skip to registration</a>
@@ -29,7 +30,7 @@
       <label for="database">Physical registration</label>
       <select id="database" disabled><option value="">Observation unavailable</option></select>
       <span id="membership">Membership time unknown</span>
-      <button disabled>Refresh</button>
+      <button id="refresh" disabled>Refresh</button>
     </section>
     <div class="pair">
       <section id="activity">
@@ -43,6 +44,7 @@
       <section id="projection">
         <h2>Projection <small id="freshness">Unknown</small></h2>
         <dl class="rates">
+          <div><dt>Sample revision</dt><dd id="revision">Unknown</dd></div>
           <div><dt>Applied events at sample</dt><dd id="applied">Unknown</dd></div>
           <div><dt>Sample time</dt><dd id="observed">Unknown</dd></div>
           <div><dt>Applied events/s · 60 s</dt><dd>Unavailable</dd></div>
@@ -52,7 +54,7 @@
     </div>
     <section id="recent">
       <div class="bar"><h2>Recent blocks</h2>
-        <span>Coverage and drops unknown</span><button disabled>Filter</button><button disabled>Pause scrolling</button></div>
+        <span>Coverage and drops unknown</span><button disabled>Filter</button><button id="pause" aria-pressed="false" disabled>Pause scrolling</button></div>
       <div class="scroll" tabindex="0" role="region" aria-label="Recent observations">
         <table>
           <thead><tr><th>Observed</th><th>Block</th><th>Origin</th><th>Kind</th><th>Block state</th><th>Projection</th></tr></thead>
@@ -66,6 +68,8 @@
     <section id="availability">
       <h2>Diagnostics <small>Service state unknown</small></h2>
       <dl>
+        <div><dt>Membership revision</dt><dd id="membershipRevision">Unknown</dd></div>
+        <div><dt>Delivery sequence</dt><dd id="sequence">Unknown</dd></div>
         <div><dt>Peer discovery</dt><dd>Unavailable</dd></div>
         <div><dt>Network transfers</dt><dd>Unavailable</dd></div>
         <div><dt>MCP activity</dt><dd>Unavailable</dd></div>

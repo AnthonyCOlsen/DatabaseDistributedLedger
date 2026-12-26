@@ -60,7 +60,8 @@ internal sealed class MutationPipeServer(MutationHost host, string pipeName = Mu
         finally { pin.Free(); }
     }
 
-    internal async Task Run(NamedPipeServerStream boundListener, CancellationToken stop, Action? listening = null)
+    internal async Task Run(NamedPipeServerStream boundListener, CancellationToken stop, Action? listening = null,
+        Action? stopping = null)
     {
         if (Interlocked.Exchange(ref running, 1) != 0) throw new InvalidOperationException("Endpoint can run only once.");
         using var shutdown = CancellationTokenSource.CreateLinkedTokenSource(stop);
@@ -100,6 +101,7 @@ internal sealed class MutationPipeServer(MutationHost host, string pipeName = Mu
             // Listener creation/accept failure also closes existing I/O waits.
             // Do not wait forever on otherwise healthy idle connections after an
             // endpoint failure. Queued owned operations still finish or refuse.
+            stopping?.Invoke();
             shutdown.Cancel();
             listener?.Dispose();
             await Task.WhenAll(active).ConfigureAwait(false);

@@ -27,6 +27,7 @@ internal sealed class LinuxMutationEndpoint
 
     internal uint ServiceUid => serviceUid;
     internal string SocketPath => path;
+    internal string HostLockPath => hostLockPath;
     internal bool SameRoute(LinuxMutationEndpoint other) =>
         serviceUid == other.serviceUid && path == other.path && hostLockPath == other.hostLockPath;
 
@@ -139,7 +140,8 @@ internal sealed class LinuxMutationEndpoint
         }
     }
 
-    internal static async Task Run(Listener listener, MutationHost host, CancellationToken stop)
+    internal static async Task Run(Listener listener, MutationHost host, CancellationToken stop,
+        Action? stopping = null)
     {
         using var shutdown = CancellationTokenSource.CreateLinkedTokenSource(stop);
         var clients = new List<Task>();
@@ -165,6 +167,7 @@ internal sealed class LinuxMutationEndpoint
         catch (OperationCanceledException) when (shutdown.IsCancellationRequested) { }
         finally
         {
+            stopping?.Invoke();
             shutdown.Cancel();
             await Task.WhenAll(clients).ConfigureAwait(false);
         }

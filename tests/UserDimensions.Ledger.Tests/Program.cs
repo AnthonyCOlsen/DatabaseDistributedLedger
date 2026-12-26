@@ -1,10 +1,19 @@
 using System.Security.Cryptography;
 using UserDimensions.Ledger;
 
+if (args is ["--dashboard-connections"]) return Tests.DashboardConnectionChecks();
+if (args is ["--dashboard-stream"]) return Tests.DashboardStream();
+if (args is ["--dashboard-codec"]) return Tests.DashboardCodec();
+if (args is ["--dashboard-owner"]) return Tests.DashboardOwner();
 if (args is ["--dashboard-lifecycle"]) return Tests.DashboardLifecycle();
 if (args is ["--dashboard-display"]) return Tests.DashboardDisplayChecks();
 if (args is ["--projection-observations"]) return Tests.ProjectionObservations();
 if (args is ["--registration-observations"]) return Tests.RegistrationObservations();
+if (args is ["--dashboard-startup"]) return Tests.DashboardStartupChecks();
+if (args is ["--dashboard-launcher"]) return Tests.DashboardLauncherChecks();
+if (args is ["--dashboard-management"]) return Tests.DashboardManagementChecks();
+if (args is ["--dashboard-transport"]) return Tests.DashboardTransportChecks();
+if (args is ["--dashboard-endpoint"]) return Tests.DashboardEndpointChecks();
 if (args is ["--installed-logs", ..])
 {
 #if UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
@@ -13,6 +22,7 @@ if (args is ["--installed-logs", ..])
 #endif
     return 2;
 }
+if (args is ["--dashboard-settings"]) return Tests.DashboardSettingsChecks();
 if (args is ["--windows-file-profile-checks", ..])
 {
 #if UDDL_REPLAY_TEST && UDDL_WIN_REGISTERED_WAL
