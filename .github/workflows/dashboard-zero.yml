@@ -1,0 +1,123 @@
+name: Windows x64 Dashboard tool inventory
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inventory:
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' && github.repository == 'AnthonyCOlsen/DatabaseDistributedLedger' &&
+          github.ref == 'refs/heads/main' && github.run_attempt == 1 &&
+          github.actor == 'AnthonyCOlsen' && github.triggering_actor == 'AnthonyCOlsen' }}
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify reviewed source and identify preinstalled files only
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $phase = 'JOB'
+          try {
+            $repo = 'AnthonyCOlsen/DatabaseDistributedLedger'
+            $flow = '.github/workflows/dashboard-zero.yml'
+            $suite = 'tests/DeveloperTests/dashboard-zero/'
+            $base = 'daeaa6dac58175932ed3a1f39d3cd191cbc3e253'
+            $tree = 'd618b8f456637942805f5d5c6e8f6461c6829952'
+            if (!$IsWindows -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+                $env:RUNNER_ARCH -cne 'X64' -or $env:RUNNER_OS -cne 'Windows' -or
+                $env:ImageOS -cnotin @('win25','win25-vs2026') -or $env:ImageVersion -cnotmatch '^[0-9]{8}[.][0-9]+[.][0-9]+$' -or
+                $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or $env:GITHUB_REPOSITORY -cne $repo -or
+                $env:GITHUB_REF -cne 'refs/heads/main' -or $env:GITHUB_JOB -cne 'inventory' -or
+                $env:GITHUB_WORKFLOW_REF -cne "$repo/$flow@refs/heads/main" -or
+                $env:GITHUB_ACTOR -cne 'AnthonyCOlsen' -or $env:GITHUB_TRIGGERING_ACTOR -cne 'AnthonyCOlsen' -or
+                $env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:GITHUB_RUN_ID -cnotmatch '^[1-9][0-9]+$' -or
+                $env:GITHUB_WORKFLOW_SHA -cne $env:GITHUB_SHA -or $env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$') { throw 'job' }
+            $event = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json -AsHashtable
+            if ($null -ne $event.inputs -and (!($event.inputs -is [Collections.IDictionary]) -or $event.inputs.Count)) {throw 'input'}
+            $phase = 'SOURCE'
+            $private = Join-Path $env:RUNNER_TEMP ('dashboard-inventory-'+[guid]::NewGuid().ToString('N')+'.log')
+            function Read-InventoryGit {
+              $values = & git --no-replace-objects @args 2>> $private
+              if ($LASTEXITCODE) {throw 'git'}
+              return $values
+            }
+            function Get-InventoryHash([string]$Path) {
+              $item = Get-Item -LiteralPath $Path -Force
+              if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {throw 'file'}
+              return (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash
+            }
+            $pins = @{
+              'admission.py' = '5167500803D1C5D374CC5BFC736E16CD7288E740844F2052070823163FCDD9C9'
+              'browser.py' = '9E0B53BD1069EB625876BFEF4B41A21DA63A8B6E75852F60BCB22B977EE5BCED'
+              'contracts.py' = '7765857CF7C7A76E191026951F7A839FBB7F20328596D7EA348464659F82C05A'
+              'controller.py' = 'C6D10754A56EDC883046D60E08DA65421905D8614A5C459F39CAD76AEFA0F044'
+              'dom.js' = 'E3DC17F75684AF949017EFA97FEE61B71F4180F01B55ED02E77289A919CA55A3'
+              'export.py' = '3EEFC48181E7FDA2FDACB15D86C87B168DDD5A9DFAC504F99C6E1E4DDBFBDAE5'
+              'roots.ps1' = '7CECCB7A3EB5E6FAC9CF8F00EC7E2A625D53B37E48253A23ED1D68937F2F2F0F'
+              'stage.ps1' = '9C2F77B44471874E4DDB0CA2D4C1D679BB3B9A05D1FAD12DF38629D720F48C20'
+            }
+            $actualTree = Read-InventoryGit rev-parse 'HEAD^{tree}'
+            if ((Read-InventoryGit rev-parse HEAD) -cne $env:GITHUB_SHA -or
+                (Read-InventoryGit rev-parse "$base^{tree}") -cne $tree -or
+                $actualTree -cnotmatch '^[a-f0-9]{40}$' -or (Read-InventoryGit status --porcelain)) {throw 'tree'}
+            $null = Read-InventoryGit merge-base --is-ancestor $base HEAD
+            $expected = @($flow) + @($pins.Keys | ForEach-Object { $suite + $_ })
+            $changes = @(Read-InventoryGit diff --no-renames --name-status $base HEAD)
+            if ($changes.Count -ne 9) {throw 'scope'}
+            foreach ($path in $expected) {
+              if ($changes -cnotcontains ('A'+[char]9+$path)) {throw 'path'}
+              $oid = Read-InventoryGit hash-object --no-filters -- $path
+              if ((Read-InventoryGit ls-tree HEAD -- $path) -cne ('100644 blob '+$oid+[char]9+$path)) {throw 'bytes'}
+            }
+            foreach ($name in $pins.Keys) {
+              if ((Get-InventoryHash ($suite+$name)) -cne $pins[$name]) {throw 'script'}
+            }
+            $workflowDigest = Get-InventoryHash $flow
+            Write-Output "SOURCE $env:GITHUB_SHA $actualTree $workflowDigest"
+            Write-Output "INVENTORY $env:GITHUB_RUN_ID 1 $env:ImageOS $env:ImageVersion"
+            $phase = 'INVENTORY'
+            $dot = Join-Path $env:ProgramFiles 'dotnet'
+            $runtime = Join-Path $dot 'shared/Microsoft.NETCore.App/10.0.16'
+            $targets = [ordered]@{
+              PWSH = (Join-Path $PSHOME 'pwsh.exe')
+              PYTHON = (Join-Path $env:RUNNER_TOOL_CACHE 'Python/3.13.17/x64/python.exe')
+              PYTHON_DLL = (Join-Path $env:RUNNER_TOOL_CACHE 'Python/3.13.17/x64/python313.dll')
+              CHROME = (Join-Path $env:ProgramFiles 'Google/Chrome/Application/chrome.exe')
+              DRIVER = (Join-Path $env:CHROMEWEBDRIVER 'chromedriver.exe')
+              DOTNET = (Join-Path $dot 'dotnet.exe')
+              SDK_10_0_405 = (Join-Path $dot 'sdk/10.0.405/dotnet.dll')
+              CORECLR = (Join-Path $runtime 'coreclr.dll')
+              HOSTPOLICY = (Join-Path $runtime 'hostpolicy.dll')
+            }
+            $missing = $false
+            foreach ($role in $targets.Keys) {
+              $path = $targets[$role]
+              if (!(Test-Path -LiteralPath $path -PathType Leaf)) {
+                Write-Output "MISSING $role"
+                $missing = $true
+                continue
+              }
+              $sha = Get-InventoryHash $path
+              $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($path)
+              $version = $info.ProductVersion
+              if ($version -cmatch '^([0-9]+(?:\.[0-9]+){1,4})(?:[+ -].*)?$') {
+                $version = $Matches[1]
+              } else { $version = 'UNAVAILABLE' }
+              Write-Output "FILE $role $version $sha"
+            }
+            if ($missing) {throw 'missing'}
+            Write-Output 'INVENTORY COLLECTED ONLY'
+          } catch {
+            Write-Output "HOLD $phase"
+            exit 1
+          }
