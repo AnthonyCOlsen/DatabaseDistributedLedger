@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using UserDimensions.Ledger;
 
+if (args is ["--registration-observations"]) return Tests.RegistrationObservations();
 if (args is ["--installed-logs", ..])
 {
 #if UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL

@@ -38,7 +38,8 @@ internal sealed class MutationHost : IDisposable
 #if UDDL_REPLAY_TEST
     internal ReplayTestHold? ReplayTest { get; set; }
 #endif
-    private const int MaxContexts = 64, MaxQueuedCalls = 32;
+    internal const int MaxContexts = 64;
+    private const int MaxQueuedCalls = 32;
     private readonly object gate = new();
     private readonly Dictionary<string, Context> contexts = new(Paths.Comparer);
     private readonly List<ContextGroup> groups = new();
@@ -50,6 +51,39 @@ internal sealed class MutationHost : IDisposable
     private long inFlightBytes;
     private const long MaxHostBytes = 128L * 1024 * 1024, MaxContextBytes = 32L * 1024 * 1024;
     private readonly SemaphoreSlim projectionWorkers = new(2, 2);
+
+    // One shared source for optional consumers. The host coordinator owns
+    // attachment, not individual viewers. No observation buffers by default.
+    private Guid observationRun;
+    private RegistrationView.Publisher? observations;
+
+    internal RegistrationView StartRegistrationObservations()
+    {
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(stopped, this);
+            if (observations is not null) return observations.View;
+            if (observationRun == Guid.Empty) observationRun = Guid.NewGuid();
+            var publisher = new RegistrationView.Publisher(observationRun, Guid.NewGuid());
+            publisher.Publish(contexts.Values.Select(c => c.Registration), DateTimeOffset.UtcNow);
+            observations = publisher;
+            return publisher.View;
+        }
+    }
+
+    internal void StopRegistrationObservations()
+    {
+        lock (gate)
+        {
+            observations?.Close();
+            observations = null;
+        }
+    }
+
+    private void MembershipChanged()
+    {
+        observations?.Publish(contexts.Values.Select(c => c.Registration), DateTimeOffset.UtcNow);
+    }
 
     // Registry membership only, including retained automatic locations. This
     // snapshot asserts neither successful activation nor projection readiness.
@@ -263,6 +297,7 @@ internal sealed class MutationHost : IDisposable
                     if (group is null) { group = new ContextGroup(new[] { context }); groups.Add(group); }
                     else group.Add(context);
                     contexts.Add(target.DatabasePath, context);
+                    MembershipChanged();
                     return context;
                 }
                 catch { _ = context.Stop(); throw; }
@@ -302,6 +337,7 @@ internal sealed class MutationHost : IDisposable
                 try { prior.Group.Replace(prior, replacement); }
                 catch { _ = replacement.Stop(); throw; }
                 contexts[resolved.Target.DatabasePath] = replacement;
+                MembershipChanged();
                 return replacement;
             }
         }
@@ -486,6 +522,8 @@ internal sealed class MutationHost : IDisposable
         {
             if (contexts.Values.Any(c => c.IsOwnerThread)) throw new InvalidOperationException("A context owner cannot synchronously dispose its host.");
             stopped = true;
+            observations?.Close();
+            observations = null;
             foreach (var session in sessions.ToArray()) session.Dispose();
             completions = contexts.Values.Select(c => c.Stop()).Concat(groups.Select(g => g.Stop())).ToArray();
         }
