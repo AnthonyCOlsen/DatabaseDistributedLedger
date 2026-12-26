@@ -44,6 +44,7 @@ internal sealed partial class MutationService : IDisposable
     private readonly LedgerInstance ledger;
     private readonly MutationDatabaseTarget databaseTarget;
     private readonly ProjectionReconstruction reconstruction;
+    internal ProjectionChange? TrackProjectionSample() => reconstruction.TrackSample();
 #if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
     internal void BindCustodyTest(ReplayTestHold hook) => ledger.CustodyObserver = hook;
 #endif

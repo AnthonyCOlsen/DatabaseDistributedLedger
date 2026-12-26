@@ -65,7 +65,7 @@ internal sealed class MutationHost : IDisposable
             if (observations is not null) return observations.View;
             if (observationRun == Guid.Empty) observationRun = Guid.NewGuid();
             var publisher = new RegistrationView.Publisher(observationRun, Guid.NewGuid());
-            publisher.Publish(contexts.Values.Select(c => c.Registration), DateTimeOffset.UtcNow);
+            PublishMembership(publisher);
             observations = publisher;
             return publisher.View;
         }
@@ -75,14 +75,28 @@ internal sealed class MutationHost : IDisposable
     {
         lock (gate)
         {
-            observations?.Close();
-            observations = null;
+            DetachObservations();
         }
     }
 
     private void MembershipChanged()
     {
-        observations?.Publish(contexts.Values.Select(c => c.Registration), DateTimeOffset.UtcNow);
+        if (observations is { } publisher) PublishMembership(publisher);
+    }
+
+    private void PublishMembership(RegistrationView.Publisher publisher)
+    {
+        publisher.Publish(contexts.Values.Select(c => c.Registration), DateTimeOffset.UtcNow,
+            (registration, selection, worker) => contexts[registration.Target.DatabasePath]
+                .AttachProjectionSamples(selection, worker));
+    }
+
+    private void DetachObservations()
+    {
+        if (observations is null) return;
+        observations.Close();
+        observations = null;
+        foreach (var context in contexts.Values) context.DetachProjectionSamples();
     }
 
     // Registry membership only, including retained automatic locations. This
@@ -402,6 +416,7 @@ internal sealed class MutationHost : IDisposable
         try { context.Group.Replace(context, replacement); }
         catch { _ = replacement.Stop(); throw; }
         contexts[context.Target.DatabasePath] = replacement;
+        MembershipChanged();
         // Start/Enqueue reopens original service state on the group owner. Its
         // identity, history, witness and target checks run before the operation.
         // No registration epoch, credential or request is recreated here.
@@ -522,8 +537,7 @@ internal sealed class MutationHost : IDisposable
         {
             if (contexts.Values.Any(c => c.IsOwnerThread)) throw new InvalidOperationException("A context owner cannot synchronously dispose its host.");
             stopped = true;
-            observations?.Close();
-            observations = null;
+            DetachObservations();
             foreach (var session in sessions.ToArray()) session.Dispose();
             completions = contexts.Values.Select(c => c.Stop()).Concat(groups.Select(g => g.Stop())).ToArray();
         }
@@ -1176,7 +1190,44 @@ internal sealed class MutationHost : IDisposable
             if (registration.AllowFirstSetup && call.Binding.Operation == MutationCallOperation.Identity &&
                 MutationCallBinding.SameTarget(Target, call.Binding.Target)) firstSetupAuthorized = true;
         }
-        internal bool Retired { get => retired; private set => retired = value; }
+        private ProjectionSamples? projectionSamples;
+
+        // Attachment is serialized by the host gate. Stop may independently
+        // retire a worker, including while the host installs its first slot.
+        internal ProjectionSamples? AttachProjectionSamples(RegistrationSelection selection, long worker)
+        {
+            if (Retired) return null;
+            var source = Volatile.Read(ref projectionSamples);
+            if (source?.Selection != selection)
+            {
+                source?.Retire();
+                source = new ProjectionSamples(selection, worker);
+                Volatile.Write(ref projectionSamples, source);
+            }
+            if (!Retired) return source;
+            DetachProjectionSamples();
+            return null;
+        }
+
+        internal void ObserveProjection(ProjectionSamples.Publication captured, MutationRoutedStatus observation,
+            ProjectionChange? signal = null)
+        {
+            if (!Retired && ReferenceEquals(captured.Owner, Volatile.Read(ref projectionSamples)) &&
+                SameTarget(Target, observation.Target))
+                captured.Complete(observation, signal);
+        }
+
+        internal void DetachProjectionSamples() => Interlocked.Exchange(ref projectionSamples, null)?.Retire();
+
+        internal bool Retired
+        {
+            get => retired;
+            private set
+            {
+                retired = value;
+                if (value) DetachProjectionSamples();
+            }
+        }
         internal MutationDatabaseTarget Target => registration.Target;
         internal MutationDatabaseRegistration Registration => registration;
         internal ContextGroup Group => group ?? throw new InvalidOperationException("Context lacks a registered owner.");
@@ -1233,7 +1284,16 @@ internal sealed class MutationHost : IDisposable
                                 EventDiagnostics.State("EXECUTION_STARTED");
                                 EventDiagnostics.RequireHealthy();
                                 Volatile.Write(ref executionStarted,1);
-                                executed.TrySetResult(operation(service));
+                                // Capture the worker slot before execution. Only sample
+                                // a result the authenticated caller already requested.
+                                var samples = typeof(T) == typeof(MutationRoutedStatus)
+                                    ? Volatile.Read(ref projectionSamples) : null;
+                                var publication = samples?.BeginPublication();
+                                var signal = samples is null ? null : service.TrackProjectionSample();
+                                var result = operation(service);
+                                if (publication is { } capture && result is MutationRoutedStatus status)
+                                    ObserveProjection(capture, status, signal);
+                                executed.TrySetResult(result);
                             }
                             catch(Exception error){executed.TrySetException(error);}
                             finally {Release();}
