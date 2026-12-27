@@ -1,0 +1,5 @@
+source=719ce3e938d1f81b95c094367c4dfb4f575d132e
+suite=synthetic-channel-v1
+phases=opened,merged
+data=synthetic-only
+artifacts=none
