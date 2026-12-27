@@ -28,7 +28,7 @@ jobs:
     if: >-
       ${{ github.event_name == 'workflow_dispatch' && github.repository == 'AnthonyCOlsen/DatabaseDistributedLedger' &&
           github.ref == 'refs/heads/main' && github.run_attempt == 1 &&
-          github.run_number == 9 && inputs.trial && inputs.public_pixels && inputs.approved_pr != '' &&
+          github.run_number == 10 && inputs.trial && inputs.public_pixels && inputs.approved_pr != '' &&
           github.actor == 'AnthonyCOlsen' && github.triggering_actor == 'AnthonyCOlsen' }}
     runs-on: windows-2025
     timeout-minutes: 40
@@ -60,7 +60,7 @@ jobs:
                 $env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:GITHUB_RUN_ID -cnotmatch '^[1-9][0-9]+$' -or
                 $env:GITHUB_WORKFLOW_SHA -cne $env:GITHUB_SHA -or $env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$') { throw 'job' }
             $event = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json -AsHashtable
-            if ($env:GITHUB_RUN_NUMBER -cne '9' -or !($event.inputs -is [Collections.IDictionary]) -or
+            if ($env:GITHUB_RUN_NUMBER -cne '10' -or !($event.inputs -is [Collections.IDictionary]) -or
                 $event.inputs.Count -ne 3 -or $event.inputs.Keys -cnotcontains 'approved_pr' -or
                 $event.inputs.Keys -cnotcontains 'trial' -or $event.inputs.Keys -cnotcontains 'public_pixels' -or
                 $event.inputs.trial -isnot [string] -or $event.inputs.public_pixels -isnot [string] -or $event.inputs.trial -cne 'true' -or $event.inputs.public_pixels -cne 'true' -or
@@ -89,7 +89,7 @@ jobs:
                 (Field (Field $target 'repo') 'full_name').GetString() -cne $repo -or
                 (Field (Field $source 'repo') 'full_name').GetString() -cne $repo -or
                 (Field $target 'ref').GetString() -cne 'main' -or
-                (Field $source 'ref').GetString() -cne 'test/dashboard-pr-launch-8b484582' -or
+                (Field $source 'ref').GetString() -cne 'test/dashboard-blank-224e63c9' -or
                 $head -cnotmatch '\A[0-9a-f]{40}\z' -or $head -ceq $merge) {throw 'record'}
             $phase = 'MERGE_MISMATCH'
             if ($merge -cne $env:GITHUB_SHA) {throw 'merge'}
@@ -143,7 +143,7 @@ jobs:
                 $env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:GITHUB_RUN_ID -cnotmatch '^[1-9][0-9]+$' -or
                 $env:GITHUB_WORKFLOW_SHA -cne $env:GITHUB_SHA -or $env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$') { throw 'job' }
             $event = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json -AsHashtable
-            if ($env:GITHUB_RUN_NUMBER -cne '9' -or !($event.inputs -is [Collections.IDictionary]) -or
+            if ($env:GITHUB_RUN_NUMBER -cne '10' -or !($event.inputs -is [Collections.IDictionary]) -or
                 $event.inputs.Count -ne 3 -or $event.inputs.Keys -cnotcontains 'approved_pr' -or
                 $event.inputs.Keys -cnotcontains 'trial' -or $event.inputs.Keys -cnotcontains 'public_pixels' -or
                 $event.inputs.trial -isnot [string] -or $event.inputs.public_pixels -isnot [string] -or $event.inputs.trial -cne 'true' -or $event.inputs.public_pixels -cne 'true' -or
@@ -163,14 +163,14 @@ jobs:
               return (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash
             }
             $pins = @{
-              'admission.py' = 'C0284F0F9FB2D6C0C0289CB472DFF1ACDB29997F8518259B4E9105C6ADB0B2F6'
-              'browser.py' = '5DF1A07906D58DD21178FF9EE6209189E674DFC5F0D789BF474E3C7B7D55A559'
+              'admission.py' = '9617429A55DB08897DD3F6C8505E2B96F213A05C69E5F27F06A11B06F30A134C'
+              'browser.py' = 'ACBA249E7055D9B6F57464D0137601D4E0707A99CF4DB550709F0A60782EDCB5'
               'contracts.py' = '7765857CF7C7A76E191026951F7A839FBB7F20328596D7EA348464659F82C05A'
               'controller.py' = '84F5B76F64132CFD0D00A68567E97F0FF0734AAF35239E1C7ADA7285838B091E'
               'dom.js' = 'E3DC17F75684AF949017EFA97FEE61B71F4180F01B55ED02E77289A919CA55A3'
-              'export.py' = '79B88C98E233BAAAABCE6A6932A6F7FDB08A970AB0F17C976EAD96545B352C0E'
-              'roots.ps1' = 'D4A8C8D78F94A8A381C433351237A4E9CAC715576CB42D8B76168F603BB81F3D'
-              'stage.ps1' = 'A763C93448CB4A915231F166075F64A7CF51FEC92471A83AF963838942B25BBC'
+              'export.py' = 'CA718A1FA89FCB6D744961454F09EB1133BDAA70564AF79DDB59E7442D9C7C30'
+              'roots.ps1' = '6961E509143C7966D388415EC1246B622483DBD29D732FD055BF114050A83ECF'
+              'stage.ps1' = '45ACA5C3E638100E38A2B7E20F67EAFD2C62876F4557838EFD0D74350D8899BB'
             }
             $actualTree = Read-InventoryGit rev-parse 'HEAD^{tree}'
             if ((Read-InventoryGit rev-parse HEAD) -cne $env:GITHUB_SHA -or
@@ -178,21 +178,23 @@ jobs:
                 $actualTree -cnotmatch '^[a-f0-9]{40}$' -or (Read-InventoryGit status --porcelain)) {throw 'tree'}
             $null = Read-InventoryGit merge-base --is-ancestor $base HEAD
             $phase = 'PARENTS'
-            $pilot = '8b48458229c877c79833b6c0fe397a416e32ec4d'
+            $pilot = '224e63c90cba7abd7fe242bd5997e340530a5873'
             $head = $env:APPROVED_HEAD
             if ($head -cnotmatch '\A[a-f0-9]{40}\z' -or $env:APPROVED_MERGE -cne $env:GITHUB_SHA -or
                 (Read-InventoryGit rev-list --parents -n 1 HEAD) -cne "$env:GITHUB_SHA $pilot $head" -or
                 (Read-InventoryGit rev-list --parents -n 1 $head) -cne "$head $pilot" -or
                 (Read-InventoryGit rev-parse "$head^{tree}") -cne $actualTree -or
-                (Read-InventoryGit rev-parse "$pilot^{tree}") -cne 'ac63dc22776f04adcf7f58367baef4a4e27b9049') {throw 'parents'}
+                (Read-InventoryGit rev-parse "$pilot^{tree}") -cne 'b9904877dfb2509b67fee9b97c6df96e61037b41') {throw 'parents'}
             $phase = 'SOURCE'
             $delta = @(Read-InventoryGit diff --no-renames --name-status $pilot HEAD)
-            $allowed = @($flow,($suite+'admission.py'),($suite+'export.py'),($suite+'roots.ps1'),($suite+'stage.ps1'))
-            if ($delta.Count -ne 5) {throw 'delta'}
+            $allowed = @($flow,($suite+'admission.py'),($suite+'browser.py'),($suite+'export.py'),($suite+'roots.ps1'),($suite+'stage.ps1'))
+            if ($delta.Count -ne 6) {throw 'delta'}
             foreach ($file in $allowed) {
               if ($delta -cnotcontains ('M'+[char]9+$file)) {throw 'modified'}
             }
             $pilotPins = @{
+              '.github/uddl-pilot/standing-grant.txt' = 'bf290b46b386b74d92122a0f1ff6e58bd94ebc90'
+              '.github/uddl-test-requests/721f63294b641d8c5f07e29d6d807d2344c10755.txt' = '5441fc9542e7b6bef7ea9f2fddf770506a88584d'
               '.github/uddl-pilot/channel.py' = '783fa451bbf2fe0fb1a9473ec1186aae0e3e007a'
               '.github/workflows/approved-synthetic.yml' = '871f9c793c937a1317bc6c3ac561309c303ad256'
             }
@@ -201,7 +203,7 @@ jobs:
             }
             $expected = @($pilotPins.Keys) + @($flow,'.github/workflows/dashboard-zero.yml') + @($pins.Keys | ForEach-Object { $suite + $_ })
             $changes = @(Read-InventoryGit diff --no-renames --name-status $base HEAD)
-            if ($changes.Count -ne 12) {throw 'scope'}
+            if ($changes.Count -ne 14) {throw 'scope'}
             foreach ($path in $expected) {
               if ($changes -cnotcontains ('A'+[char]9+$path)) {throw 'path'}
               $oid = Read-InventoryGit hash-object --no-filters -- $path
@@ -398,115 +400,97 @@ jobs:
                   B217='META_ORPHAN'
                   B221='META_RESPONSE'
                   B223='META_PAIR'
-                  B231='NAV_START'
-                  B235='NAV_NEW'
-                  B237='NAV_RETIRE'
-                  B243='NAV_BLANK'
-                  B247='NAV_ORDER'
-                  B256='NAV_BUDGET'
-                  B260='NAV_WARNING'
-                  B266='NAV_SOURCE'
-                  B270='NAV_TIME'
-                  B275='NAV_ATTRIBUTION'
-                  B278='NAV_RESOURCE'
-                  B286='NAV_RESPONSE'
-                  B288='META_REPEAT'
-                  B297='NAV_DRAIN'
-                  B300='NAV_CHANGED'
-                  B303='NAV_FENCE'
-                  B309='DOC_COMMIT'
-                  B317='DOC_WEBVIEW'
-                  B319='DOC_REUSE'
-                  B320='DOC_CHANNEL'
-                  B322='DOC_TIME'
-                  B347='REQ_ID'
-                  B348='REQ_METHOD'
-                  B351='REQ_EMPTY_DATA'
-                  B352='REQ_BLANK'
-                  B353='REQ_BROWSER'
-                  B354='REQ_WEB_ORIGIN'
-                  B355='REQ_OTHER_SCHEME'
-                  B356='REQ_REDIRECT'
-                  B357='REQ_REUSED_ID'
-                  B359='REQ_PATH'
-                  B360='REQ_REPEAT_PATH'
-                  B361='DOC_FIRST'
-                  B362='DOC_CONTEXT'
-                  B364='DOC_KIND'
-                  B368='DOC_ORDER'
-                  B374='DOC_UNKNOWN'
-                  B377='DOC_REPLY_TIME'
-                  B380='RESP_REPEAT'
-                  B381='RESP_URL'
-                  B382='RESP_STATUS'
-                  B383='RESP_WORKER'
-                  B384='RESP_DISK'
-                  B385='RESP_IP'
-                  B386='RESP_PORT'
-                  B387='RESP_PREFETCH'
-                  B388='RESP_PROTOCOL'
-                  B389='DOC_RESPONSE'
-                  B402='DOC_DATA'
-                  B403='DOC_DATA_TIME'
-                  B416='DOC_FINISH'
-                  B419='STREAM_FINISHED'
-                  B420='REPEATED_FINISH'
-                  B429='LOAD_FAILED'
-                  B431='LOAD_CACHE'
-                  B433='DOC_RELATED'
-                  B438='STREAM_MISSING'
-                  B439='STREAM_LENGTH'
-                  B440='STREAM_PARTIAL'
-                  B443='STREAM_TYPE'
-                  B444='STREAM_CACHE'
-                  B468='SNAP_TYPE'
-                  B469='SNAP_CACHE'
-                  B488='DOC_RENDER_FENCE'
-                  B489='DOC_FINISH_FENCE'
-                  B502='END_REQUEST'
-                  B505='END_FOREIGN'
-                  B506='END_METHOD'
-                  B508='END_TIME'
-                  B510='END_RENDER_TIME'
-                  B513='CANCEL_DUPLICATE'
-                  B514='CANCEL_FINISHED'
-                  B516='CANCEL_FLAG'
-                  B517='CANCEL_REASON'
-                  B566='FRAME_ORDER'
-                  B567='FRAME_AGE'
-                  B568='CAPTURE_ORDER'
-                  B569='CAPTURE_TIME'
-                  B570='DOM_CHANGE'
-                  B571='SCROLL_Y'
-                  B572='SCROLL_X'
-                  B573='COUNT'
-                  B574='DISABLED'
-                  B575='INDEX'
-                  B576='VISIBLE'
-                  B577='FIT'
-                  B578='CLIPPED'
-                  B579='LABEL'
-                  B580='UNKNOWN_FIELDS'
-                  B597='WINDOW_SEQUENCE'
-                  B598='WINDOW_REQUESTS'
-                  B600='DOC_FINAL'
-                  B618='NAV_DATA_ID'
-                  B619='NAV_DATA_UNKNOWN'
-                  B621='NAV_FINISH_ID'
-                  B622='NAV_FINISH_UNKNOWN'
-                  B624='NAV_FAIL_ID'
-                  B625='NAV_FAIL_UNKNOWN'
-                  B627='NAV_CACHE_ID'
-                  B628='NAV_CACHE_UNKNOWN'
-                  B630='NAV_PRIORITY_ID'
-                  B631='NAV_PRIORITY_UNKNOWN'
-                  B632='NAV_METHOD_HINTS'
-                  B633='NAV_METHOD_TOKEN'
-                  B634='NAV_METHOD_EVENTSOURCE'
-                  B635='NAV_METHOD_CHANNEL'
-                  B636='NAV_METHOD_REPORT'
-                  B637='NAV_METHOD_OTHER'
-                  B644='NAV_POLICY_PARAMS'
+                  B230='NAV_START'
+                  B234='NAV_NEW'
+                  B236='NAV_RETIRE'
+                  B242='NAV_BLANK'
+                  B246='NAV_ORDER'
+                  B250='NAV_BUDGET'
+                  B254='NAV_WARNING'
+                  B260='NAV_SOURCE'
+                  B261='NAV_BLANK_TRAFFIC'
+                  B264='NAV_DRAIN'
+                  B266='NAV_CHANGED'
+                  B269='NAV_FENCE'
+                  B275='DOC_COMMIT'
+                  B283='DOC_WEBVIEW'
+                  B285='DOC_REUSE'
+                  B286='DOC_CHANNEL'
+                  B288='DOC_TIME'
+                  B313='REQ_ID'
+                  B314='REQ_METHOD'
+                  B317='REQ_EMPTY_DATA'
+                  B318='REQ_BLANK'
+                  B319='REQ_BROWSER'
+                  B320='REQ_WEB_ORIGIN'
+                  B321='REQ_OTHER_SCHEME'
+                  B322='REQ_REDIRECT'
+                  B323='REQ_REUSED_ID'
+                  B325='REQ_PATH'
+                  B326='REQ_REPEAT_PATH'
+                  B327='DOC_FIRST'
+                  B328='DOC_CONTEXT'
+                  B330='DOC_KIND'
+                  B334='DOC_ORDER'
+                  B340='DOC_UNKNOWN'
+                  B343='DOC_REPLY_TIME'
+                  B346='RESP_REPEAT'
+                  B347='RESP_URL'
+                  B348='RESP_STATUS'
+                  B349='RESP_WORKER'
+                  B350='RESP_DISK'
+                  B351='RESP_IP'
+                  B352='RESP_PORT'
+                  B353='RESP_PREFETCH'
+                  B354='RESP_PROTOCOL'
+                  B355='DOC_RESPONSE'
+                  B368='DOC_DATA'
+                  B369='DOC_DATA_TIME'
+                  B382='DOC_FINISH'
+                  B385='STREAM_FINISHED'
+                  B386='REPEATED_FINISH'
+                  B395='LOAD_FAILED'
+                  B397='LOAD_CACHE'
+                  B399='DOC_RELATED'
+                  B404='STREAM_MISSING'
+                  B405='STREAM_LENGTH'
+                  B406='STREAM_PARTIAL'
+                  B409='STREAM_TYPE'
+                  B410='STREAM_CACHE'
+                  B434='SNAP_TYPE'
+                  B435='SNAP_CACHE'
+                  B454='DOC_RENDER_FENCE'
+                  B455='DOC_FINISH_FENCE'
+                  B468='END_REQUEST'
+                  B471='END_FOREIGN'
+                  B472='END_METHOD'
+                  B474='END_TIME'
+                  B476='END_RENDER_TIME'
+                  B479='CANCEL_DUPLICATE'
+                  B480='CANCEL_FINISHED'
+                  B482='CANCEL_FLAG'
+                  B483='CANCEL_REASON'
+                  B532='FRAME_ORDER'
+                  B533='FRAME_AGE'
+                  B534='CAPTURE_ORDER'
+                  B535='CAPTURE_TIME'
+                  B536='DOM_CHANGE'
+                  B537='SCROLL_Y'
+                  B538='SCROLL_X'
+                  B539='COUNT'
+                  B540='DISABLED'
+                  B541='INDEX'
+                  B542='VISIBLE'
+                  B543='FIT'
+                  B544='CLIPPED'
+                  B545='LABEL'
+                  B546='UNKNOWN_FIELDS'
+                  B563='WINDOW_SEQUENCE'
+                  B564='WINDOW_REQUESTS'
+                  B566='DOC_FINAL'
+                  B581='NAV_POLICY_PARAMS'
+                  B592='NAV_START_READY'
+                  B593='NAV_START_STABLE'
                 }
                 if ($known.ContainsKey($fields[4])) { $predicate=$known[$fields[4]] }
               }
@@ -555,7 +539,7 @@ jobs:
             exit 1
           }
       - name: Share only approved public synthetic views and digest summary
-        if: success() && steps.guest.outputs.ready == 'yes' && inputs.public_pixels && inputs.trial && steps.approval.outputs.merge == github.sha && inputs.approved_pr != '' && github.run_number == 9
+        if: success() && steps.guest.outputs.ready == 'yes' && inputs.public_pixels && inputs.trial && steps.approval.outputs.merge == github.sha && inputs.approved_pr != '' && github.run_number == 10
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: dashboard-empty-${{ github.run_id }}
