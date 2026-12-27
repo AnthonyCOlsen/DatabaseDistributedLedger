@@ -81,24 +81,45 @@ def viewport(pipe, sid):
     return w, h
 
 
-def blank(owner, limit):
+class ObservedBlank(BlankProof):
+    # Only annotate the existing synchronous operation. Never replay a command.
+    def call(self, method, session=None, **params):
+        if self.preparing:
+            self.mark(method.replace(".", "_").upper())
+        result = super().call(method, session, **params)
+        if method == "Browser.close":
+            self.mark("EOF")
+        return result
+
+
+def blank(owner, limit, mark):
     io = owner.channel
-    pipe = BlankProof(io, limit)
+    pipe = ObservedBlank(io, limit)
+    pipe.mark = mark
+    pipe.preparing = True
     tid, sid, loader, stamp = pipe.prepare()
+    pipe.preparing = False
+    mark("FENCE")
     owner.check()
     pipe.check(limit)
     need(io.produced == pipe.consumed and not io.eof, "BOUNDARY")
+    mark("VIEWPORT")
     size = viewport(pipe, sid)
+    mark("CAPTURE")
     data = pipe.call("Page.captureScreenshot", sid, format="png", fromSurface=True,
                      captureBeyondViewport=False)
     need(set(data) == {"data"}, "SCREENSHOT")
+    mark("PNG")
     pixels(data["data"], *size)
+    mark("RECHECK")
     need(viewport(pipe, sid) == size and pipe.blank(sid) == loader, "DRIFT")
     pipe.inventory({tid})
     need(pipe.ticks(sid) > stamp and not pipe.buf and io.produced == pipe.consumed, "FINAL")
     owner.check()
     pipe.check(limit)
+    mark("CLOSE")
     pipe.finish()
+    mark("JOIN")
     need(io.eof and not io.loss and not pipe.buf and io.idle(), "UNCLOSED")
 
 
@@ -112,6 +133,7 @@ class Result:
     job_close_attempted: bool
     job_closed: bool
     handle_close_failed: bool
+    detail: str = ""
 
     @property
     def passed(self):
@@ -125,6 +147,10 @@ def diagnostic(owner):
     start = owner.clock()
     limit, end = start + 60, start + 75
     reached, primary, cleanup = [], "", ""
+    detail = ""
+    def mark(stage):
+        nonlocal detail
+        detail = stage
     phase = "BIND"
     try:
         owner.bind()
@@ -134,7 +160,9 @@ def diagnostic(owner):
         owner.spawn(limit)
         reached.append("RUNNING")
         phase = "BLANK"
-        blank(owner, limit)
+        mark("PREPARE")
+        blank(owner, limit, mark)
+        mark("")
         reached.append("PNG_CLOSE_EOF")
         phase = "SETTLE"
         owner.settle(end)
@@ -151,7 +179,7 @@ def diagnostic(owner):
         except Exception:
             cleanup = "UNRESOLVED"
     return Result(primary, cleanup, tuple(reached), owner.force, owner.release_attempted,
-                  owner.job_close_attempted, owner.job_closed, bool(owner.failed_closes))
+                  owner.job_close_attempted, owner.job_closed, bool(owner.failed_closes), detail)
 
 
 def dedicated_process():
