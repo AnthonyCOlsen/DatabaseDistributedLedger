@@ -154,20 +154,34 @@ class Page:
             rid=p.get('requestId')
             if k=='Network.requestWillBeSent':
                 req=p['request']
-                need(req['method']=='GET' and req['url'].startswith(URL) and
-                     rid not in self.requests and 'redirectResponse' not in p,'route')
-                name=req['url'][len(URL):]
-                need(name in set(self.assets)|{'events','favicon.ico'} and
-                     name not in self.requests.values(),'extra-request')
+                # Keep the entire route gate. Even browser-internal URLs fail closed.
+                need(type(rid) is str and bool(rid),'REQ_ID')
+                need(req['method']=='GET','REQ_METHOD')
+                url=req['url']
+                if not url.startswith(URL):
+                    need(url!='data:,','REQ_EMPTY_DATA')
+                    need(url!='about:blank','REQ_BLANK')
+                    need(not url.startswith(('chrome:','chrome-extension:','devtools:')),'REQ_BROWSER')
+                    need(not url.startswith(('http:','https:')),'REQ_WEB_ORIGIN')
+                    need(False,'REQ_OTHER_SCHEME')
+                need('redirectResponse' not in p,'REQ_REDIRECT')
+                need(rid not in self.requests,'REQ_REUSED_ID')
+                name=url[len(URL):]
+                need(name in set(self.assets)|{'events','favicon.ico'},'REQ_PATH')
+                need(name not in self.requests.values(),'REQ_REPEAT_PATH')
                 self.requests[rid]=name
             elif k=='Network.responseReceived':
                 name=self.requests[rid]
                 r=p['response']
-                need(rid not in self.responses and r['url']==URL+name and
-                     r['status']==(404 if name=='favicon.ico' else 200)
-                     and not r.get('fromServiceWorker') and not r.get('fromDiskCache'),'response')
-                need(r.get('remoteIPAddress')=='127.0.0.1' and r.get('remotePort')==8787 and
-                     not r.get('fromPrefetchCache') and r.get('protocol')=='http/1.1','provenance')
+                need(rid not in self.responses,'RESP_REPEAT')
+                need(r['url']==URL+name,'RESP_URL')
+                need(r['status']==(404 if name=='favicon.ico' else 200),'RESP_STATUS')
+                need(not r.get('fromServiceWorker'),'RESP_WORKER')
+                need(not r.get('fromDiskCache'),'RESP_DISK')
+                need(r.get('remoteIPAddress')=='127.0.0.1','RESP_IP')
+                need(r.get('remotePort')==8787,'RESP_PORT')
+                need(not r.get('fromPrefetchCache'),'RESP_PREFETCH')
+                need(r.get('protocol')=='http/1.1','RESP_PROTOCOL')
                 self.provenance[rid]={k:r.get(k) for k in ('url','remoteIPAddress','remotePort',
                     'protocol','status','mimeType','connectionId','fromDiskCache','fromServiceWorker')}
                 self.provenance[rid]['cdpTime']=p['timestamp']
@@ -185,7 +199,8 @@ class Page:
                     self.append(b)
             elif k=='Network.loadingFinished':
                 name=self.requests[rid]
-                need(rid!=self.event and rid not in self.finished,'stream-ended')
+                need(rid!=self.event,'STREAM_FINISHED')
+                need(rid not in self.finished,'REPEATED_FINISH')
                 self.finished.add(rid)
                 if name in self.assets:
                     body=self.cdp('Network.getResponseBody',requestId=rid)
@@ -193,17 +208,21 @@ class Page:
                     need(sha(b)==self.assets[name],'asset')
                     self.verified[name]=sha(b)
                     self.provenance[rid].update(bodySha256=sha(b),bodyBytes=len(b))
-            elif k in ('Network.loadingFailed','Network.requestServedFromCache'):
-                raise RuntimeError('trace-loss-or-cache')
+            elif k=='Network.loadingFailed':
+                raise RuntimeError('LOAD_FAILED')
+            elif k=='Network.requestServedFromCache':
+                raise RuntimeError('LOAD_CACHE')
             if k in ('Network.requestWillBeSent','Network.responseReceived','Network.dataReceived','Network.loadingFinished'):
                 self.timeline.append([rid,k,p.get('timestamp'),p.get('dataLength')])
 
     def grade(self):
-        need(self.event is not None and len(self.wire)==self.total and
-             self.wire.endswith(b'\n\n'),'stream-incomplete')
+        need(self.event is not None,'STREAM_MISSING')
+        need(len(self.wire)==self.total,'STREAM_LENGTH')
+        need(self.wire.endswith(b'\n\n'),'STREAM_PARTIAL')
         headers=list(self.responses[self.event]['headers'].items())
         hdr={k.lower():v for k,v in headers}
-        need(hdr['content-type']=='text/event-stream' and hdr['cache-control']=='no-store','sse')
+        need(hdr['content-type']=='text/event-stream','STREAM_TYPE')
+        need(hdr['cache-control']=='no-store','STREAM_CACHE')
         need(hdr['dashboard-subscription']!=self.snap_sub,'shared-subscription')
         packets=[p+b'\n\n' for p in self.wire[:-2].split(b'\n\n')]
         fence=PageFence()
@@ -227,7 +246,8 @@ class Page:
         headers,b=request(8787,'GET','/snapshot',cap=524280)
         after=time.monotonic_ns()
         h={k.lower():v for k,v in headers}
-        need(h['content-type']=='application/json' and h['cache-control']=='no-store','snapshot')
+        need(h['content-type']=='application/json','SNAP_TYPE')
+        need(h['cache-control']=='no-store','SNAP_CACHE')
         self.origin=tuple(h['dashboard-'+k] for k in ('activation','host-run','feed'))
         self.snap_sub=h['dashboard-subscription']
         f=list(sse([b'data: '+b+b'\n\n'],headers,None,self.origin,PageFence(),lambda _:True))
@@ -259,9 +279,11 @@ class Page:
                     continue
                 need(method!='Network.requestWillBeSent','extra-terminal-request')
                 if p.get('requestId')==self.event:
-                    need(terminal is None and method!='Network.loadingFinished','terminal-order')
+                    need(terminal is None,'CANCEL_DUPLICATE')
+                    need(method!='Network.loadingFinished','CANCEL_FINISHED')
                     if method=='Network.loadingFailed':
-                        need(p.get('canceled') is True and p.get('errorText')=='net::ERR_ABORTED','cancel')
+                        need(p.get('canceled') is True,'CANCEL_FLAG')
+                        need(p.get('errorText')=='net::ERR_ABORTED','CANCEL_REASON')
                         need(p['timestamp']>fence,'old-abort')
                         terminal=[self.event,fence,t,time.monotonic_ns(),p['timestamp'],method,'ERR_ABORTED']
             if terminal:
@@ -306,9 +328,21 @@ class Page:
             after=self.dom()
             done=time.monotonic_ns()
             owner_after=check()
-            need(frame_at<=start and done-frame_at<2_000_000_000 and start<=at<=end<=done and done-start<1000000000 and d==before==after and d['scroll']==0 and d['scrollX']==0 and d['count']=='0' and d['disabled'] is True and d['index']==0
-                 and d['visible'] and d['fits'] and d['unclipped'] and d['label']==d['status']=='No registrations observed'
-                 and all(d[k]=='Unknown' for k in ('applied','revision','freshness','observed')),'paint')
+            need(frame_at<=start,'FRAME_ORDER')
+            need(done-frame_at<2_000_000_000,'FRAME_AGE')
+            need(start<=at<=end<=done,'CAPTURE_ORDER')
+            need(done-start<1000000000,'CAPTURE_TIME')
+            need(d==before==after,'DOM_CHANGE')
+            need(d['scroll']==0,'SCROLL_Y')
+            need(d['scrollX']==0,'SCROLL_X')
+            need(d['count']=='0','COUNT')
+            need(d['disabled'] is True,'DISABLED')
+            need(d['index']==0,'INDEX')
+            need(d['visible'],'VISIBLE')
+            need(d['fits'],'FIT')
+            need(d['unclipped'],'CLIPPED')
+            need(d['label']==d['status']=='No registrations observed','LABEL')
+            need(all(d[k]=='Unknown' for k in ('applied','revision','freshness','observed')),'UNKNOWN_FIELDS')
             self.paints.append([width,d['sequence'],frame_at,prior,owner_after])
             s=x['snapshot']
             need(d['membershipRevision']==s['membershipRevision']==self.snapshot_membership and
@@ -325,8 +359,8 @@ class Page:
         self.grade()
         need(str(self.snapshot_seq) in self.frames,'no-match')
         need(time.monotonic_ns()-self.snapshot_meta[0]<30_000_000_000,'window-limit')
-        need(min(map(int,self.frames))<self.snapshot_seq<max(map(int,self.frames)) and
-             set(self.requests)==set(self.responses)==self.finished|{self.event},'window')
+        need(min(map(int,self.frames))<self.snapshot_seq<max(map(int,self.frames)),'WINDOW_SEQUENCE')
+        need(set(self.requests)==set(self.responses)==self.finished|{self.event},'WINDOW_REQUESTS')
         (self.out/'page.sse').write_bytes(self.wire)
         cancelled=self.cancel(check)
         result=dict(cancelled=cancelled,provenance=self.provenance,paints=self.paints,
