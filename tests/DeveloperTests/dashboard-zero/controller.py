@@ -3,12 +3,61 @@ import ctypes as c
 from ctypes import wintypes as w
 import json, os, re, signal, subprocess as sp, time, uuid, zipfile, stat
 from pathlib import Path
-from contracts import ZIP, need, decode, digest, receipt
+from contracts import Hold, ZIP, need, decode, digest, receipt
 from browser import Page, request
 
 ENV='GITHUB_RUN_NUMBER GITHUB_REPOSITORY GITHUB_SHA GITHUB_WORKFLOW_REF GITHUB_WORKFLOW_SHA GITHUB_RUN_ID GITHUB_RUN_ATTEMPT GITHUB_JOB RUNNER_ENVIRONMENT RUNNER_NAME RUNNER_OS RUNNER_ARCH ImageOS ImageVersion'.split()
 PIPES={'uddl.dashboard.v1','uddl-ledger-service-v1'}
 from admission import ASSETS,admit
+
+# A single invocation. Source sites refer only to the pinned test modules.
+_PHASE = 'BOOT'
+_FIRST = None
+_MARKS = dict.fromkeys('session-delete browser-exit driver-exit driver-settled descendant-exit dashboard-stop inactive console-drain console-settled free inventory registry archive-check manifest-check log-drain terminal fixture'.split(), 'U')
+_FORCED = False
+_STEP = 'NA'
+_COMPILER = 'NOT_STARTED'
+_LAST = 'BOOT'
+_FILES = {'controller.py':'C','contracts.py':'K','admission.py':'A','browser.py':'B','export.py':'E'}
+
+def _phase(name):
+    global _PHASE, _LAST
+    if _FIRST is None:
+        _LAST = _PHASE
+    _PHASE = name
+
+def _fault(exc):
+    global _FIRST
+    if _FIRST is not None:
+        return
+    _FIRST = (_PHASE,'UNKNOWN','X000','X000',_STEP)
+    try:
+        category = next((name for cls,name in (
+            (Hold,'CHECK'),((TimeoutError,sp.TimeoutExpired),'TIMEOUT'),
+            (sp.CalledProcessError,'CHILD'),(OSError,'IO'),(KeyError,'KEY'),
+            (TypeError,'TYPE'),(ValueError,'FORMAT'),(RuntimeError,'ERROR'))
+            if isinstance(exc,cls)), 'UNKNOWN')
+        outer = inner = 'X000'
+        tb = exc.__traceback__
+        while tb:
+            code = tb.tb_frame.f_code
+            path = Path(code.co_filename)
+            if path.parent == Path(__file__).parent and path.name in _FILES and 1 <= tb.tb_lineno <= 999:
+                site = _FILES[path.name] + format(tb.tb_lineno,'03d')
+                if outer == 'X000':
+                    outer = site
+                if code.co_name != 'need':
+                    inner = site
+            tb = tb.tb_next
+        _FIRST = (_PHASE,category,outer,inner,_STEP)
+    except BaseException:
+        pass
+
+def _report():
+    values = _FIRST or ('COMPLETE','OK','X000','X000','NA')
+    line = ' '.join((*values, ''.join(_MARKS.values()), 'Y' if _FORCED else 'N', _COMPILER, _LAST))
+    with Path(os.environ['VISUAL_RESULT']).open('x',encoding='ascii') as f:
+        f.write(line)
 
 def verify(path,expected):
     path=Path(path)
@@ -93,6 +142,9 @@ def pipe_owner(host,identity,endpoint):
         need(bool(k.GetNamedPipeServerProcessId(handle,c.byref(pid))) and pid.value==host.pid
              and host.poll() is None and birth(host)==identity['birth'],'pipe-owner')
         return [time.monotonic_ns(),pid.value,identity['birth']]
+    except BaseException as error:
+        _fault(error)
+        raise
     finally:
         need(bool(k.CloseHandle(handle)),'pipe-close')
 
@@ -230,20 +282,40 @@ def prepare(p,root,env,recheck):
     ps=verify(p['pwsh'],p['pwsh_sha'])
     def script(name,seconds,*argv):
         source=verify(Path(__file__).resolve().with_name(name),p['scripts'][name])
-        with (root/'private.log').open('ab') as log:
-            sp.run([ps,'-NoLogo','-NonInteractive','-NoProfile','-File',source,'-Work',root,*argv],
-                   cwd=checkout,stdout=log,stderr=log,timeout=seconds,check=True)
+        global _STEP
+        step=Path(os.environ['VISUAL_RESULT']+'.'+uuid.uuid4().hex)
+        try:
+            with (root/'private.log').open('ab') as log:
+                sp.run([ps,'-NoLogo','-NonInteractive','-NoProfile','-File',source,'-Work',root,*argv],
+                   cwd=checkout,stdout=log,stderr=log,timeout=seconds,check=True,
+                    env=dict(os.environ,VISUAL_STEP=str(step)))
+        except BaseException as error:
+            try:
+                with step.open('rb') as f:
+                    value=f.read(48).decode('ascii')
+                if value in 'INIT SDK LIST PACKAGE BUNDLE ledgerctl_RESTORE UDDL.DashboardHost_RESTORE ledgerctl_BUILD UDDL.DashboardHost_BUILD ISOLATION CLI_FILES MANIFEST ZIP SID ROOT DESCRIPTOR CREATE CHECK'.split():
+                    _STEP=value
+            except BaseException:
+                pass
+            _fault(error)
+            raise
+    global _COMPILER
+    _phase('PACKAGE')
+    _COMPILER='UNKNOWN'
     script('stage.ps1',1200,'-Commit',env['GITHUB_SHA'],'-Tree',p['tree'],'-Sdk',p['sdk'],
            '-ApprovedExe',p['dotnet'],'-ApprovedDigest',p['dotnet_sha'])
+    _phase('VERIFY_BUNDLE')
     b=decode((root/'build.json').read_bytes())
     need(b['commit']==env['GITHUB_SHA'] and b['tree']==p['tree'] and b['sdk']==p['sdk']
          and b['run']==env['GITHUB_RUN_ID'] and b['attempt']=='1' and b['runtime']=='10.0.16','build')
     need(verify(b['dotnet'],p['dotnet_sha'])==Path(p['dotnet']),'sdk-host')
+    _phase('ARCHIVE')
     archive=verify(root/'same-job.zip',b['archive'])
     manifest=verify(root/'stage/host-manifest.json',b['manifest'])
     need(b['archive'].lower()!=ZIP and decode(manifest.read_bytes())['source']=='Online','distinct')
     files=extract(archive,manifest,root/'host',b['archive'].lower(),b['manifest'].lower())
     folder=checkout/'src/ledgerctl/bin/Release/net10.0'
+    _phase('CLI_INVENTORY')
     inventory(folder,b['cli'])
     cli=folder/'ledgerctl.exe'
     runtime={Path(k):v for k,v in p['runtime'].items()}
@@ -254,6 +326,7 @@ def prepare(p,root,env,recheck):
     def acl(mode):
         script('roots.ps1',20,'-Principal',p['sid'],'-Mode',mode)
     recheck()
+    _phase('ROOTS')
     acl('Create')
     fixture=root/'fixture'
     def directory_id(path):
@@ -272,6 +345,7 @@ def prepare(p,root,env,recheck):
         f.write(json.dumps(catalog,separators=(',',':')).encode())
     registry=state/'registry.json'
     need(not any(state.iterdir()) and not namespace() and not listeners(8787),'prepublish')
+    _phase('PUBLISH')
     child=sp.Popen([cli,'service','registry-publish','--input',source,'--output',registry],
                    stdout=sp.PIPE,stderr=sp.PIPE)
     try:
@@ -279,10 +353,16 @@ def prepare(p,root,env,recheck):
         out,err=child.communicate(timeout=30)
         need(child.returncode==0 and not err and birth(child)==sampled['birth']
              and len(out)<4096 and out.count(b'\n')==1 and out.endswith(b'\n'),'publish')
+    except BaseException as error:
+        _fault(error)
+        raise
     finally:
         if child.poll() is None:
+            global _FORCED
+            _FORCED=True
             child.kill()
             child.wait(timeout=5)
+    _phase('READBACK')
     ack=decode(out)
     reg_hash=digest_path(registry)
     need(ack==dict(ok=True,operation='service.registry-publish',registry_id=rid,contexts=0,
@@ -357,6 +437,7 @@ def run():
     recheck()
     need(p is not None and os.name=='nt' and c.sizeof(c.c_void_p)==8,'not-approved')
     env={n:os.environ[n] for n in ENV}
+    _phase('ADMIT')
     p=admit(p,env,verify)
     need(p['chrome_version'].split('.')[:3]==p['driver_version'].split('.')[:3],'driver-pair')
     invocation=uuid.uuid4().hex
@@ -364,6 +445,7 @@ def run():
     root.mkdir()
     dest=root/'host'
     driver,chrome=[verify(p[n],p[n+'_sha']) for n in ('driver','chrome')]
+    _phase('PREPARE')
     files,cli,registry,rid,cli_modules,validate,build,retire=prepare(p,root,env,recheck)
     need(p['chrome_version'].split('.')[:3]==p['driver_version'].split('.')[:3],'driver-pair')
     need(not namespace() and not listeners(8787) and not listeners(9515),'occupied')
@@ -384,17 +466,24 @@ def run():
         try:
             action()
             record(label,True)
+            if label in _MARKS:
+                _MARKS[label]='P'
             return True
         except BaseException as exc:
+            _fault(exc)
+            if label in _MARKS:
+                _MARKS[label]='F'
             cleanup.append([label,type(exc).__name__])
             return False
     def force(proc,label):
         def finish():
             if proc.poll() is None:
+                global _FORCED
+                _FORCED=True
                 cleanup.append([label,'forced'])
                 proc.kill()
                 proc.wait(timeout=5)
-        settle(label+'-settled',finish)
+        return settle(label+'-settled',finish)
     def guard():
         need(host.poll() is None and namespace()==PIPES and birth(host)==identity['birth'],'host-owner')
     def web(active):
@@ -416,15 +505,21 @@ def run():
             # Hash verification may outlive the child. Keep its original handle through exit.
             try:
                 token=probe(child,cli_modules)
-            except Exception:
+            except Exception as error:
+                _fault(error)
                 record('missed-module-sample',[nonce,child.pid,stamp])
                 raise
             out,err=child.communicate(timeout=25)
             need(not err and birth(child)==stamp==token['birth'],'cli-identity')
             state=receipt(child.returncode,out,verb,states)
             record('command-result',[nonce,verb,token,child.returncode,state,decode(out),web(after)])
+        except BaseException as error:
+            _fault(error)
+            raise
         finally:
-            force(child,'cli')
+            settled=force(child,'cli')
+        # Only reached on normal return. Preserve any earlier command exception.
+        need(settled,'cli-settlement')
     def driver_guard():
         need(drv.poll() is None and birth(drv)==driver_identity['birth'],'driver-birth')
         ports=listeners(9515)
@@ -442,6 +537,9 @@ def run():
             need(bool(k.GetExitCodeProcess(w.HANDLE(browser),c.byref(code))),'exit-code')
             record('chrome-code',[page.browser_pid,code.value])
             need(code.value==0,'chrome-abnormal')
+        except BaseException as error:
+            _fault(error)
+            raise
         finally:
             need(bool(k.CloseHandle(w.HANDLE(browser))),'browser-handle')
     def stop_driver():
@@ -452,6 +550,7 @@ def run():
     def verify_closure():
         nonlocal witness
         hashes,witness=closed_log(root)
+        need(host is not None,'log-owner')
         record('log-hashes',hashes)
     def stop_host():
         need(host.poll() is None,'unexpected-exit')
@@ -461,12 +560,15 @@ def run():
         need(len(lines)==2 and decode(lines[1])==dict(ok=True,operation='service.stopped',
              registry_id=rid) and not (root/'host.err').stat().st_size,'host-stop')
     try:
+        _phase('PRELAUNCH')
         recheck()
         validate()
+        _phase('HOST')
         need(not namespace() and not listeners(8787),'pre-launch')
         with (root/'host.out').open('xb') as out,(root/'host.err').open('xb') as err:
             host=sp.Popen([exe,'service','run','--registry',registry],stdout=out,stderr=err,
                           creationflags=sp.CREATE_NEW_PROCESS_GROUP)
+        _phase('STARTUP')
         identity=probe(host,required)
         record('incarnation',identity)
         limit=time.monotonic()+30
@@ -480,11 +582,15 @@ def run():
              and created['degraded'] is False and created['publication']=='not_implied'
              and created['projection']=='not_installed','ready')
         record('ready',created)
+        _phase('INITIAL')
         command('status',('stopped','disabled'),False,False)
+        _phase('START')
         command('start',('running',),False,True)
+        _phase('ACTIVE')
         command('status',('running',),True,True)
         need(listeners(8787)==[('127.0.0.1',host.pid)],'binding')
         recheck()
+        _phase('DRIVER')
         drv=sp.Popen([driver,'--port=9515'],stdout=sp.DEVNULL,stderr=sp.DEVNULL)
         group=DriverGroup(drv)
         driver_identity=probe(drv,{driver.name.lower():(driver,p['driver_sha'])})
@@ -496,6 +602,7 @@ def run():
         ready=decode(request(9515,'GET','/status',cap=65536)[1])
         need(ready['value']['ready'] is True and time.monotonic()<limit,'driver-status')
         driver_guard()
+        _phase('SESSION')
         page=Page(9515,root,ASSETS)
         page.session(p,root/'profile')
         k=c.WinDLL('kernel32')
@@ -504,13 +611,16 @@ def run():
         need(bool(browser),'chrome-handle')
         group.confirm(browser)
         record('chrome',probe(BrowserHandle(browser,page.browser_pid),{chrome.name.lower():(chrome,p['chrome_sha'])}))
+        _phase('VIEW')
         result=page.observe(lambda:[web(True),driver_guard()])
         need(result['pixels']=='REVIEW_REQUIRED' and result['cancelled'][-1]=='ERR_ABORTED' and len(result['views'])==2 and result['assets']==ASSETS and result['bytes']>0,'views')
         guard()
         need(listeners(8787)==[('127.0.0.1',host.pid)],'binding-changed')
     except BaseException as exc:
+        _fault(exc)
         primary=exc
     finally:
+        _phase('CLEANUP')
         if page and page.sid:
             settle('session-delete',delete)
         if browser:
@@ -522,8 +632,11 @@ def run():
             settle('descendant-exit',group.close)
         if host:
             if primary is None:
+                _phase('STOP')
                 if settle('dashboard-stop',lambda:command('stop',('stopped','disabled'),True,False)):
+                    _phase('INACTIVE')
                     settle('inactive',lambda:command('status',('stopped','disabled'),False,False))
+            _phase('CLEANUP')
             settle('console-drain',stop_host)
             force(host,'console')
         settle('free',lambda:need(not namespace() and not listeners(8787) and not listeners(9515),'residual'))
@@ -536,7 +649,11 @@ def run():
     if primary is not None:
         raise primary
     need(not cleanup and result is not None,'unsettled')
+    _phase('RETIRE')
+    _MARKS['fixture']='F'
     retire(witness)
+    _MARKS['fixture']='P'
+    _phase('EXPORT')
     record('retired',[host.returncode,drv.returncode,not namespace(),not listeners(8787),not listeners(9515)])
     outcome=dict(outcome='GUEST_COMPLETE_PENDING_EXTERNAL_REVIEW',invocation=invocation,
                 job=env,artifacts={f.name:digest_path(f) for f in root.iterdir() if f.is_file()})
@@ -574,6 +691,8 @@ class DriverGroup:
             limit=time.monotonic()+8
             while not empty():
                 if time.monotonic()>limit:
+                    global _FORCED
+                    _FORCED=True
                     self.k.TerminateJobObject(self.h,1)
                     raise RuntimeError('descendants-unsettled')
                 time.sleep(.05)
@@ -590,7 +709,13 @@ if __name__=='__main__':
     try:
         result=run()
         need(result['outcome']=='GUEST_COMPLETE_PENDING_EXTERNAL_REVIEW','incomplete')
-    except BaseException:
+    except BaseException as exc:
+        _fault(exc)
+        try:
+            _report()
+        except BaseException:
+            pass
         raise SystemExit('HOLD PRIVATE EVIDENCE') from None
+    _report()
     print('GUEST_COMPLETE_PENDING_EXTERNAL_REVIEW')
 

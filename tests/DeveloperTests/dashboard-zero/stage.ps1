@@ -2,9 +2,14 @@
 # Source-only. No stage runs until an independently reviewed revision enables it.
 param([string]$Work,[string]$Commit,[string]$Tree,[string]$Sdk,[string]$ApprovedExe,[string]$ApprovedDigest)
 $ErrorActionPreference='Stop'
+function Set-VisualStep([string]$Name) {
+    # Best effort and outside the stage directory. Failures never change a check.
+    try { [IO.File]::WriteAllText($env:VISUAL_STEP,$Name) } catch {}
+}
 $approved=($env:GITHUB_SHA -cmatch '^[a-f0-9]{40}$' -and $env:APPROVED_MERGE -ceq $env:GITHUB_SHA -and
-    $env:GITHUB_RUN_NUMBER -ceq '1' -and $env:GITHUB_RUN_ATTEMPT -ceq '1' -and $env:CONFIRM_TRIAL -ceq 'true' -and $env:CONFIRM_PIXELS -ceq 'true' -and $env:GITHUB_JOB -ceq 'empty' -and $env:GITHUB_EVENT_NAME -ceq 'workflow_dispatch')
+    $env:GITHUB_RUN_NUMBER -ceq '2' -and $env:GITHUB_RUN_ATTEMPT -ceq '1' -and $env:CONFIRM_TRIAL -ceq 'true' -and $env:CONFIRM_PIXELS -ceq 'true' -and $env:GITHUB_JOB -ceq 'empty' -and $env:GITHUB_EVENT_NAME -ceq 'workflow_dispatch')
 if (!$approved -or !$IsWindows -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {throw 'Blocked'}
+Set-VisualStep 'INIT'
 if ((git rev-parse HEAD) -cne $Commit -or $LASTEXITCODE -or (git rev-parse 'HEAD^{tree}') -cne $Tree -or $LASTEXITCODE -or
     (git status --porcelain) -or $LASTEXITCODE -or $Commit -cne $env:GITHUB_SHA -or $Tree -cnotmatch '^[a-f0-9]{40}$' -or $Commit -cnotmatch '^[a-f0-9]{40}$') {throw 'Source'}
 if ((git ls-files --others --ignored --exclude-standard) -or (Get-Location).Path -ne $env:GITHUB_WORKSPACE -or $LASTEXITCODE) {throw 'Clean checkout required'}
@@ -27,8 +32,10 @@ function Confirm-VisualHost {
 }
 Confirm-VisualHost
 $dotnet=$ApprovedExe
+Set-VisualStep 'SDK'
 $selected=& $dotnet --version
 if ($LASTEXITCODE -or $selected -cne $Sdk) {throw 'SDK'}
+Set-VisualStep 'LIST'
 $list=& $dotnet --list-sdks
 if ($LASTEXITCODE) {throw 'inventory'}
 $runtimes=& $dotnet --list-runtimes
@@ -38,21 +45,27 @@ $originalPath=$env:PATH
 try {
     $env:PATH=[IO.Path]::GetDirectoryName($ApprovedExe)
     Confirm-VisualHost
+    Set-VisualStep 'PACKAGE'
     & ./build/Build-DashboardHost.ps1 -Stage $stage -NuGetOrg
 } finally {
     $env:PATH=$originalPath
 }
 Confirm-VisualHost
+Set-VisualStep 'BUNDLE'
 & ./tests/DeveloperTests/Test-DashboardBundle.ps1 -Stage $stage
 foreach ($project in 'ledgerctl','UDDL.DashboardHost') {
     $entry="src/$project/$project.csproj"
+    Set-VisualStep ($project+'_RESTORE')
     & $dotnet restore $entry --locked-mode --source https://api.nuget.org/v3/index.json
     if ($LASTEXITCODE) {throw 'locked restore'}
+    Set-VisualStep ($project+'_BUILD')
     & $dotnet build $entry -c Release --no-restore
     if ($LASTEXITCODE) {throw 'ordinary build'}
 }
+Set-VisualStep 'ISOLATION'
 & ./tests/DeveloperTests/Test-DashboardHost.ps1 -PublishedHost ./src/UDDL.DashboardHost/bin/Release/net10.0 -BundledHost "$stage/out"
 if ((git status --porcelain --untracked-files=no) -or $LASTEXITCODE) {throw 'tracked mutation'}
+Set-VisualStep 'CLI_FILES'
 $cli=(Resolve-Path 'src/ledgerctl/bin/Release/net10.0').Path
 $inventory=[ordered]@{}
 foreach($file in Get-ChildItem -LiteralPath $cli -Force){
@@ -62,10 +75,12 @@ foreach($file in Get-ChildItem -LiteralPath $cli -Force){
 foreach($name in 'ledgerctl.exe','ledgerctl.dll','ledgerctl.deps.json','ledgerctl.runtimeconfig.json','UserDimensions.Ledger.dll'){
     if(!$inventory.Contains($name)){throw 'CLI missing'}
 }
+Set-VisualStep 'MANIFEST'
 $manifest="$stage/host-manifest.json"
 $receipt=Get-Content -LiteralPath $manifest -Raw|ConvertFrom-Json -AsHashtable
 if($receipt.sdk -cne $selected -or $receipt.source -cne 'Online' -or $receipt.files.Count -ne 341){throw 'receipt'}
 & ./build/Test-DashboardPayload.ps1 -Directory "$stage/out" -Receipt $receipt
+Set-VisualStep 'ZIP'
 $zip="$root/same-job.zip"
 [IO.Compression.ZipFile]::CreateFromDirectory("$stage/out",$zip,[IO.Compression.CompressionLevel]::Optimal,$false)
 [ordered]@{commit=$Commit;tree=$Tree;cwd=$PWD.Path;dotnet=$dotnet;sdk=$selected;sdks=@($list);runtimes=@($runtimes)

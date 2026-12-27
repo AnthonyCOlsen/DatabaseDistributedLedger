@@ -3,17 +3,25 @@ using namespace System.Security.AccessControl
 using namespace System.Security.Principal
 param([string]$Work,[string]$Principal,[ValidateSet('Create','Validate')][string]$Mode)
 $ErrorActionPreference='Stop'
+function Set-VisualStep([string]$Name) {
+    # Best effort and outside the stage directory. Failures never change a check.
+    try { [IO.File]::WriteAllText($env:VISUAL_STEP,$Name) } catch {}
+}
 $approved=($env:GITHUB_SHA -cmatch '^[a-f0-9]{40}$' -and $env:APPROVED_MERGE -ceq $env:GITHUB_SHA -and
-    $env:GITHUB_RUN_NUMBER -ceq '1' -and $env:GITHUB_RUN_ATTEMPT -ceq '1' -and $env:CONFIRM_TRIAL -ceq 'true' -and $env:CONFIRM_PIXELS -ceq 'true' -and $env:GITHUB_JOB -ceq 'empty' -and $env:GITHUB_EVENT_NAME -ceq 'workflow_dispatch')
+    $env:GITHUB_RUN_NUMBER -ceq '2' -and $env:GITHUB_RUN_ATTEMPT -ceq '1' -and $env:CONFIRM_TRIAL -ceq 'true' -and $env:CONFIRM_PIXELS -ceq 'true' -and $env:GITHUB_JOB -ceq 'empty' -and $env:GITHUB_EVENT_NAME -ceq 'workflow_dispatch')
 if (!$approved -or !$IsWindows -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {throw 'Blocked'}
+Set-VisualStep 'INIT'
+Set-VisualStep 'SID'
 $sid=[WindowsIdentity]::GetCurrent().User.Value
 if ($sid -cne $Principal) {throw 'Principal'}
+Set-VisualStep 'ROOT'
 $parent=Get-Item -LiteralPath $Work -Force
 if($parent.Parent.FullName -ne [IO.Path]::TrimEndingDirectorySeparator($env:RUNNER_TEMP) -or
     $parent.Name -cnotmatch '^visual-[0-9a-f]{32}$' -or [IO.DriveInfo]::new($parent.Root.Name).DriveFormat -ne 'NTFS'){throw 'Scope'}
 for($d=$parent;$null -ne $d;$d=$d.Parent){
     if($d.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Ancestor'}
 }
+Set-VisualStep 'DESCRIPTOR'
 $ids=@($sid,'S-1-5-18','S-1-5-32-544')|Sort-Object -Unique
 $acl=[DirectorySecurity]::new()
 $acl.SetAccessRuleProtection($true,$false)
@@ -27,8 +35,10 @@ foreach($path in @($base,"$base/service","$base/checkpoint","$base/input","$base
     $dir=[IO.DirectoryInfo]::new($path)
     if($Mode -ceq 'Create'){
         if(Test-Path -LiteralPath $path){throw 'Occupied'}
+        Set-VisualStep 'CREATE'
         [IO.FileSystemAclExtensions]::Create($dir,$acl)
     }
+    Set-VisualStep 'CHECK'
     $dir.Refresh()
     if(!$dir.Exists -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Directory'}
     $current=[IO.FileSystemAclExtensions]::GetAccessControl($dir)
