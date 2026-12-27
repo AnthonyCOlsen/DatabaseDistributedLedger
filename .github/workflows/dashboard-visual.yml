@@ -1,4 +1,9 @@
 name: Windows x64 Dashboard empty console visual trial
+run-name: >-
+  Dashboard empty console |
+  ${{ inputs.trial && 'TRIAL_ON' || 'TRIAL_OFF' }} |
+  ${{ inputs.public_pixels && 'PIXELS_ON' || 'PIXELS_OFF' }} |
+  ${{ inputs.approved_merge == github.sha && 'SHA_EQ_IGNORE_CASE' || 'SHA_MISMATCH' }}
 on:
   workflow_dispatch:
     inputs:
@@ -23,7 +28,7 @@ jobs:
     if: >-
       ${{ github.event_name == 'workflow_dispatch' && github.repository == 'AnthonyCOlsen/DatabaseDistributedLedger' &&
           github.ref == 'refs/heads/main' && github.run_attempt == 1 &&
-          github.run_number == 7 && inputs.trial && inputs.public_pixels && inputs.approved_merge == github.sha &&
+          github.run_number == 8 && inputs.trial && inputs.public_pixels && inputs.approved_merge == github.sha &&
           github.actor == 'AnthonyCOlsen' && github.triggering_actor == 'AnthonyCOlsen' }}
     runs-on: windows-2025
     timeout-minutes: 40
@@ -67,7 +72,7 @@ jobs:
                 $env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:GITHUB_RUN_ID -cnotmatch '^[1-9][0-9]+$' -or
                 $env:GITHUB_WORKFLOW_SHA -cne $env:GITHUB_SHA -or $env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$') { throw 'job' }
             $event = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json -AsHashtable
-            if ($env:GITHUB_RUN_NUMBER -cne '7' -or !($event.inputs -is [Collections.IDictionary]) -or
+            if ($env:GITHUB_RUN_NUMBER -cne '8' -or !($event.inputs -is [Collections.IDictionary]) -or
                 $event.inputs.Count -ne 3 -or $event.inputs.trial -cne 'true' -or $event.inputs.public_pixels -cne 'true' -or
                 $event.inputs.approved_merge -cne $env:GITHUB_SHA) {throw 'input'}
             $phase = 'SOURCE'
@@ -83,14 +88,14 @@ jobs:
               return (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash
             }
             $pins = @{
-              'admission.py' = 'C3558850248A2247675E7698523380B95BEFFAC41F074A11485AC8B566F6E29C'
+              'admission.py' = '9AF66A7ED57725D17502498C5C318E927FC7BF277FD972C9D2BACC190686AF45'
               'browser.py' = '5DF1A07906D58DD21178FF9EE6209189E674DFC5F0D789BF474E3C7B7D55A559'
               'contracts.py' = '7765857CF7C7A76E191026951F7A839FBB7F20328596D7EA348464659F82C05A'
               'controller.py' = '84F5B76F64132CFD0D00A68567E97F0FF0734AAF35239E1C7ADA7285838B091E'
               'dom.js' = 'E3DC17F75684AF949017EFA97FEE61B71F4180F01B55ED02E77289A919CA55A3'
-              'export.py' = 'BA8E44191722F2AA2DFEE1A871667662E8FC6F592EC20D784EC0BCE70F78EF84'
-              'roots.ps1' = '3329E2E9931F95FDC99B3A6CFAEFD30D3766832F447FC65B4B8E7C84FB20E6F9'
-              'stage.ps1' = 'C5F56F788B6F5D47E2FE1192CC421FB9BAA1836936CDC512F686E0A21B463963'
+              'export.py' = '6F4ACCA3151CE8805FB26D828DC83C22DFC3629D710EAAF6D7596C5A83BA8ADC'
+              'roots.ps1' = '163282C5378954F5EE1BE6D42D6F8CA7E11B6E19BF3764AEFE8A8E9F286FCB09'
+              'stage.ps1' = '6EFB0DD1EA4DB630C78D1E93C2085D67111A80005B79848953CFDC901B8CDC4B'
             }
             $actualTree = Read-InventoryGit rev-parse 'HEAD^{tree}'
             if ((Read-InventoryGit rev-parse HEAD) -cne $env:GITHUB_SHA -or
@@ -114,14 +119,17 @@ jobs:
             $fourth = 'a99864eeba9aa4d30e10be4d119d1bc4ac26dd38'
             $fifth = 'c7850fefff1b82abd07d9bb45b823ca9c8f01935'
             $sixth = '10303f2aac79211798bfd01977b2e847f8713dd9'
+            $seventh = '76d05ed0a2f7ad6585f2aeaf61a4d5e1f28c3e8d'
             if ((Read-InventoryGit rev-parse "$third^{tree}") -cne '5e34e8930b3561abe1a7ae2ffc2112d74d9cc22a') {throw 'third'}
             if ((Read-InventoryGit rev-parse "$fourth^{tree}") -cne '0d732e7fafeb9d8c3b17f863e09194c40fea14b3') {throw 'fourth'}
             if ((Read-InventoryGit rev-parse "$fifth^{tree}") -cne 'bb4113d91bb06704d8030c0ecfd9a62b023c1ca5') {throw 'fifth'}
             if ((Read-InventoryGit rev-parse "$sixth^{tree}") -cne 'd38eea1a09aa0cc5231ceef431d0847b6d13a7f6') {throw 'sixth'}
+            if ((Read-InventoryGit rev-parse "$seventh^{tree}") -cne '398821e5558a85b2838f1a7398fb8160be3507bb') {throw 'seventh'}
             $null = Read-InventoryGit merge-base --is-ancestor $third HEAD
             $null = Read-InventoryGit merge-base --is-ancestor $fourth HEAD
             $null = Read-InventoryGit merge-base --is-ancestor $fifth HEAD
             $null = Read-InventoryGit merge-base --is-ancestor $sixth HEAD
+            $null = Read-InventoryGit merge-base --is-ancestor $seventh HEAD
             $second = '9a9b59cddfc63259835058170de79c4f6b491e79'
             if ((Read-InventoryGit rev-parse "$second^{tree}") -cne '7eaa0bc540ea60d640a35ab3f2b4ab28104bb57e') {throw 'second'}
             $null = Read-InventoryGit merge-base --is-ancestor $second HEAD
@@ -450,7 +458,7 @@ jobs:
             exit 1
           }
       - name: Share only approved public synthetic views and digest summary
-        if: success() && steps.guest.outputs.ready == 'yes' && inputs.public_pixels && inputs.trial && inputs.approved_merge == github.sha && github.run_number == 7
+        if: success() && steps.guest.outputs.ready == 'yes' && inputs.public_pixels && inputs.trial && inputs.approved_merge == github.sha && github.run_number == 8
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: dashboard-empty-${{ github.run_id }}
