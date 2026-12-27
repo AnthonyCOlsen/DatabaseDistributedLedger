@@ -1,5 +1,5 @@
 """Trusted admission and execution for the two-file, synthetic-only channel pilot."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -13,7 +13,7 @@ from urllib.request import Request, urlopen
 
 REPO = "AnthonyCOlsen/DatabaseDistributedLedger"
 ACTIVATION = ".github/uddl-pilot/standing-grant.txt"
-GRANT = b"authorize=synthetic-channel-v1\nphases=opened,merged\nartifacts=none\n"
+GRANT = b"authorize=synthetic-channel-v1\nevent=pull_request\nphases=opened,merged\nartifacts=none\n"
 REPO_ID = 1428503975
 OWNER_ID = 184775404
 WORKFLOW = ".github/workflows/approved-synthetic.yml"
@@ -46,7 +46,7 @@ def active_grant(raw, opened, now, requester_id):
     require(dates)
     start, end = (datetime.fromisoformat(v.replace("Z", "+00:00")) for v in dates.groups())
     created = datetime.fromisoformat(opened.replace("Z", "+00:00"))
-    require(start <= created <= now < end)
+    require(start <= created <= now < end and end - start <= timedelta(hours=2))
 
 
 def git(*args):
@@ -72,24 +72,39 @@ def api(path, params, token):
 def identity(event, env):
     pr = event["pull_request"]
     phase = event["action"]
-    require(env["GITHUB_EVENT_NAME"] == "pull_request_target" and env["GITHUB_RUN_ATTEMPT"] == "1")
+    require(env["GITHUB_EVENT_NAME"] == "pull_request" and env["GITHUB_RUN_ATTEMPT"] == "1")
     require(env["GITHUB_REPOSITORY"] == REPO and event["repository"]["id"] == REPO_ID)
     require(event["repository"]["private"] is False and env["RUNNER_ENVIRONMENT"] == "github-hosted")
     require(env["GITHUB_ACTOR_ID"] == str(event["sender"]["id"]))
     require(pr["head"]["repo"]["id"] == pr["base"]["repo"]["id"] == REPO_ID)
     require(pr["base"]["ref"] == "main" and not pr["draft"])
     require(phase in ("opened", "closed"))
+    require(pr["user"]["id"] == event["sender"]["id"] == OWNER_ID)
     if phase == "opened":
-        require(event["sender"]["id"] == pr["user"]["id"])
+        require(pr["state"] == "open" and pr["merged"] is False)
     if phase == "closed":
-        require(pr["merged"] is True and pr["merged_by"]["id"] == event["sender"]["id"] == OWNER_ID)
+        require(pr["state"] == "closed" and pr["merged"] is True and pr["merged_by"]["id"] == event["sender"]["id"] == OWNER_ID)
     head = sha(pr["head"]["sha"])
     branch = pr["head"]["ref"]
     require(branch.startswith("ci/synthetic/r-"))
     source = sha(branch.removeprefix("ci/synthetic/r-"))
     number = event["number"]
     require(type(number) is int and number > 0 and pr["number"] == number)
+    base = sha(pr["base"]["sha"])
+    allowed_bases = {source} if phase == "opened" else {source, sha(pr["merge_commit_sha"])}
+    require(base in allowed_bases)
     return phase, number, branch, source, head
+
+
+def validate_run(run, title, branch, head, event, opened=False):
+    require(run["event"] == "pull_request" and run["path"] == WORKFLOW and run["display_title"] == title)
+    require(run["repository"]["id"] == run["head_repository"]["id"] == REPO_ID)
+    require(run["actor"]["id"] == OWNER_ID)
+    if opened or event["action"] == "opened":
+        require(run["head_branch"] == branch and run["head_sha"] == head)
+    else:
+        require(run["head_branch"] in (branch, "main"))
+        require(run["head_sha"] in (head, sha(event["pull_request"]["merge_commit_sha"])))
 
 
 def exclusive(event, identity_fields, env, token):
@@ -105,8 +120,8 @@ def exclusive(event, identity_fields, env, token):
     stem = f"Synthetic channel PR {number} "
     head = identity_fields[4]
     title = f"{stem}{phase} {head}"
-    require(current["display_title"] == title and current["event"] == "pull_request_target")
-    opts = {"event": "pull_request_target", "per_page": 100,
+    validate_run(current, title, branch, head, event)
+    opts = {"event": "pull_request", "per_page": 100,
             "created": event["pull_request"]["created_at"][:10] + ".." + current["created_at"][:10]}
     path = f"actions/workflows/{current['workflow_id']}/runs"
     result = api(path, opts, token)
@@ -117,15 +132,30 @@ def exclusive(event, identity_fields, env, token):
     if phase == "closed":
         opened = [r for r in rows if r["display_title"] == f"{stem}opened {head}"]
         require(len(opened) == 1 and opened[0]["conclusion"] == "success" and opened[0]["run_attempt"] == 1)
-        jobs = api(f"actions/runs/{opened[0]['id']}/attempts/1/jobs", {}, token)["jobs"]
-        require(any(j["name"] == "check" and j["conclusion"] == "success" and
-                    any(s["name"] == "Admit one request and check its pinned synthetic suite" and
-                        s["conclusion"] == "success" for s in j["steps"]) for j in jobs))
+        prior = opened[0]
+        validate_run(prior, f"{stem}opened {head}", branch, head, event, opened=True)
+        require(prior["workflow_id"] == current["workflow_id"] and prior["run_number"] < current["run_number"])
+        receipt = api(f"actions/runs/{prior['id']}/attempts/1/jobs", {}, token)
+        require(receipt["total_count"] == len(receipt["jobs"]) == 1)
+        job = receipt["jobs"][0]
+        require(job["name"] == "check" and job["conclusion"] == "success" and job["run_id"] == prior["id"])
+        finished = datetime.fromisoformat(job["completed_at"].replace("Z", "+00:00"))
+        merged_at = datetime.fromisoformat(event["pull_request"]["merged_at"].replace("Z", "+00:00"))
+        require(finished < merged_at)
+        expected = f"Verify synthetic-channel-v1 opened revision {head}"
+        steps = [step for step in job["steps"] if step["name"] == expected]
+        require(len(steps) == 1 and steps[0]["conclusion"] == "success")
 
 
 def request_bytes(source):
     return (f"source={source}\nsuite=synthetic-channel-v1\nphases=opened,merged\n"
             "data=synthetic-only\nartifacts=none\n").encode("ascii")
+
+
+def verify_merge(revision, source, head):
+    parents = git("rev-list", "--parents", "-1", revision).decode().split()
+    require(parents == [revision, source, head])
+    require(git("rev-parse", revision + "^{tree}") == git("rev-parse", head + "^{tree}"))
 
 
 def verify_source(source, head, target, policy, merged):
@@ -135,14 +165,11 @@ def verify_source(source, head, target, policy, merged):
     require(change == f"A\t{path}\n".encode() and
             git("cat-file", "blob", object_id(head, path)) == request_bytes(source))
     if merged:
-        parents = git("rev-list", "--parents", "-1", target).decode().split()
-        require(len(parents) == 3 and parents[0] == target and parents[2] == head)
-        require(not git("ls-tree", parents[1], "--", path))
-        require(git("rev-parse", target + "^{tree}") == git("rev-parse", head + "^{tree}"))
+        verify_merge(target, source, head)
     else:
         require(target == head)
     for name in (POLICY, WORKFLOW, ACTIVATION):
-        require(object_id(policy, name) == object_id(target, name))
+        require(object_id(source, name) == object_id(policy, name) == object_id(target, name))
     blobs = {}
     for name, digest in PINS.items():
         content = git("cat-file", "blob", object_id(target, SUITE + name))
@@ -159,9 +186,7 @@ def live_main():
 
 def verify_live_grant(policy, pr):
     current = live_main()
-    git("fetch", "--no-tags", "--no-recurse-submodules", "--filter=blob:none", "--depth=3", "origin", current)
-    for name in (POLICY, WORKFLOW, ACTIVATION):
-        require(object_id(current, name) == object_id(policy, name))
+    require(current == policy)
     raw = git("cat-file", "blob", object_id(current, ACTIVATION))
     # Reject a ref change during the read, then sample UTC after the last network call.
     require(live_main() == current)
@@ -186,13 +211,23 @@ def main():
     event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_bytes())
     fields = identity(event, env)
     phase, number, _, source, head = fields
-    policy = sha(env["EXPECTED_POLICY"])
-    require(git("rev-parse", "HEAD").decode().strip() == policy)
+    policy = sha(git("rev-parse", "HEAD").decode().strip())
     merged = phase == "closed"
     target = sha(event["pull_request"]["merge_commit_sha"]) if merged else head
-    # Fetch Git objects from the fixed public repository. Never check out the candidate.
+    require(policy == (target if merged else source))
+    expected_ref = "refs/heads/main" if merged else f"refs/pull/{number}/merge"
+    require(env["GITHUB_REF"] == expected_ref)
+    require(env["GITHUB_WORKFLOW_REF"] == f"{REPO}/{WORKFLOW}@{expected_ref}")
+    execution = sha(env["GITHUB_SHA"])
+    require(sha(env["GITHUB_WORKFLOW_SHA"]) == execution)
+    if merged:
+        require(execution == target)
+    # Read the event's workflow revision as objects only. Its merge must introduce
+    # exactly the single authorized request over the trusted main parent.
     require(git("remote", "get-url", "origin").decode().strip().removesuffix(".git") == "https://github.com/" + REPO)
-    git("fetch", "--no-tags", "--no-recurse-submodules", "--filter=blob:none", "--depth=3", "origin", target)
+    git("fetch", "--no-tags", "--no-recurse-submodules", "--filter=blob:none", "--depth=3", "origin", execution)
+    verify_merge(execution, source, head)
+    require(object_id(execution, WORKFLOW) == object_id(policy, WORKFLOW))
     pr = event["pull_request"]
 
     def authorize_launch():

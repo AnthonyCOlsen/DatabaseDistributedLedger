@@ -1,7 +1,7 @@
 name: Approved synthetic channel check
 run-name: Synthetic channel PR ${{ github.event.pull_request.number }} ${{ github.event.action }} ${{ github.event.pull_request.head.sha }}
 on:
-  pull_request_target:
+  pull_request:
     branches: [main]
     paths: ['.github/uddl-test-requests/*.txt']
     types: [opened, closed]
@@ -12,6 +12,9 @@ jobs:
       github.repository_id == '1428503975' &&
       github.event.pull_request.head.repo.id == github.event.repository.id &&
       startsWith(github.event.pull_request.head.ref, 'ci/synthetic/r-') &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.user.id == 184775404 &&
+      github.event.sender.id == 184775404 &&
       github.run_attempt == 1 &&
       ((github.event.action == 'opened' && github.event.sender.id == github.event.pull_request.user.id && !github.event.pull_request.draft) ||
        (github.event.action == 'closed' && github.event.pull_request.merged &&
@@ -26,14 +29,51 @@ jobs:
       group: synthetic-channel-${{ github.event.pull_request.number }}-${{ github.event.action }}
       cancel-in-progress: false
     steps:
+      - name: Select immutable controller revision
+        id: controller
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $event = Get-Content -Raw -LiteralPath $env:GITHUB_EVENT_PATH | ConvertFrom-Json
+          $pr = $event.pull_request
+          $base = [string]$pr.base.sha
+          $head = [string]$pr.head.sha
+          if ($base -cnotmatch '\A[0-9a-f]{40}\z' -or $head -cnotmatch '\A[0-9a-f]{40}\z') {
+            throw 'Missing or invalid event revision'
+          }
+          if ($event.action -ceq 'opened') {
+            if ($pr.head.ref -cne "ci/synthetic/r-$base" -or $env:GITHUB_REF -cne "refs/pull/$($pr.number)/merge") {
+              throw 'Opening event does not identify the expected base and PR'
+            }
+            $pin = $base
+          } elseif ($event.action -ceq 'closed') {
+            $pin = [string]$pr.merge_commit_sha
+            if ($pr.merged -ne $true -or $pin -cnotmatch '\A[0-9a-f]{40}\z' -or
+                $env:GITHUB_REF -cne 'refs/heads/main' -or $env:GITHUB_SHA -cne $pin) {
+              throw 'Closing event does not identify the actual merge'
+            }
+          } else {
+            throw 'Ineligible event'
+          }
+          "sha=$pin" >> $env:GITHUB_OUTPUT
       - name: Read trusted pilot from the base repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: ${{ github.workflow_sha }}
+          repository: AnthonyCOlsen/DatabaseDistributedLedger
+          ref: ${{ steps.controller.outputs.sha }}
           persist-credentials: false
           sparse-checkout: .github/uddl-pilot
-      - name: Admit one request and check its pinned synthetic suite
+      - name: Confirm pinned controller before executing repository code
+        shell: pwsh
+        env:
+          CONTROLLER_SHA: ${{ steps.controller.outputs.sha }}
+        run: |
+          $actual = git rev-parse --verify HEAD
+          if ($LASTEXITCODE -ne 0 -or $env:CONTROLLER_SHA -cnotmatch '\A[0-9a-f]{40}\z' -or
+              $actual -cne $env:CONTROLLER_SHA) {
+            throw 'Controller checkout differs from the immutable event revision'
+          }
+      - name: Verify synthetic-channel-v1 ${{ github.event.action }} revision ${{ github.event.action == 'closed' && github.event.pull_request.merge_commit_sha || github.event.pull_request.head.sha }}
         env:
           GH_TOKEN: ${{ github.token }}
-          EXPECTED_POLICY: ${{ github.workflow_sha }}
         run: python -I -B .github/uddl-pilot/channel.py
