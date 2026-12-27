@@ -3,7 +3,7 @@ run-name: >-
   Dashboard empty console |
   ${{ inputs.trial && 'TRIAL_ON' || 'TRIAL_OFF' }} |
   ${{ inputs.public_pixels && 'PIXELS_ON' || 'PIXELS_OFF' }} |
-  ${{ inputs.approved_merge == github.sha && 'SHA_EQ_IGNORE_CASE' || 'SHA_MISMATCH' }}
+  ${{ inputs.approved_pr && 'PR_PRESENT' || 'PR_ABSENT' }}
 on:
   workflow_dispatch:
     inputs:
@@ -17,9 +17,9 @@ on:
         description: Approve public screenshots and sanitized summary
         required: true
         default: false
-      approved_merge:
+      approved_pr:
         type: string
-        description: Approved main commit (40 lowercase hex characters)
+        description: Merged Dashboard trial PR number (digits only)
         required: true
 permissions:
   contents: read
@@ -28,12 +28,80 @@ jobs:
     if: >-
       ${{ github.event_name == 'workflow_dispatch' && github.repository == 'AnthonyCOlsen/DatabaseDistributedLedger' &&
           github.ref == 'refs/heads/main' && github.run_attempt == 1 &&
-          github.run_number == 8 && inputs.trial && inputs.public_pixels && inputs.approved_merge == github.sha &&
+          github.run_number == 9 && inputs.trial && inputs.public_pixels && inputs.approved_pr != '' &&
           github.actor == 'AnthonyCOlsen' && github.triggering_actor == 'AnthonyCOlsen' }}
     runs-on: windows-2025
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - name: Verify owner and merged trial PR before checkout
+        id: approval
+        shell: pwsh
+        env:
+          PR_AGREES: ${{ inputs.approved_pr == github.event.inputs.approved_pr }}
+          CONFIRM_TRIAL: ${{ inputs.trial }}
+          CONFIRM_PIXELS: ${{ inputs.public_pixels }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $phase = 'DISPATCH'
+          try {
+            $repo = 'AnthonyCOlsen/DatabaseDistributedLedger'
+            $flow = '.github/workflows/dashboard-visual.yml'
+            $suite = 'tests/DeveloperTests/dashboard-zero/'
+            $base = 'daeaa6dac58175932ed3a1f39d3cd191cbc3e253'
+            $tree = 'd618b8f456637942805f5d5c6e8f6461c6829952'
+            if (!$IsWindows -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+                $env:RUNNER_ARCH -cne 'X64' -or $env:RUNNER_OS -cne 'Windows' -or
+                $env:ImageOS -cne 'win25-vs2026' -or $env:ImageVersion -cne '20261213.340.1' -or
+                $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or $env:GITHUB_REPOSITORY -cne $repo -or
+                $env:GITHUB_REF -cne 'refs/heads/main' -or $env:GITHUB_JOB -cne 'empty' -or
+                $env:GITHUB_WORKFLOW_REF -cne "$repo/$flow@refs/heads/main" -or
+                $env:GITHUB_ACTOR -cne 'AnthonyCOlsen' -or $env:GITHUB_TRIGGERING_ACTOR -cne 'AnthonyCOlsen' -or
+                $env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:GITHUB_RUN_ID -cnotmatch '^[1-9][0-9]+$' -or
+                $env:GITHUB_WORKFLOW_SHA -cne $env:GITHUB_SHA -or $env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$') { throw 'job' }
+            $event = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json -AsHashtable
+            if ($env:GITHUB_RUN_NUMBER -cne '9' -or !($event.inputs -is [Collections.IDictionary]) -or
+                $event.inputs.Count -ne 3 -or $event.inputs.Keys -cnotcontains 'approved_pr' -or
+                $event.inputs.Keys -cnotcontains 'trial' -or $event.inputs.Keys -cnotcontains 'public_pixels' -or
+                $event.inputs.trial -isnot [string] -or $event.inputs.public_pixels -isnot [string] -or $event.inputs.trial -cne 'true' -or $event.inputs.public_pixels -cne 'true' -or
+                $event.inputs.approved_pr -cnotmatch '\A[1-9][0-9]{0,8}\z' -or
+                $event.inputs.approved_pr -isnot [string] -or $env:PR_AGREES -cne 'true' -or
+                $env:CONFIRM_TRIAL -cne 'true' -or $env:CONFIRM_PIXELS -cne 'true') {throw 'input'}
+            $number = $event.inputs.approved_pr
+            $phase = 'PR_LOOKUP'
+            $uri = "https://api.github.com/repos/$repo/pulls/$number"
+            $response = Invoke-WebRequest -Uri $uri -Method Get -MaximumRedirection 0 -MaximumRetryCount 0 -TimeoutSec 15 -UserAgent 'UDDL-trial-preflight'
+            if ($response.StatusCode -ne 200) {throw 'lookup'}
+            $phase = 'PR_RECORD'
+            function Field($node,[string]$key) {
+              $matchesForKey = @($node.EnumerateObject() | Where-Object { $_.Name -ceq $key })
+              if ($matchesForKey.Count -ne 1) {throw 'field'}
+              return $matchesForKey[0].Value
+            }
+            $pr = [System.Text.Json.JsonDocument]::Parse([string]$response.Content).RootElement
+            $target = Field $pr 'base'
+            $source = Field $pr 'head'
+            $head = (Field $source 'sha').GetString()
+            $merge = (Field $pr 'merge_commit_sha').GetString()
+            if ((Field $pr 'number').GetInt32() -ne [int]$number -or
+                !(Field $pr 'merged').GetBoolean() -or (Field $pr 'state').GetString() -cne 'closed' -or
+                (Field (Field $pr 'merged_by') 'login').GetString() -cne 'AnthonyCOlsen' -or
+                (Field (Field $target 'repo') 'full_name').GetString() -cne $repo -or
+                (Field (Field $source 'repo') 'full_name').GetString() -cne $repo -or
+                (Field $target 'ref').GetString() -cne 'main' -or
+                (Field $source 'ref').GetString() -cne 'test/dashboard-pr-launch-8b484582' -or
+                $head -cnotmatch '\A[0-9a-f]{40}\z' -or $head -ceq $merge) {throw 'record'}
+            $phase = 'MERGE_MISMATCH'
+            if ($merge -cne $env:GITHUB_SHA) {throw 'merge'}
+            "number=$number" >> $env:GITHUB_OUTPUT
+            "head=$head" >> $env:GITHUB_OUTPUT
+            "merge=$merge" >> $env:GITHUB_OUTPUT
+          } catch {
+            Write-Output "HOLD $phase"
+            exit 1
+          }
+      - if: success() && steps.approval.outputs.merge == github.sha && steps.approval.outputs.head != ''
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         env:
           GIT_CONFIG_COUNT: '1'
           GIT_CONFIG_KEY_0: core.autocrlf
@@ -44,9 +112,12 @@ jobs:
           persist-credentials: false
       - name: Verify inputs and collect empty console evidence
         id: guest
+        if: success() && steps.approval.outputs.merge == github.sha && steps.approval.outputs.head != ''
         shell: pwsh
         env:
-          APPROVED_MERGE: ${{ inputs.approved_merge }}
+          APPROVED_MERGE: ${{ steps.approval.outputs.merge }}
+          APPROVED_HEAD: ${{ steps.approval.outputs.head }}
+          APPROVED_PR: ${{ steps.approval.outputs.number }}
           CONFIRM_TRIAL: ${{ inputs.trial }}
           CONFIRM_PIXELS: ${{ inputs.public_pixels }}
           DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
@@ -72,9 +143,13 @@ jobs:
                 $env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:GITHUB_RUN_ID -cnotmatch '^[1-9][0-9]+$' -or
                 $env:GITHUB_WORKFLOW_SHA -cne $env:GITHUB_SHA -or $env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$') { throw 'job' }
             $event = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json -AsHashtable
-            if ($env:GITHUB_RUN_NUMBER -cne '8' -or !($event.inputs -is [Collections.IDictionary]) -or
-                $event.inputs.Count -ne 3 -or $event.inputs.trial -cne 'true' -or $event.inputs.public_pixels -cne 'true' -or
-                $event.inputs.approved_merge -cne $env:GITHUB_SHA) {throw 'input'}
+            if ($env:GITHUB_RUN_NUMBER -cne '9' -or !($event.inputs -is [Collections.IDictionary]) -or
+                $event.inputs.Count -ne 3 -or $event.inputs.Keys -cnotcontains 'approved_pr' -or
+                $event.inputs.Keys -cnotcontains 'trial' -or $event.inputs.Keys -cnotcontains 'public_pixels' -or
+                $event.inputs.trial -isnot [string] -or $event.inputs.public_pixels -isnot [string] -or $event.inputs.trial -cne 'true' -or $event.inputs.public_pixels -cne 'true' -or
+                $env:APPROVED_PR -cnotmatch '\A[1-9][0-9]{0,8}\z' -or
+                $event.inputs.approved_pr -isnot [string] -or $event.inputs.approved_pr -cne $env:APPROVED_PR -or
+                $env:CONFIRM_TRIAL -cne 'true' -or $env:CONFIRM_PIXELS -cne 'true') {throw 'input'}
             $phase = 'SOURCE'
             $private = Join-Path $env:RUNNER_TEMP ('dashboard-inventory-'+[guid]::NewGuid().ToString('N')+'.log')
             function Read-InventoryGit {
@@ -88,23 +163,45 @@ jobs:
               return (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash
             }
             $pins = @{
-              'admission.py' = '9AF66A7ED57725D17502498C5C318E927FC7BF277FD972C9D2BACC190686AF45'
+              'admission.py' = 'C0284F0F9FB2D6C0C0289CB472DFF1ACDB29997F8518259B4E9105C6ADB0B2F6'
               'browser.py' = '5DF1A07906D58DD21178FF9EE6209189E674DFC5F0D789BF474E3C7B7D55A559'
               'contracts.py' = '7765857CF7C7A76E191026951F7A839FBB7F20328596D7EA348464659F82C05A'
               'controller.py' = '84F5B76F64132CFD0D00A68567E97F0FF0734AAF35239E1C7ADA7285838B091E'
               'dom.js' = 'E3DC17F75684AF949017EFA97FEE61B71F4180F01B55ED02E77289A919CA55A3'
-              'export.py' = '6F4ACCA3151CE8805FB26D828DC83C22DFC3629D710EAAF6D7596C5A83BA8ADC'
-              'roots.ps1' = '163282C5378954F5EE1BE6D42D6F8CA7E11B6E19BF3764AEFE8A8E9F286FCB09'
-              'stage.ps1' = '6EFB0DD1EA4DB630C78D1E93C2085D67111A80005B79848953CFDC901B8CDC4B'
+              'export.py' = '79B88C98E233BAAAABCE6A6932A6F7FDB08A970AB0F17C976EAD96545B352C0E'
+              'roots.ps1' = 'D4A8C8D78F94A8A381C433351237A4E9CAC715576CB42D8B76168F603BB81F3D'
+              'stage.ps1' = 'A763C93448CB4A915231F166075F64A7CF51FEC92471A83AF963838942B25BBC'
             }
             $actualTree = Read-InventoryGit rev-parse 'HEAD^{tree}'
             if ((Read-InventoryGit rev-parse HEAD) -cne $env:GITHUB_SHA -or
                 (Read-InventoryGit rev-parse "$base^{tree}") -cne $tree -or
                 $actualTree -cnotmatch '^[a-f0-9]{40}$' -or (Read-InventoryGit status --porcelain)) {throw 'tree'}
             $null = Read-InventoryGit merge-base --is-ancestor $base HEAD
-            $expected = @($flow,'.github/workflows/dashboard-zero.yml') + @($pins.Keys | ForEach-Object { $suite + $_ })
+            $phase = 'PARENTS'
+            $pilot = '8b48458229c877c79833b6c0fe397a416e32ec4d'
+            $head = $env:APPROVED_HEAD
+            if ($head -cnotmatch '\A[a-f0-9]{40}\z' -or $env:APPROVED_MERGE -cne $env:GITHUB_SHA -or
+                (Read-InventoryGit rev-list --parents -n 1 HEAD) -cne "$env:GITHUB_SHA $pilot $head" -or
+                (Read-InventoryGit rev-list --parents -n 1 $head) -cne "$head $pilot" -or
+                (Read-InventoryGit rev-parse "$head^{tree}") -cne $actualTree -or
+                (Read-InventoryGit rev-parse "$pilot^{tree}") -cne 'ac63dc22776f04adcf7f58367baef4a4e27b9049') {throw 'parents'}
+            $phase = 'SOURCE'
+            $delta = @(Read-InventoryGit diff --no-renames --name-status $pilot HEAD)
+            $allowed = @($flow,($suite+'admission.py'),($suite+'export.py'),($suite+'roots.ps1'),($suite+'stage.ps1'))
+            if ($delta.Count -ne 5) {throw 'delta'}
+            foreach ($file in $allowed) {
+              if ($delta -cnotcontains ('M'+[char]9+$file)) {throw 'modified'}
+            }
+            $pilotPins = @{
+              '.github/uddl-pilot/channel.py' = '783fa451bbf2fe0fb1a9473ec1186aae0e3e007a'
+              '.github/workflows/approved-synthetic.yml' = '871f9c793c937a1317bc6c3ac561309c303ad256'
+            }
+            foreach ($file in $pilotPins.Keys) {
+              if ((Read-InventoryGit rev-parse "HEAD:$file") -cne $pilotPins[$file]) {throw 'pilot'}
+            }
+            $expected = @($pilotPins.Keys) + @($flow,'.github/workflows/dashboard-zero.yml') + @($pins.Keys | ForEach-Object { $suite + $_ })
             $changes = @(Read-InventoryGit diff --no-renames --name-status $base HEAD)
-            if ($changes.Count -ne 10) {throw 'scope'}
+            if ($changes.Count -ne 12) {throw 'scope'}
             foreach ($path in $expected) {
               if ($changes -cnotcontains ('A'+[char]9+$path)) {throw 'path'}
               $oid = Read-InventoryGit hash-object --no-filters -- $path
@@ -458,7 +555,7 @@ jobs:
             exit 1
           }
       - name: Share only approved public synthetic views and digest summary
-        if: success() && steps.guest.outputs.ready == 'yes' && inputs.public_pixels && inputs.trial && inputs.approved_merge == github.sha && github.run_number == 8
+        if: success() && steps.guest.outputs.ready == 'yes' && inputs.public_pixels && inputs.trial && steps.approval.outputs.merge == github.sha && inputs.approved_pr != '' && github.run_number == 9
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: dashboard-empty-${{ github.run_id }}
