@@ -124,7 +124,7 @@ class Page:
     def session(self,p,profile):
         profile.mkdir()
         caps={'browserName':'chrome','goog:loggingPrefs':{'performance':'ALL'},
-              'goog:chromeOptions':{'binary':p['chrome'],'args':['--headless=new','--disable-features=BackForwardCache',
+              'goog:chromeOptions':{'binary':p['chrome'],'prefs':self.startup_prefs(),'args':['--headless=new','--disable-features=BackForwardCache',
                 '--remote-debugging-pipe','--user-data-dir='+str(profile),'--no-first-run',
                 '--disable-background-networking','--no-default-browser-check']}}
         info=self.call('/session',{'capabilities':{'alwaysMatch':caps}})
@@ -227,9 +227,8 @@ class Page:
         limit=time.monotonic()+10
         first=self.call('/window',method='GET')
         initial,doc,loader=self.current_page(first)
-        ntp=('chrome://newtab/','chrome://new-tab-page/')
-        need((initial in ntp and doc in ntp) or initial==doc in ('about:blank','data:,'),'NAV_START')
-        before=self.clock()
+        need(initial==doc=='about:blank','NAV_START')
+        before=self.verified_start(first,loader)
         tab=self.call('/window/new',{'type':'tab'})
         target=tab['handle']
         need(tab['type']=='tab' and type(target) is str and bool(target) and target!=first
@@ -246,11 +245,6 @@ class Page:
         after=self.clock()
         need(before<after,'NAV_ORDER')
         self.start_ids=set()
-        trace=[]
-        startup_urls={}
-        startup_status={}
-        startup_extra={}
-        expected={}
         for batch in range(9):
             items=self.preface if batch==0 else self.call('/se/log',{'type':'performance'})
             need(time.monotonic()<limit and type(items) is list,'NAV_BUDGET')
@@ -262,46 +256,18 @@ class Page:
                 m=outer['message']
                 if not m['method'].startswith('Network.'):
                     continue
-                p=m['params']
-                need(outer.get('webview')==first and doc in ntp,'NAV_SOURCE')
-                rid=p.get('requestId')
-                stamp=p.get('timestamp')
-                if stamp is not None:
-                    need(type(stamp) in (int,float) and 0<stamp<=after,'NAV_TIME')
-                if self.extra(m['method'],p,startup_extra,512):
-                    continue
-                if m['method']=='Network.requestWillBeSent':
-                    req=p['request']
-                    need(type(rid) is str and bool(rid) and rid not in self.start_ids and stamp is not None
-                         and p.get('frameId')==first and p.get('loaderId')==loader
-                         and p.get('documentURL')==doc,'NAV_ATTRIBUTION')
-                    need(req['method']=='GET' and 'redirectResponse' not in p and
-                         req['url'].startswith(('chrome://new-tab-page/','chrome://newtab/',
-                                                'chrome://resources/','chrome://theme/')),'NAV_RESOURCE')
-                    self.request_headers(req['url'],req)
-                    self.start_ids.add(rid)
-                    startup_urls[rid]=req['url']
-                    trace.append([rid,stamp,p['documentURL'],p['initiator']['type']])
-                elif m['method']=='Network.responseReceived':
-                    need(rid in self.start_ids and p['loaderId']==loader and p['frameId']==first
-                         and p['response']['url']==startup_urls[rid] and 200<=p['response']['status']<300,'NAV_RESPONSE')
-                    need(rid not in startup_status,'META_REPEAT')
-                    self.mirrored_headers(startup_urls[rid],p['response'])
-                    startup_status[rid]=p['response']['status']
-                    if 'hasExtraInfo' in p:
-                        expected[rid]=p['hasExtraInfo']
-                elif not self.policy(m['method'],p,'startup'):
-                    # Every other event requires a previously admitted request.
-                    self.startup_related(m['method'],rid)
+                # Neither verified blank document may contribute requests or traffic.
+                need(outer.get('webview')==first,'NAV_SOURCE')
+                need(m['method']=='Network.policyUpdated','NAV_BLANK_TRAFFIC')
+                self.policy(m['method'],m.get('params'),'startup')
         else:
             need(False,'NAV_DRAIN')
-        self.resolve(startup_extra,startup_urls,startup_status,expected)
         check()
         need(self.current_page(target)==(url,blank,blank_loader),'NAV_CHANGED')
         self.target=target
         self.fence=self.clock()
         need(after<self.fence and time.monotonic()<limit,'NAV_FENCE')
-        self.custody=dict(initial=first,loader=loader,before=before,retired=after,startup=trace,
+        self.custody=dict(initial=first,loader=loader,before=before,retired=after,startup=[],
                           target=target,blank=blank_loader,fence=self.fence,requests={})
 
     def document(self):
@@ -607,35 +573,6 @@ class Page:
         (self.out/'views.json').write_text(json.dumps(result),encoding='utf8')
         return result
 
-    def startup_related(self,method,rid):
-        # Same five event classes and prior request membership as the startup drain.
-        if method in ('Network.dataReceived','Network.loadingFinished','Network.loadingFailed',
-                      'Network.requestServedFromCache','Network.resourceChangedPriority'):
-            if type(rid) is str and rid in self.start_ids:
-                return
-            missing=type(rid) is not str or not rid
-            if method=='Network.dataReceived':
-                need(not missing,'NAV_DATA_ID')
-                need(False,'NAV_DATA_UNKNOWN')
-            if method=='Network.loadingFinished':
-                need(not missing,'NAV_FINISH_ID')
-                need(False,'NAV_FINISH_UNKNOWN')
-            if method=='Network.loadingFailed':
-                need(not missing,'NAV_FAIL_ID')
-                need(False,'NAV_FAIL_UNKNOWN')
-            if method=='Network.requestServedFromCache':
-                need(not missing,'NAV_CACHE_ID')
-                need(False,'NAV_CACHE_UNKNOWN')
-            if method=='Network.resourceChangedPriority':
-                need(not missing,'NAV_PRIORITY_ID')
-                need(False,'NAV_PRIORITY_UNKNOWN')
-        need(method!='Network.responseReceivedEarlyHints','NAV_METHOD_HINTS')
-        need(method!='Network.trustTokenOperationDone','NAV_METHOD_TOKEN')
-        need(method!='Network.eventSourceMessageReceived','NAV_METHOD_EVENTSOURCE')
-        need(not method.startswith(('Network.webSocket','Network.webTransport','Network.direct')),'NAV_METHOD_CHANNEL')
-        need(not method.startswith('Network.reportingApi'),'NAV_METHOD_REPORT')
-        need(False,'NAV_METHOD_OTHER')
-
     def policy(self,method,params,phase):
         # CDP Network.policyUpdated has no parameters or request identity.
         # Called only after the phase's WebView check. No request or abort credit.
@@ -644,3 +581,14 @@ class Page:
         need(type(params) is dict and not params,'NAV_POLICY_PARAMS')
         self.policy_updates[phase]+=1
         return True
+
+    @staticmethod
+    def startup_prefs():
+        return {'session.restore_on_startup':4,'session.startup_urls':['about:blank']}
+
+    def verified_start(self,first,loader):
+        ready=self.call('/execute/sync',{
+            'script':'return [location.href,document.readyState,window.opener===null]','args':[]})
+        need(ready==['about:blank','complete',True],'NAV_START_READY')
+        need(self.current_page(first)==('about:blank','about:blank',loader),'NAV_START_STABLE')
+        return self.clock()

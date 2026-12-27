@@ -48,7 +48,7 @@ def stage(root,policy,invocation):
         hashes[key]=value
     # Regrade the persisted guest journal independently of the top-level outcome.
     job=guest['job']
-    need(all(job[k]==os.environ[k] for k in job) and job['GITHUB_RUN_NUMBER']=='9' and job['GITHUB_RUN_ATTEMPT']=='1'
+    need(all(job[k]==os.environ[k] for k in job) and job['GITHUB_RUN_NUMBER']=='10' and job['GITHUB_RUN_ATTEMPT']=='1'
          and bool(re.fullmatch('[0-9a-f]{32}',invocation)) and bool(re.fullmatch('[1-9][0-9]{0,19}',job['GITHUB_RUN_ID']))
          and job['ImageOS']=='win25-vs2026' and job['ImageVersion']=='20261213.340.1','provenance')
     for key,n in [('tree',40),('commit',40),('workflow_sha256',64)]:
@@ -74,7 +74,7 @@ def stage(root,policy,invocation):
          and type(status[1]) is int and status[1]==0 and 'fixture' not in {f.name for f in root.iterdir()},'retirement')
     need([x[3][1] for x in records if x[2]=='command-result']==['status','start','status','stop','status']
          and len([x for x in records if x[2]=='cli-settled' and x[3] is True])==5,'cli')
-    provenance=dict(invocation=invocation,run=job['GITHUB_RUN_ID'],attempt=1,run_number=9,
+    provenance=dict(invocation=invocation,run=job['GITHUB_RUN_ID'],attempt=1,run_number=10,
         commit=policy['commit'],tree=policy['tree'],workflow_sha256=policy['workflow_sha256'].lower(),
         image=job['ImageOS'],image_version=job['ImageVersion'])
     cleanup=dict(host_graceful=one('console-drain'),host_exit=final[0],browser_exit=status[1],driver_exit=final[1],

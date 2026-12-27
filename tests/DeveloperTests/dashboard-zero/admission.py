@@ -42,7 +42,7 @@ def admit(policy,env,verify):
         'trial':'true','public_pixels':'true','approved_pr':pr},'inputs')
     need(policy['route']=='public-synthetic' and policy['image']=='20261213.340.1'
          and policy['sdk']=='10.0.405' and policy['chrome_version']==policy['driver_version']=='159.0.8154.59'
-         and os.environ['APPROVED_MERGE']==env['GITHUB_SHA'] and env['GITHUB_RUN_NUMBER']=='9','scope')
+         and os.environ['APPROVED_MERGE']==env['GITHUB_SHA'] and env['GITHUB_RUN_NUMBER']=='10','scope')
     root=Path(os.environ['GITHUB_WORKSPACE']).resolve(strict=True)
     need(root==Path.cwd() and Path(__file__).resolve().parent==root/SUITE,'checkout')
     def git(*args):
@@ -77,17 +77,19 @@ def admit(policy,env,verify):
     git('merge-base','--is-ancestor',seventh,'HEAD')
     paths={'.github/workflows/dashboard-zero.yml':'405c06e02941f31a6830be8fcf89be0e6bd29ebc640598e30b629e60c5a9ef16',FLOW:policy['workflow_sha256'],**{SUITE+f:policy['scripts'][f] for f in FILES}}
     need(set(policy['scripts'])==set(FILES) and git('status','--porcelain')==b'','clean')
-    pilot='8b48458229c877c79833b6c0fe397a416e32ec4d'
+    pilot='224e63c90cba7abd7fe242bd5997e340530a5873'
     head=os.environ['APPROVED_HEAD']
     need(re.fullmatch('[a-f0-9]{40}',head) and
          git('rev-list','--parents','-n','1','HEAD').decode().split()==[env['GITHUB_SHA'],pilot,head] and
          git('rev-list','--parents','-n','1',head).decode().split()==[head,pilot] and
          git('rev-parse',head+'^{tree}').decode().strip()==policy['tree'] and
-         git('rev-parse',pilot+'^{tree}').decode().strip()=='ac63dc22776f04adcf7f58367baef4a4e27b9049','parents')
-    allowed=[FLOW]+[SUITE+f for f in ('admission.py','export.py','roots.ps1','stage.ps1')]
+         git('rev-parse',pilot+'^{tree}').decode().strip()=='b9904877dfb2509b67fee9b97c6df96e61037b41','parents')
+    allowed=[FLOW]+[SUITE+f for f in ('admission.py','browser.py','export.py','roots.ps1','stage.ps1')]
     need(sorted(git('diff','--no-renames','--name-status',pilot,'HEAD').decode().splitlines())==
          sorted('M\t'+f for f in allowed),'modified')
-    pilot_pins={'.github/uddl-pilot/channel.py':'783fa451bbf2fe0fb1a9473ec1186aae0e3e007a',
+    pilot_pins={'.github/uddl-pilot/standing-grant.txt':'bf290b46b386b74d92122a0f1ff6e58bd94ebc90',
+                '.github/uddl-test-requests/721f63294b641d8c5f07e29d6d807d2344c10755.txt':'5441fc9542e7b6bef7ea9f2fddf770506a88584d',
+                '.github/uddl-pilot/channel.py':'783fa451bbf2fe0fb1a9473ec1186aae0e3e007a',
                 '.github/workflows/approved-synthetic.yml':'871f9c793c937a1317bc6c3ac561309c303ad256'}
     for name,expected in pilot_pins.items():
         need(git('ls-tree','HEAD','--',name).decode().rstrip('\n')=='100644 blob '+expected+'\t'+name
