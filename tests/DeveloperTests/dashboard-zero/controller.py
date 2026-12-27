@@ -617,6 +617,13 @@ def run():
         guard()
         need(listeners(8787)==[('127.0.0.1',host.pid)],'binding-changed')
     except BaseException as exc:
+        global _STEP
+        if _PHASE=='VIEW':
+            # Only the accepted root request in this observer, no attribution inference.
+            try:
+                _STEP='ROOT_SEEN' if '' in page.requests.values() else 'ROOT_UNSEEN'
+            except BaseException:
+                _STEP='NA'
         _fault(exc)
         primary=exc
     finally:

@@ -23,7 +23,7 @@ jobs:
     if: >-
       ${{ github.event_name == 'workflow_dispatch' && github.repository == 'AnthonyCOlsen/DatabaseDistributedLedger' &&
           github.ref == 'refs/heads/main' && github.run_attempt == 1 &&
-          github.run_number == 3 && inputs.trial && inputs.public_pixels && inputs.approved_merge == github.sha &&
+          github.run_number == 4 && inputs.trial && inputs.public_pixels && inputs.approved_merge == github.sha &&
           github.actor == 'AnthonyCOlsen' && github.triggering_actor == 'AnthonyCOlsen' }}
     runs-on: windows-2025
     timeout-minutes: 40
@@ -67,7 +67,7 @@ jobs:
                 $env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:GITHUB_RUN_ID -cnotmatch '^[1-9][0-9]+$' -or
                 $env:GITHUB_WORKFLOW_SHA -cne $env:GITHUB_SHA -or $env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$') { throw 'job' }
             $event = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json -AsHashtable
-            if ($env:GITHUB_RUN_NUMBER -cne '3' -or !($event.inputs -is [Collections.IDictionary]) -or
+            if ($env:GITHUB_RUN_NUMBER -cne '4' -or !($event.inputs -is [Collections.IDictionary]) -or
                 $event.inputs.Count -ne 3 -or $event.inputs.trial -cne 'true' -or $event.inputs.public_pixels -cne 'true' -or
                 $event.inputs.approved_merge -cne $env:GITHUB_SHA) {throw 'input'}
             $phase = 'SOURCE'
@@ -83,14 +83,14 @@ jobs:
               return (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash
             }
             $pins = @{
-              'admission.py' = 'BA5F009579B42C44DDF7AC1A375643B229654F000C272FC73A4654CCA1CB6240'
-              'browser.py' = 'B0CD117DECA9D816F1D5C1031BDABC1AE5883172BB7C7250EB5880E8806ADBBF'
+              'admission.py' = '65159B0C77666302391DD566F22738CBB35AC61B93BC907CAC0D9291C83E67D8'
+              'browser.py' = 'B59E3D582E01211D41988DD2EA73514949F56335B4EA9B36863E2BF1D8E0259F'
               'contracts.py' = '7765857CF7C7A76E191026951F7A839FBB7F20328596D7EA348464659F82C05A'
-              'controller.py' = '8B2CE79A368C78B019365EF22FA652F739472428BAD62058705518D16736BB93'
+              'controller.py' = 'DECC7A366DE43757DFA47661C8B329CC3E1B62DE7CF0269A84F99B134D11BA8E'
               'dom.js' = 'E3DC17F75684AF949017EFA97FEE61B71F4180F01B55ED02E77289A919CA55A3'
-              'export.py' = 'B13872EB8E3376BA0180055EEA367B949B3ADEEA1937E002AF3FF7B9616779CB'
-              'roots.ps1' = '3938B91C2242AD33E1A66ECBBA81CB184ECCEE018165DA1C800D72967428B168'
-              'stage.ps1' = '81EBA15417DF7AF51BD98A7F4CCF4E7B9133BF32239946DB2B0675FD277DCA08'
+              'export.py' = 'CAEF81F843316C1664D4D5056F7499B0E8F370576785C63928FC29E2F3D4363D'
+              'roots.ps1' = '85CD919F0996344D3E2ABA55F951EC423096DAC9915A6CF3DFCF52A02A919A50'
+              'stage.ps1' = 'F8A8F8409000CDD41C6CF02D405869AD3CEAA722533DD8006709DB8D780A8C98'
             }
             $actualTree = Read-InventoryGit rev-parse 'HEAD^{tree}'
             if ((Read-InventoryGit rev-parse HEAD) -cne $env:GITHUB_SHA -or
@@ -110,6 +110,9 @@ jobs:
             }
             $workflowDigest = Get-InventoryHash $flow
             if ($env:APPROVED_MERGE -cne $env:GITHUB_SHA -or $env:CONFIRM_TRIAL -cne 'true' -or $env:CONFIRM_PIXELS -cne 'true') {throw 'authority'}
+            $third = '460f73c3074cde1d39ccf3551492da81b29104cf'
+            if ((Read-InventoryGit rev-parse "$third^{tree}") -cne '5e34e8930b3561abe1a7ae2ffc2112d74d9cc22a') {throw 'third'}
+            $null = Read-InventoryGit merge-base --is-ancestor $third HEAD
             $second = '9a9b59cddfc63259835058170de79c4f6b491e79'
             if ((Read-InventoryGit rev-parse "$second^{tree}") -cne '7eaa0bc540ea60d640a35ab3f2b4ab28104bb57e') {throw 'second'}
             $null = Read-InventoryGit merge-base --is-ancestor $second HEAD
@@ -170,7 +173,7 @@ jobs:
             $phase='GUEST'
             $bootstrap='import sys,runpy,pathlib; p=pathlib.Path(sys.argv[1]).resolve(); sys.path.insert(0,str(p.parent)); runpy.run_path(str(p),run_name="__main__")'
             function Show-VisualReceipt([string]$Line,[ref]$complete) {
-              if ($Line.Length -gt 160 -or $Line -cnotmatch '\A(BOOT|ADMIT|PREPARE|PACKAGE|VERIFY_BUNDLE|ROOTS|PUBLISH|READBACK|PRELAUNCH|HOST|STARTUP|INITIAL|START|ACTIVE|DRIVER|SESSION|VIEW|STOP|INACTIVE|CLEANUP|RETIRE|EXPORT|COMPLETE|ARCHIVE|CLI_INVENTORY) (UNKNOWN|CHECK|TIMEOUT|IO|FORMAT|KEY|TYPE|CHILD|ERROR|OK) ([CAKBE][0-9]{3}|X000) ([CAKBE][0-9]{3}|X000) (INIT|SDK|LIST|PACKAGE|BUNDLE|ledgerctl_RESTORE|UDDL\.DashboardHost_RESTORE|ledgerctl_BUILD|UDDL\.DashboardHost_BUILD|ISOLATION|CLI_FILES|MANIFEST|ZIP|SID|ROOT|DESCRIPTOR|CREATE|CHECK|NA) ([UPF]{17}) ([YN]) (NOT_STARTED|UNKNOWN) (BOOT|ADMIT|PREPARE|PACKAGE|VERIFY_BUNDLE|ROOTS|PUBLISH|READBACK|PRELAUNCH|HOST|STARTUP|INITIAL|START|ACTIVE|DRIVER|SESSION|VIEW|STOP|INACTIVE|CLEANUP|RETIRE|EXPORT|COMPLETE|ARCHIVE|CLI_INVENTORY)\z') {
+              if ($Line.Length -gt 160 -or $Line -cnotmatch '\A(BOOT|ADMIT|PREPARE|PACKAGE|VERIFY_BUNDLE|ROOTS|PUBLISH|READBACK|PRELAUNCH|HOST|STARTUP|INITIAL|START|ACTIVE|DRIVER|SESSION|VIEW|STOP|INACTIVE|CLEANUP|RETIRE|EXPORT|COMPLETE|ARCHIVE|CLI_INVENTORY) (UNKNOWN|CHECK|TIMEOUT|IO|FORMAT|KEY|TYPE|CHILD|ERROR|OK) ([CAKBE][0-9]{3}|X000) ([CAKBE][0-9]{3}|X000) (INIT|SDK|LIST|PACKAGE|BUNDLE|ledgerctl_RESTORE|UDDL\.DashboardHost_RESTORE|ledgerctl_BUILD|UDDL\.DashboardHost_BUILD|ISOLATION|CLI_FILES|MANIFEST|ZIP|SID|ROOT|DESCRIPTOR|CREATE|CHECK|ROOT_SEEN|ROOT_UNSEEN|NA) ([UPF]{17}) ([YN]) (NOT_STARTED|UNKNOWN) (BOOT|ADMIT|PREPARE|PACKAGE|VERIFY_BUNDLE|ROOTS|PUBLISH|READBACK|PRELAUNCH|HOST|STARTUP|INITIAL|START|ACTIVE|DRIVER|SESSION|VIEW|STOP|INACTIVE|CLEANUP|RETIRE|EXPORT|COMPLETE|ARCHIVE|CLI_INVENTORY)\z') {
                 throw 'invalid'
               }
               $fields=$Matches
@@ -180,7 +183,9 @@ jobs:
               if (($at -ceq 'COMPLETE' -or $fields[2] -ceq 'OK') -and !$success) {throw 'completion'}
               $expectedCompiler=if ($at -cin 'BOOT','ADMIT','PREPARE') {'NOT_STARTED'} else {'UNKNOWN'}
               if ($compiler -cne $expectedCompiler) {throw 'compiler'}
-              if ($step -cne 'NA') {
+              if ($step -cin 'ROOT_SEEN','ROOT_UNSEEN') {
+                if ($at -cne 'VIEW') {throw 'root'}
+              } elseif ($step -cne 'NA') {
                 if ($step -ceq 'CREATE' -and $at -cne 'ROOTS') {throw 'create'}
                 if ($at -ceq 'PACKAGE') {
                   if ($step -cin 'SID','ROOT','DESCRIPTOR','CREATE','CHECK') {throw 'build'}
@@ -241,7 +246,66 @@ jobs:
                     (!$marks.Contains('F') -and $force -cne 'Y'))) {throw 'late'}
                 if ($step -cne 'NA' -and ($marks[11] -cne 'F' -or $marks.Substring(0,11).Contains('F'))) {throw 'validate'}
               }
-              Write-Output "VISUAL PHASE $($fields[1]) CLASS $($fields[2]) SITES $($fields[3]) $($fields[4]) STEP $($fields[5]) PRIOR $($fields[9])"
+              # Fixed labels for exact pinned browser.py sites only. No browser data is printed.
+              $predicate='NA'
+              if ($at -ceq 'VIEW' -and $fields[2] -cin 'CHECK','ERROR') {
+                $known=@{
+                  B158='REQ_ID'
+                  B159='REQ_METHOD'
+                  B162='REQ_EMPTY_DATA'
+                  B163='REQ_BLANK'
+                  B164='REQ_BROWSER'
+                  B165='REQ_WEB_ORIGIN'
+                  B166='REQ_OTHER_SCHEME'
+                  B167='REQ_REDIRECT'
+                  B168='REQ_REUSED_ID'
+                  B170='REQ_PATH'
+                  B171='REQ_REPEAT_PATH'
+                  B176='RESP_REPEAT'
+                  B177='RESP_URL'
+                  B178='RESP_STATUS'
+                  B179='RESP_WORKER'
+                  B180='RESP_DISK'
+                  B181='RESP_IP'
+                  B182='RESP_PORT'
+                  B183='RESP_PREFETCH'
+                  B184='RESP_PROTOCOL'
+                  B202='STREAM_FINISHED'
+                  B203='REPEATED_FINISH'
+                  B212='LOAD_FAILED'
+                  B214='LOAD_CACHE'
+                  B219='STREAM_MISSING'
+                  B220='STREAM_LENGTH'
+                  B221='STREAM_PARTIAL'
+                  B224='STREAM_TYPE'
+                  B225='STREAM_CACHE'
+                  B249='SNAP_TYPE'
+                  B250='SNAP_CACHE'
+                  B282='CANCEL_DUPLICATE'
+                  B283='CANCEL_FINISHED'
+                  B285='CANCEL_FLAG'
+                  B286='CANCEL_REASON'
+                  B331='FRAME_ORDER'
+                  B332='FRAME_AGE'
+                  B333='CAPTURE_ORDER'
+                  B334='CAPTURE_TIME'
+                  B335='DOM_CHANGE'
+                  B336='SCROLL_Y'
+                  B337='SCROLL_X'
+                  B338='COUNT'
+                  B339='DISABLED'
+                  B340='INDEX'
+                  B341='VISIBLE'
+                  B342='FIT'
+                  B343='CLIPPED'
+                  B344='LABEL'
+                  B345='UNKNOWN_FIELDS'
+                  B362='WINDOW_SEQUENCE'
+                  B363='WINDOW_REQUESTS'
+                }
+                if ($known.ContainsKey($fields[4])) { $predicate=$known[$fields[4]] }
+              }
+              Write-Output "VISUAL PHASE $($fields[1]) CLASS $($fields[2]) SITES $($fields[3]) $($fields[4]) STEP $($fields[5]) PRIOR $($fields[9]) PREDICATE $predicate"
               Write-Output "CLEANUP COMPILER $($fields[8]) FORCE_ATTEMPT $($fields[7])"
               $names='session-delete browser-exit driver-exit driver-settled descendant-exit dashboard-stop inactive console-drain console-settled free inventory registry archive-check manifest-check log-drain terminal fixture'.Split(' ')
               for ($i=0; $i -lt $names.Length; $i++) {
@@ -286,7 +350,7 @@ jobs:
             exit 1
           }
       - name: Share only approved public synthetic views and digest summary
-        if: success() && steps.guest.outputs.ready == 'yes' && inputs.public_pixels && inputs.trial && inputs.approved_merge == github.sha && github.run_number == 3
+        if: success() && steps.guest.outputs.ready == 'yes' && inputs.public_pixels && inputs.trial && inputs.approved_merge == github.sha && github.run_number == 4
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: dashboard-empty-${{ github.run_id }}
