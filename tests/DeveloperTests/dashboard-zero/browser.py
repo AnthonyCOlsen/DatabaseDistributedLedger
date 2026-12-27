@@ -1,4 +1,5 @@
 """Single real page. No driver discovery, manager, download, JS overrides or fault injection."""
+import socket, threading
 import base64, http.client, time, json, hashlib, re, subprocess, struct, zlib, uuid
 from pathlib import Path
 from contracts import need, decode, URL, PageFence, sse, membership
@@ -7,15 +8,45 @@ def sha(b):
     return hashlib.sha256(b).hexdigest()
 
 def request(port,method,path,data=None,cap=8388608):
+    # Only ChromeDriver's cold new-session POST gets a longer response budget.
+    cold=(port,method,path)==(9515,'POST','/session')
+    deadline=time.monotonic()+60 if cold else None
+    timer=None
     c=http.client.HTTPConnection('127.0.0.1',port,timeout=5)
     try:
         c.request(method,path,None if data is None else json.dumps(data).encode(),
                   {'Content-Type':'application/json','Connection':'close'})
-        r=c.getresponse()
-        b=r.read(cap+1)
+        if cold:
+            # Keep connect/send at five seconds. A socket timeout alone resets
+            # on each read, so interrupt a trickling response at the deadline.
+            sock=c.sock
+            def expire():
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            remaining=deadline-time.monotonic()
+            if remaining<=0:
+                raise TimeoutError()
+            sock.settimeout(remaining)
+            alarm=threading.Timer(remaining,expire)
+            alarm.start()
+            timer=alarm
+        try:
+            r=c.getresponse()
+            b=r.read(cap+1)
+        except (OSError,http.client.HTTPException):
+            if cold and time.monotonic()>=deadline:
+                raise TimeoutError() from None
+            raise
+        if cold and time.monotonic()>=deadline:
+            raise TimeoutError()
         need(r.status==200 and len(b)<=cap,'http-status-or-limit')
         return r.getheaders(),b
     finally:
+        if timer is not None:
+            timer.cancel()
+            timer.join()
         c.close()
 
 def pixels(png,width):

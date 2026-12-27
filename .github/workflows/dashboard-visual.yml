@@ -23,7 +23,7 @@ jobs:
     if: >-
       ${{ github.event_name == 'workflow_dispatch' && github.repository == 'AnthonyCOlsen/DatabaseDistributedLedger' &&
           github.ref == 'refs/heads/main' && github.run_attempt == 1 &&
-          github.run_number == 2 && inputs.trial && inputs.public_pixels && inputs.approved_merge == github.sha &&
+          github.run_number == 3 && inputs.trial && inputs.public_pixels && inputs.approved_merge == github.sha &&
           github.actor == 'AnthonyCOlsen' && github.triggering_actor == 'AnthonyCOlsen' }}
     runs-on: windows-2025
     timeout-minutes: 40
@@ -67,7 +67,7 @@ jobs:
                 $env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:GITHUB_RUN_ID -cnotmatch '^[1-9][0-9]+$' -or
                 $env:GITHUB_WORKFLOW_SHA -cne $env:GITHUB_SHA -or $env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$') { throw 'job' }
             $event = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json -AsHashtable
-            if ($env:GITHUB_RUN_NUMBER -cne '2' -or !($event.inputs -is [Collections.IDictionary]) -or
+            if ($env:GITHUB_RUN_NUMBER -cne '3' -or !($event.inputs -is [Collections.IDictionary]) -or
                 $event.inputs.Count -ne 3 -or $event.inputs.trial -cne 'true' -or $event.inputs.public_pixels -cne 'true' -or
                 $event.inputs.approved_merge -cne $env:GITHUB_SHA) {throw 'input'}
             $phase = 'SOURCE'
@@ -83,14 +83,14 @@ jobs:
               return (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash
             }
             $pins = @{
-              'admission.py' = 'F54DE6912C9B3C6EA2D076449AA3767E1BCA24807EB4A01A361D71638554D5E3'
-              'browser.py' = '9E0B53BD1069EB625876BFEF4B41A21DA63A8B6E75852F60BCB22B977EE5BCED'
+              'admission.py' = 'BA5F009579B42C44DDF7AC1A375643B229654F000C272FC73A4654CCA1CB6240'
+              'browser.py' = 'B0CD117DECA9D816F1D5C1031BDABC1AE5883172BB7C7250EB5880E8806ADBBF'
               'contracts.py' = '7765857CF7C7A76E191026951F7A839FBB7F20328596D7EA348464659F82C05A'
               'controller.py' = '8B2CE79A368C78B019365EF22FA652F739472428BAD62058705518D16736BB93'
               'dom.js' = 'E3DC17F75684AF949017EFA97FEE61B71F4180F01B55ED02E77289A919CA55A3'
-              'export.py' = '35BA031E24B6AE531740039F9EC2A0319D147CF0A48967E8A0635663CABC5128'
-              'roots.ps1' = 'AB830EC25130F5EF26FDBFFE5B0C96A18A2BC7BD224AA549B5503B9956F4F592'
-              'stage.ps1' = '979EE4D21FD2FCA981EEE70F8C69AFFCC446505C99BF60C399C452A840ED51C3'
+              'export.py' = 'B13872EB8E3376BA0180055EEA367B949B3ADEEA1937E002AF3FF7B9616779CB'
+              'roots.ps1' = '3938B91C2242AD33E1A66ECBBA81CB184ECCEE018165DA1C800D72967428B168'
+              'stage.ps1' = '81EBA15417DF7AF51BD98A7F4CCF4E7B9133BF32239946DB2B0675FD277DCA08'
             }
             $actualTree = Read-InventoryGit rev-parse 'HEAD^{tree}'
             if ((Read-InventoryGit rev-parse HEAD) -cne $env:GITHUB_SHA -or
@@ -110,6 +110,9 @@ jobs:
             }
             $workflowDigest = Get-InventoryHash $flow
             if ($env:APPROVED_MERGE -cne $env:GITHUB_SHA -or $env:CONFIRM_TRIAL -cne 'true' -or $env:CONFIRM_PIXELS -cne 'true') {throw 'authority'}
+            $second = '9a9b59cddfc63259835058170de79c4f6b491e79'
+            if ((Read-InventoryGit rev-parse "$second^{tree}") -cne '7eaa0bc540ea60d640a35ab3f2b4ab28104bb57e') {throw 'second'}
+            $null = Read-InventoryGit merge-base --is-ancestor $second HEAD
             $trial = '8c3167fea5bef2ae5ff42d6a032247d07923111c'
             if ((Read-InventoryGit rev-parse "$trial^{tree}") -cne '0b0899ffcc33962e1ebbb9c9c1e6765f8f48cfe4') {throw 'trial'}
             $null = Read-InventoryGit merge-base --is-ancestor $trial HEAD
@@ -283,7 +286,7 @@ jobs:
             exit 1
           }
       - name: Share only approved public synthetic views and digest summary
-        if: success() && steps.guest.outputs.ready == 'yes' && inputs.public_pixels && inputs.trial && inputs.approved_merge == github.sha && github.run_number == 2
+        if: success() && steps.guest.outputs.ready == 'yes' && inputs.public_pixels && inputs.trial && inputs.approved_merge == github.sha && github.run_number == 3
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: dashboard-empty-${{ github.run_id }}
