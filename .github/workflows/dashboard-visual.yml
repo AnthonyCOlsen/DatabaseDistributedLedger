@@ -23,7 +23,7 @@ jobs:
     if: >-
       ${{ github.event_name == 'workflow_dispatch' && github.repository == 'AnthonyCOlsen/DatabaseDistributedLedger' &&
           github.ref == 'refs/heads/main' && github.run_attempt == 1 &&
-          github.run_number == 4 && inputs.trial && inputs.public_pixels && inputs.approved_merge == github.sha &&
+          github.run_number == 5 && inputs.trial && inputs.public_pixels && inputs.approved_merge == github.sha &&
           github.actor == 'AnthonyCOlsen' && github.triggering_actor == 'AnthonyCOlsen' }}
     runs-on: windows-2025
     timeout-minutes: 40
@@ -67,7 +67,7 @@ jobs:
                 $env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:GITHUB_RUN_ID -cnotmatch '^[1-9][0-9]+$' -or
                 $env:GITHUB_WORKFLOW_SHA -cne $env:GITHUB_SHA -or $env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$') { throw 'job' }
             $event = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json -AsHashtable
-            if ($env:GITHUB_RUN_NUMBER -cne '4' -or !($event.inputs -is [Collections.IDictionary]) -or
+            if ($env:GITHUB_RUN_NUMBER -cne '5' -or !($event.inputs -is [Collections.IDictionary]) -or
                 $event.inputs.Count -ne 3 -or $event.inputs.trial -cne 'true' -or $event.inputs.public_pixels -cne 'true' -or
                 $event.inputs.approved_merge -cne $env:GITHUB_SHA) {throw 'input'}
             $phase = 'SOURCE'
@@ -83,14 +83,14 @@ jobs:
               return (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash
             }
             $pins = @{
-              'admission.py' = '65159B0C77666302391DD566F22738CBB35AC61B93BC907CAC0D9291C83E67D8'
+              'admission.py' = '7196BDB6BB208FA710E60CFC80CC89675AECAD783C9478884647BC88454DD11B'
               'browser.py' = 'B59E3D582E01211D41988DD2EA73514949F56335B4EA9B36863E2BF1D8E0259F'
               'contracts.py' = '7765857CF7C7A76E191026951F7A839FBB7F20328596D7EA348464659F82C05A'
-              'controller.py' = 'DECC7A366DE43757DFA47661C8B329CC3E1B62DE7CF0269A84F99B134D11BA8E'
+              'controller.py' = '84F5B76F64132CFD0D00A68567E97F0FF0734AAF35239E1C7ADA7285838B091E'
               'dom.js' = 'E3DC17F75684AF949017EFA97FEE61B71F4180F01B55ED02E77289A919CA55A3'
-              'export.py' = 'CAEF81F843316C1664D4D5056F7499B0E8F370576785C63928FC29E2F3D4363D'
-              'roots.ps1' = '85CD919F0996344D3E2ABA55F951EC423096DAC9915A6CF3DFCF52A02A919A50'
-              'stage.ps1' = 'F8A8F8409000CDD41C6CF02D405869AD3CEAA722533DD8006709DB8D780A8C98'
+              'export.py' = '44959E3FF484BAC8BE879773632967F68158959EB65FE2F76696FAEE09FC6984'
+              'roots.ps1' = 'A0D6CCC99E5BE6DB521E58AFBAC3ABCD87B9B36D142E6AE277DDF45A13FB8725'
+              'stage.ps1' = 'A26BFBBF9D549B28C4CA666F100892E5200BEBBE16C0F1B7E56BEBD3F5F2DF63'
             }
             $actualTree = Read-InventoryGit rev-parse 'HEAD^{tree}'
             if ((Read-InventoryGit rev-parse HEAD) -cne $env:GITHUB_SHA -or
@@ -111,8 +111,11 @@ jobs:
             $workflowDigest = Get-InventoryHash $flow
             if ($env:APPROVED_MERGE -cne $env:GITHUB_SHA -or $env:CONFIRM_TRIAL -cne 'true' -or $env:CONFIRM_PIXELS -cne 'true') {throw 'authority'}
             $third = '460f73c3074cde1d39ccf3551492da81b29104cf'
+            $fourth = 'a99864eeba9aa4d30e10be4d119d1bc4ac26dd38'
             if ((Read-InventoryGit rev-parse "$third^{tree}") -cne '5e34e8930b3561abe1a7ae2ffc2112d74d9cc22a') {throw 'third'}
+            if ((Read-InventoryGit rev-parse "$fourth^{tree}") -cne '0d732e7fafeb9d8c3b17f863e09194c40fea14b3') {throw 'fourth'}
             $null = Read-InventoryGit merge-base --is-ancestor $third HEAD
+            $null = Read-InventoryGit merge-base --is-ancestor $fourth HEAD
             $second = '9a9b59cddfc63259835058170de79c4f6b491e79'
             if ((Read-InventoryGit rev-parse "$second^{tree}") -cne '7eaa0bc540ea60d640a35ab3f2b4ab28104bb57e') {throw 'second'}
             $null = Read-InventoryGit merge-base --is-ancestor $second HEAD
@@ -173,7 +176,7 @@ jobs:
             $phase='GUEST'
             $bootstrap='import sys,runpy,pathlib; p=pathlib.Path(sys.argv[1]).resolve(); sys.path.insert(0,str(p.parent)); runpy.run_path(str(p),run_name="__main__")'
             function Show-VisualReceipt([string]$Line,[ref]$complete) {
-              if ($Line.Length -gt 160 -or $Line -cnotmatch '\A(BOOT|ADMIT|PREPARE|PACKAGE|VERIFY_BUNDLE|ROOTS|PUBLISH|READBACK|PRELAUNCH|HOST|STARTUP|INITIAL|START|ACTIVE|DRIVER|SESSION|VIEW|STOP|INACTIVE|CLEANUP|RETIRE|EXPORT|COMPLETE|ARCHIVE|CLI_INVENTORY) (UNKNOWN|CHECK|TIMEOUT|IO|FORMAT|KEY|TYPE|CHILD|ERROR|OK) ([CAKBE][0-9]{3}|X000) ([CAKBE][0-9]{3}|X000) (INIT|SDK|LIST|PACKAGE|BUNDLE|ledgerctl_RESTORE|UDDL\.DashboardHost_RESTORE|ledgerctl_BUILD|UDDL\.DashboardHost_BUILD|ISOLATION|CLI_FILES|MANIFEST|ZIP|SID|ROOT|DESCRIPTOR|CREATE|CHECK|ROOT_SEEN|ROOT_UNSEEN|NA) ([UPF]{17}) ([YN]) (NOT_STARTED|UNKNOWN) (BOOT|ADMIT|PREPARE|PACKAGE|VERIFY_BUNDLE|ROOTS|PUBLISH|READBACK|PRELAUNCH|HOST|STARTUP|INITIAL|START|ACTIVE|DRIVER|SESSION|VIEW|STOP|INACTIVE|CLEANUP|RETIRE|EXPORT|COMPLETE|ARCHIVE|CLI_INVENTORY)\z') {
+              if ($Line.Length -gt 160 -or $Line -cnotmatch '\A(BOOT|ADMIT|PREPARE|PACKAGE|VERIFY_BUNDLE|ROOTS|PUBLISH|READBACK|PRELAUNCH|HOST|STARTUP|INITIAL|START|ACTIVE|DRIVER|SESSION|VIEW|STOP|INACTIVE|CLEANUP|RETIRE|EXPORT|COMPLETE|ARCHIVE|CLI_INVENTORY) (UNKNOWN|CHECK|TIMEOUT|IO|FORMAT|KEY|TYPE|CHILD|ERROR|OK) ([CAKBE][0-9]{3}|X000) ([CAKBE][0-9]{3}|X000) (INIT|SDK|LIST|PACKAGE|BUNDLE|ledgerctl_RESTORE|UDDL\.DashboardHost_RESTORE|ledgerctl_BUILD|UDDL\.DashboardHost_BUILD|ISOLATION|CLI_FILES|MANIFEST|ZIP|SID|ROOT|DESCRIPTOR|CREATE|CHECK|ROOT_SEEN|ROOT_UNSEEN|NA) ([UPF]{17}) ([YN]) (NOT_STARTED|UNKNOWN) (BOOT|ADMIT|PREPARE|PACKAGE|VERIFY_BUNDLE|ROOTS|PUBLISH|READBACK|PRELAUNCH|HOST|STARTUP|INITIAL|START|ACTIVE|DRIVER|SESSION|VIEW|STOP|INACTIVE|CLEANUP|RETIRE|EXPORT|COMPLETE|ARCHIVE|CLI_INVENTORY)(?: (NA|0|2|4|5|6|OTHER) (NA|BOUNDS|DUPLICATE|NONFINITE|RESULT|URL|FAILURE|OTHER|ENCODING|OUTER|DATA|NULL_DATA|CONTROL_UNAVAILABLE|TIMEOUT|INVALID_ARGUMENT|REFUSED_BUSY|REFUSED_FAILED|REFUSED_TIMEOUT|REFUSED_CLEANUP_INCOMPLETE) (NA|ALIVE|EXITED|MISMATCH|UNKNOWN) (NA|EXITED|NONZERO|STOP_RECEIPT|TIMEOUT|IO|FORMAT|CHECK|OTHER) (NA|RECORDS|CUSTODY|HEALTH|LIFECYCLE|LAYOUT|CONTINUITY|NO_OWNER|TIMEOUT|IO|FORMAT|CHECK|OTHER))?\z') {
                 throw 'invalid'
               }
               $fields=$Matches
@@ -247,6 +250,23 @@ jobs:
                 if ($step -cne 'NA' -and ($marks[11] -cne 'F' -or $marks.Substring(0,11).Contains('F'))) {throw 'validate'}
               }
               # Fixed labels for exact pinned browser.py sites only. No browser data is printed.
+              $detail=''
+              if ($fields.ContainsKey(10)) {
+                $exitClass,$shape,$life,$console,$log=$fields[10,11,12,13,14]
+                if (($console -cne 'NA' -and $marks[7] -cne 'F') -or
+                    ($log -cne 'NA' -and $marks[14] -cne 'F')) {throw 'drain'}
+                if ($exitClass -ceq 'NA') {
+                  if ($shape -cne 'NA' -or $life -cne 'NA' -or
+                      ($console -ceq 'NA' -and $log -ceq 'NA')) {throw 'empty'}
+                } else {
+                  if ($at -cnotin 'INITIAL','START','ACTIVE','STOP','INACTIVE' -or
+                      $shape -ceq 'NA' -or $life -ceq 'NA') {throw 'cli'}
+                  $codes=@{CONTROL_UNAVAILABLE='6';TIMEOUT='5';INVALID_ARGUMENT='2';REFUSED_BUSY='5'
+                    REFUSED_FAILED='4';REFUSED_TIMEOUT='5';REFUSED_CLEANUP_INCOMPLETE='4'}
+                  if ($codes.ContainsKey($shape) -and $codes[$shape] -cne $exitClass) {throw 'code'}
+                }
+                $detail=" CLI $exitClass $shape HOST $life CONSOLE $console LOG $log"
+              }
               $predicate='NA'
               if ($at -ceq 'VIEW' -and $fields[2] -cin 'CHECK','ERROR') {
                 $known=@{
@@ -305,7 +325,7 @@ jobs:
                 }
                 if ($known.ContainsKey($fields[4])) { $predicate=$known[$fields[4]] }
               }
-              Write-Output "VISUAL PHASE $($fields[1]) CLASS $($fields[2]) SITES $($fields[3]) $($fields[4]) STEP $($fields[5]) PRIOR $($fields[9]) PREDICATE $predicate"
+              Write-Output "VISUAL PHASE $($fields[1]) CLASS $($fields[2]) SITES $($fields[3]) $($fields[4]) STEP $($fields[5]) PRIOR $($fields[9]) PREDICATE $predicate$detail"
               Write-Output "CLEANUP COMPILER $($fields[8]) FORCE_ATTEMPT $($fields[7])"
               $names='session-delete browser-exit driver-exit driver-settled descendant-exit dashboard-stop inactive console-drain console-settled free inventory registry archive-check manifest-check log-drain terminal fixture'.Split(' ')
               for ($i=0; $i -lt $names.Length; $i++) {
@@ -350,7 +370,7 @@ jobs:
             exit 1
           }
       - name: Share only approved public synthetic views and digest summary
-        if: success() && steps.guest.outputs.ready == 'yes' && inputs.public_pixels && inputs.trial && inputs.approved_merge == github.sha && github.run_number == 4
+        if: success() && steps.guest.outputs.ready == 'yes' && inputs.public_pixels && inputs.trial && inputs.approved_merge == github.sha && github.run_number == 5
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: dashboard-empty-${{ github.run_id }}
