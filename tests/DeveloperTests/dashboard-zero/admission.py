@@ -1,4 +1,4 @@
-"""Static policy supplied only by a future reviewed approval mechanism."""
+"""Verify workflow measurements and operator gates."""
 import os, re, sys, subprocess as sp, shutil, hashlib
 from pathlib import Path
 from contracts import need,decode,digest
@@ -6,7 +6,7 @@ from contracts import need,decode,digest
 PRODUCT='daeaa6dac58175932ed3a1f39d3cd191cbc3e253'
 PRODUCT_TREE='d618b8f456637942805f5d5c6e8f6461c6829952'
 REPO='AnthonyCOlsen/DatabaseDistributedLedger'
-FLOW='.github/workflows/dashboard-zero.yml'
+FLOW='.github/workflows/dashboard-visual.yml'
 SUITE='tests/DeveloperTests/dashboard-zero/'
 FILES=('controller.py','contracts.py','browser.py','dom.js','roots.ps1','stage.ps1','export.py','admission.py')
 ASSET_PATH='src/UDDL.DashboardHost/Assets/'
@@ -24,8 +24,8 @@ def admit(policy,env,verify):
     # reviewed after the final harness merge. Nothing here grants permission.
     # No runtime IDs, SIDs, credentials or user-supplied workflow inputs in static policy.
     need(policy is not None and not set(policy).intersection(('sid','job','run','invocation')),'authority')
-    need(set(policy)==set(('commit tree workflow_sha256 scripts image route public_synthetic_authorized '
-        'locked_restore_authorized sdk runtime chrome chrome_version chrome_sha driver driver_version '
+    need(set(policy)==set(('commit tree workflow_sha256 scripts image route '
+        'sdk runtime chrome chrome_version chrome_sha driver driver_version '
         'driver_sha dotnet dotnet_sha pwsh pwsh_sha python python_sha').split()),'static-policy-shape')
     need(os.environ['GITHUB_ACTOR']==os.environ['GITHUB_TRIGGERING_ACTOR']=='AnthonyCOlsen','actor')
     need(all(env.values()) and env['GITHUB_REPOSITORY']==REPO and env['GITHUB_JOB']=='empty'
@@ -34,11 +34,13 @@ def admit(policy,env,verify):
         and os.environ['GITHUB_REF']=='refs/heads/main' and os.environ['GITHUB_EVENT_NAME']=='workflow_dispatch'
         and env['GITHUB_RUN_ATTEMPT']=='1' and re.fullmatch('[1-9][0-9]*',env['GITHUB_RUN_ID']) is not None
         and env['RUNNER_ENVIRONMENT']=='github-hosted' and env['RUNNER_ARCH']=='X64'
-        and env['RUNNER_OS']=='Windows' and env['ImageOS']=='win25'
+        and env['RUNNER_OS']=='Windows' and env['ImageOS']=='win25-vs2026'
         and env['ImageVersion']==policy['image'],'dispatch')
-    need(decode(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes()).get('inputs') in (None,{}),'inputs')
-    need(policy['route']=='public-synthetic' and policy['public_synthetic_authorized'] is True
-         and policy['locked_restore_authorized'] is True,'delivery-or-restore-unapproved')
+    need(decode(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes()).get('inputs') == {
+        'trial':'true','public_pixels':'true','approved_merge':env['GITHUB_SHA']},'inputs')
+    need(policy['route']=='public-synthetic' and policy['image']=='20261213.340.1'
+         and policy['sdk']=='10.0.405' and policy['chrome_version']==policy['driver_version']=='159.0.8154.59'
+         and os.environ['APPROVED_MERGE']==env['GITHUB_SHA'] and env['GITHUB_RUN_NUMBER']=='1','scope')
     root=Path(os.environ['GITHUB_WORKSPACE']).resolve(strict=True)
     need(root==Path.cwd() and Path(__file__).resolve().parent==root/SUITE,'checkout')
     def git(*args):
@@ -47,7 +49,10 @@ def admit(policy,env,verify):
          git('rev-parse','HEAD^{tree}').decode().strip()==policy['tree'] and
          git('rev-parse',PRODUCT+'^{tree}').decode().strip()==PRODUCT_TREE,'source')
     git('merge-base','--is-ancestor',PRODUCT,'HEAD')
-    paths={FLOW:policy['workflow_sha256'],**{SUITE+f:policy['scripts'][f] for f in FILES}}
+    baseline='63ce1b64ac5c89faecc4249777cf1903ed353fa2'
+    need(git('rev-parse',baseline+'^{tree}').decode().strip()=='361c484772cb3508d2187c745aec882e7a789a4c','baseline')
+    git('merge-base','--is-ancestor',baseline,'HEAD')
+    paths={'.github/workflows/dashboard-zero.yml':'405c06e02941f31a6830be8fcf89be0e6bd29ebc640598e30b629e60c5a9ef16',FLOW:policy['workflow_sha256'],**{SUITE+f:policy['scripts'][f] for f in FILES}}
     need(set(policy['scripts'])==set(FILES) and git('status','--porcelain')==b'','clean')
     changes=git('diff','--no-renames','--name-status',PRODUCT,'HEAD').decode().splitlines()
     need(sorted(changes)==sorted('A\t'+f for f in paths),'additions-only')

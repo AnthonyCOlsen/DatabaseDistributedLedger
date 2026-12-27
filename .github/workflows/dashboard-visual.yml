@@ -1,0 +1,195 @@
+name: Windows x64 Dashboard empty console visual trial
+on:
+  workflow_dispatch:
+    inputs:
+      trial:
+        type: boolean
+        description: Approve one empty console build and browser trial
+        required: true
+        default: false
+      public_pixels:
+        type: boolean
+        description: Approve public screenshots and sanitized summary
+        required: true
+        default: false
+      approved_merge:
+        type: string
+        description: Approved main commit (40 lowercase hex characters)
+        required: true
+permissions:
+  contents: read
+jobs:
+  empty:
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' && github.repository == 'AnthonyCOlsen/DatabaseDistributedLedger' &&
+          github.ref == 'refs/heads/main' && github.run_attempt == 1 &&
+          github.run_number == 1 && inputs.trial && inputs.public_pixels && inputs.approved_merge == github.sha &&
+          github.actor == 'AnthonyCOlsen' && github.triggering_actor == 'AnthonyCOlsen' }}
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify inputs and collect empty console evidence
+        id: guest
+        shell: pwsh
+        env:
+          APPROVED_MERGE: ${{ inputs.approved_merge }}
+          CONFIRM_TRIAL: ${{ inputs.trial }}
+          CONFIRM_PIXELS: ${{ inputs.public_pixels }}
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+          DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE: 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $phase = 'JOB'
+          try {
+            $repo = 'AnthonyCOlsen/DatabaseDistributedLedger'
+            $flow = '.github/workflows/dashboard-visual.yml'
+            $suite = 'tests/DeveloperTests/dashboard-zero/'
+            $base = 'daeaa6dac58175932ed3a1f39d3cd191cbc3e253'
+            $tree = 'd618b8f456637942805f5d5c6e8f6461c6829952'
+            if (!$IsWindows -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+                $env:RUNNER_ARCH -cne 'X64' -or $env:RUNNER_OS -cne 'Windows' -or
+                $env:ImageOS -cne 'win25-vs2026' -or $env:ImageVersion -cne '20261213.340.1' -or
+                $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or $env:GITHUB_REPOSITORY -cne $repo -or
+                $env:GITHUB_REF -cne 'refs/heads/main' -or $env:GITHUB_JOB -cne 'empty' -or
+                $env:GITHUB_WORKFLOW_REF -cne "$repo/$flow@refs/heads/main" -or
+                $env:GITHUB_ACTOR -cne 'AnthonyCOlsen' -or $env:GITHUB_TRIGGERING_ACTOR -cne 'AnthonyCOlsen' -or
+                $env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:GITHUB_RUN_ID -cnotmatch '^[1-9][0-9]+$' -or
+                $env:GITHUB_WORKFLOW_SHA -cne $env:GITHUB_SHA -or $env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$') { throw 'job' }
+            $event = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json -AsHashtable
+            if ($env:GITHUB_RUN_NUMBER -cne '1' -or !($event.inputs -is [Collections.IDictionary]) -or
+                $event.inputs.Count -ne 3 -or $event.inputs.trial -cne 'true' -or $event.inputs.public_pixels -cne 'true' -or
+                $event.inputs.approved_merge -cne $env:GITHUB_SHA) {throw 'input'}
+            $phase = 'SOURCE'
+            $private = Join-Path $env:RUNNER_TEMP ('dashboard-inventory-'+[guid]::NewGuid().ToString('N')+'.log')
+            function Read-InventoryGit {
+              $values = & git --no-replace-objects @args 2>> $private
+              if ($LASTEXITCODE) {throw 'git'}
+              return $values
+            }
+            function Get-InventoryHash([string]$Path) {
+              $item = Get-Item -LiteralPath $Path -Force
+              if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {throw 'file'}
+              return (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash
+            }
+            $pins = @{
+              'admission.py' = '9EFE8B0D53601DC74F3F3A3ABF2E5EEBC209349647A0A27981CBE79BF1EEDF73'
+              'browser.py' = '9E0B53BD1069EB625876BFEF4B41A21DA63A8B6E75852F60BCB22B977EE5BCED'
+              'contracts.py' = '7765857CF7C7A76E191026951F7A839FBB7F20328596D7EA348464659F82C05A'
+              'controller.py' = 'BC2310B8B756205A487C8D006F95EEF43B720174CA56CFB1D5226DDA28C4705F'
+              'dom.js' = 'E3DC17F75684AF949017EFA97FEE61B71F4180F01B55ED02E77289A919CA55A3'
+              'export.py' = '9D923D9E7C80F24644040028E4B78A239F4FE887795558FBD8C9416DFD6E9D7A'
+              'roots.ps1' = '08A82ABB75943AF8E27556A86CC655C2F1E8D43412D76EFCF0A85E01244CF839'
+              'stage.ps1' = '904061DA76EC876095F832CCE04E51A9F4F1BA26F2D8571E86A28641E8F1976A'
+            }
+            $actualTree = Read-InventoryGit rev-parse 'HEAD^{tree}'
+            if ((Read-InventoryGit rev-parse HEAD) -cne $env:GITHUB_SHA -or
+                (Read-InventoryGit rev-parse "$base^{tree}") -cne $tree -or
+                $actualTree -cnotmatch '^[a-f0-9]{40}$' -or (Read-InventoryGit status --porcelain)) {throw 'tree'}
+            $null = Read-InventoryGit merge-base --is-ancestor $base HEAD
+            $expected = @($flow,'.github/workflows/dashboard-zero.yml') + @($pins.Keys | ForEach-Object { $suite + $_ })
+            $changes = @(Read-InventoryGit diff --no-renames --name-status $base HEAD)
+            if ($changes.Count -ne 10) {throw 'scope'}
+            foreach ($path in $expected) {
+              if ($changes -cnotcontains ('A'+[char]9+$path)) {throw 'path'}
+              $oid = Read-InventoryGit hash-object --no-filters -- $path
+              if ((Read-InventoryGit ls-tree HEAD -- $path) -cne ('100644 blob '+$oid+[char]9+$path)) {throw 'bytes'}
+            }
+            foreach ($name in $pins.Keys) {
+              if ((Get-InventoryHash ($suite+$name)) -cne $pins[$name]) {throw 'script'}
+            }
+            $workflowDigest = Get-InventoryHash $flow
+            if ($env:APPROVED_MERGE -cne $env:GITHUB_SHA -or $env:CONFIRM_TRIAL -cne 'true' -or $env:CONFIRM_PIXELS -cne 'true') {throw 'authority'}
+            $prior = '63ce1b64ac5c89faecc4249777cf1903ed353fa2'
+            if ((Read-InventoryGit rev-parse "$prior^{tree}") -cne '361c484772cb3508d2187c745aec882e7a789a4c' -or
+                (Get-InventoryHash '.github/workflows/dashboard-zero.yml') -cne '405C06E02941F31A6830BE8FCF89BE0E6BD29EBC640598E30B629E60C5A9EF16') {throw 'prior'}
+            $null = Read-InventoryGit merge-base --is-ancestor $prior HEAD
+            $phase = 'INVENTORY'
+            $dot = Join-Path $env:ProgramFiles 'dotnet'
+            $runtime = Join-Path $dot 'shared/Microsoft.NETCore.App/10.0.16'
+            $targets = [ordered]@{
+              PWSH = (Join-Path $PSHOME 'pwsh.exe')
+              PYTHON = (Join-Path $env:RUNNER_TOOL_CACHE 'Python/3.13.17/x64/python.exe')
+              PYTHON_DLL = (Join-Path $env:RUNNER_TOOL_CACHE 'Python/3.13.17/x64/python313.dll')
+              CHROME = (Join-Path $env:ProgramFiles 'Google/Chrome/Application/chrome.exe')
+              DRIVER = (Join-Path $env:CHROMEWEBDRIVER 'chromedriver.exe')
+              DOTNET = (Join-Path $dot 'dotnet.exe')
+              SDK_10_0_405 = (Join-Path $dot 'sdk/10.0.405/dotnet.dll')
+              CORECLR = (Join-Path $runtime 'coreclr.dll')
+              HOSTPOLICY = (Join-Path $runtime 'hostpolicy.dll')
+            }
+            $expectedTools = @{
+              'CHROME' = '7F26A37051AC798BBE82B870F1EB7743634AE79902C635F30235C96451B203D4'
+              'CORECLR' = '14E0754BF3A6AC6643D16B1813AC716EB20193EC741E2614C73F1B6E3B4495B2'
+              'DOTNET' = '64A0B49BE5CCE1C90C1D980FC195EB851BE503FC6C66A314DF5CCFD06308B0CD'
+              'DRIVER' = 'B990E3F0FE5A8E459BB87811040503E249608A5854C69E93BB6FD9D383954A87'
+              'HOSTPOLICY' = 'B73A6A481080D43C40AA2DCB23FA77AF724C1061C8174FED8AB84F87519DA703'
+              'PWSH' = 'D654A4B483453F5DDE56C8529100387E3996023DCE1C4B414156FDC0CC44B734'
+              'PYTHON' = '7C2FC2B303A4EE3CC14CC17B47BC6E8BCA98C78792EDD123B846A560DA44B203'
+              'PYTHON_DLL' = '26026530507A7389E7892CE130E7C1753B32A2DF03EC3721D45AD8C1705D40EB'
+              'SDK_10_0_405' = 'BA8C6BE097A3C96E5A21F8762C314D22D42B045373712CEF1C1CC3D57EBCE40C'
+            }
+            function Assert-Tools {
+              foreach ($role in $expectedTools.Keys) {
+                if ((Get-InventoryHash $targets[$role]) -cne $expectedTools[$role]) {throw 'tool'}
+              }
+              foreach ($role in 'CHROME','DRIVER') {
+                if ([Diagnostics.FileVersionInfo]::GetVersionInfo($targets[$role]).ProductVersion.Split(' ')[0] -cne '159.0.8154.59') {throw 'version'}
+              }
+            }
+            Assert-Tools
+            $policy = @{
+              commit=$env:GITHUB_SHA; tree=$actualTree; workflow_sha256=$workflowDigest; scripts=$pins
+              image=$env:ImageVersion; route='public-synthetic'; sdk='10.0.405'
+              chrome_version='159.0.8154.59'; driver_version='159.0.8154.59'; runtime=@{}
+            }
+            foreach ($key in 'chrome','driver','dotnet','pwsh','python') {
+              $policy[$key]=$targets[$key]
+              $policy[$key+'_sha']=$expectedTools[$key]
+            }
+            foreach ($role in 'CORECLR','HOSTPOLICY') { $policy.runtime[$targets[$role]]=$expectedTools[$role] }
+            $env:VISUAL_POLICY=$private+'.json'
+            $env:VISUAL_RECEIPT=$private+'.receipt'
+            @{policy=$policy;tools=$targets;pins=$expectedTools} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $env:VISUAL_POLICY -Encoding utf8NoBOM
+            $phase='GUEST'
+            $bootstrap='import sys,runpy,pathlib; p=pathlib.Path(sys.argv[1]).resolve(); sys.path.insert(0,str(p.parent)); runpy.run_path(str(p),run_name="__main__")'
+            & $targets.PYTHON -I -B -S -c $bootstrap ($suite+'controller.py') *> $private
+            if ($LASTEXITCODE) {throw 'guest'}
+            Assert-Tools
+            $phase='EXPORT'
+            $dir=Join-Path $env:RUNNER_TEMP 'dashboard-empty-public'
+            $receipt=Get-Content -LiteralPath $env:VISUAL_RECEIPT -Raw | ConvertFrom-Json -AsHashtable
+            $entries=@(Get-ChildItem -LiteralPath $dir -Force)
+            if (((Get-Item -LiteralPath $dir).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                $entries.Count -ne 3 -or $receipt.Count -ne 3) {throw 'directory'}
+            foreach ($item in $entries) {
+              if ($item.Name -cnotin @('1440.png','390.png','summary.json') -or
+                  (Get-InventoryHash $item.FullName) -ne $receipt[$item.Name]) {throw 'allowlist'}
+            }
+            Write-Output 'GUEST COMPLETE PIXEL AND JOB REVIEW REQUIRED'
+            'ready=yes' >> $env:GITHUB_OUTPUT
+          } catch {
+            Write-Output "HOLD $phase"
+            exit 1
+          }
+      - name: Share only approved public synthetic views and digest summary
+        if: success() && steps.guest.outputs.ready == 'yes' && inputs.public_pixels && inputs.trial && inputs.approved_merge == github.sha && github.run_number == 1
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: dashboard-empty-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/dashboard-empty-public/1440.png
+            ${{ runner.temp }}/dashboard-empty-public/390.png
+            ${{ runner.temp }}/dashboard-empty-public/summary.json
+          if-no-files-found: error
+          retention-days: 1

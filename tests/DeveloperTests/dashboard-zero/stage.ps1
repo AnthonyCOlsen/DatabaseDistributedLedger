@@ -1,8 +1,9 @@
 #requires -Version 7.4
 # Source-only. No stage runs until an independently reviewed revision enables it.
-param([string]$Work,[string]$Commit,[string]$Tree,[string]$Sdk)
+param([string]$Work,[string]$Commit,[string]$Tree,[string]$Sdk,[string]$ApprovedExe,[string]$ApprovedDigest)
 $ErrorActionPreference='Stop'
-$approved=$false
+$approved=($env:GITHUB_SHA -cmatch '^[a-f0-9]{40}$' -and $env:APPROVED_MERGE -ceq $env:GITHUB_SHA -and
+    $env:GITHUB_RUN_NUMBER -ceq '1' -and $env:GITHUB_RUN_ATTEMPT -ceq '1' -and $env:CONFIRM_TRIAL -ceq 'true' -and $env:CONFIRM_PIXELS -ceq 'true' -and $env:GITHUB_JOB -ceq 'empty' -and $env:GITHUB_EVENT_NAME -ceq 'workflow_dispatch')
 if (!$approved -or !$IsWindows -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {throw 'Blocked'}
 if ((git rev-parse HEAD) -cne $Commit -or $LASTEXITCODE -or (git rev-parse 'HEAD^{tree}') -cne $Tree -or $LASTEXITCODE -or
     (git status --porcelain) -or $LASTEXITCODE -or $Commit -cne $env:GITHUB_SHA -or $Tree -cnotmatch '^[a-f0-9]{40}$' -or $Commit -cnotmatch '^[a-f0-9]{40}$') {throw 'Source'}
@@ -15,7 +16,17 @@ $env:DOTNET_NOLOGO='true'
 $env:NUGET_PACKAGES="$root/nuget"
 $env:DOTNET_CLI_HOME="$root/home"
 $env:NUGET_HTTP_CACHE_PATH="$root/http"
-$dotnet=(Get-Command dotnet -CommandType Application | Select-Object -First 1).Source
+function Assert-VisualResolution($Command,$Expected,$ExpectedHash) {
+    if ($Command.CommandType -ne 'Application' -or $Command.Source -ine $Expected -or
+        ![IO.Path]::IsPathFullyQualified($Expected) -or $ExpectedHash -cnotmatch '^[A-F0-9]{64}$' -or
+        (Get-Item -LiteralPath $Expected).Attributes.HasFlag([IO.FileAttributes]::ReparsePoint) -or
+        (Get-FileHash -LiteralPath $Expected -Algorithm SHA256).Hash -cne $ExpectedHash) {throw 'SDK host'}
+}
+function Confirm-VisualHost {
+    Assert-VisualResolution (Get-Command dotnet -ErrorAction Stop) $ApprovedExe $ApprovedDigest
+}
+Confirm-VisualHost
+$dotnet=$ApprovedExe
 $selected=& $dotnet --version
 if ($LASTEXITCODE -or $selected -cne $Sdk) {throw 'SDK'}
 $list=& $dotnet --list-sdks
@@ -23,7 +34,15 @@ if ($LASTEXITCODE) {throw 'inventory'}
 $runtimes=& $dotnet --list-runtimes
 if ($LASTEXITCODE) {throw 'runtime'}
 $stage="$root/stage"
-& ./build/Build-DashboardHost.ps1 -Stage $stage -NuGetOrg
+$originalPath=$env:PATH
+try {
+    $env:PATH=[IO.Path]::GetDirectoryName($ApprovedExe)
+    Confirm-VisualHost
+    & ./build/Build-DashboardHost.ps1 -Stage $stage -NuGetOrg
+} finally {
+    $env:PATH=$originalPath
+}
+Confirm-VisualHost
 & ./tests/DeveloperTests/Test-DashboardBundle.ps1 -Stage $stage
 foreach ($project in 'ledgerctl','UDDL.DashboardHost') {
     $entry="src/$project/$project.csproj"
