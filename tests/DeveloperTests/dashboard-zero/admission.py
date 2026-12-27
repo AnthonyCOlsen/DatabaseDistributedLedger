@@ -36,11 +36,13 @@ def admit(policy,env,verify):
         and env['RUNNER_ENVIRONMENT']=='github-hosted' and env['RUNNER_ARCH']=='X64'
         and env['RUNNER_OS']=='Windows' and env['ImageOS']=='win25-vs2026'
         and env['ImageVersion']==policy['image'],'dispatch')
+    pr=os.environ['APPROVED_PR']
+    need(re.fullmatch('[1-9][0-9]{0,8}',pr) and os.environ['CONFIRM_TRIAL']==os.environ['CONFIRM_PIXELS']=='true','consent')
     need(decode(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes()).get('inputs') == {
-        'trial':'true','public_pixels':'true','approved_merge':env['GITHUB_SHA']},'inputs')
+        'trial':'true','public_pixels':'true','approved_pr':pr},'inputs')
     need(policy['route']=='public-synthetic' and policy['image']=='20261213.340.1'
          and policy['sdk']=='10.0.405' and policy['chrome_version']==policy['driver_version']=='159.0.8154.59'
-         and os.environ['APPROVED_MERGE']==env['GITHUB_SHA'] and env['GITHUB_RUN_NUMBER']=='8','scope')
+         and os.environ['APPROVED_MERGE']==env['GITHUB_SHA'] and env['GITHUB_RUN_NUMBER']=='9','scope')
     root=Path(os.environ['GITHUB_WORKSPACE']).resolve(strict=True)
     need(root==Path.cwd() and Path(__file__).resolve().parent==root/SUITE,'checkout')
     def git(*args):
@@ -75,8 +77,23 @@ def admit(policy,env,verify):
     git('merge-base','--is-ancestor',seventh,'HEAD')
     paths={'.github/workflows/dashboard-zero.yml':'405c06e02941f31a6830be8fcf89be0e6bd29ebc640598e30b629e60c5a9ef16',FLOW:policy['workflow_sha256'],**{SUITE+f:policy['scripts'][f] for f in FILES}}
     need(set(policy['scripts'])==set(FILES) and git('status','--porcelain')==b'','clean')
+    pilot='8b48458229c877c79833b6c0fe397a416e32ec4d'
+    head=os.environ['APPROVED_HEAD']
+    need(re.fullmatch('[a-f0-9]{40}',head) and
+         git('rev-list','--parents','-n','1','HEAD').decode().split()==[env['GITHUB_SHA'],pilot,head] and
+         git('rev-list','--parents','-n','1',head).decode().split()==[head,pilot] and
+         git('rev-parse',head+'^{tree}').decode().strip()==policy['tree'] and
+         git('rev-parse',pilot+'^{tree}').decode().strip()=='ac63dc22776f04adcf7f58367baef4a4e27b9049','parents')
+    allowed=[FLOW]+[SUITE+f for f in ('admission.py','export.py','roots.ps1','stage.ps1')]
+    need(sorted(git('diff','--no-renames','--name-status',pilot,'HEAD').decode().splitlines())==
+         sorted('M\t'+f for f in allowed),'modified')
+    pilot_pins={'.github/uddl-pilot/channel.py':'783fa451bbf2fe0fb1a9473ec1186aae0e3e007a',
+                '.github/workflows/approved-synthetic.yml':'871f9c793c937a1317bc6c3ac561309c303ad256'}
+    for name,expected in pilot_pins.items():
+        need(git('ls-tree','HEAD','--',name).decode().rstrip('\n')=='100644 blob '+expected+'\t'+name
+             and (root/name).read_bytes()==git('cat-file','blob','HEAD:'+name),'pilot')
     changes=git('diff','--no-renames','--name-status',PRODUCT,'HEAD').decode().splitlines()
-    need(sorted(changes)==sorted('A\t'+f for f in paths),'additions-only')
+    need(sorted(changes)==sorted('A\t'+f for f in (*paths,*pilot_pins)),'additions-only')
     for name,h in paths.items():
         b=git('cat-file','blob','HEAD:'+name)
         need(git('ls-tree','HEAD','--',name).startswith(b'100644 blob ') and
