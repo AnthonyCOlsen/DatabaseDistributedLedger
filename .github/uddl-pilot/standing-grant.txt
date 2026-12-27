@@ -1,6 +1,7 @@
 authorize=synthetic-channel-v1
+event=pull_request
 phases=opened,merged
 artifacts=none
 requester=184775404
-start=2026-12-27T18:00:00Z
-end=2026-12-27T20:00:00Z
+start=2026-12-27T21:15:00Z
+end=2026-12-27T23:15:00Z
