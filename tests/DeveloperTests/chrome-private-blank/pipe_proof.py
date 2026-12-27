@@ -58,7 +58,7 @@ class Plan:
         return (self.image, "--headless=new", "--no-first-run", "--no-default-browser-check",
                 "--disable-background-networking", "--disable-features=BackForwardCache",
                 "--user-data-dir=" + self.profile, "--remote-debugging-pipe",
-                f"--remote-debugging-io-pipes={self.child_read},{self.child_write}", BLANK)
+                f"--remote-debugging-io-pipes={self.child_read},{self.child_write}", "--no-startup-window")
 
 
 @dataclass(frozen=True)
@@ -278,6 +278,7 @@ class BlankProof(Pipe):
     def __init__(self, io, limit):
         super().__init__(io, limit)
         self.tabs = set()
+        self.settled = set()
         self.seen = set()
         self.sessions = {}
         self.attaching = self.retiring = self.creating = None
@@ -288,10 +289,22 @@ class BlankProof(Pipe):
         self.closing = False
 
     def target(self, info, pending=False):
-        tid = ident(info["targetId"])
-        need(info["type"] == "page" and "openerId" not in info
-             and "openerFrameId" not in info and "subtype" not in info
-             and (info["url"] == BLANK or (pending and info["url"] == "")), "NOT_BLANK")
+        need(type(info) is dict, "TARGET_SHAPE")
+        tid = ident(info.get("targetId"))
+        kind = info.get("type")
+        if kind != "page":
+            if kind == "browser_ui":
+                raise Hold("BROWSER_UI")
+            if kind in ("worker", "shared_worker", "service_worker"):
+                raise Hold("WORKER")
+            raise Hold("TARGET_TYPE")
+        need("openerId" not in info, "OPENER_ID")
+        need("openerFrameId" not in info, "OPENER_FRAME")
+        need("subtype" not in info, "SUBTYPE")
+        url = info.get("url")
+        need(url == BLANK or (pending and tid not in self.settled and url == ""), "TARGET_URL")
+        if url == BLANK:
+            self.settled.add(tid)
         return tid
 
     def closing_event(self, frame, tid):
@@ -329,10 +342,9 @@ class BlankProof(Pipe):
         if method in ("Target.targetCreated", "Target.targetInfoChanged"):
             tid = self.target(p["targetInfo"], pending=self.creating is not None)
             if method == "Target.targetCreated":
-                need(self.creating is not None and tid not in self.seen
-                     and len(self.seen) == self.creating, "EXTRA_TARGET")
-                self.command.require(frame, "Target.setDiscoverTargets"
-                                     if self.creating == 0 else "Target.createTarget")
+                need(self.creating is not None, "UNSOLICITED_TARGET")
+                need(tid not in self.seen and len(self.seen) == self.creating, "EXTRA_TARGET")
+                self.command.require(frame, "Target.createTarget")
                 need(p["targetInfo"].get("attached") is False, "EXISTING_ATTACHMENT")
                 self.tabs.add(tid)
                 self.seen.add(tid)
@@ -379,8 +391,25 @@ class BlankProof(Pipe):
             self.event(self.read(until))
         self.check(until)
 
+    def create_blank(self, prior):
+        need(self.creating is None and self.tabs == self.seen == prior, "CREATE_STATE")
+        self.creating = len(prior)
+        params = {"url": BLANK}
+        if not prior:
+            params["newWindow"] = True
+        reply = self.call("Target.createTarget", **params)
+        tid = ident(reply.get("targetId"))
+        need(tid not in prior, "SAME_TARGET")
+        self.wait_for(lambda: len(self.seen) > len(prior))
+        self.creating = None
+        need(self.tabs == self.seen == prior | {tid}, "CREATE_ID")
+        return tid
+
     def inventory(self, expected):
         infos = self.call("Target.getTargets")["targetInfos"]
+        need(type(infos) is list, "INVENTORY")
+        if not expected:
+            need(not infos and not self.seen and not self.tabs, "INITIAL_INVENTORY")
         need(len(infos) == len(expected) and {self.target(t) for t in infos}
              == self.tabs == expected, "INVENTORY")
         live = {tid for sid, tid in self.sessions.items() if sid not in self.detached
@@ -421,21 +450,16 @@ class BlankProof(Pipe):
     def prepare(self):
         need(self.call("Browser.getVersion")["product"] in
              ("Chrome/"+VERSION, "HeadlessChrome/"+VERSION), "VERSION")
-        self.creating = 0
+        # No spontaneous startup target is credited, even if omitted from getTargets.
         self.call("Target.setDiscoverTargets", discover=True)
-        self.wait_for(lambda: len(self.tabs) == 1)
-        self.creating = None
-        first, = self.tabs
+        self.inventory(set())
+        first = self.create_blank(set())
         self.inventory({first})
         a = self.attach(first)
         old = self.blank(a)
         start = self.ticks(a)
         need(old == self.blank(a), "START_DRIFT")
-        self.creating = 1
-        second = ident(self.call("Target.createTarget", url=BLANK)["targetId"])
-        need(second != first, "SAME_TARGET")
-        self.wait_for(lambda: second in self.tabs)
-        self.creating = None
+        second = self.create_blank({first})
         self.inventory({first, second})
         b = self.attach(second)
         fresh = self.blank(b)
