@@ -124,7 +124,7 @@ class Page:
     def session(self,p,profile):
         profile.mkdir()
         caps={'browserName':'chrome','goog:loggingPrefs':{'performance':'ALL'},
-              'goog:chromeOptions':{'binary':p['chrome'],'prefs':self.startup_prefs(),'args':['--headless=new','--disable-features=BackForwardCache',
+              'goog:chromeOptions':{'binary':p['chrome'],'args':['--headless=new','--disable-features=BackForwardCache',
                 '--remote-debugging-pipe','--user-data-dir='+str(profile),'--no-first-run',
                 '--disable-background-networking','--no-default-browser-check']}}
         info=self.call('/session',{'capabilities':{'alwaysMatch':caps}})
@@ -227,8 +227,9 @@ class Page:
         limit=time.monotonic()+10
         first=self.call('/window',method='GET')
         initial,doc,loader=self.current_page(first)
-        need(initial==doc=='about:blank','NAV_START')
-        before=self.verified_start(first,loader)
+        ntp=('chrome://newtab/','chrome://new-tab-page/')
+        need((initial in ntp and doc in ntp) or initial==doc in ('about:blank','data:,'),'NAV_START')
+        before=self.verified_start(first,loader,initial,doc)
         tab=self.call('/window/new',{'type':'tab'})
         target=tab['handle']
         need(tab['type']=='tab' and type(target) is str and bool(target) and target!=first
@@ -245,6 +246,7 @@ class Page:
         after=self.clock()
         need(before<after,'NAV_ORDER')
         self.start_ids=set()
+        state=({},{},{},{},{},set(),set())
         for batch in range(9):
             items=self.preface if batch==0 else self.call('/se/log',{'type':'performance'})
             need(time.monotonic()<limit and type(items) is list,'NAV_BUDGET')
@@ -256,12 +258,11 @@ class Page:
                 m=outer['message']
                 if not m['method'].startswith('Network.'):
                     continue
-                # Neither verified blank document may contribute requests or traffic.
                 need(outer.get('webview')==first,'NAV_SOURCE')
-                need(m['method']=='Network.policyUpdated','NAV_BLANK_TRAFFIC')
-                self.policy(m['method'],m.get('params'),'startup')
+                self.startup_event(state,m,doc,first,loader,before,after)
         else:
             need(False,'NAV_DRAIN')
+        self.resolve(state[3],state[0],state[1],state[2])
         check()
         need(self.current_page(target)==(url,blank,blank_loader),'NAV_CHANGED')
         self.target=target
@@ -582,13 +583,102 @@ class Page:
         self.policy_updates[phase]+=1
         return True
 
-    @staticmethod
-    def startup_prefs():
-        return {'session.restore_on_startup':4,'session.startup_urls':['about:blank']}
-
-    def verified_start(self,first,loader):
+    def verified_start(self,first,loader,initial,doc):
         ready=self.call('/execute/sync',{
             'script':'return [location.href,document.readyState,window.opener===null]','args':[]})
-        need(ready==['about:blank','complete',True],'NAV_START_READY')
-        need(self.current_page(first)==('about:blank','about:blank',loader),'NAV_START_STABLE')
+        need(ready==[doc,'complete',True],'NAV_START_READY')
+        need(self.current_page(first)==(initial,doc,loader),'NAV_START_STABLE')
         return self.clock()
+
+    @staticmethod
+    def startup_url(url):
+        from urllib.parse import urlsplit
+        need(type(url) is str and 0<len(url)<=4096 and url.isascii()
+             and not re.search(r'[\x00-\x20\x7f\\#]|%(?![0-9a-fA-F]{2})',url),'START_SYNTAX')
+        parts=urlsplit(url)
+        need(parts.scheme=='chrome' and parts.netloc in ('newtab','new-tab-page','resources','theme')
+             and url.startswith('chrome://'+parts.netloc+'/'),'START_AUTHORITY')
+
+    def startup_event(self,state,m,doc,first,loader,before,after):
+        method=m['method']
+        p=m.get('params')
+        if self.policy(method,p,'startup'):
+            return
+        need(doc in ('chrome://newtab/','chrome://new-tab-page/'),'NAV_BLANK_TRAFFIC')
+        need(type(p) is dict and 'redirectResponse' not in p and not p.get('redirectHasExtraInfo'),'START_REDIRECT')
+        rid=p.get('requestId')
+        need(type(rid) is str and 0<len(rid)<=256 and rid.isprintable() and rid.strip()==rid,'START_ID')
+        urls,statuses,expected,extra,starts,done,cached=state
+        stamp=p.get('timestamp')
+        if method=='Network.requestServedFromCache':
+            need(set(p)=={'requestId'} and rid in urls and rid not in done and rid not in cached,'START_CACHE')
+            cached.add(rid)
+            return
+        if 'timestamp' in p or method not in ('Network.requestWillBeSentExtraInfo','Network.responseReceivedExtraInfo'):
+            need(type(stamp) in (int,float) and max(0,before-90)<stamp<=after,'START_TIME')
+        if 'frameId' in p or 'loaderId' in p:
+            need(p.get('frameId',first)==first and p.get('loaderId',loader)==loader,'START_CONTEXT')
+        if 'documentURL' in p:
+            need(p['documentURL']==doc,'START_DOCUMENT')
+        if self.startup_extra(method,p,extra):
+            return
+        need(rid not in done and (rid in urls or len(urls)<512),'START_LIMIT')
+        if method in ('Network.requestWillBeSent','Network.responseReceived'):
+            need(p.get('frameId')==first and p.get('loaderId')==loader,'START_OWNER')
+            if method=='Network.requestWillBeSent':
+                req=p['request']
+                need(rid not in urls and p.get('documentURL')==doc and req['method']=='GET','START_REQUEST')
+                self.startup_url(req['url'])
+                self.request_headers(req['url'],req)
+                urls[rid]=req['url']
+                starts[rid]=stamp
+            else:
+                # Observation may start after an NTP request. Never synthesize a method or page evidence.
+                response=p['response']
+                url=response['url']
+                self.startup_url(url)
+                need(rid not in statuses and (rid not in urls or
+                     (urls[rid]==url and starts[rid]<=stamp)),'START_PAIR')
+                code=response['status']
+                need(type(code) is int and 200<=code<300,'START_STATUS')
+                need('request' not in p and 'redirectResponse' not in response and
+                     response.get('fromServiceWorker',False) is False,'START_SUBSTITUTE')
+                self.mirrored_headers(url,response)
+                self.startup_headers(response,code)
+                self.authority(url,self.transport_fields(response['headers']))
+                urls[rid]=url
+                statuses[rid]=code
+                if 'hasExtraInfo' in p:
+                    expected[rid]=p['hasExtraInfo']
+            self.start_ids.add(rid)
+            return
+        need(rid in urls and stamp>=starts.get(rid,0),'START_RELATED')
+        if method in ('Network.loadingFinished','Network.loadingFailed'):
+            done.add(rid)
+        else:
+            need(method in ('Network.dataReceived','Network.resourceChangedPriority'),'START_METHOD')
+
+    def startup_extra(self,method,p,extra):
+        if method=='Network.responseReceivedExtraInfo':
+            self.startup_headers(p,p.get('statusCode'))
+        return self.extra(method,p,extra,512)
+
+    @staticmethod
+    def startup_headers(response,code):
+        need(response.get('remoteIPAddress','')=='','START_REMOTE_IP')
+        port=response.get('remotePort',0)
+        need(type(port) is int and port==0,'START_REMOTE_PORT')
+        need(type(code) is int and 200<=code<300,'START_HEADER_STATUS')
+        headers=response['headers']
+        need(type(headers) is dict and all(k.strip().lower()!='location' and
+             (k.strip().lower()!=':status' or value==str(code)) for k,value in headers.items()),'START_REDIRECT_HEADERS')
+        raw=response.get('headersText','')
+        if raw=='':
+            return
+        need(type(raw) is str and len(raw)<=65536,'START_RAW')
+        lines=raw.replace('\r\n','\n').rstrip('\n').split('\n')
+        need(re.fullmatch(r'HTTP/[0-9]+(?:\.[0-9]+)? '+str(code)+r'(?: [^\r\n]*)?',lines[0]) is not None,'START_RAW_STATUS')
+        for line in lines[1:]:
+            key,colon,value=line.partition(':')
+            need(colon and re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+",key) and
+                 key.lower()!='location' and '\r' not in value,'START_RAW_FIELD')
