@@ -186,7 +186,11 @@ class Pipe:
     def read(self, until, closing=False):
         self.check(until)
         while 0 not in self.buf:
+            if self.buf:
+                self.wait_stage = "PARTIAL_TIMEOUT"
             seq, data = self.io.read(until)
+            if type(data) is bytes and data:
+                self.wait_stage = "FRAME_TIMEOUT" if 0 in data else "PARTIAL_TIMEOUT"
             self.check(until)
             self.chunks += 1
             need(type(seq) is int and seq == self.chunks, "CHUNK_GAP")
@@ -217,7 +221,18 @@ class Pipe:
         return Frame(origin, msg)
 
     def call(self, method, session=None, **params):
-        until = min(self.limit, self.io.clock() + 5)
+        # The first handshake shares the original observation deadline, never a new window.
+        startup = self.sent == 0 and method == "Browser.getVersion" and session is None
+        until = self.limit if startup else min(self.limit, self.io.clock() + 5)
+        self.wait_stage = "START_LIMIT"
+        try:
+            return self._exchange(method, session, params, until)
+        except Hold as exc:
+            if startup and str(exc) == "TIMEOUT":
+                raise Hold(self.wait_stage) from None
+            raise
+
+    def _exchange(self, method, session, params, until):
         self.check(until)
         need(method in {"Browser.getVersion", "Target.setDiscoverTargets",
              "Target.getTargets", "Target.attachToTarget", "Network.enable",
@@ -232,14 +247,19 @@ class Pipe:
         self.total += len(packet)
         need(len(packet) <= CHUNK and self.total <= BUDGET, "WRITE_LIMIT")
         # Watermark includes unread bytes in the FIFO and partial frames.
+        self.wait_stage = "PEEK_TIMEOUT"
         self.command = Command(method, params.get("targetId"), self.io.produced, until)
+        self.check(until)
+        self.wait_stage = "WRITE_TIMEOUT"
         need(self.io.write(packet, until) == len(packet), "SHORT_WRITE")
         self.check(until)
+        self.wait_stage = "FIRST_READ_TIMEOUT"
         while True:
             frame = self.read(until)
             msg = frame.message
             if "id" not in msg:
                 self.event(frame)
+                self.wait_stage = "REPLY_TIMEOUT"
                 continue
             need(frame.origin >= self.command.watermark, "EARLY_REPLY")
             need(type(msg["id"]) is int and msg["id"] == self.sent
@@ -248,6 +268,8 @@ class Pipe:
             need(set(msg) == ({"id", "result"} if session is None else
                                {"id", "result", "sessionId"})
                  and type(msg["result"]) is dict, "REPLY")
+            self.wait_stage = "REPLY_TIMEOUT"
+            self.check(until)
             return msg["result"]
 
 
