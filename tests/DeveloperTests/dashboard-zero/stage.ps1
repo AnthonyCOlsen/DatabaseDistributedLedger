@@ -7,7 +7,7 @@ function Set-VisualStep([string]$Name) {
     try { [IO.File]::WriteAllText($env:VISUAL_STEP,$Name) } catch {}
 }
 $approved=($env:GITHUB_SHA -cmatch '^[a-f0-9]{40}$' -and $env:APPROVED_MERGE -ceq $env:GITHUB_SHA -and
-    $env:GITHUB_RUN_NUMBER -ceq '2' -and $env:GITHUB_RUN_ATTEMPT -ceq '1' -and $env:CONFIRM_TRIAL -ceq 'true' -and $env:CONFIRM_PIXELS -ceq 'true' -and $env:GITHUB_JOB -ceq 'empty' -and $env:GITHUB_EVENT_NAME -ceq 'workflow_dispatch')
+    $env:GITHUB_RUN_NUMBER -ceq '3' -and $env:GITHUB_RUN_ATTEMPT -ceq '1' -and $env:CONFIRM_TRIAL -ceq 'true' -and $env:CONFIRM_PIXELS -ceq 'true' -and $env:GITHUB_JOB -ceq 'empty' -and $env:GITHUB_EVENT_NAME -ceq 'workflow_dispatch')
 if (!$approved -or !$IsWindows -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {throw 'Blocked'}
 Set-VisualStep 'INIT'
 if ((git rev-parse HEAD) -cne $Commit -or $LASTEXITCODE -or (git rev-parse 'HEAD^{tree}') -cne $Tree -or $LASTEXITCODE -or
