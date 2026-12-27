@@ -3,7 +3,7 @@ import ctypes as c
 from ctypes import wintypes as w
 import json, os, re, signal, subprocess as sp, time, uuid, zipfile, stat
 from pathlib import Path
-from contracts import Hold, ZIP, need, decode, digest, receipt
+from contracts import Hold, ZIP, need, decode, digest, receipt, ERRORS, STATES
 from browser import Page, request
 
 ENV='GITHUB_RUN_NUMBER GITHUB_REPOSITORY GITHUB_SHA GITHUB_WORKFLOW_REF GITHUB_WORKFLOW_SHA GITHUB_RUN_ID GITHUB_RUN_ATTEMPT GITHUB_JOB RUNNER_ENVIRONMENT RUNNER_NAME RUNNER_OS RUNNER_ARCH ImageOS ImageVersion'.split()
@@ -53,10 +53,72 @@ def _fault(exc):
     except BaseException:
         pass
 
+_CLI = ('NA','NA','NA')
+_DRAINS = {'console-drain':'NA','log-drain':'NA'}
+
+def _checked(code,raw,verb,states,host,identity):
+    global _CLI
+    try:
+        return receipt(code,raw,verb,states)
+    except BaseException as exc:
+        _fault(exc)
+        alive='UNKNOWN'
+        try:
+            alive='EXITED' if host.poll() is not None else (
+                'ALIVE' if birth(host)==identity['birth'] else 'MISMATCH')
+        except BaseException:
+            pass
+        reason='ENCODING'
+        try:
+            if isinstance(exc,Hold):
+                reason={'cli-bounds':'BOUNDS','duplicate-field':'DUPLICATE','nonfinite':'NONFINITE',
+                        'result':'RESULT','effective-url':'URL','failure':'FAILURE'}.get(exc.args[0],'OTHER')
+                if exc.args[0]=='schema':
+                    obj=decode(raw)
+                    reason='OUTER'
+                    if type(obj) is dict and set(obj)=={'ok','data','error'}:
+                        reason='DATA'
+                        if obj['data'] is None:
+                            reason='NULL_DATA'
+                            # Revalidate the original bytes, including the actual exit.
+                            # This classification never converts rejection into success.
+                            receipt(code,raw,verb,(*STATES,'unknown'),errors=ERRORS)
+                            name=obj['error']['code']
+                            reason=name if name.isupper() else 'REFUSED_'+name.upper()
+            elif not isinstance(exc,ValueError):
+                reason='OTHER'
+        except BaseException:
+            pass
+        _CLI=(str(code) if code in (0,2,4,5,6) else 'OTHER',reason,alive)
+        raise
+
+def _drain_detail(label,exc):
+    if label not in _DRAINS:
+        return
+    reason='OTHER'
+    try:
+        if isinstance(exc,Hold):
+            reason={'unexpected-exit':'EXITED','host-exit':'NONZERO','host-stop':'STOP_RECEIPT',
+                    'service-records':'RECORDS','closed-custody':'CUSTODY','closed-health':'HEALTH',
+                    'service-lifecycle':'LIFECYCLE','sink-layout':'LAYOUT','writer-layout':'LAYOUT',
+                    'continuity':'CONTINUITY','writer-order':'CONTINUITY','log-owner':'NO_OWNER'
+                    }.get(exc.args[0],'CHECK')
+        elif isinstance(exc,(TimeoutError,sp.TimeoutExpired)):
+            reason='TIMEOUT'
+        elif isinstance(exc,OSError):
+            reason='IO'
+        elif isinstance(exc,(ValueError,KeyError,TypeError)):
+            reason='FORMAT'
+    except BaseException:
+        pass
+    _DRAINS[label]=reason
+
 def _report():
     values = _FIRST or ('COMPLETE','OK','X000','X000','NA')
     line = ' '.join((*values, ''.join(_MARKS.values()), 'Y' if _FORCED else 'N', _COMPILER, _LAST))
     with Path(os.environ['VISUAL_RESULT']).open('x',encoding='ascii') as f:
+        if _FIRST and (_CLI[0]!='NA' or any(v!='NA' for v in _DRAINS.values())):
+            line+=' '+' '.join((*_CLI,*_DRAINS.values()))
         f.write(line)
 
 def verify(path,expected):
@@ -134,6 +196,7 @@ def pipe_owner(host,identity,endpoint):
     need(endpoint in PIPES,'unexpected-pipe')
     path=c.c_wchar_p('\\\\.\\pipe\\'+endpoint)
     need(host.poll() is None and birth(host)==identity['birth'],'host-before')
+    deadline=time.monotonic_ns()+2_000_000_000
     need(bool(k.WaitNamedPipeW(path,2000)),'pipe-wait')
     handle=w.HANDLE(k.CreateFileW(path,0,0,None,3,0x00100000,None))
     need(handle.value not in (None,w.HANDLE(-1).value),'pipe-open')
@@ -141,7 +204,15 @@ def pipe_owner(host,identity,endpoint):
         pid=w.DWORD()
         need(bool(k.GetNamedPipeServerProcessId(handle,c.byref(pid))) and pid.value==host.pid
              and host.poll() is None and birth(host)==identity['birth'],'pipe-owner')
-        return [time.monotonic_ns(),pid.value,identity['birth']]
+        # While this instance is occupied, require another available instance.
+        # Recheck our held connection, not a claim about the CLI's later handle.
+        sampled=time.monotonic_ns()
+        remaining=(deadline-sampled)//1_000_000
+        need(remaining>0 and bool(k.WaitNamedPipeW(path,remaining)),'replacement')
+        need(bool(k.GetNamedPipeServerProcessId(handle,c.byref(pid))) and pid.value==host.pid
+             and host.poll() is None and birth(host)==identity['birth'],'owner-recheck')
+        need(time.monotonic_ns()<deadline,'replacement-deadline')
+        return [sampled,pid.value,identity['birth']]
     except BaseException as error:
         _fault(error)
         raise
@@ -473,6 +544,7 @@ def run():
             _fault(exc)
             if label in _MARKS:
                 _MARKS[label]='F'
+                _drain_detail(label,exc)
             cleanup.append([label,type(exc).__name__])
             return False
     def force(proc,label):
@@ -511,7 +583,7 @@ def run():
                 raise
             out,err=child.communicate(timeout=25)
             need(not err and birth(child)==stamp==token['birth'],'cli-identity')
-            state=receipt(child.returncode,out,verb,states)
+            state=_checked(child.returncode,out,verb,states,host,identity)
             record('command-result',[nonce,verb,token,child.returncode,state,decode(out),web(after)])
         except BaseException as error:
             _fault(error)
