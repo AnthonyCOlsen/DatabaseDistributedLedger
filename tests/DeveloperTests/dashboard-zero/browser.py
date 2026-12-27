@@ -110,6 +110,7 @@ class Page:
         self.renderer_time={}
         self.extra_info={}
         self.expected_extra={}
+        self.policy_updates=dict(startup=0,page=0,cancel=0)
 
     def call(self,path,args=None,method='POST'):
         headers,b=request(self.port,method,self.sid+path,args)
@@ -289,10 +290,9 @@ class Page:
                     startup_status[rid]=p['response']['status']
                     if 'hasExtraInfo' in p:
                         expected[rid]=p['hasExtraInfo']
-                else:
-                    need(m['method'] in ('Network.dataReceived','Network.loadingFinished','Network.loadingFailed',
-                        'Network.requestServedFromCache','Network.resourceChangedPriority') and
-                         rid in self.start_ids,'NAV_RELATED')
+                elif not self.policy(m['method'],p,'startup'):
+                    # Every other event requires a previously admitted request.
+                    self.startup_related(m['method'],rid)
         else:
             need(False,'NAV_DRAIN')
         self.resolve(startup_extra,startup_urls,startup_status,expected)
@@ -336,7 +336,7 @@ class Page:
             need(item['level']=='INFO','log-warning')
             m=self.network(item)
             k,p=m['method'],m['params']
-            if not k.startswith('Network.'):
+            if not k.startswith('Network.') or self.policy(k,p,'page'):
                 continue
             rid=p.get('requestId')
             if self.extra(k,p,self.extra_info,len(self.assets)+2):
@@ -497,7 +497,7 @@ class Page:
                 need(item['level']=='INFO','terminal-warning')
                 msg=self.network(item)
                 method,p=msg['method'],msg['params']
-                if not method.startswith('Network.'):
+                if not method.startswith('Network.') or self.policy(method,p,'cancel'):
                     continue
                 need(method!='Network.requestWillBeSent','END_REQUEST')
                 if self.extra(method,p,self.extra_info,len(self.assets)+2):
@@ -599,7 +599,7 @@ class Page:
         (self.out/'page.sse').write_bytes(self.wire)
         need(self.current_page(self.target)==(URL,URL,self.loader),'DOC_FINAL')
         cancelled=self.cancel(check)
-        result=dict(custody=self.custody,cancelled=cancelled,provenance=self.provenance,paints=self.paints,
+        result=dict(custody=self.custody,policyUpdates=self.policy_updates,cancelled=cancelled,provenance=self.provenance,paints=self.paints,
                     matched=str(self.snapshot_seq),frames={n:[sha256,received] for n,(_,sha256,received) in self.frames.items()},
                     views=self.grades,requests=self.requests,headers=self.responses[self.event]['headers'],
                     snapshot=self.snapshot_meta,timeline=self.timeline,bytes=self.total,wire=sha(self.wire),
@@ -607,3 +607,40 @@ class Page:
         (self.out/'views.json').write_text(json.dumps(result),encoding='utf8')
         return result
 
+    def startup_related(self,method,rid):
+        # Same five event classes and prior request membership as the startup drain.
+        if method in ('Network.dataReceived','Network.loadingFinished','Network.loadingFailed',
+                      'Network.requestServedFromCache','Network.resourceChangedPriority'):
+            if type(rid) is str and rid in self.start_ids:
+                return
+            missing=type(rid) is not str or not rid
+            if method=='Network.dataReceived':
+                need(not missing,'NAV_DATA_ID')
+                need(False,'NAV_DATA_UNKNOWN')
+            if method=='Network.loadingFinished':
+                need(not missing,'NAV_FINISH_ID')
+                need(False,'NAV_FINISH_UNKNOWN')
+            if method=='Network.loadingFailed':
+                need(not missing,'NAV_FAIL_ID')
+                need(False,'NAV_FAIL_UNKNOWN')
+            if method=='Network.requestServedFromCache':
+                need(not missing,'NAV_CACHE_ID')
+                need(False,'NAV_CACHE_UNKNOWN')
+            if method=='Network.resourceChangedPriority':
+                need(not missing,'NAV_PRIORITY_ID')
+                need(False,'NAV_PRIORITY_UNKNOWN')
+        need(method!='Network.responseReceivedEarlyHints','NAV_METHOD_HINTS')
+        need(method!='Network.trustTokenOperationDone','NAV_METHOD_TOKEN')
+        need(method!='Network.eventSourceMessageReceived','NAV_METHOD_EVENTSOURCE')
+        need(not method.startswith(('Network.webSocket','Network.webTransport','Network.direct')),'NAV_METHOD_CHANNEL')
+        need(not method.startswith('Network.reportingApi'),'NAV_METHOD_REPORT')
+        need(False,'NAV_METHOD_OTHER')
+
+    def policy(self,method,params,phase):
+        # CDP Network.policyUpdated has no parameters or request identity.
+        # Called only after the phase's WebView check. No request or abort credit.
+        if method!='Network.policyUpdated':
+            return False
+        need(type(params) is dict and not params,'NAV_POLICY_PARAMS')
+        self.policy_updates[phase]+=1
+        return True

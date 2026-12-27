@@ -40,7 +40,7 @@ def admit(policy,env,verify):
         'trial':'true','public_pixels':'true','approved_merge':env['GITHUB_SHA']},'inputs')
     need(policy['route']=='public-synthetic' and policy['image']=='20261213.340.1'
          and policy['sdk']=='10.0.405' and policy['chrome_version']==policy['driver_version']=='159.0.8154.59'
-         and os.environ['APPROVED_MERGE']==env['GITHUB_SHA'] and env['GITHUB_RUN_NUMBER']=='6','scope')
+         and os.environ['APPROVED_MERGE']==env['GITHUB_SHA'] and env['GITHUB_RUN_NUMBER']=='7','scope')
     root=Path(os.environ['GITHUB_WORKSPACE']).resolve(strict=True)
     need(root==Path.cwd() and Path(__file__).resolve().parent==root/SUITE,'checkout')
     def git(*args):
@@ -61,12 +61,15 @@ def admit(policy,env,verify):
     third='460f73c3074cde1d39ccf3551492da81b29104cf'
     fourth='a99864eeba9aa4d30e10be4d119d1bc4ac26dd38'
     fifth='c7850fefff1b82abd07d9bb45b823ca9c8f01935'
+    sixth='10303f2aac79211798bfd01977b2e847f8713dd9'
     need(git('rev-parse',third+'^{tree}').decode().strip()=='5e34e8930b3561abe1a7ae2ffc2112d74d9cc22a','third')
     need(git('rev-parse',fourth+'^{tree}').decode().strip()=='0d732e7fafeb9d8c3b17f863e09194c40fea14b3','fourth')
     need(git('rev-parse',fifth+'^{tree}').decode().strip()=='bb4113d91bb06704d8030c0ecfd9a62b023c1ca5','fifth')
+    need(git('rev-parse',sixth+'^{tree}').decode().strip()=='d38eea1a09aa0cc5231ceef431d0847b6d13a7f6','sixth')
     git('merge-base','--is-ancestor',third,'HEAD')
     git('merge-base','--is-ancestor',fourth,'HEAD')
     git('merge-base','--is-ancestor',fifth,'HEAD')
+    git('merge-base','--is-ancestor',sixth,'HEAD')
     paths={'.github/workflows/dashboard-zero.yml':'405c06e02941f31a6830be8fcf89be0e6bd29ebc640598e30b629e60c5a9ef16',FLOW:policy['workflow_sha256'],**{SUITE+f:policy['scripts'][f] for f in FILES}}
     need(set(policy['scripts'])==set(FILES) and git('status','--porcelain')==b'','clean')
     changes=git('diff','--no-renames','--name-status',PRODUCT,'HEAD').decode().splitlines()
