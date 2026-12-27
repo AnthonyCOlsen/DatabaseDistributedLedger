@@ -107,6 +107,9 @@ class Page:
         self.timeline=[]
         self.frames={}
         self.grades=[]
+        self.renderer_time={}
+        self.extra_info={}
+        self.expected_extra={}
 
     def call(self,path,args=None,method='POST'):
         headers,b=request(self.port,method,self.sid+path,args)
@@ -133,7 +136,191 @@ class Page:
         self.cdp('Performance.enable',timeDomain='timeTicks')
         self.cdp('Network.enable',maxTotalBufferSize=8388608,maxResourceBufferSize=1048576)
         self.cdp('Network.setCacheDisabled',cacheDisabled=True)
-        need(all(x['level']=='INFO' for x in self.call('/se/log',{'type':'performance'})),'preface')
+        self.preface=self.call('/se/log',{'type':'performance'})
+        need(all(x['level']=='INFO' for x in self.preface),'preface')
+
+    def clock(self):
+        value,=[m['value'] for m in self.cdp('Performance.getMetrics')['metrics'] if m['name']=='Timestamp']
+        need(type(value) in (int,float) and 0<value<float('inf'),'NAV_CLOCK')
+        return value
+
+    def current_page(self,handle):
+        need(type(handle) is str and bool(handle) and self.call('/window',method='GET')==handle
+             and self.call('/window/handles',method='GET')==[handle],'NAV_WINDOW')
+        info=self.cdp('Target.getTargetInfo')['targetInfo']
+        frame=self.cdp('Page.getFrameTree')['frameTree']['frame']
+        need(info['type']=='page' and info['targetId']==handle==frame['id']
+             and 'parentId' not in frame and type(frame['loaderId']) is str and bool(frame['loaderId']),'NAV_TARGET')
+        return info['url'],frame['url'],frame['loaderId']
+
+    def transport_fields(self,headers):
+        need(type(headers) is dict,'META_HEADERS')
+        fields={}
+        for key,value in headers.items():
+            key=key.lower()
+            if key in ('host',':authority',':scheme',':path',':method'):
+                need(key not in fields and type(value) is str and 0<len(value)<=4096,'META_HEADER')
+                fields[key]=value
+        return fields
+
+    def authority(self,url,fields):
+        scheme,rest=url.split('://',1)
+        host,_,path=rest.partition('/')
+        need(all(fields.get(key,host)==host for key in ('host',':authority')),'META_HOST')
+        need(fields.get(':scheme',scheme)==scheme and fields.get(':method','GET')=='GET'
+             and fields.get(':path','/'+path)=='/'+path,'META_ROUTE')
+
+    def request_headers(self,url,request):
+        # The same request may be represented in three independent CDP events.
+        if 'headers' in request:
+            self.authority(url,self.transport_fields(request['headers']))
+
+    def mirrored_headers(self,url,response):
+        if 'requestHeaders' in response:
+            self.authority(url,self.transport_fields(response['requestHeaders']))
+        if response.get('requestHeadersText','')!='':
+            raw=response['requestHeadersText']
+            need(type(raw) is str and len(raw)<=65536,'META_RAW')
+            lines=raw.replace('\r\n','\n').rstrip('\n').split('\n')
+            if lines[0].startswith('GET '):
+                need(lines.pop(0)=='GET /'+url.split('/',3)[3]+' HTTP/1.1','META_REQUEST_LINE')
+            supplied={}
+            for line in lines:
+                key,colon,value=line.partition(':')
+                need(bool(colon) and bool(re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+",key)) and '\r' not in line,'META_SYNTAX')
+                if key.lower()=='host':
+                    need('host' not in supplied,'META_REPEATED_HOST')
+                    supplied['host']=value.strip(' \t')
+            self.authority(url,supplied)
+
+    def extra(self,method,p,ledger,limit):
+        # ExtraInfo can precede or follow its primary event. Store only
+        # bounded correlation fields, never the full header dictionary.
+        if method not in ('Network.requestWillBeSentExtraInfo','Network.responseReceivedExtraInfo'):
+            return False
+        rid=p.get('requestId')
+        need(type(rid) is str and 0<len(rid)<=256 and (rid in ledger or len(ledger)<limit),'META_LIMIT')
+        row=ledger.setdefault(rid,{})
+        request=method=='Network.requestWillBeSentExtraInfo'
+        kind='request' if request else 'response'
+        need(kind not in row,'META_DUPLICATE')
+        fields=self.transport_fields(p.get('headers'))
+        if not request:
+            need(type(p.get('statusCode')) is int,'META_STATUS')
+            fields['status']=p['statusCode']
+        row[kind]=fields
+        return True
+
+    def resolve(self,ledger,urls,statuses,expected):
+        for rid,row in ledger.items():
+            need(rid in urls,'META_ORPHAN')
+            for fields in row.values():
+                self.authority(urls[rid],fields)
+            if 'response' in row:
+                need(rid in statuses and row['response']['status']==statuses[rid],'META_RESPONSE')
+        for rid,flag in expected.items():
+            need(type(flag) is bool and set(ledger.get(rid,{}))==({'request','response'} if flag else set()),'META_PAIR')
+
+    def boundary(self,check):
+        # Already under the retained process and driver ownership checks.
+        limit=time.monotonic()+10
+        first=self.call('/window',method='GET')
+        initial,doc,loader=self.current_page(first)
+        ntp=('chrome://newtab/','chrome://new-tab-page/')
+        need((initial in ntp and doc in ntp) or initial==doc in ('about:blank','data:,'),'NAV_START')
+        before=self.clock()
+        tab=self.call('/window/new',{'type':'tab'})
+        target=tab['handle']
+        need(tab['type']=='tab' and type(target) is str and bool(target) and target!=first
+             and self.call('/window',method='GET')==first,'NAV_NEW')
+        need(self.call('/window',method='DELETE')==[target],'NAV_RETIRE')
+        self.call('/window',{'handle':target})
+        self.cdp('Performance.enable',timeDomain='timeTicks')
+        self.cdp('Network.enable',maxTotalBufferSize=8388608,maxResourceBufferSize=1048576)
+        self.cdp('Network.setCacheDisabled',cacheDisabled=True)
+        url,blank,blank_loader=self.current_page(target)
+        need(url==blank=='about:blank' and loader!=blank_loader and self.call('/execute/sync',{
+            'script':'return [location.href,document.readyState,window.opener===null]','args':[]
+            })==['about:blank','complete',True],'NAV_BLANK')
+        after=self.clock()
+        need(before<after,'NAV_ORDER')
+        self.start_ids=set()
+        trace=[]
+        startup_urls={}
+        startup_status={}
+        startup_extra={}
+        expected={}
+        for batch in range(9):
+            items=self.preface if batch==0 else self.call('/se/log',{'type':'performance'})
+            need(time.monotonic()<limit and type(items) is list,'NAV_BUDGET')
+            if batch and not items:
+                break
+            for item in items:
+                need(item['level']=='INFO','NAV_WARNING')
+                outer=decode(item['message'].encode())
+                m=outer['message']
+                if not m['method'].startswith('Network.'):
+                    continue
+                p=m['params']
+                need(outer.get('webview')==first and doc in ntp,'NAV_SOURCE')
+                rid=p.get('requestId')
+                stamp=p.get('timestamp')
+                if stamp is not None:
+                    need(type(stamp) in (int,float) and 0<stamp<=after,'NAV_TIME')
+                if self.extra(m['method'],p,startup_extra,512):
+                    continue
+                if m['method']=='Network.requestWillBeSent':
+                    req=p['request']
+                    need(type(rid) is str and bool(rid) and rid not in self.start_ids and stamp is not None
+                         and p.get('frameId')==first and p.get('loaderId')==loader
+                         and p.get('documentURL')==doc,'NAV_ATTRIBUTION')
+                    need(req['method']=='GET' and 'redirectResponse' not in p and
+                         req['url'].startswith(('chrome://new-tab-page/','chrome://newtab/',
+                                                'chrome://resources/','chrome://theme/')),'NAV_RESOURCE')
+                    self.request_headers(req['url'],req)
+                    self.start_ids.add(rid)
+                    startup_urls[rid]=req['url']
+                    trace.append([rid,stamp,p['documentURL'],p['initiator']['type']])
+                elif m['method']=='Network.responseReceived':
+                    need(rid in self.start_ids and p['loaderId']==loader and p['frameId']==first
+                         and p['response']['url']==startup_urls[rid] and 200<=p['response']['status']<300,'NAV_RESPONSE')
+                    need(rid not in startup_status,'META_REPEAT')
+                    self.mirrored_headers(startup_urls[rid],p['response'])
+                    startup_status[rid]=p['response']['status']
+                    if 'hasExtraInfo' in p:
+                        expected[rid]=p['hasExtraInfo']
+                else:
+                    need(m['method'] in ('Network.dataReceived','Network.loadingFinished','Network.loadingFailed',
+                        'Network.requestServedFromCache','Network.resourceChangedPriority') and
+                         rid in self.start_ids,'NAV_RELATED')
+        else:
+            need(False,'NAV_DRAIN')
+        self.resolve(startup_extra,startup_urls,startup_status,expected)
+        check()
+        need(self.current_page(target)==(url,blank,blank_loader),'NAV_CHANGED')
+        self.target=target
+        self.fence=self.clock()
+        need(after<self.fence and time.monotonic()<limit,'NAV_FENCE')
+        self.custody=dict(initial=first,loader=loader,before=before,retired=after,startup=trace,
+                          target=target,blank=blank_loader,fence=self.fence,requests={})
+
+    def document(self):
+        address,doc,loader=self.current_page(self.target)
+        need(address==doc==URL and loader not in (self.custody['blank'],self.custody['loader']),'DOC_COMMIT')
+        self.loader=loader
+        self.custody['document']=loader
+
+    def network(self,item):
+        outer=decode(item['message'].encode())
+        msg=outer['message']
+        if msg['method'].startswith('Network.'):
+            need(outer.get('webview')==self.target,'DOC_WEBVIEW')
+            p=msg['params']
+            need(p.get('requestId') not in self.start_ids,'DOC_REUSE')
+            need(not msg['method'].startswith(('Network.webSocket','Network.webTransport','Network.direct')),'DOC_CHANNEL')
+            if 'timestamp' in p:
+                need(type(p['timestamp']) in (float,int) and self.fence<p['timestamp']<float('inf'),'DOC_TIME')
+        return msg
 
     def append(self,b):
         need(len(self.wire)+len(b)<=4194304,'stream-budget')
@@ -147,11 +334,13 @@ class Page:
     def poll(self):
         for item in self.call('/se/log',{'type':'performance'}):
             need(item['level']=='INFO','log-warning')
-            m=json.loads(item['message'])['message']
+            m=self.network(item)
             k,p=m['method'],m['params']
             if not k.startswith('Network.'):
                 continue
             rid=p.get('requestId')
+            if self.extra(k,p,self.extra_info,len(self.assets)+2):
+                continue
             if k=='Network.requestWillBeSent':
                 req=p['request']
                 # Keep the entire route gate. Even browser-internal URLs fail closed.
@@ -169,10 +358,25 @@ class Page:
                 name=url[len(URL):]
                 need(name in set(self.assets)|{'events','favicon.ico'},'REQ_PATH')
                 need(name not in self.requests.values(),'REQ_REPEAT_PATH')
+                need(bool(self.requests)==bool(name),'DOC_FIRST')
+                need(p.get('frameId')==self.target and p.get('loaderId')==self.loader
+                     and p.get('documentURL')==URL and 'timestamp' in p,'DOC_CONTEXT')
+                need((p.get('type')=='Document')==(name=='') and
+                     (bool(name) or p['initiator']['type']=='other'),'DOC_KIND')
+                if not name:
+                    self.root_time=p['timestamp']
+                need(p['timestamp']>=self.root_time,'DOC_ORDER')
+                self.custody['requests'][rid]=[p['timestamp'],p['frameId'],p['loaderId'],
+                                               p['documentURL'],p['initiator']['type']]
+                self.request_headers(url,req)
                 self.requests[rid]=name
             elif k=='Network.responseReceived':
+                need(rid in self.requests,'DOC_UNKNOWN')
                 name=self.requests[rid]
                 r=p['response']
+                need(p['timestamp']>=self.custody['requests'][rid][0],'DOC_REPLY_TIME')
+                if 'hasExtraInfo' in p:
+                    self.expected_extra[rid]=p['hasExtraInfo']
                 need(rid not in self.responses,'RESP_REPEAT')
                 need(r['url']==URL+name,'RESP_URL')
                 need(r['status']==(404 if name=='favicon.ico' else 200),'RESP_STATUS')
@@ -182,22 +386,35 @@ class Page:
                 need(r.get('remotePort')==8787,'RESP_PORT')
                 need(not r.get('fromPrefetchCache'),'RESP_PREFETCH')
                 need(r.get('protocol')=='http/1.1','RESP_PROTOCOL')
+                need(p.get('frameId')==self.target and p.get('loaderId')==self.loader,'DOC_RESPONSE')
                 self.provenance[rid]={k:r.get(k) for k in ('url','remoteIPAddress','remotePort',
                     'protocol','status','mimeType','connectionId','fromDiskCache','fromServiceWorker')}
+                self.mirrored_headers(URL+name,r)
                 self.provenance[rid]['cdpTime']=p['timestamp']
+                self.renderer_time[rid]=p['timestamp']
                 self.responses[rid]=r
                 if name=='events':
                     need(self.event is None,'second-stream')
                     self.event=rid
                     self.append(base64.b64decode(self.cdp('Network.streamResourceContent',
                         requestId=rid)['bufferedData'],validate=True))
-            elif k=='Network.dataReceived' and rid==self.event and rid is not None:
+            elif k=='Network.dataReceived':
+                need(rid in self.responses and rid not in self.finished,'DOC_DATA')
+                need(p['timestamp']>=self.renderer_time[rid],'DOC_DATA_TIME')
+                self.renderer_time[rid]=p['timestamp']
+                if rid!=self.event:
+                    self.timeline.append([rid,k,p['timestamp'],p['dataLength']])
+                    continue
                 self.total+=p['dataLength']
                 if 'data' in p:
                     b=base64.b64decode(p['data'],validate=True)
                     need(len(b)==p['dataLength'],'chunk')
                     self.append(b)
             elif k=='Network.loadingFinished':
+                # Delivery follows response/data. The supplied network finish
+                # can precede the renderer's observation of either event.
+                need(rid in self.responses and p['timestamp']>=self.custody['requests'][rid][0],'DOC_FINISH')
+                self.provenance[rid]['networkFinish']=p['timestamp']
                 name=self.requests[rid]
                 need(rid!=self.event,'STREAM_FINISHED')
                 need(rid not in self.finished,'REPEATED_FINISH')
@@ -212,6 +429,8 @@ class Page:
                 raise RuntimeError('LOAD_FAILED')
             elif k=='Network.requestServedFromCache':
                 raise RuntimeError('LOAD_CACHE')
+            else:
+                need(k=='Network.resourceChangedPriority' and rid in self.requests and rid not in self.finished,'DOC_RELATED')
             if k in ('Network.requestWillBeSent','Network.responseReceived','Network.dataReceived','Network.loadingFinished'):
                 self.timeline.append([rid,k,p.get('timestamp'),p.get('dataLength')])
 
@@ -265,6 +484,9 @@ class Page:
         metrics=self.cdp('Performance.getMetrics')['metrics']
         fence,=[m['value'] for m in metrics if m['name']=='Timestamp']
         need(fence>self.provenance[self.event]['cdpTime'],'clock-domain')
+        # The existing renderer clock sample bounds all events already observed.
+        need(all(t<=fence for t in self.renderer_time.values()),'DOC_RENDER_FENCE')
+        need(all(self.provenance[r]['networkFinish']<=fence for r in self.finished),'DOC_FINISH_FENCE')
         t=time.monotonic_ns()
         self.call('/url',{'url':'about:blank'})
         while time.monotonic_ns()-t<5_000_000_000:
@@ -273,11 +495,20 @@ class Page:
             need(time.monotonic_ns()-t<5_000_000_000,'late-read')
             for item in items:
                 need(item['level']=='INFO','terminal-warning')
-                msg=json.loads(item['message'])['message']
+                msg=self.network(item)
                 method,p=msg['method'],msg['params']
                 if not method.startswith('Network.'):
                     continue
-                need(method!='Network.requestWillBeSent','extra-terminal-request')
+                need(method!='Network.requestWillBeSent','END_REQUEST')
+                if self.extra(method,p,self.extra_info,len(self.assets)+2):
+                    continue
+                need(p.get('requestId')==self.event and self.event in self.responses,'END_FOREIGN')
+                need(method in ('Network.dataReceived','Network.loadingFailed','Network.loadingFinished',
+                                'Network.resourceChangedPriority'),'END_METHOD')
+                need(p['timestamp']>=self.provenance[self.event]['cdpTime'],'END_TIME')
+                if method in ('Network.dataReceived','Network.loadingFailed'):
+                    need(p['timestamp']>=self.renderer_time[self.event],'END_RENDER_TIME')
+                    self.renderer_time[self.event]=p['timestamp']
                 if p.get('requestId')==self.event:
                     need(terminal is None,'CANCEL_DUPLICATE')
                     need(method!='Network.loadingFinished','CANCEL_FINISHED')
@@ -287,6 +518,8 @@ class Page:
                         need(p['timestamp']>fence,'old-abort')
                         terminal=[self.event,fence,t,time.monotonic_ns(),p['timestamp'],method,'ERR_ABORTED']
             if terminal:
+                self.resolve(self.extra_info,{rid:URL+name for rid,name in self.requests.items()},
+                             {rid:r['status'] for rid,r in self.responses.items()},self.expected_extra)
                 check()
                 need(time.monotonic_ns()-t<5_000_000_000,'late-terminal')
                 return terminal
@@ -295,7 +528,9 @@ class Page:
     def observe(self,check):
         need(not self.requests and not self.grades and not hasattr(self,'origin'),'reuse')
         check()
+        self.boundary(check)
         self.call('/url',{'url':URL})
+        self.document()
         limit=time.monotonic()+15
         while not self.wire.endswith(b'\n\n') or self.verified!=self.assets:
             need(time.monotonic()<limit,'initial')
@@ -362,8 +597,9 @@ class Page:
         need(min(map(int,self.frames))<self.snapshot_seq<max(map(int,self.frames)),'WINDOW_SEQUENCE')
         need(set(self.requests)==set(self.responses)==self.finished|{self.event},'WINDOW_REQUESTS')
         (self.out/'page.sse').write_bytes(self.wire)
+        need(self.current_page(self.target)==(URL,URL,self.loader),'DOC_FINAL')
         cancelled=self.cancel(check)
-        result=dict(cancelled=cancelled,provenance=self.provenance,paints=self.paints,
+        result=dict(custody=self.custody,cancelled=cancelled,provenance=self.provenance,paints=self.paints,
                     matched=str(self.snapshot_seq),frames={n:[sha256,received] for n,(_,sha256,received) in self.frames.items()},
                     views=self.grades,requests=self.requests,headers=self.responses[self.event]['headers'],
                     snapshot=self.snapshot_meta,timeline=self.timeline,bytes=self.total,wire=sha(self.wire),
