@@ -1,0 +1,496 @@
+"""Offline CDP pre-navigation proof. No native launcher, socket, browser or Dashboard."""
+from dataclasses import dataclass
+from pathlib import PureWindowsPath as Path
+from math import isfinite
+import json
+from queue import Empty, Full, Queue
+from threading import Event
+
+PIN = "7f26a37051ac798bbe82b870f1eb7743634ae79902c635f30235c96451b203d4"
+VERSION = "159.0.8154.59"
+BLANK = "about:blank"
+FRAME, CHUNK, BUDGET, COUNT = 8 << 20, 65536, 64 << 20, 4096
+
+
+class Hold(Exception):
+    """Only fixed labels may leave the diagnostic."""
+
+
+def need(ok, label):
+    if not ok:
+        raise Hold(label)
+
+
+def number(x):
+    return type(x) in (int, float) and isfinite(x)
+
+
+def ident(x):
+    need(type(x) is str and 0 < len(x) <= 128 and x.isascii()
+         and x.isalnum(), "IDENTITY")
+    return x
+
+
+@dataclass(frozen=True)
+class Plan:
+    image: str
+    root: str
+    profile: str
+    profile_key: tuple
+    job: int
+    child_read: int
+    child_write: int
+    parent_read: int
+    parent_write: int
+
+    def argv(self):
+        image, root = Path(self.image), Path(self.root)
+        need(image.is_absolute() and image.name.lower() == "chrome.exe"
+             and root.is_absolute() and len(root.parts) >= 2
+             and all('"' not in t and '\0' not in t and '..' not in Path(t).parts
+                     for t in (self.image, self.root, self.profile))
+             and self.profile == str(root / "profile"), "PATH")
+        handles = (self.job, self.child_read, self.child_write, self.parent_read, self.parent_write)
+        need(all(type(h) is int and 0 < h < 0xffffffff for h in handles)
+             and len(set(handles)) == 5, "HANDLES")
+        need(len(self.profile_key) == 2 and all(type(i) is int and i > 0
+                                                  for i in self.profile_key), "PROFILE_ID")
+        return (self.image, "--headless=new", "--no-first-run", "--no-default-browser-check",
+                "--disable-background-networking", "--disable-features=BackForwardCache",
+                "--user-data-dir=" + self.profile, "--remote-debugging-pipe",
+                f"--remote-debugging-io-pipes={self.child_read},{self.child_write}", BLANK)
+
+
+@dataclass(frozen=True)
+class Observation:
+    """Synthetic independent OS observations, never derived from a CDP message."""
+    pid: int
+    birth: int
+    image: str
+    digest: str
+    version: str
+    argv: tuple
+    profile_key: tuple
+    job: int
+    member_pids: frozenset
+    inherited: tuple
+    parent_ends: tuple
+    suspended: bool
+    no_breakaway: bool
+    exact_pipe_pairs: bool
+    child_copies_closed: bool
+    profile_owned: bool
+    no_debug_listener: bool
+
+
+def verify(plan, seen, identity=None):
+    need(type(seen.pid) is int and seen.pid > 0 and type(seen.birth) is int
+         and seen.birth > 0 and seen.image == plan.image and seen.digest == PIN
+         and seen.version == VERSION and seen.argv == plan.argv(), "PROCESS")
+    need(seen.job == plan.job and seen.pid in seen.member_pids
+         and seen.no_breakaway is True and seen.no_debug_listener is True, "CONTAINMENT")
+    need(seen.inherited == (plan.child_read, plan.child_write)
+         and seen.parent_ends == (plan.parent_read, plan.parent_write)
+         and seen.exact_pipe_pairs is True and seen.child_copies_closed is True, "PIPE_OWNER")
+    need(seen.profile_owned is True and seen.profile_key == plan.profile_key, "PROFILE")
+    key = seen.pid, seen.birth
+    if identity is None:
+        need(seen.suspended is True and seen.member_pids == {seen.pid}, "BEFORE_RESUME")
+    else:
+        need(seen.suspended is False and key == identity, "STALE_PROCESS")
+    return key
+
+
+def unique(items):
+    out = {}
+    for k, v in items:
+        need(k not in out, "DUPLICATE_KEY")
+        out[k] = v
+    return out
+
+
+def finite(s):
+    v = float(s)
+    need(isfinite(v), "NONFINITE")
+    return v
+
+
+class Inbox:
+    """One reader, one consumer. Bounded FIFO of raw event/reply chunks, never evict."""
+    def __init__(self, clock):
+        self.clock = clock
+        self.stopped = Event()
+        self.queue = Queue(maxsize=128)
+        self.eof = False
+        self.produced = 0
+
+    @property
+    def loss(self):
+        return self.stopped.is_set()
+
+    def push(self, seq, chunk):
+        # Called by the sole producer, including a zero-byte EOF marker.
+        if self.eof or self.loss or type(chunk) is not bytes or len(chunk) > CHUNK:
+            self.stopped.set()
+            return False
+        try:
+            self.produced += len(chunk)
+            self.queue.put_nowait((seq, chunk))
+        except Full:
+            self.stopped.set()
+            return False
+        self.eof = not chunk
+        return True
+
+    def read(self, until):
+        need(not self.loss, "EVENT_LOSS")
+        try:
+            return self.queue.get(timeout=max(0, until-self.clock()))
+        except Empty:
+            raise Hold("TIMEOUT") from None
+
+
+@dataclass(frozen=True)
+class Frame:
+    origin: int  # Absolute offset of the first byte, including across reads.
+    message: dict
+
+
+@dataclass(frozen=True)
+class Command:
+    method: str
+    target: str | None
+    watermark: int
+    until: float
+
+    def require(self, frame, method, target=None):
+        need(self.method == method and self.target == target
+             and frame.origin >= self.watermark, "EARLY_LIFECYCLE")
+
+
+class Pipe:
+    """One outstanding command. The mock returns ordered read chunks or explicit loss."""
+    def __init__(self, io, limit):
+        self.io, self.limit = io, limit
+        self.buf = bytearray()
+        self.last = io.clock()
+        self.consumed = 0
+        self.sent = self.chunks = self.total = self.frames = 0
+
+    def check(self, deadline):
+        now = self.io.clock()
+        need(number(now) and 0 <= self.last <= now < deadline <= self.limit, "TIMEOUT")
+        self.last = now
+        need(self.io.loss is False, "EVENT_LOSS")
+
+    def read(self, until, closing=False):
+        self.check(until)
+        while 0 not in self.buf:
+            seq, data = self.io.read(until)
+            self.check(until)
+            self.chunks += 1
+            need(type(seq) is int and seq == self.chunks, "CHUNK_GAP")
+            need(type(data) is bytes and len(data) <= CHUNK, "CHUNK")
+            if not data:
+                need(not self.buf, "PARTIAL_EOF")
+                need(closing, "DISCONNECT")
+                return None
+            self.total += len(data)
+            need(self.total <= BUDGET, "WIRE_LIMIT")
+            self.buf.extend(data)
+            need(len(self.buf) <= FRAME or 0 in self.buf[:FRAME+1], "FRAME_LIMIT")
+        n = self.buf.index(0)
+        need(0 < n <= FRAME, "FRAME_LENGTH")
+        self.frames += 1
+        need(self.frames <= COUNT, "EVENT_LIMIT")
+        origin = self.consumed
+        self.consumed += n+1
+        raw = bytes(self.buf[:n])
+        del self.buf[:n+1]
+        try:
+            msg = json.loads(raw.decode("utf-8"), object_pairs_hook=unique,
+                             parse_constant=finite, parse_float=finite)
+        except (ValueError, RecursionError):
+            raise Hold("JSON") from None
+        need(type(msg) is dict, "ENVELOPE")
+        self.check(until)
+        return Frame(origin, msg)
+
+    def call(self, method, session=None, **params):
+        until = min(self.limit, self.io.clock() + 5)
+        self.check(until)
+        need(method in {"Browser.getVersion", "Target.setDiscoverTargets",
+             "Target.getTargets", "Target.attachToTarget", "Network.enable",
+             "Network.setCacheDisabled", "Page.enable", "Performance.enable",
+             "Page.getFrameTree", "Runtime.evaluate", "Performance.getMetrics",
+             "Target.createTarget", "Target.closeTarget", "Browser.close", "Page.captureScreenshot"}, "COMMAND")
+        self.sent += 1
+        req = dict(id=self.sent, method=method, params=params)
+        if session is not None:
+            req["sessionId"] = session
+        packet = json.dumps(req, allow_nan=False, separators=(",", ":")).encode() + b"\0"
+        self.total += len(packet)
+        need(len(packet) <= CHUNK and self.total <= BUDGET, "WRITE_LIMIT")
+        # Watermark includes unread bytes in the FIFO and partial frames.
+        self.command = Command(method, params.get("targetId"), self.io.produced, until)
+        need(self.io.write(packet, until) == len(packet), "SHORT_WRITE")
+        self.check(until)
+        while True:
+            frame = self.read(until)
+            msg = frame.message
+            if "id" not in msg:
+                self.event(frame)
+                continue
+            need(frame.origin >= self.command.watermark, "EARLY_REPLY")
+            need(type(msg["id"]) is int and msg["id"] == self.sent
+                 and msg.get("sessionId") == session, "REPLY_ID")
+            need("error" not in msg, "CDP_ERROR")
+            need(set(msg) == ({"id", "result"} if session is None else
+                               {"id", "result", "sessionId"})
+                 and type(msg["result"]) is dict, "REPLY")
+            return msg["result"]
+
+
+class BlankProof(Pipe):
+    """Stops at a checked subscription. This proof cannot navigate the Dashboard."""
+    def __init__(self, io, limit):
+        super().__init__(io, limit)
+        self.tabs = set()
+        self.seen = set()
+        self.sessions = {}
+        self.attaching = self.retiring = self.creating = None
+        self.destroyed = set()
+        self.detached = set()
+        self.inspectors_gone = set()
+        self.disconnected = set()
+        self.closing = False
+
+    def target(self, info, pending=False):
+        tid = ident(info["targetId"])
+        need(info["type"] == "page" and "openerId" not in info
+             and "openerFrameId" not in info and "subtype" not in info
+             and (info["url"] == BLANK or (pending and info["url"] == "")), "NOT_BLANK")
+        return tid
+
+    def closing_event(self, frame, tid):
+        if self.closing:
+            self.command.require(frame, "Browser.close")
+        else:
+            need(self.retiring == tid, "WRONG_CLOSURE")
+            self.command.require(frame, "Target.closeTarget", tid)
+
+    def event(self, frame):
+        msg = frame.message
+        method, p = msg["method"], msg["params"]
+        sid = msg.get("sessionId")
+        need(type(p) is dict and set(msg) == ({"method", "params"} if sid is None
+             else {"method", "params", "sessionId"}), "EVENT_SHAPE")
+        if sid is not None:
+            need(sid in self.sessions and sid not in self.detached, "FOREIGN_SESSION")
+            tid = self.sessions[sid]
+            if method == "Inspector.detached":
+                self.closing_event(frame, tid)
+                need(sid not in self.inspectors_gone, "INSPECTOR_LOSS")
+                self.inspectors_gone.add(sid)
+                self.disconnected.add(tid)
+                return
+            need(tid in self.tabs and tid not in self.disconnected
+                 and sid not in self.inspectors_gone, "DEAD_TARGET")
+            if method == "Network.policyUpdated":
+                need(not p, "POLICY_FIELDS")
+            else:
+                need(method in {"Page.loadEventFired", "Page.domContentEventFired",
+                                "Page.frameStoppedLoading", "Page.frameResized"}, "BLANK_TRAFFIC")
+                if "frameId" in p:
+                    need(p["frameId"] == self.sessions[sid], "FOREIGN_FRAME")
+            return
+        if method in ("Target.targetCreated", "Target.targetInfoChanged"):
+            tid = self.target(p["targetInfo"], pending=self.creating is not None)
+            if method == "Target.targetCreated":
+                need(self.creating is not None and tid not in self.seen
+                     and len(self.seen) == self.creating, "EXTRA_TARGET")
+                self.command.require(frame, "Target.setDiscoverTargets"
+                                     if self.creating == 0 else "Target.createTarget")
+                need(p["targetInfo"].get("attached") is False, "EXISTING_ATTACHMENT")
+                self.tabs.add(tid)
+                self.seen.add(tid)
+            else:
+                need(tid in self.tabs, "TARGET_CHANGE")
+                attached = p["targetInfo"].get("attached")
+                need(type(attached) is bool, "ATTACHED_STATE")
+                if tid in self.sessions.values():
+                    if not attached:
+                        self.closing_event(frame, tid)
+                        self.disconnected.add(tid)
+                    else:
+                        need(tid not in self.disconnected, "REATTACHED")
+                elif attached:
+                    self.command.require(frame, "Target.attachToTarget", tid)
+        elif method == "Target.attachedToTarget":
+            tid = self.target(p["targetInfo"])
+            token = ident(p["sessionId"])
+            need(tid == self.attaching and tid in self.tabs and token not in self.sessions
+                 and tid not in self.sessions.values() and p["waitingForDebugger"] is False, "ATTACH")
+            self.command.require(frame, "Target.attachToTarget", tid)
+            need(p["targetInfo"].get("attached") is True, "ATTACHED_STATE")
+            self.sessions[token] = tid
+        elif method == "Target.detachedFromTarget":
+            token = ident(p["sessionId"])
+            need(token in self.sessions and token not in self.detached
+                 and (self.closing or self.sessions[token] == self.retiring)
+                 and p.get("targetId", self.sessions[token]) == self.sessions[token], "DETACH")
+            self.closing_event(frame, self.sessions[token])
+            self.disconnected.add(self.sessions[token])
+            self.detached.add(token)
+        elif method == "Target.targetDestroyed":
+            tid = ident(p["targetId"])
+            need(tid in self.tabs and (self.closing or tid == self.retiring), "LOST_TARGET")
+            self.closing_event(frame, tid)
+            self.destroyed.add(tid)
+            self.tabs.remove(tid)
+        else:
+            raise Hold("UNEXPECTED_EVENT")
+
+    def wait_for(self, predicate):
+        until = self.command.until
+        while not predicate():
+            self.event(self.read(until))
+        self.check(until)
+
+    def inventory(self, expected):
+        infos = self.call("Target.getTargets")["targetInfos"]
+        need(len(infos) == len(expected) and {self.target(t) for t in infos}
+             == self.tabs == expected, "INVENTORY")
+        live = {tid for sid, tid in self.sessions.items() if sid not in self.detached
+                and sid not in self.inspectors_gone and tid not in self.disconnected}
+        need(all(t.get("attached") is (t["targetId"] in live) for t in infos),
+             "INVENTORY_ATTACHMENT")
+
+    def attach(self, tid):
+        self.attaching = tid
+        reply = self.call("Target.attachToTarget", targetId=tid, flatten=True)
+        sid = ident(reply["sessionId"])
+        self.wait_for(lambda: sid in self.sessions)
+        need(self.sessions[sid] == tid, "ATTACH_ID")
+        self.attaching = None
+        self.call("Network.enable", sid, maxTotalBufferSize=8388608, maxResourceBufferSize=1048576)
+        self.call("Network.setCacheDisabled", sid, cacheDisabled=True)
+        self.call("Page.enable", sid)
+        self.call("Performance.enable", sid, timeDomain="timeTicks")
+        return sid
+
+    def blank(self, sid):
+        tree = self.call("Page.getFrameTree", sid)["frameTree"]
+        frame = tree["frame"]
+        need(frame["id"] == self.sessions[sid] and frame["url"] == BLANK
+             and "parentId" not in frame and not tree.get("childFrames"), "FRAME")
+        js = "[location.href,document.readyState,window.opener===null]"
+        value = self.call("Runtime.evaluate", sid, expression=js, returnByValue=True)
+        need("exceptionDetails" not in value and value["result"]["value"] == [BLANK,"complete",True]
+             and value["result"]["value"][2] is True, "DOCUMENT")
+        return ident(frame["loaderId"])
+
+    def ticks(self, sid):
+        metrics = self.call("Performance.getMetrics", sid)["metrics"]
+        values = [m["value"] for m in metrics if m["name"] == "Timestamp"]
+        need(len(values) == 1 and number(values[0]) and values[0] > 0, "CLOCK")
+        return values[0]
+
+    def prepare(self):
+        need(self.call("Browser.getVersion")["product"] in
+             ("Chrome/"+VERSION, "HeadlessChrome/"+VERSION), "VERSION")
+        self.creating = 0
+        self.call("Target.setDiscoverTargets", discover=True)
+        self.wait_for(lambda: len(self.tabs) == 1)
+        self.creating = None
+        first, = self.tabs
+        self.inventory({first})
+        a = self.attach(first)
+        old = self.blank(a)
+        start = self.ticks(a)
+        need(old == self.blank(a), "START_DRIFT")
+        self.creating = 1
+        second = ident(self.call("Target.createTarget", url=BLANK)["targetId"])
+        need(second != first, "SAME_TARGET")
+        self.wait_for(lambda: second in self.tabs)
+        self.creating = None
+        self.inventory({first, second})
+        b = self.attach(second)
+        fresh = self.blank(b)
+        need(fresh != old, "LOADER_REUSE")
+        self.retiring = first
+        need(self.call("Target.closeTarget", targetId=first)["success"] is True, "RETIRE")
+        self.wait_for(lambda: first in self.destroyed and a in self.detached)
+        self.retiring = None
+        self.inventory({second})
+        after = self.ticks(b)
+        need(self.blank(b) == fresh, "BLANK_DRIFT")
+        fence = self.ticks(b)
+        need(start < after < fence and not self.buf and not self.io.eof
+             and self.io.produced == self.consumed, "FENCE")
+        return second, b, fresh, fence
+
+    def finish(self):
+        self.closing = True
+        self.call("Browser.close")
+        while (frame := self.read(self.limit, closing=True)) is not None:
+            self.event(frame)
+
+@dataclass(frozen=True)
+class Receipt:
+    first_fault: str
+    cleanup_fault: str
+    observed_blank: bool
+    close_ack_and_eof: bool
+
+    @property
+    def passed(self):
+        return (self.observed_blank and self.close_ack_and_eof and
+                not self.first_fault and not self.cleanup_fault)
+
+
+def offline(plan, model):
+    """Inputs are mock assertions. No capability to create a process or remove a file."""
+    first = cleanup = ""
+    observed = closed = False
+    identity = None
+    start = model.clock()
+    limit = start + 60
+    end = limit + 15
+    try:
+        args = plan.argv()
+        need(model.fresh_empty_profile(plan) is True, "PROFILE_CREATE")
+        need(model.atomic_job_and_handle_list(plan, args) is True, "JOB_CREATE")
+        identity = verify(plan, model.inspect())
+        need(start <= model.clock() < limit, "TIMEOUT")
+        need(model.resume_once() is True, "RESUME")
+        verify(plan, model.inspect(), identity)
+        pipe = BlankProof(model, limit)
+        target, session, loader, stamp = pipe.prepare()
+        verify(plan, model.inspect(), identity)
+        pipe.check(limit)
+        need(not model.eof and model.produced == pipe.consumed, "FENCE")
+        need(model.boundary(identity, target, session, loader, stamp) is True, "BOUNDARY")
+        observed = True
+        pipe.check(limit)
+        pipe.finish()
+        closed = True
+    except Exception as exc:
+        first = str(exc) if isinstance(exc, Hold) else "MODEL_OR_PROTOCOL"
+    try:
+        # No second close on an ambiguous write, no guessed reclamation.
+        report = model.settle(end)
+        need(identity is not None and report["identity"] == identity, "CLEANUP_ID")
+        need(report["job"] == plan.job and report["empty"] is True
+             and report["forced"] is False and type(report["exit"]) is int
+             and report["exit"] == 0, "EXIT_OR_DESCENDANTS")
+        need(report["joined"] is True and report["pipes_closed"] is True
+             and model.loss is False and start <= model.clock() < end, "PIPE_SETTLEMENT")
+        need(closed and observed and not first, "PRESERVE_EVIDENCE")
+        need(report["profile_key"] == plan.profile_key and report["owned"] is True,
+             "PROFILE_DRIFT")
+        need(model.retire_profile(plan.profile_key, end) is True
+             and start <= model.clock() < end, "PROFILE_CLEANUP")
+    except Exception as exc:
+        cleanup = str(exc) if isinstance(exc, Hold) else "SETTLEMENT_UNKNOWN"
+    return Receipt(first, cleanup, observed, closed)
