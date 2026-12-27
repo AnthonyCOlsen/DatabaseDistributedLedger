@@ -23,7 +23,7 @@ jobs:
     if: >-
       ${{ github.event_name == 'workflow_dispatch' && github.repository == 'AnthonyCOlsen/DatabaseDistributedLedger' &&
           github.ref == 'refs/heads/main' && github.run_attempt == 1 &&
-          github.run_number == 6 && inputs.trial && inputs.public_pixels && inputs.approved_merge == github.sha &&
+          github.run_number == 7 && inputs.trial && inputs.public_pixels && inputs.approved_merge == github.sha &&
           github.actor == 'AnthonyCOlsen' && github.triggering_actor == 'AnthonyCOlsen' }}
     runs-on: windows-2025
     timeout-minutes: 40
@@ -67,7 +67,7 @@ jobs:
                 $env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:GITHUB_RUN_ID -cnotmatch '^[1-9][0-9]+$' -or
                 $env:GITHUB_WORKFLOW_SHA -cne $env:GITHUB_SHA -or $env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$') { throw 'job' }
             $event = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json -AsHashtable
-            if ($env:GITHUB_RUN_NUMBER -cne '6' -or !($event.inputs -is [Collections.IDictionary]) -or
+            if ($env:GITHUB_RUN_NUMBER -cne '7' -or !($event.inputs -is [Collections.IDictionary]) -or
                 $event.inputs.Count -ne 3 -or $event.inputs.trial -cne 'true' -or $event.inputs.public_pixels -cne 'true' -or
                 $event.inputs.approved_merge -cne $env:GITHUB_SHA) {throw 'input'}
             $phase = 'SOURCE'
@@ -83,14 +83,14 @@ jobs:
               return (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash
             }
             $pins = @{
-              'admission.py' = '3B84E157F4542E9AC2D31FC9E0E3E0849A1C325CAEDA6B37705999F6FC5F9493'
-              'browser.py' = '3D23B2E95E8608190609A2BD678011D4CA310D02C6BC89AEEF5C44284201A288'
+              'admission.py' = 'C3558850248A2247675E7698523380B95BEFFAC41F074A11485AC8B566F6E29C'
+              'browser.py' = '5DF1A07906D58DD21178FF9EE6209189E674DFC5F0D789BF474E3C7B7D55A559'
               'contracts.py' = '7765857CF7C7A76E191026951F7A839FBB7F20328596D7EA348464659F82C05A'
               'controller.py' = '84F5B76F64132CFD0D00A68567E97F0FF0734AAF35239E1C7ADA7285838B091E'
               'dom.js' = 'E3DC17F75684AF949017EFA97FEE61B71F4180F01B55ED02E77289A919CA55A3'
-              'export.py' = '08FA46EEF6CD041321960100710189B6805880341F0F39F06AF2C1D68C40C94D'
-              'roots.ps1' = '793756A210FECA7E86C463BE637F6F0835003BAFBCA50578DC7107D5B250BBCF'
-              'stage.ps1' = '53C990242E07CBE47A9B73CC2E7B78BF0FE828FAA24344C0E46E8BBA581B2B93'
+              'export.py' = 'BA8E44191722F2AA2DFEE1A871667662E8FC6F592EC20D784EC0BCE70F78EF84'
+              'roots.ps1' = '3329E2E9931F95FDC99B3A6CFAEFD30D3766832F447FC65B4B8E7C84FB20E6F9'
+              'stage.ps1' = 'C5F56F788B6F5D47E2FE1192CC421FB9BAA1836936CDC512F686E0A21B463963'
             }
             $actualTree = Read-InventoryGit rev-parse 'HEAD^{tree}'
             if ((Read-InventoryGit rev-parse HEAD) -cne $env:GITHUB_SHA -or
@@ -113,12 +113,15 @@ jobs:
             $third = '460f73c3074cde1d39ccf3551492da81b29104cf'
             $fourth = 'a99864eeba9aa4d30e10be4d119d1bc4ac26dd38'
             $fifth = 'c7850fefff1b82abd07d9bb45b823ca9c8f01935'
+            $sixth = '10303f2aac79211798bfd01977b2e847f8713dd9'
             if ((Read-InventoryGit rev-parse "$third^{tree}") -cne '5e34e8930b3561abe1a7ae2ffc2112d74d9cc22a') {throw 'third'}
             if ((Read-InventoryGit rev-parse "$fourth^{tree}") -cne '0d732e7fafeb9d8c3b17f863e09194c40fea14b3') {throw 'fourth'}
             if ((Read-InventoryGit rev-parse "$fifth^{tree}") -cne 'bb4113d91bb06704d8030c0ecfd9a62b023c1ca5') {throw 'fifth'}
+            if ((Read-InventoryGit rev-parse "$sixth^{tree}") -cne 'd38eea1a09aa0cc5231ceef431d0847b6d13a7f6') {throw 'sixth'}
             $null = Read-InventoryGit merge-base --is-ancestor $third HEAD
             $null = Read-InventoryGit merge-base --is-ancestor $fourth HEAD
             $null = Read-InventoryGit merge-base --is-ancestor $fifth HEAD
+            $null = Read-InventoryGit merge-base --is-ancestor $sixth HEAD
             $second = '9a9b59cddfc63259835058170de79c4f6b491e79'
             if ((Read-InventoryGit rev-parse "$second^{tree}") -cne '7eaa0bc540ea60d640a35ab3f2b4ab28104bb57e') {throw 'second'}
             $null = Read-InventoryGit merge-base --is-ancestor $second HEAD
@@ -273,37 +276,36 @@ jobs:
               $predicate='NA'
               if ($at -ceq 'VIEW' -and $fields[2] -cin 'CHECK','ERROR') {
                 $known=@{
-                  B144='NAV_CLOCK'
-                  B148='NAV_WINDOW'
-                  B152='NAV_TARGET'
-                  B157='META_HEADERS'
-                  B162='META_HEADER'
-                  B169='META_HOST'
-                  B170='META_ROUTE'
-                  B183='META_RAW'
-                  B186='META_REQUEST_LINE'
-                  B190='META_SYNTAX'
-                  B192='META_REPEATED_HOST'
-                  B202='META_LIMIT'
-                  B206='META_DUPLICATE'
-                  B209='META_STATUS'
-                  B216='META_ORPHAN'
-                  B220='META_RESPONSE'
-                  B222='META_PAIR'
-                  B230='NAV_START'
-                  B234='NAV_NEW'
-                  B236='NAV_RETIRE'
-                  B242='NAV_BLANK'
-                  B246='NAV_ORDER'
-                  B255='NAV_BUDGET'
-                  B259='NAV_WARNING'
-                  B265='NAV_SOURCE'
-                  B269='NAV_TIME'
-                  B274='NAV_ATTRIBUTION'
-                  B277='NAV_RESOURCE'
-                  B285='NAV_RESPONSE'
-                  B287='META_REPEAT'
-                  B293='NAV_RELATED'
+                  B145='NAV_CLOCK'
+                  B149='NAV_WINDOW'
+                  B153='NAV_TARGET'
+                  B158='META_HEADERS'
+                  B163='META_HEADER'
+                  B170='META_HOST'
+                  B171='META_ROUTE'
+                  B184='META_RAW'
+                  B187='META_REQUEST_LINE'
+                  B191='META_SYNTAX'
+                  B193='META_REPEATED_HOST'
+                  B203='META_LIMIT'
+                  B207='META_DUPLICATE'
+                  B210='META_STATUS'
+                  B217='META_ORPHAN'
+                  B221='META_RESPONSE'
+                  B223='META_PAIR'
+                  B231='NAV_START'
+                  B235='NAV_NEW'
+                  B237='NAV_RETIRE'
+                  B243='NAV_BLANK'
+                  B247='NAV_ORDER'
+                  B256='NAV_BUDGET'
+                  B260='NAV_WARNING'
+                  B266='NAV_SOURCE'
+                  B270='NAV_TIME'
+                  B275='NAV_ATTRIBUTION'
+                  B278='NAV_RESOURCE'
+                  B286='NAV_RESPONSE'
+                  B288='META_REPEAT'
                   B297='NAV_DRAIN'
                   B300='NAV_CHANGED'
                   B303='NAV_FENCE'
@@ -383,6 +385,23 @@ jobs:
                   B597='WINDOW_SEQUENCE'
                   B598='WINDOW_REQUESTS'
                   B600='DOC_FINAL'
+                  B618='NAV_DATA_ID'
+                  B619='NAV_DATA_UNKNOWN'
+                  B621='NAV_FINISH_ID'
+                  B622='NAV_FINISH_UNKNOWN'
+                  B624='NAV_FAIL_ID'
+                  B625='NAV_FAIL_UNKNOWN'
+                  B627='NAV_CACHE_ID'
+                  B628='NAV_CACHE_UNKNOWN'
+                  B630='NAV_PRIORITY_ID'
+                  B631='NAV_PRIORITY_UNKNOWN'
+                  B632='NAV_METHOD_HINTS'
+                  B633='NAV_METHOD_TOKEN'
+                  B634='NAV_METHOD_EVENTSOURCE'
+                  B635='NAV_METHOD_CHANNEL'
+                  B636='NAV_METHOD_REPORT'
+                  B637='NAV_METHOD_OTHER'
+                  B644='NAV_POLICY_PARAMS'
                 }
                 if ($known.ContainsKey($fields[4])) { $predicate=$known[$fields[4]] }
               }
@@ -431,7 +450,7 @@ jobs:
             exit 1
           }
       - name: Share only approved public synthetic views and digest summary
-        if: success() && steps.guest.outputs.ready == 'yes' && inputs.public_pixels && inputs.trial && inputs.approved_merge == github.sha && github.run_number == 6
+        if: success() && steps.guest.outputs.ready == 'yes' && inputs.public_pixels && inputs.trial && inputs.approved_merge == github.sha && github.run_number == 7
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: dashboard-empty-${{ github.run_id }}
