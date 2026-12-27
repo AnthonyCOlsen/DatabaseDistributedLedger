@@ -1,0 +1,39 @@
+name: Approved synthetic channel check
+run-name: Synthetic channel PR ${{ github.event.pull_request.number }} ${{ github.event.action }} ${{ github.event.pull_request.head.sha }}
+on:
+  pull_request_target:
+    branches: [main]
+    paths: ['.github/uddl-test-requests/*.txt']
+    types: [opened, closed]
+permissions: {}
+jobs:
+  check:
+    if: >-
+      github.repository_id == '1428503975' &&
+      github.event.pull_request.head.repo.id == github.event.repository.id &&
+      startsWith(github.event.pull_request.head.ref, 'ci/synthetic/r-') &&
+      github.run_attempt == 1 &&
+      ((github.event.action == 'opened' && github.event.sender.id == github.event.pull_request.user.id && !github.event.pull_request.draft) ||
+       (github.event.action == 'closed' && github.event.pull_request.merged &&
+        github.event.pull_request.merged_by.id == 184775404))
+    runs-on: windows-2025
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+    concurrency:
+      group: synthetic-channel-${{ github.event.pull_request.number }}-${{ github.event.action }}
+      cancel-in-progress: false
+    steps:
+      - name: Read trusted pilot from the base repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/uddl-pilot
+      - name: Admit one request and check its pinned synthetic suite
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_POLICY: ${{ github.workflow_sha }}
+        run: python -I -B .github/uddl-pilot/channel.py
