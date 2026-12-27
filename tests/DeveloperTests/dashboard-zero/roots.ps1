@@ -3,7 +3,8 @@ using namespace System.Security.AccessControl
 using namespace System.Security.Principal
 param([string]$Work,[string]$Principal,[ValidateSet('Create','Validate')][string]$Mode)
 $ErrorActionPreference='Stop'
-$approved=$false
+$approved=($env:GITHUB_SHA -cmatch '^[a-f0-9]{40}$' -and $env:APPROVED_MERGE -ceq $env:GITHUB_SHA -and
+    $env:GITHUB_RUN_NUMBER -ceq '1' -and $env:GITHUB_RUN_ATTEMPT -ceq '1' -and $env:CONFIRM_TRIAL -ceq 'true' -and $env:CONFIRM_PIXELS -ceq 'true' -and $env:GITHUB_JOB -ceq 'empty' -and $env:GITHUB_EVENT_NAME -ceq 'workflow_dispatch')
 if (!$approved -or !$IsWindows -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {throw 'Blocked'}
 $sid=[WindowsIdentity]::GetCurrent().User.Value
 if ($sid -cne $Principal) {throw 'Principal'}

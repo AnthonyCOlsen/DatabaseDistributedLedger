@@ -1,12 +1,12 @@
-"""Review-only Windows hosted guest. No runnable approval or network bootstrap."""
+"""Manual Windows hosted guest."""
 import ctypes as c
 from ctypes import wintypes as w
 import json, os, re, signal, subprocess as sp, time, uuid, zipfile, stat
 from pathlib import Path
-from contracts import APPROVED, ZIP, need, decode, digest, receipt
+from contracts import ZIP, need, decode, digest, receipt
 from browser import Page, request
 
-ENV='GITHUB_REPOSITORY GITHUB_SHA GITHUB_WORKFLOW_REF GITHUB_WORKFLOW_SHA GITHUB_RUN_ID GITHUB_RUN_ATTEMPT GITHUB_JOB RUNNER_ENVIRONMENT RUNNER_NAME RUNNER_OS RUNNER_ARCH ImageOS ImageVersion'.split()
+ENV='GITHUB_RUN_NUMBER GITHUB_REPOSITORY GITHUB_SHA GITHUB_WORKFLOW_REF GITHUB_WORKFLOW_SHA GITHUB_RUN_ID GITHUB_RUN_ATTEMPT GITHUB_JOB RUNNER_ENVIRONMENT RUNNER_NAME RUNNER_OS RUNNER_ARCH ImageOS ImageVersion'.split()
 PIPES={'uddl.dashboard.v1','uddl-ledger-service-v1'}
 from admission import ASSETS,admit
 
@@ -127,7 +127,80 @@ def probe(proc,expected):
         time.sleep(.002)
     raise RuntimeError('incomplete-module-attribution')
 
+def closed_inventory(sink):
+    # Only the empty-console writer may have contributed to this fresh sink.
+    def identify(path,directory):
+        info=path.lstat()
+        need(not info.st_file_attributes&1024 and info.st_ino!=0 and path.resolve(strict=True)==path
+             and (stat.S_ISDIR(info.st_mode) if directory else
+                  stat.S_ISREG(info.st_mode) and info.st_nlink==1 and 0<=info.st_size<=1048576),'sink-type')
+        return info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns
+    files={}
+    dirs={}
+    def names(folder,limit):
+        dirs[folder]=identify(folder,True)
+        result=set()
+        for entry in folder.iterdir():
+            need(len(result)<limit and entry.name not in result,'sink-budget')
+            result.add(entry.name)
+        return result
+    def enroll(path,empty=False):
+        key=identify(path,False)
+        need(not empty or key[2]==0,'lock-content')
+        files[path]=key
+    top=names(sink,6)
+    fixed={'allocation.lock','rotation.v1.json','health','custody.v3'}
+    segments=sorted(top-fixed)
+    need(fixed<=top and 1<=len(segments)<=2,'sink-layout')
+    enroll(sink/'allocation.lock',True)
+    enroll(sink/'rotation.v1.json')
+    retained={}
+    writer=None
+    count=0
+    for name in segments:
+        need(bool(re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{3}[.]jsonl',name)),'segment-name')
+        path=sink/name
+        enroll(path)
+        retained[str(path)]=count+1
+        raw=path.read_bytes()
+        need(raw.endswith(b'\n'),'partial-segment')
+        for line in raw.splitlines():
+            row=decode(line)
+            if writer is None:
+                writer=row['writer_id']
+                need(type(writer) is str and writer==str(uuid.UUID(writer)) and uuid.UUID(writer).int!=0,'writer-id')
+            count+=1
+            need(row['writer_id']==writer and row['sequence']==str(count),'writer-order')
+    need(count==3,'service-records')
+    health=sink/'health'
+    custody=sink/'custody.v3'
+    owner=custody/writer
+    need(names(health,1)=={writer+'.json'} and names(custody,2)=={'capacity.lock',writer}
+         and names(owner,3)=={'owner.lock','state.lock','state.v3.json'},'writer-layout')
+    for path in (custody/'capacity.lock',owner/'owner.lock',owner/'state.lock'):
+        enroll(path,True)
+    receipt=health/(writer+'.json')
+    index=owner/'state.v3.json'
+    enroll(receipt)
+    enroll(index)
+    state=decode(index.read_bytes())
+    need(set(state)==set('Version Writer Revision Allocated Captured Readable RetentionRevision OldestRetained HealthRoot Health Retained Deleting Pending Prepared'.split())
+         and all(type(state[n]) is int for n in ('Version','Allocated','Captured','Readable','OldestRetained'))
+         and type(state['Retained']) is dict and all(type(v) is int for v in state['Retained'].values()),'state-keys')
+    revision=state['Revision']
+    retention=state['RetentionRevision']
+    need(type(revision) is int and revision>0 and type(retention) is int and retention>=0
+         and state['Version']==4 and state['Writer']==writer and state['Health']=='CLOSED'
+         and state['HealthRoot']==str(sink) and state['Allocated']==state['Captured']==state['Readable']==3
+         and state['Prepared']=={} and state['Pending']=={} and state['Deleting']==[]
+         and state['OldestRetained']==1 and state['Retained']==retained,'closed-custody')
+    need(decode(receipt.read_bytes())==dict(schema_version=2,writer_id=writer,state='CLOSED',
+         revision=str(revision),retention_revision=str(retention),captured_through='3',readable_through='3',
+         pending_count='0',oldest_retained_sequence='1',error_code=None),'closed-health')
+    return files,dirs
+
 def closed_log(root):
+    witness=closed_inventory(root/'fixture/state/eventlog')
     rows=[]
     paths=sorted((root/'fixture/state/eventlog').glob('*.jsonl'))
     need(1<=len(paths)<=2,'segments')
@@ -143,9 +216,11 @@ def closed_log(root):
         ('COMPONENT_STARTED',{'reason':'PROCESS_START'}),
         ('COMPONENT_READY',{'ready_scope':'HOST'}),
         ('COMPONENT_STOPPED',{'reason':'CLEAN_SHUTDOWN'})],'service-lifecycle')
-    return [digest_path(path) for path in paths]
+    hashes=[digest_path(path) for path in paths]
+    need(witness==closed_inventory(root/'fixture/state/eventlog'),'changed-log')
+    return hashes,witness
 
-def prepare(p,root,env):
+def prepare(p,root,env,recheck):
     # Separate, freshly verified job only. No import of any retained ZIP.
     need(not namespace() and not listeners(8787) and not listeners(9515),'preflight')
     verify(p['dotnet'],p['dotnet_sha'])
@@ -158,7 +233,8 @@ def prepare(p,root,env):
         with (root/'private.log').open('ab') as log:
             sp.run([ps,'-NoLogo','-NonInteractive','-NoProfile','-File',source,'-Work',root,*argv],
                    cwd=checkout,stdout=log,stderr=log,timeout=seconds,check=True)
-    script('stage.ps1',1200,'-Commit',env['GITHUB_SHA'],'-Tree',p['tree'],'-Sdk',p['sdk'])
+    script('stage.ps1',1200,'-Commit',env['GITHUB_SHA'],'-Tree',p['tree'],'-Sdk',p['sdk'],
+           '-ApprovedExe',p['dotnet'],'-ApprovedDigest',p['dotnet_sha'])
     b=decode((root/'build.json').read_bytes())
     need(b['commit']==env['GITHUB_SHA'] and b['tree']==p['tree'] and b['sdk']==p['sdk']
          and b['run']==env['GITHUB_RUN_ID'] and b['attempt']=='1' and b['runtime']=='10.0.16','build')
@@ -177,8 +253,15 @@ def prepare(p,root,env):
     modules={cli.name:(cli,b['cli'][cli.name]),**{path.name.lower():(path,h) for path,h in runtime.items()}}
     def acl(mode):
         script('roots.ps1',20,'-Principal',p['sid'],'-Mode',mode)
+    recheck()
     acl('Create')
     fixture=root/'fixture'
+    def directory_id(path):
+        info=path.lstat()
+        need(stat.S_ISDIR(info.st_mode) and info.st_ino!=0 and not info.st_file_attributes&1024
+             and path.resolve(strict=True)==path,'fixture-directory')
+        return info.st_dev,info.st_ino
+    owned={x:directory_id(x) for x in (root,fixture,*(fixture/n for n in ('input','service','checkpoint','state')))}
     state=fixture/'state'
     rid=str(uuid.uuid4())
     catalog=dict(format='UDDL-SERVICE-REGISTRY',version=3,registry_id=rid,service_principal=p['sid'],
@@ -220,10 +303,58 @@ def prepare(p,root,env):
          all((sink/n).is_file() for n in ['allocation.lock','rotation.v1.json'])
          and not any(sink.glob('*.jsonl')),'log-storage')
     (root/'private-setup.json').write_text(json.dumps([ack,sampled,marker_hash]),encoding='utf8')
-    return files,cli,registry,rid,modules,validate,b
+    owned[sink]=directory_id(sink)
+    need({f.name for f in sink.iterdir()}=={'allocation.lock','rotation.v1.json'},'sink-not-fresh')
+    def retire(witness):
+        # Success only, after complete log and inventory checks. Preserve private log bytes.
+        def check():
+            for path,key in owned.items():
+                need(directory_id(path)==key,'fixture-replaced')
+        check()
+        validate()
+        need(not namespace() and not listeners(8787) and not listeners(9515),'retirement-busy')
+        need(set(fixture.iterdir())=={fixture/n for n in ('service','checkpoint','input','state')}
+             and set(source.parent.iterdir())=={source} and set(state.iterdir())=={registry,marker,sink}
+             and decode(source.read_bytes())==catalog,'unexpected-fixture')
+        entries=[source,registry,marker]
+        def confirm():
+            check()
+            need(closed_inventory(sink)==witness,'writer-replaced')
+        confirm()
+        sink_files,sink_dirs=witness
+        dirs=[path for path in sink_dirs if path!=sink]
+        entries.extend(sink_files)
+        for path in dirs:
+            owned[path]=sink_dirs[path][:2]
+        def file_id(path):
+            info=path.lstat()
+            need(stat.S_ISREG(info.st_mode) and info.st_nlink==1 and info.st_ino!=0
+                 and not info.st_file_attributes&1024 and path.resolve(strict=True)==path,'fixture-file')
+            return info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns
+        identities={f:file_id(f) for f in entries}
+        need(sum(i[2] for i in identities.values())<=8388608,'fixture-budget')
+        for i,f in enumerate(sorted(sink.glob('*.jsonl'))):
+            with (root/('private-segment-'+str(i))).open('xb') as dst:
+                dst.write(f.read_bytes())
+        confirm()
+        need(all(file_id(path)==key for path,key in identities.items()),'inventory-changed')
+        for f,key in identities.items():
+            need(file_id(f)==key,'changed')
+            f.unlink()
+        for path in [*reversed(dirs),sink,state,source.parent,fixture/'service',fixture/'checkpoint',fixture]:
+            need(directory_id(path)==owned[path],'directory-changed')
+            path.rmdir()
+        need(directory_id(root)==owned[root] and fixture not in set(root.iterdir()),'fixture-remains')
+    return files,cli,registry,rid,modules,validate,b,retire
 
 def run():
-    p=APPROVED
+    raw=decode(Path(os.environ['VISUAL_POLICY']).read_bytes())
+    p=raw['policy']
+    def recheck():
+        need(set(raw['tools'])==set(raw['pins']) and len(raw['tools'])==9,'inventory')
+        for role,path in raw['tools'].items():
+            verify(path,raw['pins'][role])
+    recheck()
     need(p is not None and os.name=='nt' and c.sizeof(c.c_void_p)==8,'not-approved')
     env={n:os.environ[n] for n in ENV}
     p=admit(p,env,verify)
@@ -233,7 +364,7 @@ def run():
     root.mkdir()
     dest=root/'host'
     driver,chrome=[verify(p[n],p[n+'_sha']) for n in ('driver','chrome')]
-    files,cli,registry,rid,cli_modules,validate,build=prepare(p,root,env)
+    files,cli,registry,rid,cli_modules,validate,build,retire=prepare(p,root,env,recheck)
     need(p['chrome_version'].split('.')[:3]==p['driver_version'].split('.')[:3],'driver-pair')
     need(not namespace() and not listeners(8787) and not listeners(9515),'occupied')
     exe=dest/'UDDL.DashboardHost.exe'
@@ -317,6 +448,11 @@ def run():
         driver_guard()
         request(9515,'GET','/shutdown')
         need(drv.wait(timeout=10)==0,'driver-exit')
+    witness=None
+    def verify_closure():
+        nonlocal witness
+        hashes,witness=closed_log(root)
+        record('log-hashes',hashes)
     def stop_host():
         need(host.poll() is None,'unexpected-exit')
         host.send_signal(signal.CTRL_BREAK_EVENT)
@@ -325,6 +461,7 @@ def run():
         need(len(lines)==2 and decode(lines[1])==dict(ok=True,operation='service.stopped',
              registry_id=rid) and not (root/'host.err').stat().st_size,'host-stop')
     try:
+        recheck()
         validate()
         need(not namespace() and not listeners(8787),'pre-launch')
         with (root/'host.out').open('xb') as out,(root/'host.err').open('xb') as err:
@@ -347,6 +484,7 @@ def run():
         command('start',('running',),False,True)
         command('status',('running',),True,True)
         need(listeners(8787)==[('127.0.0.1',host.pid)],'binding')
+        recheck()
         drv=sp.Popen([driver,'--port=9515'],stdout=sp.DEVNULL,stderr=sp.DEVNULL)
         group=DriverGroup(drv)
         driver_identity=probe(drv,{driver.name.lower():(driver,p['driver_sha'])})
@@ -393,16 +531,20 @@ def run():
         settle('registry',validate)
         settle('archive-check',lambda:verify(root/'same-job.zip',build['archive']))
         settle('manifest-check',lambda:verify(root/'stage/host-manifest.json',build['manifest']))
-        settle('log-drain',lambda:record('log-hashes',closed_log(root)))
+        settle('log-drain',verify_closure)
         settle('terminal',lambda:record('outcome',[type(primary).__name__ if primary else None,cleanup]))
     if primary is not None:
         raise primary
     need(not cleanup and result is not None,'unsettled')
+    retire(witness)
+    record('retired',[host.returncode,drv.returncode,not namespace(),not listeners(8787),not listeners(9515)])
     outcome=dict(outcome='GUEST_COMPLETE_PENDING_EXTERNAL_REVIEW',invocation=invocation,
                 job=env,artifacts={f.name:digest_path(f) for f in root.iterdir() if f.is_file()})
     (root/'guest.json').write_text(json.dumps(outcome),encoding='utf8')
     from export import stage
-    stage(root,p,invocation)
+    recheck()
+    public=stage(root,p,invocation)
+    Path(os.environ['VISUAL_RECEIPT']).write_text(json.dumps({f.name:digest_path(f) for f in public.iterdir()}),encoding='ascii')
     return outcome
 
 def digest_path(f):
