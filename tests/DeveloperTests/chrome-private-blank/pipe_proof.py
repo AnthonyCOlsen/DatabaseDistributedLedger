@@ -58,7 +58,7 @@ class Plan:
         need(len(self.profile_key) == 2 and all(type(i) is int and i > 0
                                                   for i in self.profile_key), "PROFILE_ID")
         return (self.image, "--headless=new", "--no-first-run", "--no-default-browser-check",
-                "--disable-background-networking", "--disable-features=BackForwardCache",
+                "--disable-background-networking", "--disable-features=BackForwardCache,ApiGlicPrivate",
                 "--enable-features=RemoveHangoutsExtension",
                 "--user-data-dir=" + self.profile, "--remote-debugging-pipe",
                 f"--remote-debugging-io-pipes={self.child_read},{self.child_write}", "--no-startup-window")
