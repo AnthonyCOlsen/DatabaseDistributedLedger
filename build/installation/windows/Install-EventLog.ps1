@@ -11,7 +11,9 @@ param(
     # strings to WindowsIdentity(string) or accept passwords or numeric handles.
     [ValidateNotNull()][object]$ServiceContext,
     # Optional independent pin from the trusted SCM provisioning controller.
-    [ValidateNotNullOrEmpty()][string]$ScmProvisioningSha256
+    [ValidateNotNullOrEmpty()][string]$ScmProvisioningSha256,
+    [ValidateNotNullOrEmpty()][string]$DashboardHostExecutable,
+    [ValidatePattern('\A[0-9a-f]{64}\z',Options='None')][string]$DashboardManifestSha256
 )
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows) { throw 'Windows installation requires NTFS and SCM.' }
@@ -221,8 +223,44 @@ foreach ($name in @('DOTNET_STARTUP_HOOKS','DOTNET_ADDITIONAL_DEPS','DOTNET_SHAR
 }
 $argv=[ReceiptNative]::Split($svc.PathName)
 Require ($argv.Count -in 5,6 -and $argv[-4] -ceq 'service' -and $argv[-3] -ceq 'dispatch' -and $argv[-2] -ceq '--registry') 'Unaccounted SCM service arguments.'
-Require (($argv.Count -eq 5 -and [IO.Path]::GetFileName($argv[0]) -ieq 'ledgerctl.exe') -or
-    ($argv.Count -eq 6 -and [IO.Path]::GetFileName($argv[0]) -ieq 'dotnet.exe' -and [IO.Path]::GetFileName($argv[1]) -ieq 'ledgerctl.dll')) 'Unexpected service entry point.'
+$dashboard=$PSBoundParameters.ContainsKey('DashboardHostExecutable')
+Require ($dashboard -eq $PSBoundParameters.ContainsKey('DashboardManifestSha256')) 'Dashboard selection requires both arguments.'
+if ($dashboard) {
+    # Select the exact reviewed apphost only for a new SCM-provisioned association.
+    Canonical $DashboardHostExecutable
+    Require ($PSBoundParameters.ContainsKey('ScmProvisioningSha256') -and $Action -in 'Create','Verify','Launch' -and
+        $argv.Count -eq 5 -and [string]::Equals($argv[0],$DashboardHostExecutable,[StringComparison]::Ordinal) -and
+        [IO.Path]::GetFileName($argv[0]) -ceq 'UDDL.DashboardHost.exe') 'Unexpected Dashboard service entry point.'
+    $hostDir=[IO.Path]::GetDirectoryName($DashboardHostExecutable)
+    Require ([IO.Path]::GetFileName($hostDir) -ceq 'out') 'Expected reviewed Dashboard deployment layout.'
+    $hostReceipt=[IO.Path]::Combine([IO.Path]::GetDirectoryName($hostDir),'host-manifest.json')
+    Protected $hostReceipt $false
+    $null=[ReceiptNative]::Identity($hostReceipt,$false)
+    Require ((Get-Item -LiteralPath $hostReceipt).Length -le 1MB) 'Oversized host receipt.'
+    $hostBytes=[IO.File]::ReadAllBytes($hostReceipt)
+    Require ((Hex $hostBytes) -ceq $DashboardManifestSha256) 'Dashboard host receipt mismatch.'
+    $inventory=$utf8.GetString($hostBytes) | ConvertFrom-Json -AsHashtable
+    Require ($inventory.rid -ceq 'win-x64' -and $inventory.files -is [Collections.IDictionary] -and
+        $inventory.wal.package_sha256 -cmatch '\A[0-9a-f]{64}\z' -and
+        $inventory.wal.projector_sha256 -cmatch '\A[0-9a-f]{64}\z' -and
+        $inventory.wal.reader_sha256 -cmatch '\A[0-9a-f]{64}\z' -and
+        $inventory.wal.reader_sha256 -cne $inventory.wal.projector_sha256) 'Expected registered Dashboard inventory.'
+    foreach ($leaf in 'UDDL.DashboardHost.exe','UDDL.DashboardHost.dll','UserDimensions.Ledger.dll') {
+        Require ($inventory.files.Contains($leaf)) 'Incomplete Dashboard deployment.'
+    }
+    Protected $hostDir $true
+    $items=@(Get-ChildItem -LiteralPath $hostDir -Force)
+    Require ($items.Count -eq $inventory.files.Count) 'Dashboard inventory count mismatch.'
+    foreach ($item in $items) {
+        Require (!$item.PSIsContainer -and $inventory.files.Contains($item.Name)) 'Unexpected Dashboard file.'
+        Protected $item.FullName $false
+        $null=[ReceiptNative]::Identity($item.FullName,$false)
+        Require ((Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash -ceq $inventory.files[$item.Name]) 'Dashboard payload mismatch.'
+    }
+} else {
+    Require (($argv.Count -eq 5 -and [IO.Path]::GetFileName($argv[0]) -ieq 'ledgerctl.exe') -or
+        ($argv.Count -eq 6 -and [IO.Path]::GetFileName($argv[0]) -ieq 'dotnet.exe' -and [IO.Path]::GetFileName($argv[1]) -ieq 'ledgerctl.dll')) 'Unexpected service entry point.'
+}
 foreach ($binary in $argv[0..($argv.Count-5)]) { Protected $binary $false }
 $registry=$argv[-1]
 Require ([IO.Path]::GetDirectoryName($registry) -ceq $StateRoot) 'Effective registry disagrees with independently selected host state.'
@@ -253,7 +291,11 @@ try {
         })
     }
     $null=CheckedItem $Deployment $true
+    if ($dashboard -and $Action -eq 'Create') {
+        Require (@(Get-ChildItem -LiteralPath $Deployment -Force).Count -eq 0) 'Dashboard requires fresh empty receipt storage.'
+    }
     $mapping=[ordered]@{command=@($argv);account=$ServiceSid;registry_id=$mark.registry_id;state=[ReceiptNative]::Identity($StateRoot,$true);log=[ReceiptNative]::Identity($log,$true)}
+    if ($dashboard) { $mapping['dashboard_manifest_sha256']=$DashboardManifestSha256 }
     function ReadProtected([string]$path) {
         $null=CheckedItem $path $false
         $before=[ReceiptNative]::Identity($path,$false)
@@ -315,6 +357,7 @@ try {
                 if ($Action -eq 'Launch') { Start-Service -Name UDDLLedgerService }
                 $v.configuration_id; return
             }
+            Require (!$prior.launch.Contains('dashboard_manifest_sha256')) 'Dashboard deployments cannot use Update.'
             Protected $v.service_state_root $true
             Protected $v.eventlog_directory $true
             Require ([ReceiptNative]::Identity($v.service_state_root,$true) -ceq $prior.launch.state -and

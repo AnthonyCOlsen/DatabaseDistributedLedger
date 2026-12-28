@@ -6,13 +6,17 @@ Build the optional self-contained Windows x64 managed Dashboard host in a fresh 
 Supply -OfflineCache with a populated NuGet global-packages layout, or explicitly select -NuGetOrg.
 Run from a clean checkout. Only the out directory is the host payload. Keep its adjacent receipt
 for comparison. This development build does not install a service, enable viewing, or package
-registered native components. Linux, installed operation and browser qualification are separate.
+registered native components. For an opt-in paired build, pass -RegisteredWindowsWalRoot
+(the Step 2 output root) and -RegisteredManifestSha256 (independent lowercase SHA-256).
+Retain both packages. Installed operation and browser qualification are separate.
 #>
 [CmdletBinding(DefaultParameterSetName='Offline')]
 param(
     [Parameter(Mandatory)][string]$Stage,
     [Parameter(Mandatory,ParameterSetName='Offline')][string]$OfflineCache,
-    [Parameter(Mandatory,ParameterSetName='Online')][switch]$NuGetOrg
+    [Parameter(Mandatory,ParameterSetName='Online')][switch]$NuGetOrg,
+    [ValidateNotNullOrEmpty()][string]$RegisteredWindowsWalRoot,
+    [ValidatePattern('\A[0-9a-f]{64}\z',Options='None')][string]$RegisteredManifestSha256
 )
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') {
@@ -22,6 +26,56 @@ $root = (Resolve-Path "$PSScriptRoot/..").Path
 $Stage = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($Stage, $PWD.Path))
 if ($Stage.StartsWith("$root\", [StringComparison]::OrdinalIgnoreCase) -or
     (Test-Path -LiteralPath $Stage) -or $Stage -match '[;*?%$]') { throw 'Use a new external stage' }
+# The reviewed Step 2 package remains separate. Its provisioning helper installs
+# the writer in protected service storage. Do not copy native DLLs to host/out.
+function Read-RegisteredPair([string]$directory, [string]$expected) {
+    $directory = [IO.Path]::GetFullPath($directory, $PWD.Path)
+    $manifestPath = Join-Path $directory 'package-manifest.json'
+    $payload = Join-Path $directory 'package'
+    $raw = [IO.File]::ReadAllBytes($manifestPath)
+    if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($raw)).ToLowerInvariant() -cne $expected) {
+        throw 'Step 2 receipt differs from independent pin'
+    }
+    $info = [Text.UTF8Encoding]::new($false,$true).GetString($raw) | ConvertFrom-Json -AsHashtable
+    if ($info.format -cne 'uddl-step2-build-package-v1' -or $info.platform -cne 'win-x64' -or
+        [IO.Path]::TrimEndingDirectorySeparator([string]$info.sourceRoot) -ine $root -or $info.nativeSelection -cne 'UDDL_NATIVE=1 UDDL_WIN_REGISTERED_WAL=1') {
+        throw 'Expected registered Windows package from this checkout'
+    }
+    $reader = $info.wal.reader_sha256
+    $writer = $info.wal.projector_sha256
+    if ($reader -isnot [string] -or $writer -isnot [string] -or $reader -ceq $writer -or
+        $reader -cnotmatch '\A[0-9a-f]{64}\z' -or $writer -cnotmatch '\A[0-9a-f]{64}\z') {
+        throw 'Invalid registered WAL role pins'
+    }
+    $descriptor = 'projector\projection-engine.v1.json'
+    $module = 'projector\sqlite3.projector.dll'
+    $pins = @{}
+    foreach ($relative in 'sqlite3.dll',$module,$descriptor,'UserDimensions.Ledger.dll','nethost.dll') {
+        $entries = @($info.files | Where-Object { $_.path -ieq $relative })
+        $item = Get-Item -Force -LiteralPath (Join-Path $payload $relative)
+        $node = $item
+        while ($null -ne $node) {
+            if ($node.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Redirected WAL source' }
+            $node = if ($node -is [IO.FileInfo]) { $node.Directory } else { $node.Parent }
+        }
+        if ($item.PSIsContainer -or $entries.Count -ne 1 -or $entries[0].path -cne $relative -or
+            $item.Length -ne $entries[0].bytes -or $item.Length -lt 1 -or
+            ($relative -eq $module -and $item.Length -gt 64MB) -or
+            ($relative -eq $descriptor -and $item.Length -gt 4096)) { throw 'Unexpected WAL input' }
+        $digest = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash
+        if ($digest -cne $entries[0].sha256) { throw 'WAL payload differs from receipt' }
+        $pins[$relative] = $digest.ToLowerInvariant()
+    }
+    $canonical = '{"format":"UDDL-PROJECTION-ENGINE","version":1,"sqlite_sha256":"' + $writer + '"}'
+    $descriptorHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($canonical))).ToLowerInvariant()
+    if ($pins['sqlite3.dll'] -cne $reader -or $pins[$module] -cne $writer -or $pins[$descriptor] -cne $descriptorHash) {
+        throw 'Registered reader, projector and descriptor disagree'
+    }
+    return [ordered]@{package_sha256=$expected;reader_sha256=$reader;projector_sha256=$writer;descriptor_sha256=$descriptorHash}
+}
+$registered = $PSBoundParameters.ContainsKey('RegisteredWindowsWalRoot')
+if ($registered -ne $PSBoundParameters.ContainsKey('RegisteredManifestSha256')) { throw 'Supply both registered package arguments' }
+if ($registered) { $pair = Read-RegisteredPair $RegisteredWindowsWalRoot $RegisteredManifestSha256 }
 $feed = if ($NuGetOrg) { 'https://api.nuget.org/v3/index.json' }
         else { (Resolve-Path -LiteralPath $OfflineCache).Path }
 $rid = 'win-x64'
@@ -69,6 +123,9 @@ try {
     $opts = @("-p:RuntimeIdentifier=$rid", '-p:SelfContained=true', "-p:RuntimeFrameworkVersion=$version",
         '-p:DisableTransitiveFrameworkReferenceDownloads=true', "-p:CustomAfterMicrosoftCommonTargets=$Stage/locks.targets",
         "-p:ArtifactsPath=$Stage/artifacts", '-p:RestoreLockedMode=true', "-p:RestorePackagesPath=$Stage/packages")
+    if ($registered) {
+        $opts += @('-p:UddlWindowsWalCompileOnly=true', "-p:UddlWindowsProjectorSha256=$($pair.projector_sha256)")
+    }
     dotnet msbuild $entry -nologo -target:GenerateRestoreGraphFile "-p:RestoreGraphOutputPath=$Stage/graph.json" @opts
     if ($LASTEXITCODE) { throw 'Restore graph failed' }
     $graph = Get-Content -LiteralPath "$Stage/graph.json" -Raw | ConvertFrom-Json -AsHashtable
@@ -128,6 +185,9 @@ try {
     }
     $receipt = [ordered]@{sdk=$sdk; rid=$rid; version=$version; source=$PSCmdlet.ParameterSetName
         packageSha256=$packs; runtimeFiles=$runtimeFiles; files=$manifest}
+    if ($registered) {
+        $receipt['wal'] = $pair
+    }
     & "$PSScriptRoot/Test-DashboardPayload.ps1" -Directory $out -Receipt $receipt
     foreach ($file in $locks.Keys) {
         if ((Get-FileHash $file).Hash -cne $locks[$file]) { throw 'Source lock changed' }
