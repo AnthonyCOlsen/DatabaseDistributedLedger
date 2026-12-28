@@ -59,6 +59,7 @@ class Plan:
                                                   for i in self.profile_key), "PROFILE_ID")
         return (self.image, "--headless=new", "--no-first-run", "--no-default-browser-check",
                 "--disable-background-networking", "--disable-features=BackForwardCache",
+                "--enable-features=RemoveHangoutsExtension",
                 "--user-data-dir=" + self.profile, "--remote-debugging-pipe",
                 f"--remote-debugging-io-pipes={self.child_read},{self.child_write}", "--no-startup-window")
 
