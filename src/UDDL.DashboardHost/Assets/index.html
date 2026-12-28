@@ -34,12 +34,14 @@
     </section>
     <div class="pair">
       <section id="activity">
-        <h2>Block activity <small>Last 60 s · blocks/s</small></h2>
+        <h2>Block activity <small>Local publications · blocks/s</small></h2>
         <dl class="rates">
-          <div><dt>Created</dt><dd>Unavailable</dd></div>
+          <div><dt>Locally published</dt><dd id="created">Unavailable</dd></div>
           <div><dt>Received</dt><dd>Unavailable</dd></div>
           <div><dt>Verified</dt><dd>Unavailable</dd></div>
         </dl>
+        <p id="trend" aria-hidden="true"></p>
+        <p id="window">Select a registration to see measured activity.</p>
       </section>
       <section id="projection">
         <h2>Projection <small id="freshness">Unknown</small></h2>
@@ -54,14 +56,18 @@
     </div>
     <section id="recent">
       <div class="bar"><h2>Recent blocks</h2>
-        <span>Coverage and drops unknown</span><button disabled>Filter</button><button id="pause" aria-pressed="false" disabled>Pause scrolling</button></div>
+        <span id="coverage">Coverage unknown</span>
+        <label>Filter <select id="blockFilter" disabled>
+          <option value="all">All local</option><option value="rows">Rows</option>
+          <option value="schema">Schema</option><option value="authority">Authority</option>
+        </select></label><button id="pause" aria-pressed="false" disabled>Pause scrolling</button></div>
       <div class="scroll" tabindex="0" role="region" aria-label="Recent observations">
         <table>
           <thead><tr><th>Observed</th><th>Block</th><th>Origin</th><th>Kind</th><th>Block state</th><th>Projection</th></tr></thead>
-          <tbody><tr><td colspan="6">Block observations unavailable</td></tr></tbody>
+          <tbody id="blocks"><tr><td colspan="6">Block observations unavailable</td></tr></tbody>
         </table>
       </div>
-      <details><summary>Selected block</summary><p>No selection. Origin, sizes, verification and timeline unavailable.</p></details>
+      <details id="blockDetails"><summary>Selected block</summary><p id="blockInfo">No selection.</p></details>
     </section>
     <section id="reads" class="bar"><h2>Read gate unknown</h2>
       <span>Generation, checkpoint and last apply time unavailable</span></section>

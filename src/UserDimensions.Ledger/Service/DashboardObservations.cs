@@ -4,7 +4,7 @@ namespace UserDimensions.Ledger;
 
 // One capture covers one membership revision. Source times and freshness
 // remain independent. Neither the catalog nor a sample is an admission grant.
-internal sealed record DashboardRow(RegistrationSelection Selection, ProjectionReading? LastObservation);
+internal sealed record DashboardRow(RegistrationSelection Selection, ProjectionReading? LastObservation, BlockWindow? Activity = null);
 internal sealed record DashboardSnapshot(Guid HostRun, Guid Feed, long MembershipRevision,
     DateTimeOffset MembershipObservedAt, ImmutableArray<DashboardRow> Rows);
 
@@ -23,7 +23,7 @@ internal sealed class DashboardObservations(RegistrationView view) : IDashboardO
         if (catalog is null) return null;
         var rows = ImmutableArray.CreateBuilder<DashboardRow>(catalog.Registrations.Length);
         foreach (var selection in catalog.Registrations)
-            rows.Add(new(selection, view.LastProjection(catalog, selection)));
+            rows.Add(new(selection, view.LastProjection(catalog, selection), view.Recent(catalog, selection)));
         return view.IsCurrent(catalog)
             ? new(catalog.HostRun, catalog.Feed, catalog.Revision, catalog.ObservedAt, rows.MoveToImmutable())
             : null;

@@ -1,0 +1,119 @@
+// In-memory SSE and receiver controls. No browser, clock, fetch or external packages.
+import assert from 'node:assert/strict';
+import {receiver} from '../../src/UDDL.DashboardHost/Assets/receiver.mjs';
+import {attempt} from '../../src/UDDL.DashboardHost/Assets/bootstrap.mjs';
+import {target} from '../../src/UDDL.DashboardHost/Assets/wire.mjs';
+
+const uuid = n => '00000000-0000-0000-0000-' + String(n).padStart(12,'0');
+const activation = uuid(1), hostRun = uuid(2), feed = uuid(3);
+const block = n => ({position:String(n), reference:'01234567..89abcdef', kind:1, bytes:240,
+  signedUtcMs:'1', validatedUtcMs:'2', durableUtcMs:'3'});
+const windowOf = (evicted = 0n, size = 16) => ({
+  worker:'1', gap:false, capturedUtcMs:'4', evicted:String(evicted), seconds:['0'],
+  recent:Array.from({length:size}, (_,i) => block(evicted+BigInt(i+1)))
+});
+const row = (activity, key='north') => ({key,label:key,freshness:'unknown',
+  historicalApplied:null,sampleRevision:null,observedUtcMs:null,activity});
+
+function fixture() {
+  const nodes = new Map(), paints = [];
+  const node = () => ({dataset:{},value:'all',addEventListener(){},setAttribute(){},
+    contains:()=>false, querySelectorAll:()=>[], append(){}, replaceChildren(){}});
+  function get(id) {
+    if (!nodes.has(id)) nodes.set(id,node());
+    return nodes.get(id);
+  }
+  const page = receiver({getElementById:get,createElement:node}, f=>paints.push(f), assert.fail);
+  const paint = () => { while (paints.length) paints.shift()(); };
+  let seq = 0, expired = 0;
+  function stream(key) {
+    const subscription = uuid(seq+4), origin = 'local', route = '/events';
+    const channel = attempt({origin,route,key,bind:page.begin(key),current:()=>true,
+      expired:()=>false,expire:()=>expired++,progress(){}});
+    assert.equal(channel.headers({status:200,redirected:false,url:origin+target(route,key),
+      type:'text/event-stream',cacheControl:'no-store',headers:[
+        ['Dashboard-Activation',activation],['Dashboard-Host-Run',hostRun],
+        ['Dashboard-Feed',feed],['Dashboard-Subscription',subscription]]}),true);
+    let baseline = true;
+    return (rows, historyGap = false) => {
+      const sequence = String(++seq);
+      const snapshot = {activation,hostRun,feed,sequence,historyGap:false,membershipRevision:'1',
+        membershipObservedAt:'2026-12-28T00:00:00+00:00',rows};
+      const frame = {activation,subscription,key,sequence,baseline,historyGap,snapshot};
+      baseline = false;
+      return channel.bytes(new TextEncoder().encode('data: '+JSON.stringify(frame)+'\n\n'));
+    };
+  }
+  assert.equal(stream(null)([row(null)]),true);
+  paint();
+  const send = stream('north');
+  function refuse(rows) {
+    assert.equal(send(rows),false);
+    paint();
+    assert.equal(expired,1);
+    assert.equal(get('status').textContent,'Stale · Browser delivery gap · Fresh snapshot required');
+    assert.equal(get('coverage').textContent,'Coverage unknown');
+    assert.equal(get('created').textContent,'Unavailable');
+    assert.equal(send([row(windowOf())]),false);
+  }
+  return {send,refuse,paint,page,text:id=>get(id).textContent};
+}
+
+// The older browser sample has no block observation. The field is still mandatory.
+const sample = {key:'north',label:'Observed',freshness:'unknown',sampleRevision:null,
+  observedUtcMs:null,historicalApplied:null,activity:null};
+const unknown = fixture();
+assert.equal(unknown.send([sample]),true);
+unknown.paint();
+assert.equal(unknown.text('coverage'),'Coverage unknown');
+assert.equal(unknown.text('created'),'Unavailable');
+const missing = {...sample};
+delete missing.activity;
+unknown.refuse([missing]);
+
+// Delivery continuity, worker coverage and bounded retention are independent.
+for (const delivery of [false,true]) for (const gap of [false,true]) for (const evicted of [0n,1n]) {
+  const f = fixture();
+  assert.equal(f.send([row({...windowOf(evicted),gap})],delivery),true);
+  f.paint();
+  for (const paused of [false,true]) {
+    if (paused) f.page.pauseScrolling(true);
+    assert.equal(f.text('status'),'Membership snapshot' + (delivery ? ' · Browser delivery gap' : ''));
+    assert.equal(f.text('coverage'),(gap ? 'Worker observation gap · ' : '') +
+      evicted + ' evicted from recent window · ' + (paused ? 'Table paused' : '16 recent local publications'));
+  }
+}
+
+const max = 9223372036854775807n;
+const wide = {...windowOf(max-16n),seconds:[String(max)]};
+const rows = Array.from({length:64},(_,i)=>row(wide,i?'r'+i:'north'));
+const bounded = fixture();
+assert.equal(bounded.send(rows),true);
+bounded.refuse([...rows,row(wide,'extra')]);
+for (const invalid of [
+  {...wide,seconds:[String(max),'1']}, {...wide,seconds:[String(max),String(max)]},
+  {...windowOf(0n,0),seconds:['1']}, {...windowOf(0n,1),seconds:['1','1']}
+]) fixture().refuse([row(invalid)]);
+
+const moving = fixture();
+for (const a of [windowOf(), windowOf(), windowOf(1n), null, windowOf(2n),
+                 {...windowOf(0n,1),worker:'2',gap:true}])
+  assert.equal(moving.send([row(a)]),true);
+moving.paint();
+for (const change of [{reference:'11111111..22222222'}, {kind:2}, {bytes:241},
+                      {signedUtcMs:'0'}, {validatedUtcMs:'1'}, {durableUtcMs:'4'}]) {
+  for (const skip of [0n,1n]) {
+    const f = fixture();
+    assert.equal(f.send([row(windowOf())]),true);
+    if (!skip) { f.paint(); f.page.pauseScrolling(true); }
+    const altered = windowOf(skip);
+    Object.assign(altered.recent[6],change);
+    f.refuse([row(altered)]);
+  }
+}
+const delayed = fixture();
+assert.equal(delayed.send([row(windowOf())]),true);
+assert.equal(delayed.send([row(null)]),true);
+const conflict = windowOf();
+conflict.recent[15].bytes++;
+delayed.refuse([row(conflict)]);

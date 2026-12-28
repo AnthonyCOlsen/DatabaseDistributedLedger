@@ -31,6 +31,15 @@ internal sealed class RegistrationView
         return IsCurrent(snapshot) ? sample : null;
     }
 
+    internal BlockWindow? Recent(RegistrationSnapshot snapshot, RegistrationSelection selection)
+    {
+        var publication = Volatile.Read(ref current);
+        if (publication is null || !ReferenceEquals(snapshot, publication.Snapshot) ||
+            !publication.Sources.TryGetValue(selection, out var source)) return null;
+        var window = source.Blocks.Capture();
+        return IsCurrent(snapshot) ? window : null;
+    }
+
     // Compare against this source, not a revision from another run/feed.
     internal bool IsCurrent(RegistrationSnapshot? snapshot) =>
         snapshot is not null && ReferenceEquals(Current, snapshot);
@@ -72,7 +81,13 @@ internal sealed class RegistrationView
                     return;
                 }
                 if (attach?.Invoke(registration, selection, ++worker) is { } source && source.Selection == selection)
+                {
+                    if (bindings.ContainsKey(registration) &&
+                        (View.current is not { } previous || !previous.Sources.TryGetValue(selection, out var old) ||
+                         !ReferenceEquals(source, old)))
+                        source.Blocks.MarkRestart();
                     sources.Add(selection, source);
+                }
                 rows.Add(selection);
             }
             bindings = next;

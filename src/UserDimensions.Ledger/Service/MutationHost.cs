@@ -1449,6 +1449,7 @@ internal sealed class MutationHost : IDisposable
                         expectedTarget: Target, identityOwnership: identityOwnership, firstSetupAuthorized: firstSetupAuthorized,
                         registration: registration, projector: projector);
                     service.ValidateTarget(Target);
+                    service.BlockSource = () => Volatile.Read(ref projectionSamples)?.Blocks;
 #if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
                     if (OperatingSystem.IsLinux() && host.ReplayTest is { } observer)
                         service.BindCustodyTest(observer);

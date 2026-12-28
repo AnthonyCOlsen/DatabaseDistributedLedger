@@ -11,6 +11,7 @@ if (args is ["--dashboard-stream"]) return Tests.DashboardStream();
 if (args is ["--dashboard-codec"]) return Tests.DashboardCodec();
 if (args is ["--dashboard-owner"]) return Tests.DashboardOwner();
 if (args is ["--dashboard-lifecycle"]) return Tests.DashboardLifecycle();
+if (args is ["--dashboard-blocks"]) return Tests.DashboardBlockChecks();
 if (args is ["--dashboard-display"]) return Tests.DashboardDisplayChecks();
 if (args is ["--projection-observations"]) return Tests.ProjectionObservations();
 if (args is ["--registration-observations"]) return Tests.RegistrationObservations();

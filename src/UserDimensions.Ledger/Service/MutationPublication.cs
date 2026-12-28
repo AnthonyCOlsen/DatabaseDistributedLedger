@@ -313,7 +313,7 @@ public sealed partial class LedgerInstance
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     internal BlockDisposition PublishMutationEvent(MutationDatabaseTarget target, MutationJournal.Acceptance acceptance, int position,
         Guid blockId, byte[] exactBody, string? prerequisiteHash,
-        Action<AuthorizationSnapshot, SignedBlock> beforePersistence, out bool publicationStarted, bool compress = false)
+        Action<AuthorizationSnapshot, SignedBlock, string> beforePersistence, out bool publicationStarted, out bool duplicate, bool compress = false)
     {
         publicationStarted = false;
         var binding = Bound();
@@ -370,11 +370,12 @@ public sealed partial class LedgerInstance
         var raw = identity.CreateBlock(binding.LedgerId, blockId, utc, exactBody, compress);
         var candidate = BlockCodec.Parse(raw, Limits);
         var prospective = AuthorizationReplay.Evaluate(inventory.Select(x => x.Block).Append(candidate), binding);
+        var candidateDigest = candidate.Hash;
         var disposition = prospective
-            .Blocks.Single(x => x.Block.Hash == candidate.Hash);
+            .Blocks.Single(x => x.Block.Hash == candidateDigest);
         RequireIncomingAuthority(disposition);
         publicationStarted = true;
-        beforePersistence(prospective, candidate);
-        return Import(raw, out _);
+        beforePersistence(prospective, candidate, candidateDigest);
+        return Import(raw, out duplicate);
     }
 }

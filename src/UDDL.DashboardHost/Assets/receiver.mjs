@@ -28,13 +28,159 @@ function membershipTime(s) {
   return year >= 1 && year <= 9999 ? utc : NaN;
 }
 
+// All times and counts retain their full decimal representation. Activity is
+// local fresh publication only. Neither a block reference nor a wall clock is a key.
+const kindName = new Map([[1,'INSERT'],[2,'UPDATE'],[3,'DELETE'],[16,'Create table'],
+  [17,'Drop table'],[18,'Rename table'],[19,'Add column'],[20,'Drop column'],[21,'Rename column'],
+  [22,'Change column'],[32,'Grant authority'],[33,'Revoke authority']]);
+const exact = (o,n) => o && typeof o === 'object' && !Array.isArray(o) && Object.keys(o).length === n;
+function validActivity(a) {
+  if (a === null) return true;
+  if (!exact(a,6) || !number(a.worker) || a.worker === '0' || typeof a.gap !== 'boolean' ||
+      !milliseconds(a.capturedUtcMs) || !number(a.evicted) ||
+      !Array.isArray(a.seconds) || a.seconds.length > 60 || !a.seconds.every(number) ||
+      !Array.isArray(a.recent) || a.recent.length > 16 ||
+      (a.evicted !== '0' && a.recent.length !== 16)) return false;
+  let previous = BigInt(a.evicted);
+  const total = previous + BigInt(a.recent.length);
+  if (total > 9223372036854775807n ||
+      a.seconds.reduce((n, value) => n + BigInt(value), 0n) > total) return false;
+  return a.recent.every(b => exact(b,7) && number(b.position) && BigInt(b.position) === ++previous &&
+    typeof b.reference === 'string' && /^[0-9a-f]{8}\.\.[0-9a-f]{8}$/.test(b.reference) &&
+    kindName.has(b.kind) && Number.isInteger(b.bytes) && b.bytes > 227 && b.bytes <= 2147483647 &&
+    milliseconds(b.signedUtcMs) && milliseconds(b.validatedUtcMs) && milliseconds(b.durableUtcMs));
+}
+
+// Both windows are validated, contiguous suffixes. Position and metadata
+// within a registration and worker are immutable, even between paints.
+function continues(prior, next) {
+  if (!prior) return true;
+  if (prior.worker !== next.worker) return next.gap && BigInt(next.worker) > BigInt(prior.worker);
+  if (prior.gap && !next.gap) return false;
+  const skip = BigInt(next.evicted) - BigInt(prior.evicted);
+  if (skip < 0n || skip + BigInt(next.recent.length) < BigInt(prior.recent.length)) return false;
+  if (skip >= BigInt(prior.recent.length)) return true;
+  const offset = Number(skip); // bounded by the 16-entry window
+  for (let i = offset; i < prior.recent.length; ++i) {
+    const old = prior.recent[i], item = next.recent[i-offset];
+    if (old.position !== item.position || old.reference !== item.reference ||
+        old.kind !== item.kind || old.bytes !== item.bytes ||
+        old.signedUtcMs !== item.signedUtcMs || old.validatedUtcMs !== item.validatedUtcMs ||
+        old.durableUtcMs !== item.durableUtcMs) return false;
+  }
+  return true;
+}
+
+function utc(ms) {
+  return BigInt(ms) >= -8640000000000000n && BigInt(ms) <= 8640000000000000n
+    ? new Date(Number(ms)).toISOString() : ms + ' ms UTC';
+}
+
+function activityPanel(doc, text) {
+  const get = id => doc.getElementById(id);
+  const filter = get('blockFilter'), body = get('blocks');
+  let current, visible, chosen, paused = false;
+  function detail(b) {
+    chosen = b?.position;
+    text('blockInfo', b ? [
+      'Local · ' + kindName.get(b.kind) + ' · ' + b.bytes + ' signed bytes · ' + b.reference,
+      'Event time ' + utc(b.signedUtcMs),
+      'Signature and authority validated locally ' + utc(b.validatedUtcMs),
+      'Durable publication observed ' + utc(b.durableUtcMs),
+      'Projection unknown · Client acknowledgment unknown'
+    ].join('\n') : 'No selection.');
+    if (b) get('blockDetails').open = true;
+    for (const button of body.querySelectorAll('button'))
+      button.setAttribute('aria-pressed', String(button.dataset.position === chosen));
+  }
+  function render() {
+    const focus = body.contains(doc.activeElement) ? doc.activeElement.dataset.position : null;
+    const rows = (visible?.recent ?? []).filter(b => filter.value === 'all' ||
+      (b.kind < 16 ? 'rows' : b.kind < 32 ? 'schema' : 'authority') === filter.value);
+    const items = [];
+    let restore;
+    for (const b of rows.slice().reverse()) {
+      const tr = doc.createElement('tr');
+      const cell = value => {
+        const td = doc.createElement('td');
+        td.textContent = value;
+        tr.append(td);
+        return td;
+      };
+      cell(utc(b.durableUtcMs));
+      const button = doc.createElement('button');
+      button.type = 'button';
+      button.textContent = b.reference;
+      button.dataset.position = b.position;
+      button.setAttribute('aria-pressed', String(chosen === b.position));
+      button.addEventListener('click', () => { if (body.contains(button)) detail(b); });
+      if (focus === b.position) restore = button;
+      cell('').append(button);
+      cell('Local');
+      cell(kindName.get(b.kind));
+      cell('Durable');
+      cell('Unknown');
+      items.push(tr);
+    }
+    if (!items.length) {
+      const tr = doc.createElement('tr'), td = doc.createElement('td');
+      td.colSpan = 6;
+      td.textContent = visible ? 'No matching local observations in this window' : 'Block observations unavailable';
+      tr.append(td);
+      items.push(tr);
+    }
+    body.replaceChildren(...items);
+    if (!rows.some(b => b.position === chosen)) detail(null);
+    if (focus) (restore ?? get('pause')).focus({preventScroll:true});
+  }
+  function show(a) {
+    const changed = a?.worker !== current?.worker;
+    if (changed || !a) {
+      chosen = undefined;
+      visible = null;
+      get('blockDetails').open = false;
+    }
+    current = a;
+    filter.disabled = !a;
+    if (!a) {
+      text('created','Unavailable');
+      text('trend','');
+      text('window','No current block observation.');
+      text('coverage','Coverage unknown');
+      render();
+      return;
+    }
+    const s = a.seconds.map(BigInt), total = s.reduce((n,v) => n + v, 0n);
+    const hundredths = (total * 100n + 30n) / 60n;
+    text('created', s.length === 60 ?
+      (hundredths / 100n) + '.' + String(hundredths % 100n).padStart(2,'0') : 'Warming up');
+    const groups = [];
+    for (let end = s.length; end >= 5; end -= 5)
+      groups.unshift(s.slice(end-5,end).reduce((n,v) => n + v, 0n));
+    const max = groups.reduce((m,v) => v > m ? v : m, 1n);
+    text('trend', '· '.repeat(12-groups.length) +
+      groups.map(n => n === 0n ? '–' : '▁▂▃▄▅▆▇█'[Number((n*8n-1n)/max)]).join(' '));
+    text('window', (s.length ? total + ' local blocks in ' + s.length + ' complete seconds' : 'Waiting for first complete second') + ' · ' +
+      '5 s groups, peak ' + (groups.length ? groups.reduce((m,v) => v > m ? v : m, 0n) : 'unknown') +
+      ' blocks · Dots indicate missing groups · Sample ' + utc(a.capturedUtcMs));
+    text('coverage', (a.gap ? 'Worker observation gap · ' : '') + a.evicted + ' evicted from recent window · ' +
+      (paused ? 'Table paused' : a.recent.length + ' recent local publications'));
+    if (paused && visible) return;
+    const redraw = !visible || visible.recent.at(-1)?.position !== a.recent.at(-1)?.position;
+    visible = a;
+    if (redraw) render();
+  }
+  filter.addEventListener('change',render);
+  return {show, pause(value) { paused = value; show(current); }};
+}
+
 function valid(s) {
   if (!s || !position(s.sequence) || !number(s.membershipRevision) ||
-      typeof s.historyGap !== 'boolean' || !Array.isArray(s.rows) || s.rows.length > 512 ||
+      typeof s.historyGap !== 'boolean' || !Array.isArray(s.rows) || s.rows.length > 64 ||
       !Number.isFinite(membershipTime(s.membershipObservedAt))) return false;
   const keys = new Set();
   for (const r of s.rows) {
-    if (!r || !field(r.key) || keys.has(r.key) || !field(r.label) ||
+    if (!r || !validActivity(r.activity) || !field(r.key) || keys.has(r.key) || !field(r.label) ||
         !['unknown','historical','invalidated'].includes(r.freshness) ||
         !(r.sampleRevision === null || number(r.sampleRevision)) ||
         !(r.observedUtcMs === null || milliseconds(r.observedUtcMs)) ||
@@ -53,11 +199,13 @@ export function receiver(doc, schedule, request) {
   let epoch, active, floor, last, pending, scheduled = false, incomplete = false;
   let shown = [], selected = null, paused = false;
 
+  const activity = activityPanel(doc,text);
   function invalidate(gap) {
+    activity.show(null);
     incomplete ||= gap;
     epoch = {};
     active = last = pending = null;
-    text('status', gap ? 'Stale · Gap · Fresh snapshot required' : 'Waiting for snapshot');
+    text('status', gap ? 'Stale · Browser delivery gap · Fresh snapshot required' : 'Waiting for snapshot');
     text('freshness', gap ? 'Stale' : 'Unknown');
     get('freshness').dataset.stale = String(gap);
     text('observed','Unknown');
@@ -88,6 +236,9 @@ export function receiver(doc, schedule, request) {
         if (active === ticket) { clearChoices(); invalidate(true); }
         return false;
       };
+      // One prior window per current registration, scoped to this subscription.
+      // An unavailable sample does not erase evidence for a subsequent overlap.
+      let windows = new Map();
       function receive(raw) {
         if (active !== ticket) return false;
         if (typeof raw !== 'string' || raw.length > 524288) return gap();
@@ -104,6 +255,13 @@ export function receiver(doc, schedule, request) {
             (key !== null && !s.rows.some(r => r.key === key))) return gap();
         const seq = BigInt(s.sequence);
         if (last ? seq !== last.seq + 1n : floor?.origin === origin && seq <= floor.seq) return gap();
+        const next = new Map();
+        for (const row of s.rows) {
+          const prior = windows.get(row.key);
+          if (row.activity && !continues(prior, row.activity)) return gap();
+          next.set(row.key, row.activity ?? prior);
+        }
+        windows = next;
         floor = {origin, seq};
         last = {raw, seq, gap:frame.historyGap, sourceGap:s.historyGap};
         incomplete ||= frame.historyGap;
@@ -148,6 +306,7 @@ export function receiver(doc, schedule, request) {
       choices([shown.length ? 'Choose a registration' : 'No registrations observed',
         ...shown.map(r => r.label)],index + 1);
     const row = shown[index];
+    activity.show(row?.activity ?? null);
     const stale = row?.freshness === 'invalidated';
     text('count',String(shown.length));
     text('revision', row?.sampleRevision ?? 'Unknown');
@@ -155,7 +314,7 @@ export function receiver(doc, schedule, request) {
     text('sequence', s.sequence);
     text('membership','Membership observed ' + new Date(membershipTime(s.membershipObservedAt)).toISOString());
     text('status',(shown.length ? 'Membership snapshot' : 'No registrations observed') +
-      (incomplete ? ' · History incomplete' : ''));
+      (incomplete ? ' · Browser delivery gap' : ''));
     text('freshness',stale ? 'Stale · historical' : row?.freshness === 'historical' ? 'Historical' : 'Unknown');
     get('freshness').dataset.stale = String(stale);
     text('applied',row?.historicalApplied ?? 'Unknown');
@@ -168,6 +327,9 @@ export function receiver(doc, schedule, request) {
     const key = shown[list.selectedIndex - 1]?.key ?? null;
     request(key,begin(key));
   });
-  // Scrolling is independent of snapshot acceptance. Block feed remains unavailable.
-  return {begin, pauseScrolling(value) { paused = value === true; }, followsTail() { return !paused; }};
+  // Keep accepting bounded snapshots while the table holds one immutable view.
+  return {begin, pauseScrolling(value) {
+    paused = value === true;
+    activity.pause(paused);
+  }, followsTail() { return !paused; }};
 }
