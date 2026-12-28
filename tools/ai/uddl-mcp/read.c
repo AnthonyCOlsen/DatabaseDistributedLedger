@@ -143,10 +143,17 @@ static int run_readonly(const char *database) {
     if (rc == SQLITE_OK && q_db_readonly(db, "main") == 1)
         result = query(db, &stmt, &state);
     if (stmt && q_finalize(stmt) != SQLITE_OK && !result) result = 4;
+#ifdef UDDL_MCP_PINNED_RESULT
+    if (!result && !uddlPinnedResult()) result = 4;
+#endif
     // This one-request process owns the runtime. Retire its writer after close.
     if (db && q_close(db) != SQLITE_OK) result = 4;
     else if (q_shutdown() != SQLITE_OK && !result) result = 4;
+#ifdef UDDL_MCP_PINNED_RESULT
+    return result; /* The dedicated result stream is already closed on success. */
+#else
     return fflush(stdout) == 0 ? result : 4;
+#endif
 }
 
 #if defined(_WIN32)

@@ -17,24 +17,40 @@ internal interface IDashboardObservations
 // Readers retain only the passive view. No callbacks into the service owner.
 internal sealed class DashboardObservations(RegistrationView view) : IDashboardObservations
 {
+    private RegistrationView? current = view;
+    internal void Revoke() => Interlocked.Exchange(ref current, null);
+
     public DashboardSnapshot? Capture()
     {
-        var catalog = view.Current;
+        var source = Volatile.Read(ref current);
+        if (source is null) return null;
+        var catalog = source.Current;
         if (catalog is null) return null;
         var rows = ImmutableArray.CreateBuilder<DashboardRow>(catalog.Registrations.Length);
         foreach (var selection in catalog.Registrations)
-            rows.Add(new(selection, view.LastProjection(catalog, selection)));
-        return view.IsCurrent(catalog)
+            rows.Add(new(selection, source.LastProjection(catalog, selection)));
+        return source.IsCurrent(catalog) && Volatile.Read(ref current) != null
             ? new(catalog.HostRun, catalog.Feed, catalog.Revision, catalog.ObservedAt, rows.MoveToImmutable())
             : null;
     }
 }
 
 // Only the module coordinator retains the attachment. Viewers share Reader.
-internal sealed class DashboardAttachment(RegistrationView view, Action release) : IDisposable
+internal sealed class DashboardAttachment(RegistrationView view, Action<DashboardAttachment> release) : IDisposable
 {
-    private Action? detach = release;
-    internal IDashboardObservations Reader { get; } = new DashboardObservations(view);
+    private Action<DashboardAttachment>? detach = release;
+    private readonly DashboardObservations reader = new(view);
+    internal IDashboardObservations Reader => reader;
 
-    public void Dispose() => Interlocked.Exchange(ref detach, null)?.Invoke();
+    internal void Revoke()
+    {
+        reader.Revoke();
+        Interlocked.Exchange(ref detach, null);
+    }
+
+    public void Dispose()
+    {
+        reader.Revoke();
+        Interlocked.Exchange(ref detach, null)?.Invoke(this);
+    }
 }

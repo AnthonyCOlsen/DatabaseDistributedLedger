@@ -1,0 +1,16 @@
+diff --git a/tests/DeveloperTests/windows-qualification/retained/snapshot.c b/tests/DeveloperTests/windows-qualification/retained/snapshot.c
+--- a/tests/DeveloperTests/windows-qualification/retained/snapshot.c
++++ b/tests/DeveloperTests/windows-qualification/retained/snapshot.c
+@@ -154,12 +154,6 @@
+         expect("seed\n");
+         CHECK(sqlite3_close(owner) == SQLITE_OK);
+         seed(path);
+-        expect("append\n");
+-        sqlite3 *writer = open_db(path, 0);
+-        base_value = 100;
+-        populate(writer);
+-        CHECK(sqlite3_close(writer) == SQLITE_OK);
+-        puts("committed");
+         expect("finish\n");
+         puts("finished");
+     } else {

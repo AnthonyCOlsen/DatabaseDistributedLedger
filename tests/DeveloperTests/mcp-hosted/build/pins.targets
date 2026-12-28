@@ -1,0 +1,12 @@
+<Project>
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'UserDimensions.Ledger'">
+    <AssemblyMetadata Include="UddlMcpHelperSha256" Value="3365dfd109942ca439ce8afdb2285ad07ea466eb30e4cd9781c67edb0ca83895" />
+    <AssemblyMetadata Include="UddlMcpReaderSha256" Value="e2c17b421cce3a2e5f9a32dfef7108c6cb3413814c56e3028d89b5e2f6d5c9e1" />
+    <AssemblyMetadata Include="UddlMcpBridgeSha256" Value="3715df6ba48b86db35ad0952df0cfe6315cc7d072c397b0d67c5410fb452f4ab" />
+    <AssemblyMetadata Include="UddlMcpNetHostSha256" Value="8228f72d09036feae3f7fa5d07b9b214955a5ce347f5473b2c6e362f3720d408" />
+    <AssemblyMetadata Include="UddlMcpCryptoSha256" Value="ef92fc661e8d7ba8ec4d39a7cdfcdba41f14cb327f0d24fe79d0b5bb428899b5" />
+    <AssemblyMetadata Include="UddlMcpCompressSha256" Value="994fe027e4ed80474c5be3988e395403c2ac56055bb53629b610ea4fe0b75b4e" />
+    <AssemblyMetadata Include="UddlMcpDepsSha256" Value="1967238e63d8e3437a286defb59e5ee2a4e93b6d4c497ff3c4099e7d8cabb2b8" />
+    <AssemblyMetadata Include="UddlMcpRuntimeConfigSha256" Value="c230a317a54dd960bcbeb5f347f52e18dc665a26f7efda2159fced9a5ac7e097" />
+  </ItemGroup>
+</Project>

@@ -27,6 +27,13 @@ static void uddlLogUnavailable(void);
 enum { UDDL_ACQUIRE_PROJECTION = 17, UDDL_RELEASE_PROJECTION = 18, UDDL_ACQUIRE_PINNED_PROJECTION = 19, UDDL_PROBE_UNPINNED_PROJECTION = 20 };
 static int uddlProjectionLeaseRpc(i64,int,u8*,u8*,char*,u8*);
 static int uddlCloseProjectionFence(sqlite3*);
+#if defined(UDDL_MCP_EMBEDDED_READER) && defined(UDDL_WIN_LIVE_READER)
+typedef struct UddlMcpClose UddlMcpClose;
+struct UddlMcpClose {
+  int flags, fenceRc, releaseRc, probeRc;
+};
+static void uddlMcpTerminal(i64,const u8*,const UddlMcpClose*);
+#endif
 #endif
 #endif
 
@@ -1482,6 +1489,9 @@ void sqlite3LeaveMutexAndCloseZombie(sqlite3 *db){
 #ifdef UDDL_PROJECTION_NATIVE
   u8 projectionLease[32], projectionProbe[32];
   int projectionLeaseActive, projectionProbeActive;
+#if defined(UDDL_MCP_EMBEDDED_READER) && defined(UDDL_WIN_LIVE_READER)
+  UddlMcpClose terminal = {0, SQLITE_ERROR, SQLITE_ERROR, SQLITE_OK};
+#endif
 #endif
   int uddlOriginal, uddlFinal, uddlCleanup;
 #endif
@@ -1601,7 +1611,21 @@ void sqlite3LeaveMutexAndCloseZombie(sqlite3 *db){
   projectionProbeActive=db->uddlProjectionProbeActive;
   memcpy(projectionLease,db->uddlProjectionLease,sizeof(projectionLease));
   memcpy(projectionProbe,db->uddlProjectionProbe,sizeof(projectionProbe));
+#if defined(UDDL_MCP_EMBEDDED_READER) && defined(UDDL_WIN_LIVE_READER)
+  /* Capture before dropping the handle. An absent fence also returns OK.
+  ** No pointer or file name crosses the bridge. */
+  if( db->publicationManaged==3 && (db->openFlags&7)==SQLITE_OPEN_READONLY
+   && db->uddlIdentityKnown && db->zUddlProjectionPath ) terminal.flags |= 1;
+  if( db->pUddlProjectionFence ) terminal.flags |= 2;
+  if( projectionLeaseActive &&
+      memcmp(projectionLease+16,db->uddlProjectionGeneration,16)==0 ){
+    terminal.flags |= 4;
+  }
+  if( projectionProbeActive ) terminal.flags |= 8;
+  terminal.fenceRc=uddlCloseProjectionFence(db);
+#else
   (void)uddlCloseProjectionFence(db);
+#endif
   sqlite3DbFree(db,db->zUddlProjectionFence);
   db->zUddlProjectionFence=0;
   sqlite3DbFree(db,db->zUddlProjectionPath);
@@ -1640,10 +1664,20 @@ void sqlite3LeaveMutexAndCloseZombie(sqlite3 *db){
   ** remains in use while managed transport cancellation/disposal runs. */
 #ifdef UDDL_PROJECTION_NATIVE
   if( projectionProbeActive ){
+#if defined(UDDL_MCP_EMBEDDED_READER) && defined(UDDL_WIN_LIVE_READER)
+    terminal.probeRc=uddlProjectionLeaseRpc(uddlConnection,
+        UDDL_RELEASE_PROJECTION,projectionProbe,0,0,0);
+#else
     (void)uddlProjectionLeaseRpc(uddlConnection,UDDL_RELEASE_PROJECTION,projectionProbe,0,0,0);
+#endif
   }
   if( projectionLeaseActive ){
+#if defined(UDDL_MCP_EMBEDDED_READER) && defined(UDDL_WIN_LIVE_READER)
+    terminal.releaseRc=uddlProjectionLeaseRpc(uddlConnection,
+        UDDL_RELEASE_PROJECTION,projectionLease,0,0,0);
+#else
     (void)uddlProjectionLeaseRpc(uddlConnection,UDDL_RELEASE_PROJECTION,projectionLease,0,0,0);
+#endif
   }
 #endif
   /* Captured IDs contain no native pointer. Emit only after actual native
@@ -1651,7 +1685,11 @@ void sqlite3LeaveMutexAndCloseZombie(sqlite3 *db){
   if( uddlDestroyedSize>=0 ) uddlLogSend(uddlDestroyed,uddlDestroyedSize);
   uddlCloseDiagnostics(uddlConnection,uddlRequest,uddlGuid,
                        uddlOriginal,uddlFinal,uddlCleanup,uddlPending);
+#if defined(UDDL_MCP_EMBEDDED_READER) && defined(UDDL_WIN_LIVE_READER)
+  uddlMcpTerminal(uddlConnection,projectionLease,&terminal);
+#else
   sqlite3UddlNativeClose(uddlConnection);
+#endif
 #endif
 }
 
@@ -5765,6 +5803,20 @@ int sqlite3PublicationSubmit(sqlite3 *db){
 }
 #endif
 
+#ifdef UDDL_MCP_EMBEDDED_READER
+# if !defined(SQLITE_ENABLE_UDDL_NATIVE) || !defined(UDDL_WAL_TARGET_READER)
+#  error Embedded MCP requires the native registered WAL reader
+# endif
+# ifndef UDDL_MCP_BRIDGE_MVID
+#  error Embedded MCP requires the matching managed build pin
+# endif
+/* Private build supplies the 16 bytes of Guid.ToByteArray(). The pin
+** discriminates builds; it does not replace trusted package verification. */
+static const unsigned char uddlMcpMvid[] = { UDDL_MCP_BRIDGE_MVID };
+typedef char UddlMcpPinSize[sizeof(uddlMcpMvid)==16 ? 1 : -1];
+typedef void *(*UddlMcpRole)(const void*,int);
+#endif
+
 /*
 ** Private native-to-managed adapter host. Packaging places nethost.dll and the
 ** Ledger assembly/dependencies/runtimeconfig beside this SQLite module. Runtime
@@ -5888,6 +5940,17 @@ static BOOL CALLBACK uddlInitializeHost(PINIT_ONCE once, PVOID parameter,
        L"Invoke",(const WCHAR*)-1,0,(void**)&uddlManagedInvoke);
   if( rc==0 && uddlManagedInvoke ){
     HMODULE diagnosticModule=0;
+#ifdef UDDL_MCP_EMBEDDED_READER
+    UddlMcpRole role=0;
+    rc=loadAssembly(assembly,
+       L"UserDimensions.Ledger.MutationNativeBridge, UserDimensions.Ledger",
+       L"EmbeddedReadRoleV1",(const WCHAR*)-1,0,(void**)&role);
+    if( rc!=0 || !role ||
+        role(uddlMcpMvid,16)!=(void*)uddlManagedInvoke ){
+      uddlManagedInvoke=0;
+      goto done;
+    }
+#endif
     uddlHostResult=SQLITE_OK;
     /* Async diagnostic callbacks may outlive a caller's dlclose/FreeLibrary.
     ** Pin only this already loaded packaged module, as the CLR is process-lived. */
@@ -6015,6 +6078,12 @@ static int uddlLinuxLoad(const char *package, const char *runtime, uid_t uid,
   rc=load(assembly,"UserDimensions.Ledger.MutationNativeBridge, UserDimensions.Ledger",
           "Invoke",(const char*)-1,0,(void**)invoke);
   if( rc==0 && *invoke ){
+#ifdef UDDL_MCP_EMBEDDED_READER
+    UddlMcpRole role=0;
+    rc=load(assembly,"UserDimensions.Ledger.MutationNativeBridge, UserDimensions.Ledger",
+            "EmbeddedReadRoleV1",(const char*)-1,0,(void**)&role);
+    if( rc!=0 || !role || role(uddlMcpMvid,16)!=(void*)*invoke ) goto fail;
+#endif
     (void)load(assembly,"UserDimensions.Ledger.MutationNativeBridge, UserDimensions.Ledger",
           "EmitDiagnostic",(const char*)-1,0,(void**)&uddlManagedLog);
     /* Resolve both delegates from the same validated assembly. An unavailable
@@ -6404,6 +6473,29 @@ static int uddlConnectionResult(
   return 1;
 }
 
+#if defined(UDDL_MCP_EMBEDDED_READER) && defined(UDDL_WIN_LIVE_READER)
+/* Dedicated Windows reader only. The bridge must match the original
+** lease and its op18 retirement independently. No retry on failed op10. */
+static void uddlMcpTerminal(i64 connection, const u8 *lease, const UddlMcpClose *p){
+  u8 call[88], result[136];
+  int rc;
+  if( connection<=0 ) return;
+  uddlCallHeader(call,10,connection,0,56);
+  memcpy(call+32,"UDDLCLS1",8);
+  if( p->flags&4 ) memcpy(call+40,lease,32);
+  else memset(call+40,0,32);
+  uddlPutLittle(call+72,(u32)p->flags,4);
+  uddlPutLittle(call+76,(u32)p->fenceRc,4);
+  uddlPutLittle(call+80,(u32)p->releaseRc,4);
+  uddlPutLittle(call+84,(u32)p->probeRc,4);
+  memset(result,0,sizeof(result));
+  rc=sqlite3UddlBridgeInvoke(call,sizeof(call),result,sizeof(result));
+  if( rc==SQLITE_OK && !uddlConnectionResult(result,connection,"CONNECTION_CLOSED") ){
+    rc=SQLITE_IOERR;
+  }
+  if( rc!=SQLITE_OK ) sqlite3_log(rc,"UDDL: local adapter close unconfirmed");
+}
+#endif
 void sqlite3UddlNativeClose(i64 connection){
   u8 call[32], result[136];
   int rc;

@@ -32,7 +32,7 @@ internal sealed record MutationRoutedLocation(MutationDatabaseTarget Target, Gui
 // bounded operations across verified locations; unrelated ledgers remain parallel.
 [SupportedOSPlatform("linux")]
 [SupportedOSPlatform("windows")]
-internal sealed class MutationHost : IDisposable
+internal sealed partial class MutationHost : IDisposable
 {
     internal ServiceEventLog? EventLog { get; set; }
 #if UDDL_REPLAY_TEST
@@ -57,18 +57,38 @@ internal sealed class MutationHost : IDisposable
     private Guid observationRun;
     private RegistrationView.Publisher? observations;
 
-    // One coordinator per host. Never take over an existing feed.
+    private DashboardAttachment? dashboard;
+    private McpObservationLease? mcp;
+
     internal DashboardAttachment? TryAttachDashboard()
     {
         lock (gate)
         {
-            if (stopped || observations is not null) return null;
-            var view = StartRegistrationObservations();
-            return new DashboardAttachment(view, () =>
+            if (stopped || dashboard is not null) return null;
+            return dashboard = new DashboardAttachment(StartRegistrationObservations(), leaving =>
             {
                 lock (gate)
                 {
-                    if (ReferenceEquals(observations?.View, view)) DetachObservations();
+                    if (dashboard != leaving) return;
+                    dashboard = null;
+                    if (mcp is null) DetachObservations();
+                }
+            });
+        }
+    }
+
+    internal McpObservationLease? TryAttachMcp()
+    {
+        lock (gate)
+        {
+            if (stopped || mcp is not null) return null;
+            return mcp = new McpObservationLease(StartRegistrationObservations(), leaving =>
+            {
+                lock (gate)
+                {
+                    if (mcp != leaving) return;
+                    mcp = null;
+                    if (dashboard is null) DetachObservations();
                 }
             });
         }
@@ -111,6 +131,10 @@ internal sealed class MutationHost : IDisposable
     private void DetachObservations()
     {
         if (observations is null) return;
+        dashboard?.Revoke();
+        mcp?.Revoke();
+        dashboard = null;
+        mcp = null;
         observations.Close();
         observations = null;
         foreach (var context in contexts.Values) context.DetachProjectionSamples();

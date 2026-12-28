@@ -8,6 +8,8 @@ if (args is ["--dashboard-owner"]) return Tests.DashboardOwner();
 if (args is ["--dashboard-lifecycle"]) return Tests.DashboardLifecycle();
 if (args is ["--dashboard-display"]) return Tests.DashboardDisplayChecks();
 if (args is ["--projection-observations"]) return Tests.ProjectionObservations();
+if (args is ["--mcp-bridge-role", var image, var pin]) return Tests.McpBridgeRole(image, pin);
+if (args is ["--mcp-binding"]) return Tests.McpBindingChecks();
 if (args is ["--registration-observations"]) return Tests.RegistrationObservations();
 if (args is ["--dashboard-startup"]) return Tests.DashboardStartupChecks();
 if (args is ["--dashboard-launcher"]) return Tests.DashboardLauncherChecks();
