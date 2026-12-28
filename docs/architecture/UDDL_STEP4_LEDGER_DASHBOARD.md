@@ -112,3 +112,9 @@ Avoid extrapolating workload rates from an incomplete sample. Never wait for a v
 - **Cost.** Compare the same workload with the dashboard absent, disabled, idle, actively viewed and overloaded. Measure commit latency, replay throughput, memory, disk activity and dropped updates. Check for extra database opens, history scans, persistent writes, unintended control calls, blocked Ledger workers and interference with MCP or mandatory logging.
 
 A buffer of 1,000 summaries and four display updates per second are examples only. Set concrete limits, batch intervals and performance budgets after measurement and review. These are planned acceptance checks. This design records no runtime or platform qualification. The two deferred Windows ordinary WAL interruption cases remain outside the scoped Step 3 results.
+
+## 6. Backlog | Optional HTTPS
+
+The Dashboard continues to use HTTP on IPv4 loopback (`127.0.0.1`). HTTPS is a possible future enhancement with no implementation commitment or effect on current qualification.
+
+A future TLS option could use a suitable local certificate selected by the operator or, on request, generate and persist a self-signed certificate with subject alternative names matching the addresses or hostnames used by the browser. The operator would manage browser and OS trust. HTTP fallback would require explicit opt-in and be limited to loopback. Any remote binding would require separate approval and must never silently downgrade to HTTP.
