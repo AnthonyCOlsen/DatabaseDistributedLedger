@@ -198,3 +198,14 @@ upstream result. No tool installation, antivirus exclusion or security-setting
 change was made. Full Step 2 service/native integration remains unfinished:
 production registration, stable entity binding, general effect capture and
 restartable multi-event custody must precede removal of the fixture guards.
+
+## Exact managed main filename (2026-12-28, PR #253 filename contract)
+
+The private source candidate changes the managed open in `src/main.c` and the
+registered WAL path check in `src/sqliteInt.h`. Case-insensitive recognition
+continues to route spelling variants to refusal. Admission requires an exact
+final `.DLDB` with a nonempty stem. Registered readers and projectors check the
+stored main entry through an open handle. Ordinary SQLite paths, private
+stages, the database header and Ledger identity keep their existing semantics.
+Validation is source review only. Dedicated casing execution tests were deferred
+by the Owner. No integration commit or runtime result is recorded here.

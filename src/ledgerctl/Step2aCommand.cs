@@ -48,7 +48,7 @@ internal static class Step2aCommand
                     "--outer-lost" => [Scenario.OuterLost], _ => [] };
             if (scenarios.Length == 0) return 2;
             var path = Path.GetFullPath(file);
-            if (!Path.GetExtension(path).Equals(".DLDB", StringComparison.OrdinalIgnoreCase)) return 2;
+            if (Path.GetFileName(file).Length <= 5 || !file.EndsWith(".DLDB", StringComparison.Ordinal)) return 2;
             var root = Path.ChangeExtension(path, null);
             using var frozen = Freeze(path);
             using var ledger = LedgerInstance.Open(root);
@@ -77,6 +77,9 @@ internal static class Step2aCommand
         }
     }
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, [Out] char[] path, uint size, uint flags);
+
     // Hold the clean fixture stable across both children. This slice accepts a
     // local rollback-format database of at most 1 MiB with no recovery sidecars.
     private static FileStream Freeze(string path)
@@ -87,6 +90,12 @@ internal static class Step2aCommand
         var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         try
         {
+            var physical = new char[32768];
+            uint count = GetFinalPathNameByHandleW(file.SafeFileHandle, physical, (uint)physical.Length, 4); // VOLUME_NAME_NONE
+            if (count == 0 || count >= physical.Length) throw new IOException("Cannot verify projection filename");
+            var leaf = Path.GetFileName(physical.AsSpan(0, (int)count));
+            if (leaf.Length <= 5 || !leaf.EndsWith(".DLDB", StringComparison.Ordinal))
+                throw new IOException("Invalid stored projection filename");
             Span<byte> header = stackalloc byte[20];
             file.ReadExactly(header);
             if (file.Length > 1048576 || !header[..16].SequenceEqual("UDDL database 1\0"u8) ||

@@ -139,6 +139,24 @@ internal sealed record MutationDisposableHost(Guid Id, string PipeName, string P
 
     // Resolve volume aliases and 8.3 names before comparing storage. A planned
     // path may have an absent tail, but only under a verified physical ancestor.
+    // NULL is reserved for a missing entry or parent. An inconclusive name
+    // query must not enter a caller's absent-target provisioning path.
+    internal static string? StoredDatabaseName(string path)
+    {
+        using var file = CreateFileW(path, 0, FileShare.ReadWrite | FileShare.Delete,
+            IntPtr.Zero, FileMode.Open, 0x00200000, IntPtr.Zero); // OPEN_REPARSE_POINT
+        if (file.IsInvalid)
+        {
+            if (Marshal.GetLastPInvokeError() is 2 or 3) return null;
+            throw new LedgerException("SERVICE_BINDING_MISMATCH", 4, "Cannot inspect the database entry.");
+        }
+        var buffer = new char[32768];
+        uint size = GetFinalPathNameByHandleW(file, buffer, (uint)buffer.Length, 4); // VOLUME_NAME_NONE
+        Errors.Require(size > 0 && size < buffer.Length, "SERVICE_BINDING_MISMATCH", 4,
+            "Cannot verify the stored database filename.");
+        return new string(buffer, 0, (int)size);
+    }
+
     internal static string PhysicalPath(string path)
     {
         var missing = new Stack<string>();

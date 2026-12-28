@@ -160,6 +160,26 @@ def valid_id(value):
     return type(value) is int and 0 <= value < 4294967295
 
 
+def check_database_entry(path):
+    try:
+        fd = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        # Probe only suffix variants of the exact requested stem.
+        for mask in range(1, 16):
+            suffix = "".join(c.lower() if mask & (1 << i) else c for i, c in enumerate("DLDB"))
+            try:
+                os.lstat(path[:-4] + suffix)
+            except FileNotFoundError:
+                continue
+            raise ValueError("conflicting stored database filename")
+    else:
+        try:
+            name = os.path.basename(os.readlink("/proc/self/fd/" + str(fd)))
+            require(len(name) > 5 and name.endswith(".DLDB"), "invalid stored database filename")
+        finally:
+            os.close(fd)
+
+
 def wal_binding(reg, service, reader):
     # Construct one strictly bound reader entry at a time.
     require(valid_id(service) and valid_id(reader), "invalid WAL UID")
@@ -170,8 +190,9 @@ def wal_binding(reg, service, reader):
     target = entry["target"]
     db, support = canonical(target["database_path"]), canonical(target["instance_root"])
     stem, extension = os.path.splitext(db)
-    require(stem == support and extension.upper() == ".DLDB" and os.path.basename(support) != ".uddl-wal-stages",
+    require(stem == support and extension == ".DLDB" and os.path.basename(support) != ".uddl-wal-stages",
             "registered WAL path mismatch")
+    check_database_entry(db)
     for field, size in (("signer", 64), ("ledger_id", 64), ("genesis_hash", 128)):
         value = target[field]
         require(isinstance(value, str) and len(value) == size and all(c in "0123456789abcdef" for c in value),

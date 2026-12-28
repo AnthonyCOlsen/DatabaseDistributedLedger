@@ -103,6 +103,7 @@ public sealed partial class LedgerInstance : IDisposable
         using var lease=new IdentityLease("root:"+Normalize(root));
         bool supportExisted = Directory.Exists(root);
         Errors.Require(!supportExisted || !Directory.EnumerateFileSystemEntries(root).Any(),"RECOVERY_REQUIRED",4,"Existing instance content requires original-identity recovery.");
+        Errors.Require(ManagedDatabaseName.MatchesEntry(root + ".DLDB"), "RECOVERY_REQUIRED", 4, "Conflicting database filename.");
         Errors.Require(!File.Exists(root + ".DLDB") || new FileInfo(root+".DLDB").Length==0,"RECOVERY_REQUIRED",4,"Existing database requires recovery.");
         Paths.Safe(RegisteredImagePaths.Live(root + ".DLDB").Journal);
         if (Directory.Exists(Path.GetDirectoryName(root)))
@@ -810,7 +811,7 @@ public sealed partial class LedgerInstance : IDisposable
                 if (!File.Exists(conflict) || !Path.GetFileName(conflict).StartsWith(".uddl-",StringComparison.Ordinal) || !Path.GetFileName(conflict).EndsWith(".tmp",StringComparison.Ordinal)) continue;
                 try { if (InstanceManifest.Decode(Paths.ReadBounded(conflict,4096,"IDENTITY_MISMATCH"))==manifest) conflicts.Remove(conflict); } catch (LedgerException) { }
             }
-            if (conflicts.Count!=0 || File.Exists(root+".DLDB")) throw new LedgerException("RECOVERY_REQUIRED",4,"Bound or conflicting initialization evidence.",new { reason="BOUND_OR_CONFLICTING_EVIDENCE" });
+            if (conflicts.Count!=0 || !ManagedDatabaseName.MatchesEntry(root+".DLDB") || File.Exists(root+".DLDB")) throw new LedgerException("RECOVERY_REQUIRED",4,"Bound or conflicting initialization evidence.",new { reason="BOUND_OR_CONFLICTING_EVIDENCE" });
         }
         else
         {

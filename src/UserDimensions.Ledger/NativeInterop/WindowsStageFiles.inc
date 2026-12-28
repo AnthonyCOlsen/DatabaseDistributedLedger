@@ -25,6 +25,11 @@ static int uddlBindStageFiles(UddlStageMain *s,const UddlStageRoute *r){
       !uddlWinBytes(r->stem,limit) ||
       !uddlWinBytes(r->wal,limit) || !uddlWinBytes(r->shm,limit) ||
       !uddlWinBytes(r->journal,limit) ) return SQLITE_CANTOPEN;
+  {
+    const char *leaf=strrchr(r->registeredMain,'\\');
+    size_t n=leaf ? strlen(leaf+1) : 0;
+    if( n<=5 || strcmp(leaf+1+n-5,".DLDB") ) return SQLITE_CANTOPEN;
+  }
 #ifdef UDDL_WIN_REGISTERED_WAL
   if( f->live ){
     if( r->leaf || !uddlWinEqual(s->path,r->registeredMain,limit) ||

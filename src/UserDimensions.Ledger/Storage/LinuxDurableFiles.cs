@@ -468,15 +468,38 @@ internal static partial class LinuxDurableFiles
 #if UDDL_WAL_TARGET_READER
     internal static void ObserveWalFile(string path)
     {
+        if (WalFileMissing(path)) throw new FileNotFoundException("Missing projection.", path);
+    }
+
+    internal static bool WalFileMissing(string path)
+    {
         using var parent = OpenParent(path, out var root);
         if (StatAt(parent, Leaf(path), AtNoFollow, StatFields, out var node) != 0)
         {
             var error = Marshal.GetLastPInvokeError();
-            if (error == 2) throw new FileNotFoundException("Missing projection.", path);
+            if (error == 2)
+            {
+                if (ManagedDatabaseName.Exact(path))
+                {
+                    foreach (var variant in ManagedDatabaseName.OtherSuffixSpellings(Leaf(path)))
+                    {
+                        if (StatAt(parent, variant, AtNoFollow, StatFields, out _) == 0)
+                            throw Uncertain("Conflicting stored projection filename.", path);
+                        int variantError = Marshal.GetLastPInvokeError();
+                        if (variantError != 2) throw Io("observe projection filename", path, variantError);
+                    }
+                    if (StatAt(parent, Leaf(path), AtNoFollow, StatFields, out _) == 0)
+                        throw Uncertain("The projection appeared during the absence check.", path);
+                    int exactError = Marshal.GetLastPInvokeError();
+                    if (exactError != 2) throw Io("recheck projection filename", path, exactError);
+                }
+                return true;
+            }
             throw Io("observe registered projection", path, error);
         }
         if ((node.Mask & StatFields) != StatFields || node.Type != RegularFile || node.MountId != root.MountId)
             throw Uncertain("The registered projection is not a regular file on its original mount.", path);
+        return false;
     }
 
     internal static void ConfirmWalParent(string path)

@@ -360,6 +360,7 @@ public static class Management
         var codes = new List<string>();
         AuthorizationSnapshot? snapshot = null;
         MutationRoutedStatus? serviceStatus = null;
+        Errors.Require(ManagedDatabaseName.MatchesEntry(root+".DLDB"), "RECOVERY_REQUIRED", 4, "Conflicting database filename.");
         var newRoot = (!Directory.Exists(root) || !Directory.EnumerateFileSystemEntries(root).Any()) &&
             (!File.Exists(root+".DLDB") || new FileInfo(root+".DLDB").Length == 0);
 

@@ -57,7 +57,7 @@ internal static partial class LinuxDurableFiles
             anchor.Mount == 0 || string.IsNullOrEmpty(anchor.ParentIdentity) ||
             string.IsNullOrEmpty(path) || path.Length > 4096 || path.Contains('\0') ||
             !Path.IsPathFullyQualified(path) || Path.GetFullPath(path) != path ||
-            !path.EndsWith(".DLDB", StringComparison.OrdinalIgnoreCase) ||
+            !ManagedDatabaseName.Exact(path) ||
             Path.GetFileNameWithoutExtension(path).Length == 0 || path[..^5] != registered.InstanceRoot ||
             registered.InstanceId == Guid.Empty)
             return new(CaptureState.Unrelated);
@@ -135,6 +135,10 @@ internal static partial class LinuxDurableFiles
             if (node is null)
             {
                 if (image is not null) throw new ObservationFailure(CaptureState.Changed);
+                foreach (var variant in ManagedDatabaseName.OtherSuffixSpellings(leaf))
+                    if (LookupLeaf(parent, variant) is not null)
+                        throw new ObservationFailure(CaptureState.Unrelated);
+                if (LookupLeaf(parent, leaf) is not null) throw new ObservationFailure(CaptureState.Changed);
                 return (new(path, anchor.ParentIdentity, 2, null, null, null,
                     Lookup.LeafAbsent, Lookup.LeafAbsent, Lookup.LeafAbsent), pinned, supportNode, null);
             }
@@ -149,7 +153,8 @@ internal static partial class LinuxDurableFiles
             if (flags < 0) throw Error();
             if ((flags & (3 | NoAtime | PathOnly)) != NoAtime)
                 throw new ObservationFailure(CaptureState.Indeterminate);
-            if (!n.Equals(Inspect("", image)) || ProjectionIdentity(image, false) != anchor.FileIdentity)
+            if (!n.Equals(Inspect("", image)) || ProjectionIdentity(image, false) != anchor.FileIdentity ||
+                !ManagedDatabaseName.LinuxStoredNameMatches(image))
                 throw new ObservationFailure(CaptureState.Unrelated);
             var file = new WalReaderFiles.File(n.Owner, n.MountId, n.Inode, n.Links, n.Mode);
             return (new(path, anchor.ParentIdentity, 0, file, anchor.FileIdentity, (long)n.Size,

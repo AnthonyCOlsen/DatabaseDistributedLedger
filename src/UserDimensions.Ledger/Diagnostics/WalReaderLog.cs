@@ -248,7 +248,7 @@ internal static class WalReaderLog
         string database = StrictJson.Text(selected,"database");
         Require(StrictJson.Text(selected,"support") == support &&
             Path.ChangeExtension(database,null) == support &&
-            Path.GetExtension(database).Equals(".DLDB",StringComparison.OrdinalIgnoreCase));
+            ManagedDatabaseName.MatchesEntry(database));
         var target = new MutationDatabaseTarget(database,support,StrictJson.Uuid(StrictJson.Text(selected,"instance")),
             StrictJson.Text(selected,"signer"),StrictJson.Text(selected,"ledger"),StrictJson.Text(selected,"genesis"));
         var retained = ValidateRoute(target,root,MutationCallBinding.TargetDigest(target));

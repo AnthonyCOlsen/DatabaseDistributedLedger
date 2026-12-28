@@ -108,7 +108,7 @@ static int uddlWinSnapshot(sqlite3 *db,const char *path,const u8 expected[64]){
       db->pVfs->pAppData!=&winAppData || winAppData.bNoLock ||
       !(leaf=strrchr(mainPath,'\\')) || strlen(leaf+1)<=5 ) return rc;
   n=strlen(mainPath);
-  if( n>128000 || sqlite3_stricmp(mainPath+n-5,".DLDB") ) return rc;
+  if( n>128000 || strcmp(mainPath+n-5,".DLDB") ) return rc;
   /* Same registered stem as RegisteredImagePaths.Live. Match all three
   ** names against the writer's identities before entering sqlite3BtreeOpen. */
   stem=sqlite3_mprintf("%.*s%s",(int)n-5,mainPath,leaf);

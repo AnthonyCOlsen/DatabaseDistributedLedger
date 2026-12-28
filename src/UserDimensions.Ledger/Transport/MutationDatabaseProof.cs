@@ -39,12 +39,13 @@ internal sealed record MutationCallBinding(MutationDatabaseTarget Target, Mutati
             target.DatabasePath.Length is > 0 and <= 32000 && target.InstanceRoot.Length is > 0 and <= 32000 &&
             Path.IsPathFullyQualified(target.DatabasePath) && Path.IsPathFullyQualified(target.InstanceRoot),
             "INVALID_ARGUMENT", 2, "Every call requires an explicit absolute database and support-folder binding.");
+        Errors.Require(ManagedDatabaseName.Exact(target.DatabasePath), "SERVICE_BINDING_MISMATCH", 4, "Invalid managed database filename.");
         target = target with { DatabasePath = Paths.Absolute(target.DatabasePath), InstanceRoot = Paths.Absolute(target.InstanceRoot) };
         // An explicit target must still follow the accepted adjacent basename
         // association. A valid key from another folder cannot retarget this file.
         var support = Path.Combine(Path.GetDirectoryName(target.DatabasePath)!,
             Path.GetFileNameWithoutExtension(target.DatabasePath));
-        Errors.Require(Path.GetExtension(target.DatabasePath).Equals(".DLDB", StringComparison.OrdinalIgnoreCase) &&
+        Errors.Require(ManagedDatabaseName.MatchesEntry(target.DatabasePath) &&
             target.InstanceRoot.Equals(support, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal),
             "SERVICE_BINDING_MISMATCH", 4, "Database path and adjacent support basename differ.");
         Errors.Require(target.InstanceId != Guid.Empty && request != Guid.Empty && Enum.IsDefined(operation),

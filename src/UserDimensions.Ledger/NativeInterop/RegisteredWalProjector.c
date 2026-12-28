@@ -26,7 +26,7 @@ int uddlLedgerWalOpen(const char *path,sqlite3 **out,int seed){
       (seed!=0 && seed!=1) ) return SQLITE_CANTOPEN;
   n=strlen(path);
   if( seed ? (n<6 || strcmp(path+n-6,".stage")) :
-             (n<5 || sqlite3_stricmp(path+n-5,".DLDB")) ) return SQLITE_CANTOPEN;
+             (n<5 || strcmp(path+n-5,".DLDB")) ) return SQLITE_CANTOPEN;
   stem=uddlImageStem(path);
   if( !stem ) return SQLITE_CANTOPEN;
   uddlAuxStem=stem;
@@ -38,6 +38,7 @@ int uddlLedgerWalOpen(const char *path,sqlite3 **out,int seed){
     unixFile *f=(unixFile*)sqlite3PagerFile(sqlite3BtreePager(db->aDb[0].pBt));
     if( db->publicationManaged || db->pVfs!=uddlWriterUnix ||
         !f || f->pMethod!=&posixIoMethods || !writerFile(f->h,path,seed) ||
+        (!seed && !uddlLinuxStoredMainName(f->h)) ||
         sqlite3_db_readonly(db,"main")!=0 ) rc=SQLITE_CANTOPEN;
   }
   if( rc==SQLITE_OK ) rc=uddlConfigureWalSession(db,seed);
