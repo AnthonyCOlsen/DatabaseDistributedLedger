@@ -24,6 +24,7 @@ internal static class MutationLocation
             // SQLite locks. Use statx only for presence, never as admission.
             if (OperatingSystem.IsLinux())
             {
+                if (ManagedDatabaseName.Exact(databasePath)) return LinuxDurableFiles.WalFileMissing(databasePath);
                 LinuxDurableFiles.ObserveWalFile(databasePath);
                 return false;
             }
@@ -46,6 +47,13 @@ internal static class MutationLocation
                 _ = entries.MoveNext();
                 if ((File.GetAttributes(parent) & FileAttributes.Directory) == 0)
                     throw new IOException("Parent is not a directory.");
+                if (databasePath.EndsWith(".DLDB", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!ManagedDatabaseName.Exact(databasePath)) throw Unavailable();
+                    foreach (var variant in ManagedDatabaseName.OtherSuffixSpellings(databasePath))
+                        if (!LeafAbsent(variant)) throw Unavailable();
+                    if (!LeafAbsent(databasePath)) throw Unavailable();
+                }
                 return true;
             }
             catch (Exception e) when (e is LedgerException or IOException or UnauthorizedAccessException)
@@ -57,6 +65,14 @@ internal static class MutationLocation
         {
             throw Unavailable();
         }
+    }
+
+    // Only an absent leaf is evidence here. Parent loss and access errors
+    // propagate to the enclosing unavailable-location handler.
+    private static bool LeafAbsent(string path)
+    {
+        try { _ = File.GetAttributes(path); return false; }
+        catch (FileNotFoundException) { return true; }
     }
 
     private static LedgerException Unavailable() => new("LOCATION_UNAVAILABLE", 4,

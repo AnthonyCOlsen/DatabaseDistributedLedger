@@ -42,7 +42,7 @@ internal sealed record RegisteredImagePaths
         if (!Path.IsPathFullyQualified(main) || !Path.IsPathFullyQualified(root) ||
             !string.Equals(main, Path.GetFullPath(main), StringComparison.Ordinal) ||
             !string.Equals(root, Path.GetFullPath(root), StringComparison.Ordinal) ||
-            !string.Equals(Path.GetExtension(main), ".DLDB", StringComparison.OrdinalIgnoreCase) ||
+            !ManagedDatabaseName.Exact(main) ||
             basename is "" or "." or ".." || !string.Equals(expected, root, StringComparison.Ordinal))
             throw new LedgerException("PROJECTION_RECOVERY_REQUIRED", 4,
                 "The database does not match its registered support directory.");

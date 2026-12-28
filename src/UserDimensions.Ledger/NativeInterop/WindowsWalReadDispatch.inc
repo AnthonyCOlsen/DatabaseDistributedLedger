@@ -45,7 +45,7 @@ static int uddlWinReadDispatch(sqlite3_vfs *v,const char *z,sqlite3_file *id,
   s->dispatch=0; s->packed=0;
   if( rc==SQLITE_OK ){
     if( file->pMethod!=&winIoMethod || file->pVfs!=v ||
-        !(file->ctrlFlags&WINFILE_RDONLY) ||
+        !(file->ctrlFlags&WINFILE_RDONLY) || (mainFile && !sqlite3UddlStoredMainName(file->h)) ||
         !uddlWinObserveFile(file->h,&now) || !uddlWinWalFileFactsUsable(&now) ||
         !uddlWinSameObject(&now,mainFile ? &s->route.expected.mainFile :
                                            &s->route.expected.walFile) ){

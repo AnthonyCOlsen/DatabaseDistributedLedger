@@ -1748,6 +1748,10 @@ static int sqlite3UddlSidecarPath(const char *stem, UddlImageCompanion kind,
 #endif
 #endif
 
+#if defined(SQLITE_ENABLE_UDDL_STEP2A) && defined(_WIN32)
+int sqlite3UddlStoredMainName(void*);
+#endif
+
 #if defined(UDDL_WAL_TARGET_WRITER) || defined(UDDL_WAL_TARGET_READER)
 # ifndef UDDL_WIN_LIVE_READER
 #  define UDDL_REGISTERED_UNIX 1
@@ -1767,7 +1771,7 @@ static char *uddlImageStem(const char *path){
 #ifdef UDDL_WAL_TARGET_WRITER
   if( n>6 && !strcmp(path+n-6,".stage") ) return sqlite3_mprintf("%s",path);
 #endif
-  if( n>0x3fffffff || strlen(++leaf)<=5 || sqlite3_stricmp(path+n-5,".DLDB")
+  if( n>0x3fffffff || strlen(++leaf)<=5 || strcmp(path+n-5,".DLDB")
    || (n==6+(size_t)(leaf-path) && leaf[0]=='.')
    || (n==7+(size_t)(leaf-path) && leaf[0]=='.' && leaf[1]=='.') ) return 0;
   return sqlite3_mprintf("%.*s/%s",(int)n-5,path,leaf);

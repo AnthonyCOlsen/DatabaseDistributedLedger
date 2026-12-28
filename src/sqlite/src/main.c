@@ -3835,7 +3835,13 @@ static int openDatabase(
     }else
 #endif
     if( len>=5 && sqlite3_stricmp(zOpen+len-5,".DLDB")==0 ){
-      if( strcmp(zFilename,zOpen)!=0 || zVfs ||
+      /* Recognize all suffix variants here, so a rejected spelling cannot
+      ** become an ordinary SQLite open. Validate only the final component. */
+      if( strcmp(zOpen+len-5,".DLDB") || len==5 || zOpen[len-6]=='/'
+#ifdef _WIN32
+          || zOpen[len-6]=='\\'
+#endif
+          || strcmp(zFilename,zOpen)!=0 || zVfs ||
 #ifdef SQLITE_ENABLE_UDDL_NATIVE
           (flags&(SQLITE_OPEN_SHAREDCACHE|SQLITE_OPEN_MEMORY))!=0 ){
 #else
@@ -5601,6 +5607,23 @@ const char *sqlite3_compileoption_get(int N){
 }
 #endif /* SQLITE_OMIT_COMPILEOPTION_DIAGS */
 
+#if defined(SQLITE_ENABLE_UDDL_STEP2A) && defined(_WIN32)
+#include <windows.h>
+/* Inspect the normalized name of the same open main handle, without
+** retaining it or selecting a different path or volume. */
+int sqlite3UddlStoredMainName(void *file){
+  WCHAR *name;
+  DWORD n;
+  int ok;
+  name=sqlite3_malloc64(32768*sizeof(WCHAR));
+  if( !name ) return 0;
+  n=GetFinalPathNameByHandleW(file,name,32768,VOLUME_NAME_NONE);
+  ok=n>5 && n<32768 && name[n-6]!=L'\\' && wcscmp(name+n-5,L".DLDB")==0;
+  sqlite3_free(name);
+  return ok;
+}
+#endif
+
 /* A supervised Windows launch supplies the pipe, server PID, request identity
 ** and a frozen, clean projection path. The server authenticates its own child.
 ** This opt-in slice accepts a single parameterized INSERT on one private copy.
@@ -5650,6 +5673,7 @@ static int publicationLoad(sqlite3 *db, const char *path){
   memset(db->publicationFrame+33,0x11,16);
   f=CreateFileW(wide,GENERIC_READ,FILE_SHARE_READ,0,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,0);
   if( f==INVALID_HANDLE_VALUE ) return rc;
+  if( !sqlite3UddlStoredMainName(f) ) goto done;
   for(i=0; i<3; i++){
     wcscpy(side,wide); wcscat(side,suffix[i]);
     if( GetFileAttributesW(side)!=INVALID_FILE_ATTRIBUTES || GetLastError()!=ERROR_FILE_NOT_FOUND ) goto done;
@@ -6628,7 +6652,7 @@ static int uddlProjectionImage(sqlite3 *db, const char *path, const u8 expectedH
       (info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) ) goto done;
   /* The authenticated path is already the canonical main. Probe A's
   ** mapped set first. Adjacent legacy artifacts can only deny access. */
-  if( n<7 || sqlite3_stricmp(path+strlen(path)-5,".DLDB") ) goto done;
+  if( n<7 || strcmp(path+strlen(path)-5,".DLDB") || !sqlite3UddlStoredMainName(file) ) goto done;
   for(i=0; i<2*(int)ArraySize(suffix); i++){
     const WCHAR *tail=suffix[i%ArraySize(suffix)];
     const WCHAR *leaf=wcsrchr(wide,L'\\');
@@ -6714,6 +6738,17 @@ done:
 #include <linux/openat2.h>
 #include <sys/file.h> /* amalgamator: keep */
 #include <sys/syscall.h>
+
+/* A case-folding Linux directory may resolve a different stored leaf.
+** Read the kernel name of the borrowed descriptor, never a sibling entry. */
+static int uddlLinuxStoredMainName(int fd){
+  char proc[64], name[4096];
+  ssize_t n;
+  sqlite3_snprintf(sizeof(proc),proc,"/proc/self/fd/%d",fd);
+  n=readlink(proc,name,sizeof(name));
+  return n>5 && n<(ssize_t)sizeof(name) && name[n-6]!='/' &&
+         memcmp(name+n-5,".DLDB",5)==0;
+}
 
 /* Open the complete path without following symbolic links. Unsupported kernel
 ** operations refuse admission. Only service-controlled namespaces pass the
@@ -6893,6 +6928,15 @@ static int uddlPilotOpen(sqlite3 *db,const char *path,const u8 expected[64]){
           SQLITE_OPEN_MAIN_DB | SQLITE_OPEN_PRIVATECACHE | SQLITE_OPEN_NOFOLLOW);
   sqlite3_free_filename(filename);
   if( rc!=SQLITE_OK ) return rc;
+#if defined(UDDL_REGISTERED_UNIX) && defined(UDDL_WAL_TARGET_READER)
+  {
+    unixFile *mainFile=(unixFile*)sqlite3PagerFile(sqlite3BtreePager(bt));
+    if( !mainFile || mainFile->pMethod!=&posixIoMethods || !uddlLinuxStoredMainName(mainFile->h) ){
+      sqlite3BtreeClose(bt);
+      return SQLITE_CANTOPEN;
+    }
+  }
+#endif
   sqlite3BtreeEnter(bt);
   schema = sqlite3SchemaGet(db,bt);
   rc = schema ? sqlite3BtreeBeginTrans(bt,0,0) : SQLITE_NOMEM;
@@ -7046,14 +7090,15 @@ static int uddlProjectionImage(sqlite3 *db,const char *path,const u8 expected[64
     uddlLogImageIssue(db,"STORAGE_OPERATION_FAILED",rc,"READ",0);
     return rc;
   }
-  if( fstat(fd,&st)!=0 || !S_ISREG(st.st_mode) || st.st_nlink!=1 || (st.st_mode&0022) ) goto done;
+  if( !uddlLinuxStoredMainName(fd) || fstat(fd,&st)!=0 || !S_ISREG(st.st_mode) ||
+      st.st_nlink!=1 || (st.st_mode&0022) ) goto done;
   size=st.st_size;
   for(i=0; i<2*(int)ArraySize(suffix); i++){
     int exists, err;
     const char *leaf=strrchr(path,'/');
     size_t n=strlen(path);
     char *name;
-    if( !leaf || strlen(leaf)<=6 || sqlite3_stricmp(path+n-5,".DLDB") ) goto done;
+    if( !leaf || strlen(leaf)<=6 || strcmp(path+n-5,".DLDB") ) goto done;
     name=i<(int)ArraySize(suffix)
        ? sqlite3_mprintf("%.*s%s%s",(int)n-5,path,leaf,suffix[i])
        : sqlite3_mprintf("%s%s",path,suffix[i-ArraySize(suffix)]);

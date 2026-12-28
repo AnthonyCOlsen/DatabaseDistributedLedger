@@ -137,7 +137,7 @@ __declspec(dllexport) int __cdecl uddlWinLiveOpen(
   s->files.live=1;
   s->path=sqlite3_mprintf("%s",route->registeredMain);
   if( !s->path ) return SQLITE_NOMEM;
-  if( !uddlWinObserveFile(mainPin,&s->original) ||
+  if( !sqlite3UddlStoredMainName(mainPin) || !uddlWinObserveFile(mainPin,&s->original) ||
       !uddlWinWalFileFactsUsable(&s->original) ||
       s->original.length<100 || s->original.length>67108864 ) return SQLITE_CANTOPEN;
   if( walPin ){

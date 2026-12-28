@@ -4,6 +4,7 @@ internal static class MutationOriginalIdentity
 {
     internal static MutationDatabaseTarget Target(string databasePath)
     {
+        Errors.Require(ManagedDatabaseName.Exact(databasePath), "SERVICE_BINDING_MISMATCH", 4, "Invalid managed database filename.");
         databasePath = Paths.Absolute(databasePath);
         var support = Path.Combine(Path.GetDirectoryName(databasePath)!,
             Path.GetFileNameWithoutExtension(databasePath));
