@@ -302,9 +302,14 @@ export function receiver(doc, schedule, request) {
       shown.some((r,i) => r.key !== s.rows[i].key || r.label !== s.rows[i].label);
     shown = s.rows;
     const index = shown.findIndex(r => r.key === selected);
-    if (changed || !shown.length || list.selectedIndex !== index + 1)
-      choices([shown.length ? 'Choose a registration' : 'No registrations observed',
-        ...shown.map(r => r.label)],index + 1);
+    if (changed || !shown.length || list.selectedIndex !== index + 1) {
+      const labels = shown.map(r => r.label);
+      // Only the placeholder may change. Row text and selection keys stay intact.
+      let prompt = shown.length ? 'Choose a registration' : 'No registrations observed';
+      for (let n = 1; labels.includes(prompt); n++)
+        prompt = 'Choose a registration (prompt ' + n + ')';
+      choices([prompt,...labels],index + 1);
+    }
     const row = shown[index];
     activity.show(row?.activity ?? null);
     const stale = row?.freshness === 'invalidated';
