@@ -1,0 +1,197 @@
+# One owner dispatch on the exact approved merge. No public image.
+name: Windows x64 Edge empty Dashboard functional trial
+run-name: Edge empty Dashboard, private pixels
+on:
+  workflow_dispatch:
+    inputs:
+      empty:
+        description: Authorize one integrated empty Dashboard trial with private pixels only
+        type: boolean
+        required: true
+        default: false
+      approved_pr:
+        description: Merged and independently reviewed functional PR number
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  empty:
+    if: >-
+      ${{ github.repository_id == '1428503975' && github.event.repository.private == false && github.repository == 'AnthonyCOlsen/DatabaseDistributedLedger' &&
+          github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+          github.actor_id == '184775404' && github.event.sender.id == 184775404 && github.actor == 'AnthonyCOlsen' && github.triggering_actor == 'AnthonyCOlsen' &&
+          github.run_number == 1 && github.run_attempt == 1 && inputs.empty && inputs.approved_pr != '' }}
+    runs-on: windows-2025
+    timeout-minutes: 35
+    env:
+      W_BASE: 'fb5b52fd520f12ced7e3ff26fdc26eadebcc9226'
+      W_BASE_TREE: 'ac4af573fae1e094bdb85c26bafe7bcab2ec8796'
+      W_SOURCE: '56a6095accc3151e77f1c7122f188caf7d74ced1'
+      W_SOURCE_TREE: '68667199b3a0ae1ff9a0423dab9d7689f88d3602'
+      W_RUNNER: '0b0972981d49c926d35f61b19c5c5c3059fd0ef65667f5526bc0a9059c49797f'
+      W_PR: ${{ inputs.approved_pr }}
+      W_APPROVE: ${{ inputs.empty }}
+    steps:
+      - name: Require exact owner dispatch and merged functional PR
+        id: check
+        shell: pwsh
+        timeout-minutes: 1
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          try {
+            $repo = 'AnthonyCOlsen/DatabaseDistributedLedger'
+            $flow = '.github/workflows/edge-dashboard-empty.yml'
+            $owner = 'AnthonyCOlsen'
+            $pwsh = 'D654A4B483453F5DDE56C8529100387E3996023DCE1C4B414156FDC0CC44B734'
+            if (!$IsWindows -or ![Environment]::Is64BitProcess -or
+                (Get-FileHash -LiteralPath ([Environment]::ProcessPath)).Hash -cne $pwsh -or
+                $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or
+                $env:RUNNER_ARCH -cne 'X64' -or $env:ImageOS -cne 'win25-vs2026' -or
+                $env:ImageVersion -cne '20261213.340.1' -or $env:GITHUB_JOB -cne 'empty' -or
+                $env:GITHUB_REPOSITORY -cne $repo -or $env:GITHUB_REF -cne 'refs/heads/main' -or
+                $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or $env:GITHUB_ACTOR -cne $owner -or
+                $env:GITHUB_TRIGGERING_ACTOR -cne $owner -or $env:GITHUB_RUN_NUMBER -cne '1' -or
+                $env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:GITHUB_RUN_ID -cnotmatch '\A[1-9][0-9]{0,18}\z' -or
+                $env:GITHUB_WORKFLOW_REF -cne "$repo/$flow@refs/heads/main" -or
+                $env:GITHUB_WORKFLOW_SHA -cne $env:GITHUB_SHA -or $env:GITHUB_SHA -cnotmatch '\A[0-9a-f]{40}\z' -or
+                $env:W_APPROVE -cne 'true' -or $env:W_PR -cnotmatch '\A[1-9][0-9]{0,8}\z') {throw 'authority'}
+            $event = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json -AsHashtable
+            if ($env:GITHUB_ACTOR_ID -cne '184775404' -or $event.sender.id -ne 184775404 -or $event.repository.id -ne 1428503975 -or
+                $event.inputs.Count -ne 2 -or $event.inputs.empty -isnot [string] -or
+                $event.inputs.empty -cne 'true' -or $event.inputs.approved_pr -isnot [string] -or
+                $event.inputs.approved_pr -cne $env:W_PR -or $event.sender.login -cne $owner -or
+                $event.repository.full_name -cne $repo -or $event.repository.private -isnot [bool] -or
+                $event.repository.private) {throw 'consent'}
+            $record = Invoke-WebRequest -Method Get -Uri "https://api.github.com/repos/$repo/pulls/$env:W_PR" -UserAgent 'UDDL-empty-review' -MaximumRedirection 0 -MaximumRetryCount 0 -TimeoutSec 15
+            if ($record.StatusCode -ne 200) {throw 'lookup'}
+            $pr = [Text.Json.JsonDocument]::Parse([string]$record.Content).RootElement
+            function Field($node,[string]$key) {
+              $v = @($node.EnumerateObject() | Where-Object { $_.Name -ceq $key })
+              if ($v.Count -ne 1) {throw 'field'}
+              return $v[0].Value
+            }
+            $base = Field $pr 'base'
+            $head = Field $pr 'head'
+            $tip = (Field $head 'sha').GetString()
+            if ((Field $pr 'number').GetInt32() -ne [int]$env:W_PR -or
+                !(Field $pr 'merged').GetBoolean() -or (Field $pr 'state').GetString() -cne 'closed' -or
+                (Field (Field $pr 'merged_by') 'login').GetString() -cne $owner -or
+                (Field (Field $pr 'merged_by') 'id').GetInt64() -ne 184775404 -or
+                (Field (Field $base 'repo') 'full_name').GetString() -cne $repo -or
+                (Field (Field $head 'repo') 'full_name').GetString() -cne $repo -or
+                (Field $base 'ref').GetString() -cne 'main' -or
+                (Field $head 'ref').GetString() -cne 'test/edge-empty-68667199' -or
+                (Field $pr 'merge_commit_sha').GetString() -cne $env:GITHUB_SHA -or
+                $tip -cnotmatch '\A[0-9a-f]{40}\z' -or $tip -ceq $env:GITHUB_SHA) {throw 'merge'}
+            $runs = Invoke-WebRequest -Method Get -Uri "https://api.github.com/repos/$repo/actions/workflows/edge-dashboard-empty.yml/runs?per_page=2" -UserAgent 'UDDL-empty-review' -MaximumRedirection 0 -MaximumRetryCount 0 -TimeoutSec 15
+            if ($runs.StatusCode -ne 200) {throw 'history'}
+            $history = [Text.Json.JsonDocument]::Parse([string]$runs.Content).RootElement
+            $items = Field $history 'workflow_runs'
+            if ((Field $history 'total_count').GetInt64() -ne 1 -or $items.GetArrayLength() -ne 1) {throw 'history'}
+            $current = $items[0]
+            if ((Field $current 'id').GetInt64().ToString() -cne $env:GITHUB_RUN_ID -or
+                (Field $current 'run_number').GetInt64() -ne 1 -or
+                (Field $current 'run_attempt').GetInt64() -ne 1 -or
+                (Field $current 'event').GetString() -cne 'workflow_dispatch' -or
+                (Field $current 'path').GetString() -cne $flow -or
+                (Field $current 'head_branch').GetString() -cne 'main' -or
+                (Field $current 'head_sha').GetString() -cne $env:GITHUB_SHA -or
+                (Field (Field $current 'actor') 'login').GetString() -cne $owner -or
+                (Field (Field $current 'actor') 'id').GetInt64() -ne 184775404 -or
+                (Field (Field $current 'triggering_actor') 'id').GetInt64() -ne 184775404 -or
+                (Field (Field $current 'triggering_actor') 'login').GetString() -cne $owner) {throw 'fresh'}
+            "tip=$tip" >> $env:GITHUB_OUTPUT
+            "merge=$env:GITHUB_SHA" >> $env:GITHUB_OUTPUT
+          } catch { Write-Output 'HOLD AUTHORITY UNKNOWN'; exit 1 }
+      - name: Checkout the sole approved merge
+        if: success() && steps.check.outputs.merge == github.sha && steps.check.outputs.tip != ''
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify integrated Edge and empty Dashboard trial with all cleanup receipts
+        if: success() && steps.check.outputs.merge == github.sha && steps.check.outputs.tip != ''
+        shell: pwsh
+        timeout-minutes: 31
+        env:
+          W_MERGE: ${{ steps.check.outputs.merge }}
+          W_HEAD: ${{ steps.check.outputs.tip }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $stage = 'SOURCE'
+          try {
+            $suite = 'tests/DeveloperTests/edge-dashboard-empty/'
+            $flow = '.github/workflows/edge-dashboard-empty.yml'
+            $base,$source,$head,$merge = $env:W_BASE,$env:W_SOURCE,$env:W_HEAD,$env:W_MERGE
+            $git = (Get-Command git.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+            function Read-QGit {
+              $result = @(& $git --no-replace-objects @args 2>&1)
+              if ($LASTEXITCODE -ne 0 -or $result.Count -ne 1 -or $result[0] -isnot [string]) {throw 'git'}
+              return $result[0]
+            }
+            if ($merge -cne $env:GITHUB_SHA -or (Read-QGit rev-parse HEAD) -cne $merge -or
+                (Read-QGit show -s '--format=%P' $merge) -cne "$base $head" -or
+                (Read-QGit show -s '--format=%P' $head) -cne $source -or
+                (Read-QGit show -s '--format=%P' $source) -cne $base -or
+                (Read-QGit rev-parse "$base^{tree}") -cne $env:W_BASE_TREE -or
+                (Read-QGit rev-parse "$source^{tree}") -cne $env:W_SOURCE_TREE -or
+                (Read-QGit rev-parse "$merge^{tree}") -cne (Read-QGit rev-parse "$head^{tree}") -or
+                (Read-QGit diff --no-renames --name-only $source $head --) -cne $flow -or
+                (Read-QGit ls-tree $head -- $flow) -cnotmatch '\A100644 blob [0-9a-f]{40}\t' -or
+                (Read-QGit hash-object --no-filters -- $flow) -cne (Read-QGit rev-parse "HEAD:$flow")) {throw 'ancestry'}
+            $pins = @{
+              'browser.py' = 'd2503e3d52d130eb66c84a3fb50f66a17857a02c73919a9d55d4f97f0da7411a'
+              'contracts.py' = '7765857cf7c7a76e191026951f7a839fbb7f20328596d7ea348464659f82c05a'
+              'controller.py' = 'd0ef9173c9cbb30340d6343d81f88e793f53dbfe94f7137a80950afc113bf46e'
+              'dashboard_observe.py' = '178101c4da028c23bc19ccace4ef4daeeb830dec2d12fe694da1494ceaea2914'
+              'dom.js' = 'e3dc17f75684af949017efa97fee61b71f4180f01b55ed02e77289a919ca55a3'
+              'edge_blank.py' = '0683558f6c2aec00c2a725badbf728f2f21a8a1cc6c9887e66e9f2ca087aaa03'
+              'edge_modules.py' = '8eeb04793e41f6040a63577a9a7945360f8a6b0df65af6f4ddf56ef9cfe9d8cc'
+              'edge_proof.py' = '235bd5cce3d3e2709358a2f8618cd3e597367b74871106632ee5cb8da8cebe54'
+              'edge_view.py' = 'bbb2f0b71c78e075993798abe92edb1b8aafddc0b24a31e40704b9a7939d6bf6'
+              'empty_console.py' = '266bbbbc1e7fde90b427f4dc444ce5bf90ee20bee076ed8187c194dd7dcca737'
+              'native.py' = '8abe618bf9fb226a29c8503967b49a4c788c2ad53a69630c9016c7764589ecbe'
+              'pipe_channel.py' = 'f3e69ab3ce9e8497cff3ea2b6ef4205271760d69181eada6e0b9efb10c4e8597'
+              'read_clock.py' = 'ad460171c955b7a92c1af92c708c6b390554c267f93cd436de6f9334843cc1a2'
+              'roots.ps1' = '85a4d19a5518e3b16ad5b242b0f965aa5979acdf008488ec458f93d58c442645'
+              'stage.ps1' = '684271a1eaab039daac47e670d18018a0c099ba21700df9b326127682af56312'
+              'trial_port.py' = '5c1e60de70e923f8d355ae5e1ce4bb9e52c60d3fc5f98a20ee860c0d1e2218bd'
+              'visual_checks.py' = '14c684fce34d8f2029b753ce64bbfae40980468fca9887f00be9dd117f413ee4'
+              'win_owner.py' = 'b6991c02a9218c3e404e2213bc7bd7d73e68c95da7acaa2c5a5d017294430f9e'
+              'runner.py' = $env:W_RUNNER
+            }
+            $actual = @(& $git --no-replace-objects diff --no-renames --name-only $base $source -- 2>&1)
+            if ($LASTEXITCODE -ne 0 -or $actual.Count -ne 19) {throw 'delta'}
+            foreach ($name in $pins.Keys) {
+              $file = $suite+$name
+              if ($actual -cnotcontains $file -or
+                  (Read-QGit ls-tree $source -- $file) -cnotmatch '\A100644 blob [0-9a-f]{40}\t' -or
+                  (Read-QGit hash-object --no-filters -- $file) -cne (Read-QGit rev-parse "HEAD:$file") -or
+                  (Get-FileHash -LiteralPath $file).Hash.ToLowerInvariant() -cne $pins[$name]) {throw 'pin'}
+            }
+            $stage = 'TOOLS'
+            $python = Join-Path $env:RUNNER_TOOL_CACHE 'Python/3.13.17/x64/python.exe'
+            $dll = Join-Path $env:RUNNER_TOOL_CACHE 'Python/3.13.17/x64/python313.dll'
+            if ((Get-FileHash -LiteralPath ([Environment]::ProcessPath)).Hash -cne 'D654A4B483453F5DDE56C8529100387E3996023DCE1C4B414156FDC0CC44B734' -or
+                (Get-FileHash -LiteralPath $python).Hash -cne '7C2FC2B303A4EE3CC14CC17B47BC6E8BCA98C78792EDD123B846A560DA44B203' -or
+                (Get-FileHash -LiteralPath $dll).Hash -cne '26026530507A7389E7892CE130E7C1753B32A2DF03EC3721D45AD8C1705D40EB') {throw 'tools'}
+            $stage = 'CONTROLLER'
+            $runner = Join-Path $env:GITHUB_WORKSPACE ($suite+'runner.py')
+            $result = @(& $python -I -B -S $runner 2>&1)
+            if ($LASTEXITCODE -eq 1 -and $result.Count -eq 1 -and $result[0] -is [string] -and
+                $result[0].Length -le 90 -and $result[0] -cmatch '\AHOLD (?:(?:(?:BIND|CREATE_VERIFY|SETTLE|RETIRE) LOCAL|BLANK (?:BROWSER_GETVERSION|CAPTURE|CLOSE|EOF|FENCE|JOIN|NETWORK_ENABLE|NETWORK_SETCACHEDISABLED|PAGE_ENABLE|PAGE_GETFRAMETREE|PERFORMANCE_ENABLE|PERFORMANCE_GETMETRICS|PNG|PREPARE|PRE_DISCOVERY|RECHECK|RENDERED|RUNTIME_EVALUATE|TARGET_ATTACHTOTARGET|TARGET_CLOSETARGET|TARGET_CREATETARGET|TARGET_GETTARGETS|TARGET_SETDISCOVERTARGETS|UNKNOWN|VIEWPORT)) (?:ADMISSION|ALIAS|ANCILLARY|ATTACH|ATTACHED_STATE|ATTACH_ID|ATTRIBUTE_SIZE|BEFORE_RESUME|BIRTH|BITNESS|BLANK_DRIFT|BLANK_TRAFFIC|BOUNDARY|BROWSER_UI|BUDGET|CANCEL|CDP_ERROR|CHANGED|CHILD_IMAGE|CHUNK|CHUNKS|CHUNK_GAP|CLOCK|CLOCK_LOST|CLOCK_REGRESSION|CLOSE_UNKNOWN|CMD_COUNT|CMD_FREE|CMD_NUL|CMD_PARSE|CMD_SIZE|COMMAND|CONFINEMENT|CONTAINMENT|CRC|CREATE_ID|CREATE_STATE|CUSTODY|DEAD_TARGET|DEBUG_PORT|DESCENDANTS|DETACH|DIMENSIONS|DISCONNECT|DISCOVERY_ACK|DOCUMENT|DRIFT|DUPLICATE_KEY|DUPLICATE_ROLE|EARLY_EXIT|EARLY_LIFECYCLE|EARLY_REPLY|EDGE_VERSION|END|ENVELOPE|EOF_RACE|EVENT_LIMIT|EVENT_LOSS|EVENT_SHAPE|EXISTING|EXISTING_ATTACHMENT|EXIT|EXIT_WAIT|EXTRA_HANDLE|EXTRA_TARGET|FEATURE|FENCE|FILE_KEY|FINAL|FINAL_PATH|FIRST_READ_TIMEOUT|FOREIGN_FRAME|FOREIGN_PROFILE|FOREIGN_SESSION|FRAME|FRAME_LENGTH|FRAME_LIMIT|FRAME_TIMEOUT|GAMMA|HANDLE|HANDLES|HASH|HEADER|HOST|IDENTITY|IL|IL_SID|IMAGE|INGRESS|INGRESS_RACE|INHERIT|INHERITED_OBJECT|INITIAL_INVENTORY|INITIAL_INVENTORY_DED|INITIAL_INVENTORY_SHR|INITIAL_INVENTORY_SVC|INSPECTOR_LOSS|INSTALL_DRIFT|INVENTORY|INVENTORY_ATTACHMENT|INVENTORY_DED|INVENTORY_SHR|INVENTORY_SVC|JOB|JOB_EXIT|JOB_FLAGS|JOB_IDS|JOB_SIZE|JOIN|JOIN_TIMEOUT|JSON|LAYOUT|LOADER_REUSE|LOCAL|LOSS|LOST_TARGET|MACHINE|MARK|MODULE|MODULES|MODULE_NAME|NATIVE|NET_ROLE|NONEMPTY|NONFINITE|NOT_BLANK|NOT_OWNED|OPENER_FRAME|OPENER_ID|OWNER|PAGE_CONTEXT|PAGE_PARENT|PAGE_PARENT_FRAME|PARTIAL_EOF|PARTIAL_TIMEOUT|PATH|PEEK|PEEK_TIMEOUT|PHYS|PID|PIPE_END|PIPE_OWNER|PIPE_TYPE|PNG_SIZE|POLICY|POLICY_CONFLICT|POLICY_DRIFT|POLICY_FIELDS|PREEXISTING|PRE_RESUME|PROCESS|PROCESS_LIMIT|PROCESS_LIST|PROFILE|PROFILE_ID|PROFILE_UNUSED|PROTOCOL|PYTHON_PATH|RASTER|READ|READERS|READ_CLOCK|READ_LIMIT|READ_SIZE|READ_TIME|REATTACHED|RENDERER|REPARSE|REPEAT|REPLY|REPLY_ID|REPLY_TIMEOUT|RESUME|RETIRE|RETIRE_END|ROLE|ROOT_CMD|ROOT_PATH|RUNTIME|SAME_TARGET|SANDBOX|SCREENSHOT|SETTLEMENT|SHORT_WRITE|SIGNATURE|SRGB|STALE_PROCESS|START_DRIFT|START_LIMIT|SUBTYPE|SURVIVOR|SUSPENDED_CMD|SWITCH|TARGET_CHANGE|TARGET_FILTER|TARGET_SHAPE|TARGET_TYPE|TARGET_URL|TCP_OBSERVED|TCP_QUERY|TCP_SIZE|THREAD|TIMEOUT|TOKEN|UNCLOSED|UNEXPECTED_EVENT|UNKNOWN|UNOWNED|UNSOLICITED_TARGET|VERSION|VERSION_SIZE|VIEW|VIEWPORT|WIRE_LIMIT|WORKER_DED|WORKER_SHR|WORKER_SVC|WRITE|WRITE_LIMIT|WRITE_TIMEOUT|WRONG_CLOSURE) (?:UNCONFIRMED|UNRESOLVED)|(?:SETUP|PACKAGE|CONSOLE|EDGE|BLANK|ACTIVATE|CLAIM|BIND|NAVIGATE|INITIAL|SNAPSHOT|RESIZE|CAPTURE|BETWEEN|FINAL|VERIFY|RETURN|CLOSE|OBSERVE|CLEANUP) CLEANUP_(?:UNCONFIRMED|UNRESOLVED)|(?:WATCHDOG|RECEIPT) CLEANUP_UNCONFIRMED CONSOLE_CLI_UNCONFIRMED)\z') {
+              Write-Output $result[0]
+              exit 1
+            }
+            if ($LASTEXITCODE -ne 0 -or $result.Count -ne 1 -or $result[0] -isnot [string] -or
+                $result[0] -cne 'PASS EMPTY BLANK HOST ASSETS SSE SNAPSHOT DOM BOTH_PNG CLEAN_19 NO_EXPORT') {throw 'receipt'}
+            Write-Output 'PASS EMPTY BLANK HOST ASSETS SSE SNAPSHOT DOM BOTH_PNG CLEAN_19 NO_EXPORT'
+          } catch { Write-Output "HOLD $stage CLEANUP_UNCONFIRMED CONSOLE_CLI_UNCONFIRMED"; exit 1 }
