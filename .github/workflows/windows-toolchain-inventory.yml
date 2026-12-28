@@ -1,0 +1,80 @@
+name: Windows x64 installed build tools inventory
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: windows-toolchain-inventory-01
+  cancel-in-progress: false
+jobs:
+  inventory:
+    if: >-
+      github.repository_id == '1428503975' &&
+      github.repository == 'AnthonyCOlsen/DatabaseDistributedLedger' &&
+      github.event.repository.private == false &&
+      github.ref == 'refs/heads/main' &&
+      github.run_number == 1 && github.run_attempt == 1
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - name: Read installed tool identities only
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference='Stop'
+          try {
+            if (!$IsWindows -or ![Environment]::Is64BitProcess -or $env:RUNNER_ARCH -cne 'X64' -or
+                $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:GITHUB_RUN_ATTEMPT -cne '1' -or
+                $env:GITHUB_RUN_NUMBER -cne '1' -or $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or
+                $env:GITHUB_REF -cne 'refs/heads/main' -or $env:ImageVersion -cnotmatch '\A[0-9]{8}\.[0-9]{1,6}\.[0-9]{1,6}\z') {throw 'gate'}
+            $ubr=[uint32](Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' UBR)
+            $build=[uint32][Environment]::OSVersion.Version.Build
+            $ps=[version]$PSVersionTable.PSVersion.ToString()
+            Write-Host "WINDOWS_X64 $build.$ubr IMAGE $env:ImageVersion POWERSHELL $ps"
+            function Record([string]$tag,[string]$file) {
+              if (!(Test-Path -LiteralPath $file -PathType Leaf)){Write-Host "$tag MISSING";return}
+              $digest=(Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+              if ($digest -cnotmatch '\A[A-F0-9]{64}\z'){throw 'hash'}
+              Write-Host "$tag $digest"
+            }
+            function Versions([string]$tag,[string]$folder) {
+              if (!(Test-Path -LiteralPath $folder -PathType Container)){Write-Host "$tag MISSING";return}
+              $items=@(Get-ChildItem -LiteralPath $folder -Directory | Sort-Object Name)
+              if ($items.Count -gt 32){throw 'bound'}
+              if (!$items.Count){Write-Host "$tag EMPTY"}
+              foreach ($item in $items) {
+                if ($item.Name -cnotmatch '\A[0-9]{1,5}(\.[0-9]{1,6}){2,3}\z'){Write-Host "$tag UNRECOGNIZED";continue}
+                Write-Host "$tag $($item.Name)"
+                $item.Name
+              }
+            }
+            $pf=$env:ProgramFiles
+            $dot="$pf\dotnet"
+            Record HOST "$dot\dotnet.exe"
+            foreach ($v in Versions SDK "$dot\sdk"){Record "SDK_CLI $v" "$dot\sdk\$v\dotnet.dll"}
+            foreach ($v in Versions FXR "$dot\host\fxr"){Record "HOSTFXR $v" "$dot\host\fxr\$v\hostfxr.dll"}
+            foreach ($v in Versions RUNTIME "$dot\shared\Microsoft.NETCore.App"){
+              if ($v.StartsWith('10.')) {
+                Record "CORECLR $v" "$dot\shared\Microsoft.NETCore.App\$v\coreclr.dll"
+                Record "HOSTPOLICY $v" "$dot\shared\Microsoft.NETCore.App\$v\hostpolicy.dll"
+              }
+            }
+            Record NETHOST_10_0_16 "$dot\packs\Microsoft.NETCore.App.Host.win-x64\10.0.16\runtimes\win-x64\native\nethost.dll"
+            foreach ($vs in '2022','18'){
+              $root="$pf\Microsoft Visual Studio\$vs\Enterprise"
+              Record "VS $vs DEV" "$root\Common7\Tools\VsDevCmd.bat"
+              $tools="$root\VC\Tools\MSVC"
+              foreach ($v in Versions "VS $vs MSVC" $tools){
+                foreach ($tool in 'cl','link','lib','nmake','dumpbin','c1','c1xx','c2'){
+                  $ext=if($tool -in 'c1','c1xx','c2'){'dll'}else{'exe'}
+                  Record "VS $vs $v $tool" "$tools\$v\bin\Hostx64\x64\$tool.$ext"
+                }
+              }
+            }
+            $kit="${env:ProgramFiles(x86)}\Windows Kits\10"
+            foreach ($v in Versions WINSDK "$kit\Include"){
+              Record "WINSDK $v HEADER" "$kit\Include\$v\um\Windows.h"
+              Record "WINSDK $v IMPORT" "$kit\Lib\$v\um\x64\kernel32.lib"
+              Record "WINSDK $v RC" "$kit\bin\$v\x64\rc.exe"
+            }
+            Write-Host 'INVENTORY_COMPLETE_ONLY'
+          } catch {Write-Host 'INVENTORY_INCOMPLETE';exit 1}
