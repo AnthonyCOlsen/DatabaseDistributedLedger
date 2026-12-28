@@ -1,6 +1,11 @@
 using System.Security.Cryptography;
 using UserDimensions.Ledger;
 
+if (args is ["--dashboard-demo", ..])
+{
+    if (!OperatingSystem.IsWindows() || args.Length != 2) return 2;
+    return DashboardDemo.Run(args[1]).GetAwaiter().GetResult();
+}
 if (args is ["--dashboard-connections"]) return Tests.DashboardConnectionChecks();
 if (args is ["--dashboard-stream"]) return Tests.DashboardStream();
 if (args is ["--dashboard-codec"]) return Tests.DashboardCodec();
