@@ -1,0 +1,184 @@
+# One owner dispatch on the exact approved merge. No public image.
+name: Windows x64 Edge private pipe application-root binding diagnostic
+run-name: Edge private application-root binding
+on:
+  workflow_dispatch:
+    inputs:
+      blank:
+        description: Authorize one application-root binding check without browser launch or artifacts
+        type: boolean
+        required: true
+        default: false
+      approved_pr:
+        description: Merged and independently reviewed diagnostic PR number
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  blank:
+    if: >-
+      ${{ github.repository_id == '1428503975' && github.event.repository.private == false && github.repository == 'AnthonyCOlsen/DatabaseDistributedLedger' &&
+          github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+          github.actor_id == '184775404' && github.event.sender.id == 184775404 && github.actor == 'AnthonyCOlsen' && github.triggering_actor == 'AnthonyCOlsen' &&
+          github.run_number == 1 && github.run_attempt == 1 && inputs.blank && inputs.approved_pr != '' }}
+    runs-on: windows-2025
+    timeout-minutes: 5
+    env:
+      W_BASE: '158a07fb9efbb8edbae832a090b2ca46ddc8837b'
+      W_BASE_TREE: '3845b1f4af67d94405bd75b6615015cc324e8bb7'
+      W_SOURCE: 'c29d45ad1484e4fd82e04c561b2886f9ecb0d670'
+      W_SOURCE_TREE: 'f3dd0a7b2b94dec5babedc2d00619c194f14afba'
+      W_RUNNER: 'd6b426f727c972bc9f4efef59740b74dc62d8cdf42401ef6bf700e4efdbc5546'
+      W_PR: ${{ inputs.approved_pr }}
+      W_APPROVE: ${{ inputs.blank }}
+    steps:
+      - name: Require exact owner dispatch and merged diagnostic PR
+        id: check
+        shell: pwsh
+        timeout-minutes: 1
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          try {
+            $repo = 'AnthonyCOlsen/DatabaseDistributedLedger'
+            $flow = '.github/workflows/edge-private-app-root.yml'
+            $owner = 'AnthonyCOlsen'
+            $pwsh = 'D654A4B483453F5DDE56C8529100387E3996023DCE1C4B414156FDC0CC44B734'
+            if (!$IsWindows -or ![Environment]::Is64BitProcess -or
+                (Get-FileHash -LiteralPath ([Environment]::ProcessPath)).Hash -cne $pwsh -or
+                $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or
+                $env:RUNNER_ARCH -cne 'X64' -or $env:ImageOS -cne 'win25-vs2026' -or
+                $env:ImageVersion -cne '20261213.340.1' -or $env:GITHUB_JOB -cne 'blank' -or
+                $env:GITHUB_REPOSITORY -cne $repo -or $env:GITHUB_REF -cne 'refs/heads/main' -or
+                $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or $env:GITHUB_ACTOR -cne $owner -or
+                $env:GITHUB_TRIGGERING_ACTOR -cne $owner -or $env:GITHUB_RUN_NUMBER -cne '1' -or
+                $env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:GITHUB_RUN_ID -cnotmatch '\A[1-9][0-9]{0,18}\z' -or
+                $env:GITHUB_WORKFLOW_REF -cne "$repo/$flow@refs/heads/main" -or
+                $env:GITHUB_WORKFLOW_SHA -cne $env:GITHUB_SHA -or $env:GITHUB_SHA -cnotmatch '\A[0-9a-f]{40}\z' -or
+                $env:W_APPROVE -cne 'true' -or $env:W_PR -cnotmatch '\A[1-9][0-9]{0,8}\z') {throw 'authority'}
+            $event = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json -AsHashtable
+            if ($env:GITHUB_ACTOR_ID -cne '184775404' -or $event.sender.id -ne 184775404 -or $event.repository.id -ne 1428503975 -or
+                $event.inputs.Count -ne 2 -or $event.inputs.blank -isnot [string] -or
+                $event.inputs.blank -cne 'true' -or $event.inputs.approved_pr -isnot [string] -or
+                $event.inputs.approved_pr -cne $env:W_PR -or $event.sender.login -cne $owner -or
+                $event.repository.full_name -cne $repo -or $event.repository.private -isnot [bool] -or
+                $event.repository.private) {throw 'consent'}
+            $record = Invoke-WebRequest -Method Get -Uri "https://api.github.com/repos/$repo/pulls/$env:W_PR" -UserAgent 'UDDL-blank-review' -MaximumRedirection 0 -MaximumRetryCount 0 -TimeoutSec 15
+            if ($record.StatusCode -ne 200) {throw 'lookup'}
+            $pr = [Text.Json.JsonDocument]::Parse([string]$record.Content).RootElement
+            function Field($node,[string]$key) {
+              $v = @($node.EnumerateObject() | Where-Object { $_.Name -ceq $key })
+              if ($v.Count -ne 1) {throw 'field'}
+              return $v[0].Value
+            }
+            $base = Field $pr 'base'
+            $head = Field $pr 'head'
+            $tip = (Field $head 'sha').GetString()
+            if ((Field $pr 'number').GetInt32() -ne [int]$env:W_PR -or
+                !(Field $pr 'merged').GetBoolean() -or (Field $pr 'state').GetString() -cne 'closed' -or
+                (Field (Field $pr 'merged_by') 'login').GetString() -cne $owner -or
+                (Field (Field $pr 'merged_by') 'id').GetInt64() -ne 184775404 -or
+                (Field (Field $base 'repo') 'full_name').GetString() -cne $repo -or
+                (Field (Field $head 'repo') 'full_name').GetString() -cne $repo -or
+                (Field $base 'ref').GetString() -cne 'main' -or
+                (Field $head 'ref').GetString() -cne 'test/edge-app-root-f3dd0a7b' -or
+                (Field $pr 'merge_commit_sha').GetString() -cne $env:GITHUB_SHA -or
+                $tip -cnotmatch '\A[0-9a-f]{40}\z' -or $tip -ceq $env:GITHUB_SHA) {throw 'merge'}
+            $runs = Invoke-WebRequest -Method Get -Uri "https://api.github.com/repos/$repo/actions/workflows/edge-private-app-root.yml/runs?per_page=2" -UserAgent 'UDDL-blank-review' -MaximumRedirection 0 -MaximumRetryCount 0 -TimeoutSec 15
+            if ($runs.StatusCode -ne 200) {throw 'history'}
+            $history = [Text.Json.JsonDocument]::Parse([string]$runs.Content).RootElement
+            $items = Field $history 'workflow_runs'
+            if ((Field $history 'total_count').GetInt64() -ne 1 -or $items.GetArrayLength() -ne 1) {throw 'history'}
+            $current = $items[0]
+            if ((Field $current 'id').GetInt64().ToString() -cne $env:GITHUB_RUN_ID -or
+                (Field $current 'run_number').GetInt64() -ne 1 -or
+                (Field $current 'run_attempt').GetInt64() -ne 1 -or
+                (Field $current 'event').GetString() -cne 'workflow_dispatch' -or
+                (Field $current 'path').GetString() -cne $flow -or
+                (Field $current 'head_branch').GetString() -cne 'main' -or
+                (Field $current 'head_sha').GetString() -cne $env:GITHUB_SHA -or
+                (Field (Field $current 'actor') 'login').GetString() -cne $owner -or
+                (Field (Field $current 'actor') 'id').GetInt64() -ne 184775404 -or
+                (Field (Field $current 'triggering_actor') 'id').GetInt64() -ne 184775404 -or
+                (Field (Field $current 'triggering_actor') 'login').GetString() -cne $owner) {throw 'fresh'}
+            "tip=$tip" >> $env:GITHUB_OUTPUT
+            "merge=$env:GITHUB_SHA" >> $env:GITHUB_OUTPUT
+          } catch { Write-Output 'HOLD AUTHORITY UNKNOWN'; exit 1 }
+      - name: Checkout the sole approved merge
+        if: success() && steps.check.outputs.merge == github.sha && steps.check.outputs.tip != ''
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prove source and tools then require separate binding and cleanup receipts
+        if: success() && steps.check.outputs.merge == github.sha && steps.check.outputs.tip != ''
+        shell: pwsh
+        timeout-minutes: 2
+        env:
+          W_MERGE: ${{ steps.check.outputs.merge }}
+          W_HEAD: ${{ steps.check.outputs.tip }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $stage = 'SOURCE'
+          try {
+            $suite = 'tests/DeveloperTests/edge-private-app-root/'
+            $flow = '.github/workflows/edge-private-app-root.yml'
+            $base,$source,$head,$merge = $env:W_BASE,$env:W_SOURCE,$env:W_HEAD,$env:W_MERGE
+            $git = (Get-Command git.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+            function Read-QGit {
+              $result = @(& $git --no-replace-objects @args 2>&1)
+              if ($LASTEXITCODE -ne 0 -or $result.Count -ne 1 -or $result[0] -isnot [string]) {throw 'git'}
+              return $result[0]
+            }
+            if ($merge -cne $env:GITHUB_SHA -or (Read-QGit rev-parse HEAD) -cne $merge -or
+                (Read-QGit show -s '--format=%P' $merge) -cne "$base $head" -or
+                (Read-QGit show -s '--format=%P' $head) -cne $source -or
+                (Read-QGit show -s '--format=%P' $source) -cne $base -or
+                (Read-QGit rev-parse "$base^{tree}") -cne $env:W_BASE_TREE -or
+                (Read-QGit rev-parse "$source^{tree}") -cne $env:W_SOURCE_TREE -or
+                (Read-QGit rev-parse "$merge^{tree}") -cne (Read-QGit rev-parse "$head^{tree}") -or
+                (Read-QGit diff --no-renames --name-only $source $head --) -cne $flow -or
+                (Read-QGit ls-tree $head -- $flow) -cnotmatch '\A100644 blob [0-9a-f]{40}\t' -or
+                (Read-QGit hash-object --no-filters -- $flow) -cne (Read-QGit rev-parse "HEAD:$flow")) {throw 'ancestry'}
+            $pins = @{
+              'edge_proof.py' = '6c096be360a1b07cd1014e21a2c518fc337ee4888e837629695976958cabe725'
+              'win_owner.py' = 'b896874833749d2ad5558ac215e9e8ec6d1efe24fd794985f400e9e19ecf59fb'
+              'edge_trust.py' = '0499962413abd43aa30ed90cca050e5ae8f2cf347176f8ebf43287e3a587f76c'
+              'runner.py' = $env:W_RUNNER
+            }
+            $actual = @(& $git --no-replace-objects diff --no-renames --name-only $base $source -- 2>&1)
+            if ($LASTEXITCODE -ne 0 -or $actual.Count -ne 4) {throw 'delta'}
+            foreach ($name in $pins.Keys) {
+              $file = $suite+$name
+              if ($actual -cnotcontains $file -or
+                  (Read-QGit ls-tree $source -- $file) -cnotmatch '\A100644 blob [0-9a-f]{40}\t' -or
+                  (Read-QGit hash-object --no-filters -- $file) -cne (Read-QGit rev-parse "HEAD:$file") -or
+                  (Get-FileHash -LiteralPath $file).Hash.ToLowerInvariant() -cne $pins[$name]) {throw 'pin'}
+            }
+            $stage = 'TOOLS'
+            $python = Join-Path $env:RUNNER_TOOL_CACHE 'Python/3.13.17/x64/python.exe'
+            $dll = Join-Path $env:RUNNER_TOOL_CACHE 'Python/3.13.17/x64/python313.dll'
+            if ((Get-FileHash -LiteralPath ([Environment]::ProcessPath)).Hash -cne 'D654A4B483453F5DDE56C8529100387E3996023DCE1C4B414156FDC0CC44B734' -or
+                (Get-FileHash -LiteralPath $python).Hash -cne '7C2FC2B303A4EE3CC14CC17B47BC6E8BCA98C78792EDD123B846A560DA44B203' -or
+                (Get-FileHash -LiteralPath $dll).Hash -cne '26026530507A7389E7892CE130E7C1753B32A2DF03EC3721D45AD8C1705D40EB') {throw 'tools'}
+            $stage = 'CONTROLLER'
+            $runner = Join-Path $env:GITHUB_WORKSPACE ($suite+'runner.py')
+            $result = @(& $python -I -B -S $runner 2>&1)
+            if ($LASTEXITCODE -eq 1 -and $result.Count -eq 1 -and $result[0] -is [string] -and
+                $result[0] -cmatch '\AHOLD (?:BIND (?:(?:ADMISSION|TICKET|PINS|EXE_LOCK|DLL_LOCK|POLICY|EDGE_SCAN|EXISTING|PROFILE|JOB|PIPE|PIPE_TYPE|INHERIT|PLAN|DEADLINE|UNKNOWN) UNCONFIRMED|(?:ADMISSION|EXE_LOCK|DLL_LOCK|EXISTING|PROFILE|JOB|PIPE|PIPE_TYPE|INHERIT|PLAN|DEADLINE) RELEASED|RELEASE UNCONFIRMED|(?:EXE_PUBLISHER|DLL_PUBLISHER) (?:(?:ABI|API|SETUP) TRUST_NOT_STARTED|(?:VERIFY_CALL|VERIFY_RESULT|STATE|PROVIDER|SIGNER|CHAIN_COUNT|CHAIN_ERROR|CHAIN_CONTEXT|ROOT_API|ROOT_UNTRUSTED|ROOT_OTHER|LEAF|LEAF_CONTEXT|CN|ORG) TRUST_(?:CLOSED|UNCONFIRMED)|CLOSE TRUST_UNCONFIRMED) OWNED_(?:RELEASED|UNCONFIRMED))|(?:CONTROLLER|WATCHDOG|RECEIPT) UNKNOWN)\z') {
+              Write-Output $result[0]
+              exit 1
+            }
+            if ($LASTEXITCODE -ne 0 -or $result.Count -ne 2 -or $result[0] -isnot [string] -or
+                $result[1] -isnot [string] -or $result[0] -cne 'BIND VERIFIED NO_BROWSER' -or
+                $result[1] -cne 'CLEAN BOTH_TRUST_CLOSED OWNED_HANDLES_CLOSED EMPTY_DIRECTORIES_RETIRED') {throw 'receipt'}
+            Write-Output 'BIND VERIFIED NO_BROWSER'
+            Write-Output 'CLEAN BOTH_TRUST_CLOSED OWNED_HANDLES_CLOSED EMPTY_DIRECTORIES_RETIRED'
+          } catch { Write-Output "HOLD $stage UNKNOWN"; exit 1 }
