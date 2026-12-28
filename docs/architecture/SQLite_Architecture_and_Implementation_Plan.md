@@ -141,6 +141,16 @@ The SHA3-256 is published on the [official SQLite download page](https://www.sql
 - **Native library loading:** ensure the .NET provider loads the customized SQLite library, not a bundled stock SQLite. Identify loaded native module and version during diagnostics/tests. Preserve existing SQLite C API signatures and normal client SQL interface as the intended product interface.
 - **WAL and backups:** begin by testing WAL with `synchronous=FULL`; use SQLite-supported backup/recovery mechanisms. Treat the database and its associated WAL, shared memory and rollback journals as one recovery set. Resolve file-backed companions under the [database support directory](#111-per-database-file-layout). Do not delete the main `.DLDB` independently of active SQLite connections and their recovery files.
 
+### Managed database filenames
+
+Every managed main database filename must have a nonempty stem followed by the exact uppercase ASCII suffix `.DLDB` on every platform. Check the final five characters before any case folding. `sales.2026.DLDB` is valid as a name. Refuse `sales.2026.dldb` and `sales.2026.DlDb`. Preserve the stem, including earlier dots and its case. The adjacent support directory takes that stem. This excludes extension variants of one stem. It does not require stems to be uppercase or make them unique regardless of case. For example, a case-sensitive directory, including one on NTFS, can distinguish `Sales.DLDB` from `sales.DLDB`. Preserve the original spelling and existing UDDL rules for comparing paths, rejecting aliases and identifying the physical target.
+
+Validate the supplied filename for registration, creation, native open, projection and recovery. For an existing file, use the existing physical target checks to verify the exact uppercase suffix on its stored filename. Check only that entry, without scanning unrelated files. On a case-insensitive volume, a request for `ABC.DLDB` can resolve to `ABC.dldb`. Refuse that entry even when the caller used uppercase. Also refuse a lowercase request that resolves to an uppercase file. If the spelling or binding cannot be established, fail closed. Never treat a conflicting entry as proof of a missing database or permission to create a replacement. A genuinely absent conforming target still follows the existing setup or known-path recovery rules.
+
+Refuse a nonconforming target without changing it, silently correcting its name or falling back to ordinary SQLite. Any rename or migration is an explicit operator task with affected access stopped. Preserve the original identity, signed history, registration, support directory and associated recovery files as a consistent set. Resolve conflicts before reopening. This rule changes neither the required UDDL header nor the Ledger ID, authentication, write authority or private staging and companion naming rules.
+
+**Qualification status.** The naming rule is approved. Source review continues. Dedicated execution tests for this change are deferred. Existing results do not establish enforcement.
+
 ## 3. Logical components and trust boundaries
 
 | Component | Responsibility | May update official `.DLDB`? |
