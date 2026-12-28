@@ -1,0 +1,172 @@
+name: Windows x64 installed Edge identity inventory
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: windows-edge-identity-01
+  cancel-in-progress: false
+jobs:
+  inventory:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository_id == '1428503975' &&
+      github.repository == 'AnthonyCOlsen/DatabaseDistributedLedger' &&
+      github.event.repository.private == false &&
+      github.ref == 'refs/heads/main' &&
+      github.actor == 'AnthonyCOlsen' && github.actor_id == '184775404' &&
+      github.triggering_actor == 'AnthonyCOlsen' &&
+      github.event.sender.login == 'AnthonyCOlsen' && github.event.sender.id == 184775404 &&
+      github.run_number == 1 && github.run_attempt == 1
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - name: Read installed Edge file identities only
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -File {0}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          try {
+            if (!$IsWindows -or ![Environment]::Is64BitProcess -or
+                $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_ARCH -cne 'X64' -or
+                $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or
+                $env:GITHUB_REPOSITORY_ID -cne '1428503975' -or
+                $env:GITHUB_REPOSITORY -cne 'AnthonyCOlsen/DatabaseDistributedLedger' -or
+                $env:GITHUB_REF -cne 'refs/heads/main' -or $env:GITHUB_ACTOR -cne 'AnthonyCOlsen' -or
+                $env:GITHUB_ACTOR_ID -cne '184775404' -or $env:GITHUB_TRIGGERING_ACTOR -cne 'AnthonyCOlsen' -or
+                $env:GITHUB_RUN_NUMBER -cne '1' -or $env:GITHUB_RUN_ATTEMPT -cne '1' -or
+                $env:GITHUB_SHA -cnotmatch '\A[0-9a-f]{40}\z' -or
+                $env:GITHUB_WORKFLOW_REF -cne 'AnthonyCOlsen/DatabaseDistributedLedger/.github/workflows/windows-edge-identity.yml@refs/heads/main' -or
+                $env:GITHUB_WORKFLOW_SHA -cne $env:GITHUB_SHA -or
+                $env:ImageOS -cnotin @('win25','win25-vs2026') -or
+                $env:ImageVersion -cnotmatch '\A[0-9]{8}\.[0-9]{1,6}\.[0-9]{1,6}\z') {throw 'gate'}
+            $definition = @'
+          #pragma warning disable SYSLIB0057
+          using System;
+          using System.Runtime.InteropServices;
+          using System.Security.Cryptography.X509Certificates;
+          public static class InventoryTrust {
+            [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+            struct FileInfoW {
+              public uint size;
+              [MarshalAs(UnmanagedType.LPWStr)] public string path;
+              public IntPtr handle, subject;
+            }
+            [StructLayout(LayoutKind.Sequential)]
+            struct Data {
+              public uint size;
+              public IntPtr callback, client;
+              public uint ui, revocation, choice;
+              public IntPtr file;
+              public uint action;
+              public IntPtr state, url;
+              public uint flags, context;
+              public IntPtr settings;
+            }
+            [StructLayout(LayoutKind.Sequential)]
+            struct CertPrefix { public uint size; public IntPtr cert; }
+            [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+            [DllImport("wintrust.dll", ExactSpelling=true)]
+            static extern int WinVerifyTrust(IntPtr hwnd, ref Guid action, ref Data data);
+            [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+            [DllImport("wintrust.dll", ExactSpelling=true)]
+            static extern IntPtr WTHelperProvDataFromStateData(IntPtr state);
+            [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+            [DllImport("wintrust.dll", ExactSpelling=true)]
+            static extern IntPtr WTHelperGetProvSignerFromChain(IntPtr provider, uint index, int counter, uint counterIndex);
+            [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+            [DllImport("wintrust.dll", ExactSpelling=true)]
+            static extern IntPtr WTHelperGetProvCertFromChain(IntPtr signer, uint index);
+            public static string Status(string path, IntPtr handle) {
+              var id = new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
+              var f = new FileInfoW {size=(uint)Marshal.SizeOf<FileInfoW>(), path=path, handle=handle};
+              var data = new Data {size=(uint)Marshal.SizeOf<Data>(), ui=2, revocation=1,
+                                   choice=1, action=1, flags=0x1000};
+              if (IntPtr.Size!=8 || data.size!=88 || f.size!=32) throw new InvalidOperationException();
+              var mem = Marshal.AllocHGlobal((int)f.size);
+              try {
+                Marshal.StructureToPtr(f,mem,false);
+                try {
+                  data.file=mem;
+                  try {
+                    if (WinVerifyTrust(new IntPtr(-1),ref id,ref data)!=0 || data.state==IntPtr.Zero)
+                      return "UNCONFIRMED";
+                    var p=WTHelperProvDataFromStateData(data.state);
+                    if (p==IntPtr.Zero) return "UNCONFIRMED";
+                    var s=WTHelperGetProvSignerFromChain(p,0,0,0);
+                    if (s==IntPtr.Zero) return "UNCONFIRMED";
+                    var c=WTHelperGetProvCertFromChain(s,0);
+                    if (c==IntPtr.Zero) return "UNCONFIRMED";
+                    var leaf=Marshal.PtrToStructure<CertPrefix>(c);
+                    if (leaf.size<16 || leaf.cert==IntPtr.Zero) return "UNCONFIRMED";
+                    using (var cert=new X509Certificate2(leaf.cert)) {
+                      return String.Equals(cert.GetNameInfo(X509NameType.SimpleName,false),
+                                           "Microsoft Corporation",StringComparison.Ordinal)
+                               ? "CACHE_VALID_MS_NAME" : "CACHE_VALID_OTHER_NAME";
+                    }
+                  } finally {
+                    data.action=2;
+                    if (WinVerifyTrust(new IntPtr(-1),ref id,ref data)!=0) throw new InvalidOperationException();
+                  }
+                } finally { Marshal.DestroyStructure<FileInfoW>(mem); }
+              } finally { Marshal.FreeHGlobal(mem); }
+            }
+          }
+          '@
+          Add-Type -TypeDefinition $definition -WarningAction SilentlyContinue -ErrorAction Stop
+          function Assert-LocalItem([string]$path,[bool]$directory) {
+              $info = Get-Item -LiteralPath $path -Force
+              if ($info.PSIsContainer -ne $directory -or
+                  ($info.Attributes -band [IO.FileAttributes]::ReparsePoint)) {throw 'type'}
+            }
+            function Read-ImageIdentity([string]$path) {
+              Assert-LocalItem $path $false
+              $file = [IO.File]::Open($path,'Open','Read','Read')
+              try {
+                if ($file.Length -lt 512 -or $file.Length -gt 1GB) {throw 'size'}
+                $reader = [IO.BinaryReader]::new($file)
+                if ($reader.ReadUInt16() -ne 0x5A4D) {throw 'dos'}
+                $file.Position = 60
+                $offset = $reader.ReadUInt32()
+                if ($offset -lt 64 -or $offset -gt $file.Length - 26) {throw 'offset'}
+                $file.Position = $offset
+                if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) {throw 'pe'}
+                $file.Position = $offset + 24
+                if ($reader.ReadUInt16() -ne 0x20B) {throw 'width'}
+                $v = [Diagnostics.FileVersionInfo]::GetVersionInfo($path)
+                $version = ([version]::new($v.FileMajorPart,$v.FileMinorPart,$v.FileBuildPart,$v.FilePrivatePart)).ToString()
+                if ($v.FileMajorPart -lt 1 -or $version -cnotmatch '\A[0-9]{1,5}(\.[0-9]{1,5}){3}\z') {throw 'version'}
+                $file.Position = 0
+                $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($file))
+                if ($hash -cnotmatch '\A[A-F0-9]{64}\z') {throw 'hash'}
+                $status = [InventoryTrust]::Status($path,$file.SafeFileHandle.DangerousGetHandle())
+                if ($status -cnotin @('CACHE_VALID_MS_NAME','CACHE_VALID_OTHER_NAME','UNCONFIRMED')) {throw 'trust'}
+                return @{ Version=$version; Digest=$hash; Status=$status }
+              } finally { $file.Dispose() }
+            }
+            $roots = @()
+            foreach ($folder in 'C:\Program Files (x86)','C:\Program Files') {
+              $root = $folder
+              Assert-LocalItem $root $true
+              foreach ($part in 'Microsoft','Edge','Application') {
+                $root = [IO.Path]::Combine($root,$part)
+                if (!(Test-Path -LiteralPath $root)) {break}
+                Assert-LocalItem $root $true
+              }
+              if ($root -ceq "$folder\Microsoft\Edge\Application" -and
+                  (Test-Path -LiteralPath "$root\msedge.exe")) { $roots += $root }
+            }
+            if ($roots.Count -ne 1) {throw 'layout'}
+            $base = $roots[0]
+            $exe = Read-ImageIdentity "$base\msedge.exe"
+            $dir = "$base\$($exe.Version)"
+            Assert-LocalItem $dir $true
+            $dll = Read-ImageIdentity "$dir\msedge.dll"
+            $again = Read-ImageIdentity "$base\msedge.exe"
+            if ($exe.Version -cne $dll.Version -or $exe.Digest -cne $again.Digest -or
+                $exe.Version -cne $again.Version -or $exe.Status -cne $again.Status) {throw 'drift'}
+            Write-Host "IMAGE_X64 $env:ImageOS $env:ImageVersion"
+            Write-Host "EDGE_EXE_X64 $($exe.Version) $($exe.Digest) $($exe.Status)"
+            Write-Host "EDGE_DLL_X64 $($dll.Version) $($dll.Digest) $($dll.Status)"
+            if ($exe.Status -cne 'CACHE_VALID_MS_NAME' -or $dll.Status -cne 'CACHE_VALID_MS_NAME') {throw 'signer'}
+            Write-Host 'EDGE_INVENTORY_ONLY'
+          } catch { Write-Host 'EDGE_INVENTORY_INCOMPLETE'; exit 1 }
