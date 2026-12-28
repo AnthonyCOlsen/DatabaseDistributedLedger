@@ -25,6 +25,8 @@ replay or peer synchronization. A separate host remains a future option.
 
 ## Routing and independent queries
 
+Apply the [managed database filename rules](SQLite_Architecture_and_Implementation_Plan.md#managed-database-filenames) to the standalone adapter and the embedded server. Require the exact uppercase `.DLDB` suffix on the bound database path, including the existing file's actual name. Reject a mismatch without rewriting the path or substituting a similarly named target.
+
 Discover registered databases as they become available. Each query explicitly
 selects a physical registration. A filename, Ledger ID or shared signing
 identity alone cannot distinguish copies. Resolve the selection against the

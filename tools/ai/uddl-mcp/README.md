@@ -6,6 +6,8 @@ change clients' settings. Run only as the ordinary authorized application user
 with a trusted package and a trusted local MCP client. A query can read all
 accessible main tables. Do not send results to an external model without approval.
 
+Set `UDDL_DATABASE` to the absolute path of a managed file whose name ends in the exact uppercase `.DLDB`, including on Windows. Check the file's actual spelling before use. The adapter requires this suffix in the configured path. See the [managed database filename rules](../../../docs/architecture/SQLite_Architecture_and_Implementation_Plan.md#managed-database-filenames) for existing files with other spellings.
+
 For the planned multi-client, multi-database service, see the
 [Step 4 MCP and telemetry design](../../../docs/architecture/UDDL_STEP4_MCP_AND_TELEMETRY.md).
 
