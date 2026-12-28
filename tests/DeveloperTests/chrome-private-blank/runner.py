@@ -10,15 +10,15 @@ import threading
 import time
 
 REPO = "AnthonyCOlsen/DatabaseDistributedLedger"
-FLOW = ".github/workflows/chrome-blank-hangouts.yml"
+FLOW = ".github/workflows/chrome-blank-glic.yml"
 SUITE = "tests/DeveloperTests/chrome-private-blank"
 OWNER = "AnthonyCOlsen"
-BASE = "7c568b1e4800f0628d12164d91e2da2f9edef37d"
-BASE_TREE = "f50d5b2a87c29dbabc1a542a32919095f06a3ac9"
+BASE = "1bf3943fc15fa261bea59ae50d671464dd70afce"
+BASE_TREE = "a239ac034708b010fd6a7e5750f71fdea56d70a4"
 PINS = {
     "blank_check.py": "8566fb406a0d12c89c761ad3b73f3db233a79e724afa6f8e49da074d6627606c",
     "pipe_channel.py": "809af64efd9dc12beb76faef42352418807134f4ec12882df24be766aba6cb04",
-    "pipe_proof.py": "5bb76c85e45ccd26bbe2f34f863a585a2eb901ee5612c1f589b3d464a7614cf4",
+    "pipe_proof.py": "7b4120778763b1f92dabea2037baf3aab677a5dd86e9d3d19baab90c743efdab",
     "win_owner.py": "9cb4169cb643fffdb3e5810db85ec1e57b34d5752fd69ea2e6e33ea3bb69a84d",
 }
 PASS = (b"BLANK PNG VERIFIED\n"
