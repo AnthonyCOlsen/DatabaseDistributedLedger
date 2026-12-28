@@ -1,0 +1,313 @@
+name: MCP25 isolated reader build diagnostic
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Reviewed one-use public comparison identifier
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: mcp25-isolation-single-attempt
+  cancel-in-progress: false
+jobs:
+  inventory:
+    if: >-
+      github.repository_id == '1428503975' &&
+      github.repository == 'AnthonyCOlsen/DatabaseDistributedLedger' &&
+      github.event.repository.private == false &&
+      github.ref == 'refs/heads/main' &&
+      github.run_number == 1 && github.run_attempt == 1
+    runs-on: windows-2025
+    timeout-minutes: 25
+    env:
+      # Existing immutable public specimen.
+      SPECIMEN: 65b540a576142d123c68d7c6c32b121a0c5fe7ba
+      EXPECTED: MCP25-EFC94E86B23D4097839F56228C3A4A0D
+      GENERATORS: APPROVED_BUILD_TOOLS_ONLY
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE: 'true'
+      DOTNET_NOLOGO: '1'
+    steps:
+      - name: Require preapproved attempt
+        shell: pwsh
+        env:
+          RELEASE_ID: ${{ inputs.release }}
+        run: |
+          if ($env:SPECIMEN -cnotmatch '^[a-f0-9]{40}$' -or
+              $env:EXPECTED -cnotmatch '^MCP25-[A-F0-9]{32}$' -or
+              $env:GENERATORS -cne 'APPROVED_BUILD_TOOLS_ONLY' -or
+              -not [string]::Equals($env:RELEASE_ID,$env:EXPECTED,[StringComparison]::Ordinal) -or
+              $env:GITHUB_RUN_NUMBER -cne '1' -or $env:GITHUB_RUN_ATTEMPT -cne '1' -or
+              $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {throw 'HOLD'}
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ env.SPECIMEN }}
+          persist-credentials: false
+          fetch-depth: 1
+          show-progress: false
+      - name: Verify detached source and compare without launching payloads
+        id: comparison
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if ((git rev-parse HEAD) -cne $env:SPECIMEN -or
+              (git rev-parse 'HEAD^{tree}') -cne '84d9ae4fa43ee3336eb0cdb52f2250d11afefb31') {throw 'HOLD SOURCE'}
+          # Materialize the exact bytes, independent of runner autocrlf.
+          $env:SOURCE_A="$env:RUNNER_TEMP\mcp25-source-A"
+          $env:SOURCE_B="$env:RUNNER_TEMP\mcp25-source-B"
+          foreach($tmp in $env:SOURCE_A,$env:SOURCE_B){
+            if(Test-Path $tmp){throw 'HOLD REUSE'}
+            New-Item -ItemType Directory -Path $tmp|Out-Null
+            $prefix=$tmp.Replace('\','/')+'/'
+            git -c core.autocrlf=false checkout-index --all --prefix=$prefix *> $null
+            if($LASTEXITCODE){throw 'HOLD INPUTS'}
+            git -c core.autocrlf=false --work-tree=$tmp diff --quiet --no-ext-diff HEAD -- *> $null
+            if($LASTEXITCODE){throw 'HOLD MATERIALIZATION'}
+          }
+          Set-Location $env:SOURCE_A
+          function Read-Pinned($file,$pin){
+            if((Get-FileHash -LiteralPath $file).Hash -cne $pin){throw 'HOLD SOURCE'}
+            [IO.File]::ReadAllText($file)
+          }
+          function Once($s,$token,$replacement){
+            if($s.IndexOf($token,[StringComparison]::Ordinal) -lt 0 -or $s.IndexOf($token,[StringComparison]::Ordinal) -ne $s.LastIndexOf($token,[StringComparison]::Ordinal)){throw 'HOLD SOURCE'}
+            $s.Replace($token,$replacement)
+          }
+          function Prepare-Pair($folder){
+            $cmd=Read-Pinned "$folder\build\native.cmd" 'B6B940D6501BF443E04818D6737F939A31DA66DBE615F968FEF13BFEDA6EF3E4'
+            $link='link.exe /NODEFAULTLIB:msvcrt /DEBUG /NOLOGO /MACHINE:x64 /DLL /DEF:sqlite3.def'
+            $check=@'
+          if exist sqlite3.pdb (
+           echo PRELINK_PDB_PRESENT
+           exit /b 78
+          )
+          echo PRELINK_PDB_ABSENT
+          '@
+            Once $cmd $link ($check+[Environment]::NewLine+$link)
+          }
+          function Prepare-Isolation($folder){
+            $s=Read-Pinned "$folder\compare.ps1" '27CBBCF0D298A9DE46A23E2AC72DD2D5266D40C07FE80D812CDE07C86670EDE9'
+            $s=Once $s '$f=$PSScriptRoot' '$f="$src\tests\DeveloperTests\mcp-hosted"'
+            $gen=@'
+            $g="$b\generation"
+            Require (!(Test-Path $g))
+            New-Item -ItemType Directory -Path $g|Out-Null
+            Push-Location $g
+            try{
+              Native generate
+              $present=[int](Test-Path -LiteralPath "$g\sqlite3.pdb")
+              Write-Host "GENERATOR_PDB $present"
+              foreach($name in 'sqlite3.h','sqlite3.def','sqlite3.c'){
+                $file=Get-Item -LiteralPath "$g\$name"
+                Require (!$file.PSIsContainer -and !($file.Attributes -band [IO.FileAttributes]::ReparsePoint))
+              }
+              Require ((SHA sqlite3.h) -ceq 'D247F3B57CA2EAFDEAF8DED8A696E448B2B02EFF691BEC78C7D0547A2A43C52A')
+              Require ((SHA sqlite3.def) -ceq '75E5904C3B5A0FA29126F599DCE539070A3EF292ACCE5DB94D42AEFBBDDA914E')
+              Require ((SHA sqlite3.c) -ceq '17FF4795C22BCAC801CF28EAB8942EC81401662F09FEA8B8ED7AF2643A65A45B')
+              Require (@(Get-ChildItem -Force -LiteralPath $ordinary).Count -eq 1 -and (Test-Path "$ordinary\projector.def"))
+              foreach($name in 'sqlite3.h','sqlite3.def','sqlite3.c'){
+                [IO.File]::Copy("$g\$name","$ordinary\$name",$false)
+              }
+            }finally{Pop-Location}
+          '@
+            $s=Once $s '  Native generate' $gen
+            $pair=@'
+            if($mode -ceq 'pair'){
+              $job="$v\pair.cmd"
+              Require (!(Test-Path $job))
+              [IO.File]::WriteAllText($job,(Prepare-Pair $f),[Text.Encoding]::ASCII)
+              & $job pair *> "$v\pair.log"
+              $status=$LASTEXITCODE
+              $markers=@(Get-Content "$v\pair.log"|Where-Object {$_ -cmatch '\APRELINK_PDB_(ABSENT|PRESENT)\z'})
+              Require ($markers.Count -eq 1)
+              if($markers[0] -cne 'PRELINK_PDB_ABSENT'){Write-Host 'PRELINK_PDB_PRESENT';throw 'HOLD'}
+              Write-Host 'PRELINK_PDB_ABSENT'
+              Require ($status -eq 0)
+            }else{
+              & "$f\build\native.cmd" $mode *> "$v\$mode.log"
+            }
+          '@
+            Once $s '  & "$f\build\native.cmd" $mode *> "$v\$mode.log"' $pair
+          }
+          $adapter=Prepare-Isolation "$env:SOURCE_A\tests\DeveloperTests\mcp-hosted"
+          & ([scriptblock]::Create($adapter))
+      - name: Inspect retained ordinary reader bytes only
+        if: failure() && steps.comparison.outcome == 'failure'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          Set-StrictMode -Version Latest
+          function Guard([bool]$ok){if(!$ok){throw 'HOLD'}}
+          function Digest([byte[]]$bytes){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))}
+          function Raw([string]$path){
+            $item=Get-Item -LiteralPath $path
+            Guard (!$item.PSIsContainer -and !($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $item.Length -gt 0 -and $item.Length -le 67108864)
+            return ,([IO.File]::ReadAllBytes($path))
+          }
+          function Slice([byte[]]$bytes,[int]$offset,[int]$length){
+            Guard ($offset -ge 0 -and $length -gt 0 -and $offset -le $bytes.Length-$length)
+            $part=[byte[]]::new($length)
+            [Array]::Copy($bytes,$offset,$part,0,$length)
+            Digest $part
+          }
+          function Measure-Coff([byte[]]$bytes){
+            Guard ($bytes.Length -ge 60 -and [BitConverter]::ToUInt16($bytes,0) -eq 0x8664 -and [BitConverter]::ToUInt16($bytes,16) -eq 0)
+            $count=[BitConverter]::ToUInt16($bytes,2)
+            $end=20+40*$count
+            Guard ($count -gt 0 -and $count -le 512 -and $end -le $bytes.Length)
+            $groups=[ordered]@{}
+            foreach($k in 'CODE','DEBUG_S','DEBUG_T','OTHER','SYMBOLS','LINES','RECORDS','RELOC'){
+              $groups[$k]=[Collections.Generic.List[string]]::new()
+            }
+            for($i=0;$i -lt $count;$i++){
+              $p=20+40*$i
+              $name=[Text.Encoding]::ASCII.GetString($bytes,$p,8).TrimEnd([char]0)
+              $n=[long][BitConverter]::ToUInt32($bytes,$p+16)
+              $a=[long][BitConverter]::ToUInt32($bytes,$p+20)
+              $rel=[long][BitConverter]::ToUInt32($bytes,$p+24)
+              $num=[BitConverter]::ToUInt16($bytes,$p+32)
+              if($num){
+                Guard ($num -lt 65535 -and $rel -ge $end)
+                $groups.RELOC.Add((Slice $bytes $rel ($num*10)))
+              }
+              if(!$n -or (!$a -and $name -ceq '.bss')){continue}
+              Guard ($a -ge $end -and $a+$n -le $bytes.Length)
+              $key=if($name -ceq '.debug$S'){'DEBUG_S'}elseif($name -ceq '.debug$T'){'DEBUG_T'}elseif($name.StartsWith('.text',[StringComparison]::Ordinal)){'CODE'}else{'OTHER'}
+              $groups[$key].Add((Slice $bytes $a $n))
+              if($key -cne 'DEBUG_S'){continue}
+              Guard ($n -ge 4 -and [BitConverter]::ToUInt32($bytes,$a) -eq 4)
+              $stop=$a+$n
+              $a+=4
+              while($a -lt $stop){
+                Guard ($a+8 -le $stop)
+                $kind=[BitConverter]::ToUInt32($bytes,$a)
+                $size=[long][BitConverter]::ToUInt32($bytes,$a+4)
+                Guard ($size -le $stop-$a-8)
+                $group=if($kind -eq 241){'SYMBOLS'}elseif($kind -eq 242){'LINES'}else{'RECORDS'}
+                Guard ($groups[$group].Count -lt 32768)
+                $groups[$group].Add((Slice $bytes $a (8+$size)))
+                $a+=8+$size+((4-$size%4)%4)
+              }
+              Guard ($a -eq $stop)
+            }
+            Guard ($groups.CODE.Count -and $groups.SYMBOLS.Count)
+            $result=[ordered]@{COFF_TABLE=Slice $bytes 0 $end}
+            foreach($k in $groups.Keys){$result['COFF_'+$k]=Digest ([Text.Encoding]::ASCII.GetBytes(($groups[$k] -join '')))}
+            $result
+          }
+          function Inspect-Ordinary($root,$src){
+            $dir="$root\ordinary"
+            $native="$src\tests\DeveloperTests\mcp-hosted\build"
+            $rows=@([Text.Encoding]::UTF8.GetString((Raw "$root\review\inventory.json")).TrimStart([char]65279)|ConvertFrom-Json)
+            Guard ($rows.Count -eq 81)
+            $row=$rows[72]
+            Guard ($row.Set -ceq 'NORTH' -and $row.Index -eq 28 -and $row.Path -ceq 'writer\sqlite3.dll')
+            $dll=Raw "$dir\sqlite3.dll"
+            $out=[ordered]@{DLL=Digest $dll}
+            $out.STAGED=Digest (Raw "$root\inputs\north\stage\writer\sqlite3.dll")
+            Guard ($out.DLL -ceq $row.Digest -and $out.DLL -ceq $out.STAGED)
+            $obj=Raw "$dir\reader.obj"
+            $out.OBJ=Digest $obj
+            $details=Measure-Coff $obj
+            foreach($key in $details.Keys){$out[$key]=$details[$key]}
+            foreach($ext in 'c','h','def'){$out['SQLITE_'+$ext.ToUpperInvariant()]=Digest (Raw "$dir\sqlite3.$ext")}
+            $rsp=Raw "$dir\common.rsp"
+            $ascii=[Text.Encoding]::ASCII
+            $text=$ascii.GetString($rsp)
+            Guard ((Digest $ascii.GetBytes($text)) -ceq (Digest $rsp) -and $text.Contains($src))
+            $out.RSP=Digest $ascii.GetBytes($text.Replace($src,'%GITHUB_WORKSPACE%'))
+            $cmd=$ascii.GetString((Raw "$native\native.cmd"))
+            $lines=@($cmd -split '\r?\n'|Where-Object {$_ -cmatch '^(set "(CL|_CL_|LINK|_LINK_)=|cl @common\.rsp /DUDDL_WAL_TARGET_READER=1 /c |link\.exe .* /OUT:sqlite3\.dll )'})
+            Guard ($lines.Count -eq 6)
+            $out.FLAGS=Digest $ascii.GetBytes(($lines -join [char]10))
+            $inc=foreach($name in 'RegisteredWalWindowsFile','WindowsRegisteredReaderFacts','WindowsRegisteredReaderShmOpen','WindowsWalReadDispatch','WindowsWalReadSnapshot'){
+              Digest (Raw "$src\src\UserDimensions.Ledger\NativeInterop\$name.inc")
+            }
+            $out.INCLUDES=Digest $ascii.GetBytes(($inc -join [char]10))
+            $stream=[IO.MemoryStream]::new($dll,$false)
+            try{
+              $pe=[Reflection.PortableExecutable.PEReader]::new($stream)
+              try{
+                $hdr=$pe.PEHeaders
+                Guard ($hdr.CoffHeader.Machine -eq [Reflection.PortableExecutable.Machine]::Amd64 -and $hdr.PEHeader.Magic -eq [Reflection.PortableExecutable.PEMagic]::PE32Plus)
+                $out.HEADERS=Slice $dll 0 $hdr.PEHeader.SizeOfHeaders
+                $labels='text','rdata','data','pdata','fptable','reloc'
+                Guard ($hdr.SectionHeaders.Length -eq $labels.Count)
+                $end=$hdr.PEHeader.SizeOfHeaders
+                for($i=0;$i -lt $labels.Count;$i++){
+                  $s=$hdr.SectionHeaders[$i]
+                  Guard ($s.Name -ceq ('.'+$labels[$i]) -and $s.PointerToRawData -eq $end)
+                  $out['RAW_'+$labels[$i].ToUpperInvariant()]=Slice $dll $s.PointerToRawData $s.SizeOfRawData
+                  $end+=$s.SizeOfRawData
+                }
+                Guard ($end -eq $dll.Length)
+                $debug=$hdr.PEHeader.DebugTableDirectory
+                [int]$debugAt=0
+                Guard ($hdr.TryGetDirectoryOffset($debug,[ref]$debugAt) -and $debug.Size%28 -eq 0)
+                $out.DEBUG_DIRECTORY=Slice $dll $debugAt $debug.Size
+                $cv=@($pe.ReadDebugDirectory()|Where-Object {$_.Type -eq [Reflection.PortableExecutable.DebugDirectoryEntryType]::CodeView})
+                Guard ($cv.Count -eq 1)
+                $at=$cv[0].DataPointer
+                Guard ($cv[0].DataSize -gt 24 -and $ascii.GetString($dll,$at,4) -ceq 'RSDS')
+                $out.RSDS=Slice $dll $at $cv[0].DataSize
+                $out.GUID=Slice $dll ($at+4) 16
+                $out.AGE=Slice $dll ($at+20) 4
+                $out.PDB_NAME=Slice $dll ($at+24) ($cv[0].DataSize-24)
+              }finally{$pe.Dispose()}
+            }finally{$stream.Dispose()}
+            $out
+          }
+          $localPins=[ordered]@{
+            COFF_TABLE='FA00BE9B84AE6158A6DE83692838EC82E06E82CAE0E48981AD1ADE5FD47CF98C'
+            COFF_CODE='E0CC8E7BAE311A279E502150C55417B7402D7089A25F36D136F3A766A0AE4E52'
+            COFF_DEBUG_S='103D2257A9A7580B69FAE304CBF5B2780FDA0B7867556207CFEFF936FBE71039'
+            COFF_DEBUG_T='F49826A17E3D253A0C4E2D8708937AAB60B5E2A67DBAB5A1E5501EA888221BD7'
+            COFF_OTHER='3F6C933E11271923C62AE6ADAD19F9C123321105DD24586B9AAF45502827D10B'
+            COFF_SYMBOLS='8CB9019D85E86A9A8460352E84FED1EC8889B1DF3CBEA29330EE33963A026F91'
+            COFF_LINES='DC35F1613650170FCD55A7B50E61DA1E17C8E596C371AB75A8527E26FD49CD42'
+            COFF_RECORDS='F6A547D7804AB7A0D44B27DAC816A373AE50685BCD7CB0BAC808F557D8DAAE62'
+            COFF_RELOC='D7B7F69CC88B1F2E1D8AC36F88867BFC03B8970CE546FA3C2145B295621237AC'
+            DLL='BE267D1384396D699ED69C9BCEE2C52AD8676774BD29704E8BC6841429E39FCE'
+            STAGED='BE267D1384396D699ED69C9BCEE2C52AD8676774BD29704E8BC6841429E39FCE'
+            OBJ='61D2EC281BCB6B3B421D95087635AF85D9029128BE09D0A07DF3B3CA4F7C296D'
+            SQLITE_C='17FF4795C22BCAC801CF28EAB8942EC81401662F09FEA8B8ED7AF2643A65A45B'
+            SQLITE_H='D247F3B57CA2EAFDEAF8DED8A696E448B2B02EFF691BEC78C7D0547A2A43C52A'
+            SQLITE_DEF='75E5904C3B5A0FA29126F599DCE539070A3EF292ACCE5DB94D42AEFBBDDA914E'
+            RSP='D18B46582B0A13054FA52AE251FD7D80A61A48410BC0D6BA2B4E87E997CAE0F4'
+            FLAGS='14C89618761A901D8A6265B20535B02D64A416730B8B4F0736D63E3AEF392EC2'
+            INCLUDES='9D89229D2C5BA9BB54E8AC1580758B19D55394898B61E73940B74A9372F9C13A'
+            HEADERS='3DF0B0E594490E2EF6FAE103E728D8937C5F0EDB12C237D4FBD13B0E233C10A9'
+            RAW_TEXT='CEB9BBAB88FA624E39EE9A10935BF4CB8A523D945E77B3FF283A23F0E8EDC093'
+            RAW_RDATA='E055BF4301ACDD975F4B88D262EAB69D9DD8EDE99EC4C0EA422621A7E34CA7CB'
+            RAW_DATA='2C34F1D8BBDCEFDB6DC5396F37388AD5EDB1C1A0B8464623D18D4EBCB30166D4'
+            RAW_PDATA='CD2D5C3B7E73CE64738A4564B94B879D032B54FB4C9E4B7DFD03837DA2AF2B3F'
+            RAW_FPTABLE='076A27C79E5ACE2A3D47F9DD2E83E4FF6EA8872B3C2218F66C92B89B55F36560'
+            RAW_RELOC='3E301AEEB5C647789AC5A30F3C7554C74CB6C795E3EF4FDE58B62270CFC65096'
+            DEBUG_DIRECTORY='37D294675EF61D065484C044E406604A61887347B510847EF95ABBCE67E92B04'
+            RSDS='948783F26BDBCD2598102EA6384E252631C0AFB0F869531D2C80475F59FD741B'
+            GUID='3DF7A33F48DDA2D0FF93DF67262B8709183D76C1389BFD0208B00F7B41DF534F'
+            AGE='67ABDD721024F0FF4E0B3F4C2FC13BC5BAD42D0B7851D456D88D203D15AAA450'
+            PDB_NAME='59630501ADE5B9F0344A3DE36B2602E841156B37973EB15972B32DCC1DC5F203'
+          }
+          function Compare-North($first,$second){
+            Guard ($first.Count -eq $localPins.Count -and $second.Count -eq $localPins.Count)
+            foreach($key in $localPins.Keys){
+              $one=$first[$key];$two=$second[$key];$expected=$localPins[$key]
+              foreach($v in $one,$two,$expected){Guard ($v -is [string] -and $v -cmatch '\A[A-F0-9]{64}\z')}
+              Write-Output "NORTH28 $key $one $two $expected"
+            }
+          }
+          try{
+            $tmp=$env:RUNNER_TEMP
+            $left=Inspect-Ordinary "$tmp\mcp25-static\buildA" "$tmp\mcp25-source-A"
+            $right=Inspect-Ordinary "$tmp\mcp25-static\buildB" "$tmp\mcp25-source-B"
+            Compare-North $left $right
+            $observed='45BF4A9D9F4E2F296EF4BE62C848375A3441FC24BDC4E5CFF9DE7B6034B2BB23'
+            if($left.DLL -ceq $observed -and $right.DLL -ceq $observed){
+              Write-Output 'NORTH28_DIGEST_REPRODUCED HOLD'
+            }else{Write-Output 'NONREPRODUCTION_INCONCLUSIVE HOLD'}
+          }catch{Write-Output 'DIAGNOSTIC_UNAVAILABLE HOLD'}
+          exit 1
