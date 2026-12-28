@@ -170,6 +170,27 @@ class Command:
              and frame.origin >= self.watermark, "EARLY_LIFECYCLE")
 
 
+# Public Chromium 159.0.8154.59 MV3 manifest script URLs. A literal
+# match does not prove installation source or grant a worker admission.
+PUBLIC_SCRIPTS = {
+    "chrome-extension://nkeimhogjdpnpccoofpliimaahmaaome/thunk.js": "HANGOUT",
+    "chrome-extension://fignfifoniblkonapihmkfakmlgkbkcf/service_worker.js": "SPEECH",
+    "chrome-extension://admccjkmockfdflocgggjfgdacdodkdf/background.js": "GLIC",
+    "chrome-extension://glbjnfimcajjenihimblfaponejbkoph/background.js": "TASKS",
+}
+
+
+def worker_category(info):
+    scheme = worker_scheme(info)
+    if scheme != "EXT":
+        return scheme
+    # No normalization, URL decoding, prefix matching or origin inference.
+    match = "UNKNOWN"
+    if info.get("type") == "service_worker":
+        match = PUBLIC_SCRIPTS.get(info["url"], "UNKNOWN")
+    return "EXT:" + match
+
+
 def worker_scheme(info):
     # Lexical category only. Neither a validated origin nor a trust decision.
     if "url" not in info:
@@ -369,7 +390,7 @@ class BlankProof(Pipe):
         if valid(context) and contexts and None not in contexts:
             match = "EQ" if context in contexts else "NE"
         raise Hold(":".join((reason, self.window, source, kind, parent + frame, match,
-                             worker_scheme(info))))
+                             worker_category(info))))
 
     def inventory_fault(self, infos, reason):
         # Preserve the earlier shape/count fault, even with an extra worker.
