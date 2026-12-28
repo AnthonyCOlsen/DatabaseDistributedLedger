@@ -2,17 +2,17 @@ using System.Collections.Immutable;
 
 namespace UserDimensions.Ledger;
 
-// Opaque display selection only. An ordinal is unique within a feed and can
-// label otherwise indistinguishable copies without disclosing either path.
+// Opaque display selection only. The label can change while this selection remains stable.
 internal readonly record struct RegistrationSelection(Guid HostRun, Guid Feed, long Ordinal);
 
 // Membership as observed at publication. No inference about an active worker,
 // projection generation, read admission, signed history or database authority.
 internal sealed record RegistrationSnapshot(Guid HostRun, Guid Feed, long Revision,
-    DateTimeOffset ObservedAt, ImmutableArray<RegistrationSelection> Registrations);
+    DateTimeOffset ObservedAt, ImmutableArray<RegistrationSelection> Registrations,
+    ImmutableDictionary<RegistrationSelection, string> Labels);
 
 // A reader retains only the latest immutable publication, never the host,
-// registration records, file paths or a callback into service operations.
+// registration records, source paths or a callback into service operations.
 internal sealed class RegistrationView
 {
     private sealed record Publication(RegistrationSnapshot Snapshot,
@@ -91,7 +91,8 @@ internal sealed class RegistrationView
                 rows.Add(selection);
             }
             bindings = next;
-            var snapshot = new RegistrationSnapshot(hostRun, feed, ++revision, observedAt, rows.ToImmutable());
+            var snapshot = new RegistrationSnapshot(hostRun, feed, ++revision, observedAt,
+                rows.ToImmutable(), DashboardLabels.Build(next));
             Volatile.Write(ref View.current, new Publication(snapshot, sources));
         }
 

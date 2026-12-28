@@ -79,7 +79,7 @@ internal sealed class DashboardReader(IDashboardObservations source) : IDashboar
                     window.Seconds.Select(Number).ToImmutableArray());
             }
             var ordinal = Number(id.Ordinal);
-            rows.Add(new DashboardDisplayRow($"{id.HostRun:N}/{id.Feed:N}/{ordinal}", $"Registration {ordinal}", history)
+            rows.Add(new DashboardDisplayRow($"{id.HostRun:N}/{id.Feed:N}/{ordinal}", row.Label ?? $"Registration {ordinal}", history)
                 { Activity = activity });
         }
         var result = new DashboardDisplay(snapshot.HostRun, snapshot.Feed,

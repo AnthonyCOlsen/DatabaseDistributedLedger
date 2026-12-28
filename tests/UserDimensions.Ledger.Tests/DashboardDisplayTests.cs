@@ -7,6 +7,146 @@ internal static partial class Tests
         public DashboardSnapshot? Capture() => capture();
     }
 
+    // No filesystem or host. Exercise the publisher, immutable handoff and
+    // external-facing display reader with registration spellings only.
+    [System.Runtime.Versioning.SupportedOSPlatform("linux")]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static void DashboardFilenameLabels()
+    {
+        static void Require(bool ok)
+        {
+            if (!ok) throw new InvalidOperationException("registration label or selection mismatch");
+        }
+        static MutationDatabaseRegistration Row(string path) =>
+            new(new(path, "private", Guid.Empty, "", "same ledger", ""), "", "");
+        static DashboardDisplayRow[] Show(params string[] paths)
+        {
+            var publisher = new RegistrationView.Publisher(Guid.NewGuid(), Guid.NewGuid());
+            publisher.Publish(paths.Select(Row), DateTimeOffset.UnixEpoch);
+            return new DashboardReader(new DashboardObservations(publisher.View)).Capture()!.Rows.ToArray();
+        }
+        static void Expect(string[] paths, params string[] expected) =>
+            Require(Show(paths).Select(r => r.Label).SequenceEqual(expected));
+
+        string prefix = OperatingSystem.IsWindows() ? "C:/undisclosed/" : "/undisclosed/";
+        var north = Row(prefix + "A/North/ABC.DLDB");
+        var south = Row(prefix + "B/South/ABC.DLDB");
+        var other = Row(prefix + "C/North/ABC.DLDB");
+        var source = new RegistrationView.Publisher(Guid.NewGuid(), Guid.NewGuid());
+        var reader = new DashboardReader(new DashboardObservations(source.View));
+        DashboardDisplay Publish(params MutationDatabaseRegistration[] items)
+        {
+            source.Publish(items, DateTimeOffset.UnixEpoch);
+            return reader.Capture()!;
+        }
+
+        var initial = Publish(north);
+        var first = initial.Rows.Single();
+        Require(first.Label == "ABC" && first.Key == $"{initial.HostRun:N}/{initial.Feed:N}/1");
+        var pair = Publish(south, north);
+        Require(pair.Rows[0].Label == "South/ABC" && pair.Rows[1].Label == "North/ABC" &&
+            pair.Rows[1].Key == first.Key);
+        var three = Publish(north, south, other);
+        Require(three.Rows.Select(r => r.Label).SequenceEqual(["A/North/ABC", "South/ABC", "C/North/ABC"]) &&
+            three.Rows[0].Key == first.Key && three.Rows[1].Key == pair.Rows[0].Key);
+        var alone = Publish(north).Rows.Single();
+        Require(alone.Label == "ABC" && alone.Key == first.Key);
+        var replacement = Publish(north with { }).Rows.Single();
+        Require(replacement.Label == "ABC" && replacement.Key != first.Key &&
+            pair.Rows[1].Label == "North/ABC" && three.Rows[0].Label == "A/North/ABC");
+
+        // Re-labeling an active registration must not reset its worker or move
+        // observations to the sibling. A real worker change still carries a gap.
+        var live = new RegistrationView.Publisher(Guid.NewGuid(), Guid.NewGuid());
+        var display = new DashboardReader(new DashboardObservations(live.View));
+        var a = Row(prefix + "North/A&B.DLDB");
+        var b = Row(prefix + "South/A&B.DLDB");
+        ProjectionSamples? owner = null;
+        live.Publish([a], DateTimeOffset.UnixEpoch, (_, k, w) => owner = new ProjectionSamples(k, w));
+        var before = display.Capture()!.Rows.Single();
+        var blocks = owner!.Blocks;
+        var block = new SignedBlock(new string('a', 64), Guid.NewGuid(), 10, new byte[32], 0,
+            new LedgerEvent(1), [], new byte[228]);
+        blocks.Published(blocks.Validated(block.Id, block.Hash), block, block.Hash, false);
+        live.Publish([b, a], DateTimeOffset.UnixEpoch, (r, k, w) =>
+            ReferenceEquals(r, a) ? owner : new ProjectionSamples(k, w));
+        var tied = display.Capture()!;
+        Require(before.Label == "A&B" && tied.Rows[0].Label == "South/A&B" &&
+            tied.Rows[0].Activity is { Gap: false, Recent.Length: 0 } &&
+            tied.Rows[1].Label == "North/A&B" && tied.Rows[1].Key == before.Key &&
+            tied.Rows[1].Activity is { Gap: false, Recent.Length: 1 } kept &&
+            kept.Worker == before.Activity!.Worker &&
+            kept.Recent[0].Reference == block.Hash[..8] + ".." + block.Hash[^8..]);
+        var payload = UDDL.DashboardHost.DashboardJson.Snapshot(tied, Guid.NewGuid(), 1, false,
+            64, 520192, CancellationToken.None) ?? throw new InvalidOperationException("label encoding");
+        using var json = System.Text.Json.JsonDocument.Parse(payload);
+        var wire = json.RootElement.GetProperty("rows")[1];
+        Require(wire.GetProperty("label").GetString() == "North/A&B" &&
+            wire.GetProperty("key").GetString() == before.Key &&
+            wire.GetProperty("activity").GetProperty("recent").GetArrayLength() == 1 &&
+            !json.RootElement.GetRawText().Contains("undisclosed", StringComparison.Ordinal));
+        live.Publish([a], DateTimeOffset.UnixEpoch, (_, _, _) => owner);
+        var reduced = display.Capture()!.Rows.Single();
+        Require(reduced.Label == "A&B" && reduced.Key == before.Key &&
+            reduced.Activity is { Gap: false, Recent.Length: 1 });
+        owner!.Retire();
+        live.Publish([a], DateTimeOffset.UnixEpoch, (_, k, w) => new ProjectionSamples(k, w));
+        var restarted = display.Capture()!.Rows.Single();
+        Require(restarted.Key == before.Key && restarted.Label == "A&B" &&
+            restarted.Activity is { Gap: true, Recent.Length: 0 } fresh &&
+            fresh.Worker != before.Activity!.Worker);
+        live.Close();
+        Require(display.Capture() is null);
+
+        Expect([prefix + "sales.2026.DLDB", prefix + "name.DLDB.DLDB", prefix + "A&B.DLDB"],
+            "sales.2026", "name.DLDB", "A&B");
+        if (OperatingSystem.IsWindows())
+        {
+            Expect([@"C:\Secret\North\ABC.DLDB", "D:/Private/South/abc.DLDB"], "North/ABC", "South/abc");
+            Expect([@"C:\North\ABC.DLDB", "D:/north/abc.DLDB"], "C:/North/ABC", "D:/north/abc");
+            Expect([@"\\Host\One\Sales.DLDB", @"\\Host\Two\sales.DLDB"],
+                "//Host/One/Sales", "//Host/Two/sales");
+        }
+        else
+        {
+            Expect(["/N/ABC.DLDB", "/S/abc.DLDB", @"/N/A\B.DLDB", "/other/<tag>.DLDB"],
+                "ABC", "abc", @"A\B", "<tag>");
+            Expect(["/ABC.DLDB", "/Folder/ABC.DLDB"], "/ABC", "Folder/ABC");
+        }
+
+        // An unsafe or unrenderable name never authorizes an invalid target.
+        var limit = new string('x', 128);
+        Expect([prefix + limit + ".DLDB", prefix + limit + "x.DLDB"], limit, "Registration 2");
+        Expect([prefix + "N/" + limit + ".DLDB", prefix + "S/" + limit + ".DLDB"],
+            "Registration 1", "Registration 2");
+        Expect([prefix + ".DLDB", prefix + "bad.dldb", prefix + "line\nbreak.DLDB", prefix + "a\u202eb.DLDB",
+                prefix + "Registration 1.DLDB", prefix + "Registration 1 (2).DLDB"],
+            "Registration 1 (3)", "Registration 2", "Registration 3", "Registration 4",
+            "Registration 1", "Registration 1 (2)");
+        Expect([prefix + "bad.DlDb", prefix + "missing", prefix + "bad\uD800.DLDB",
+                prefix + "a  b.DLDB", prefix + "x.DLDB"],
+            "Registration 1", "Registration 2", "Registration 3", "Registration 4", "x");
+        // One side overflows but the remaining registration needs no parent.
+        var longStem = new string('z', 126);
+        Expect([prefix + "N/" + longStem + ".DLDB", prefix + "Long/" + longStem + ".DLDB"],
+            longStem, "Registration 2");
+        var root = OperatingSystem.IsWindows() ? "C:/" : "/";
+        Expect([prefix + "bad\u202e/ABC.DLDB", root + "ABC.DLDB"], "Registration 1", "ABC");
+        // Only the North tie grows to an unsafe grandparent. Both survivors
+        // need a folder, but neither needs a grandparent.
+        Expect([prefix + "safe/North/ABC.DLDB", prefix + "bad\u202e/North/ABC.DLDB",
+                prefix + "South/ABC.DLDB"], "North/ABC", "Registration 2", "South/ABC");
+        // Both siblings fall back. The sole displayable stem wins even if it
+        // is itself a generated fallback name.
+        Expect([prefix + "bad\u202e/Registration 1.DLDB", prefix + "bad\n/Registration 1.DLDB",
+                prefix + "North/Registration 1.DLDB"],
+            "Registration 1 (2)", "Registration 2", "Registration 1");
+        Expect([prefix + "Choose a registration.DLDB"], "Choose a registration");
+        var full = Show(Enumerable.Range(0, MutationHost.MaxContexts)
+            .Select(i => prefix + i + "/ABC.DLDB").ToArray());
+        Require(full.Select(r => r.Label).Distinct(Paths.Comparer).Count() == MutationHost.MaxContexts);
+    }
+
     internal static int DashboardDisplayChecks()
     {
         if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return 2;
@@ -15,6 +155,7 @@ internal static partial class Tests
             if (!ok) throw new InvalidOperationException(message);
         }
 
+        DashboardFilenameLabels();
         const long wide = 9007199254740993;
         var id = new RegistrationSelection(new Guid(1, 0, 0, new byte[8]), new Guid(2, 0, 0, new byte[8]), wide);
         var empty = new DashboardSnapshot(id.HostRun, id.Feed, wide, DateTimeOffset.UnixEpoch, []);
