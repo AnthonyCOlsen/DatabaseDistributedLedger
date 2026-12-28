@@ -102,50 +102,210 @@ internal static class DashboardDemo
         return Console.ReadKey(true).Key;
     }
 
+    // The existing pipe API caps each exchange at 30 seconds. Four exchanges
+    // per event plus identity and pacing can consume 1,126 seconds.
+    private static readonly TimeSpan WorkBudget = TimeSpan.FromMinutes(19);
+    private static readonly TimeSpan TotalBudget = TimeSpan.FromMinutes(20);
+
+    private sealed class MissingReply(string code) : IOException
+    {
+        internal string Code => code;
+    }
+
+    private sealed class Burst(TextWriter output, CancellationToken work, CancellationToken total)
+    {
+        private bool attempted;
+        internal int Number;
+        internal string Stage = "connect";
+
+        internal async Task<MutationPipeReply> Call(string stage, Func<CancellationToken, Task<MutationPipeReply>> call)
+        {
+            Stage = stage;
+            work.ThrowIfCancellationRequested();
+            if (stage == "prepare") attempted = true;
+            var reply = await call(work);
+            Check(!reply.LoggingFailure, "Logging failed.");
+            if (!reply.Retrieved)
+                throw new MissingReply(reply.Code);
+            return reply;
+        }
+
+        internal async Task Attempt(Guid request, Func<Task> publishAndVerify,
+            Func<CancellationToken, Task<MutationPipeReply>> lookup)
+        {
+            try
+            {
+                attempted = false;
+                await publishAndVerify();
+            }
+            catch (Exception error)
+            {
+                Report(error);
+                if (attempted && Stage is ("prepare" or "resume" or "readback" or "completion"))
+                {
+                    string result = "unknown";
+                    try
+                    {
+                        total.ThrowIfCancellationRequested();
+                        var reply = await lookup(total);
+                        if (reply.Retrieved && !reply.LoggingFailure && reply.Request == request &&
+                            reply.Operation == MutationCallOperation.Lookup &&
+                            reply.Observation is { } observation && observation.Request == request)
+                        {
+                            result = observation is { PublicationComplete: true, AcceptanceConfirmed: true,
+                                Events: [{ Position: 0, RecordedDurable: true, Block: var block }] } && block == request
+                                ? "durable; signed readback unverified" : "publication unconfirmed";
+                        }
+                    }
+                    catch (Exception) { /* Preserve the primary failure. */ }
+                    output.WriteLine($"Original request lookup: {result}. No further writes.");
+                }
+                throw;
+            }
+        }
+
+        private bool reported;
+        internal void Report(Exception error)
+        {
+            if (reported) return;
+            reported = true;
+            string cause = work.IsCancellationRequested ? "work deadline elapsed" : error switch
+            {
+                OperationCanceledException => "interrupted",
+                TimeoutException => "timeout",
+                MissingReply { Code: "CALL_INTERRUPTED" } => "call interrupted",
+                MissingReply { Code: "SERVICE_RESPONSE_UNAVAILABLE" } => "reply unavailable",
+                IOException => "I/O or unconfirmed reply",
+                LedgerException => "Ledger refusal",
+                _ => "check failed"
+            };
+            string where = Number == 0 ? "setup" : $"event {Number}/9";
+            output.WriteLine($"Burst stopped at {where}, {Stage} ({cause}). Preserve session; do not retry.");
+        }
+    }
+
+    // No host, keys, spool, timers or network. Exercise the same failure boundary.
+    private static async Task<int> CheckBurst()
+    {
+        Check(WorkBudget.TotalSeconds > 1126 && TotalBudget > WorkBudget, "Budget regression.");
+        foreach (string mode in new[] { "expired", "lost", "pending", "wrong", "fault", "total", "success" })
+        {
+            using var work = new CancellationTokenSource();
+            using var total = new CancellationTokenSource();
+            using var log = new StringWriter();
+            var burst = new Burst(log, work.Token, total.Token) { Number = 5 };
+            int writes = 0, reads = 0;
+            var id = Guid.NewGuid();
+            if (mode == "expired") work.Cancel();
+            bool failed = false;
+            try
+            {
+                await burst.Attempt(id, async () =>
+                {
+                    await burst.Call("prepare", token =>
+                    {
+                        writes++;
+                        if (mode == "total") { work.Cancel(); total.Cancel(); }
+                        if (mode == "lost") work.Cancel();
+                        token.ThrowIfCancellationRequested();
+                        return Task.FromResult(new MutationPipeReply(mode == "success", id,
+                            MutationCallOperation.PreparePublication, true, "SERVICE_RESPONSE_UNAVAILABLE", null));
+                    });
+                }, token =>
+                {
+                    reads++;
+                    Check(!token.IsCancellationRequested, "Lookup expired.");
+                    if (mode == "fault") throw new IOException();
+                    bool done = mode != "pending";
+                    var obs = new MutationRequestObservation(id, true, true, done, "fixture",
+                        [new(0, id, null, done, "fixture")], "fixture") { AcceptanceConfirmed = done };
+                    return Task.FromResult(new MutationPipeReply(true, mode == "wrong" ? Guid.Empty : id,
+                        MutationCallOperation.Lookup, false, "fixture", null, obs));
+                });
+            }
+            catch (OperationCanceledException) when (mode is "expired" or "lost" or "total") { failed = true; }
+            catch (MissingReply) when (mode is "pending" or "wrong" or "fault") { failed = true; }
+            string text = log.ToString();
+            Check(failed == (mode != "success") && writes == (mode == "expired" ? 0 : 1) &&
+                reads == (mode is "success" or "total" or "expired" ? 0 : 1) &&
+                text.Contains("event 5/9, prepare") == failed &&
+                text.Contains("work deadline elapsed") == (mode is "expired" or "lost" or "total") &&
+                text.Contains("durable; signed readback unverified") == (mode == "lost") &&
+                text.Contains("publication unconfirmed") == (mode == "pending") &&
+                text.Contains("lookup: unknown") == (mode is "fault" or "wrong" or "total"),
+                "Unexpected burst behavior: " + mode);
+        }
+        Console.WriteLine("Seven offline burst controls passed.");
+        return 0;
+    }
+
     // Same single-event management path as MutationLegacyRouting.Publish, with an
     // explicit private spool. No simulated SQL result, installed route or retry.
     private static async Task Traffic(Process host, MutationDatabaseTarget target, string spool)
     {
-        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        using var total = new CancellationTokenSource(TotalBudget);
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(total.Token);
+        limit.CancelAfter(WorkBudget);
         var token = limit.Token;
-        using var owner = await OwnedPipe(host, MutationPipeEndpoint.Default, token);
-        using var client = MutationClientConnection.Open(target, spool, new());
-        static MutationPipeReply Require(MutationPipeReply reply)
+        var burst = new Burst(Console.Error, token, total.Token);
+        try
         {
-            Check(reply.Retrieved && !reply.LoggingFailure, "Unconfirmed service response.");
-            return reply;
+            using var owner = await OwnedPipe(host, MutationPipeEndpoint.Default, token);
+            using var client = MutationClientConnection.Open(target, spool, new());
+            var identity = await burst.Call("identity", t => client.Identity(Guid.NewGuid(), t));
+            Check(identity.Registration?.Target == target && !host.HasExited, "Wrong registration.");
+            var table = Guid.NewGuid();
+            var column = Guid.NewGuid();
+            for (int i = 0; i <= 8; i++)
+            {
+                burst.Number = i + 1;
+                burst.Stage = "capture";
+                token.ThrowIfCancellationRequested();
+                Check(!host.HasExited && MutationOriginalIdentity.Target(target.DatabasePath) == target,
+                    "Demo identity changed.");
+                var id = Guid.NewGuid();
+                LedgerEvent effect = i == 0
+                    ? new(0x10, table, Name: "samples", Columns: [new(column, "reading", "INTEGER", false, null)])
+                    : new(1, table, Guid.NewGuid(), Fields: [new(column, LedgerValue.Integer(i))]);
+                byte[] body = EventCodec.Encode(effect);
+                using var frozen = client.Capture(id, id, [new IntentEvent(id, body)]);
+                Check(frozen.CanMakeFirstSubmission &&
+                    (await burst.Call("history", t => client.HistoricalPublication(frozen, t))).HistoricalOriginal is null,
+                    "Expected a fresh publication.");
+                await burst.Attempt(id, async () =>
+                {
+                    var reply = await burst.Call("prepare", t => client.PreparePublication(frozen, t));
+                    if (reply.Observation is { PublicationComplete: false, ExecutionFenced: false, CancellationObserved: false })
+                        reply = await burst.Call("resume", t => client.ResumePublication(frozen, t));
+                    burst.Stage = "completion";
+                    Check(reply.Observation is { PublicationComplete: true, AcceptanceConfirmed: true },
+                        "Publication incomplete. Preserve this session.");
+                    var read = (await burst.Call("readback", t => client.ReadEvent(frozen, 0, t))).PublishedEvent
+                        ?? throw new IOException("Missing signed readback.");
+                    burst.Stage = "verify";
+                    var block = BlockCodec.Parse(read.Bytes, new ResourceLimits());
+                    Check(!host.HasExited && read.Request == id && read.Block == id && block.Id == id &&
+                        read.Hash == block.Hash && block.LedgerId == target.LedgerId &&
+                        Convert.ToHexStringLower(block.Signer) == target.Signer && block.EventBytes.SequenceEqual(body),
+                        "Signed readback mismatch.");
+                    Console.WriteLine($"Verified signed event {i + 1}/9 ({block.Hash[..12]})");
+                }, async t =>
+                {
+                    using (await OwnedPipe(host, MutationPipeEndpoint.Default, t)) { }
+                    Check(!host.HasExited && frozen.Intent.Request == id, "Lost request binding.");
+                    client.Reconnect();
+                    var observed = await client.Lookup(frozen, t);
+                    Check(!host.HasExited, "Lost host.");
+                    return observed;
+                });
+                burst.Stage = "pacing";
+                if (i < 8) await Task.Delay(2000, token);
+            }
         }
-        var identity = Require(await client.Identity(Guid.NewGuid(), token));
-        Check(identity.Registration?.Target == target && !host.HasExited, "Wrong registration.");
-        var table = Guid.NewGuid();
-        var column = Guid.NewGuid();
-        for (int i = 0; i <= 8; i++)
+        catch (Exception error)
         {
-            Check(!host.HasExited && MutationOriginalIdentity.Target(target.DatabasePath) == target,
-                "Demo identity changed.");
-            var id = Guid.NewGuid();
-            LedgerEvent effect = i == 0
-                ? new(0x10, table, Name: "samples", Columns: [new(column, "reading", "INTEGER", false, null)])
-                : new(1, table, Guid.NewGuid(), Fields: [new(column, LedgerValue.Integer(i))]);
-            byte[] body = EventCodec.Encode(effect);
-            using var frozen = client.Capture(id, id, [new IntentEvent(id, body)]);
-            Check(frozen.CanMakeFirstSubmission &&
-                Require(await client.HistoricalPublication(frozen, token)).HistoricalOriginal is null,
-                "Expected a fresh publication.");
-            var reply = Require(await client.PreparePublication(frozen, token));
-            if (reply.Observation is { PublicationComplete: false, ExecutionFenced: false, CancellationObserved: false })
-                reply = Require(await client.ResumePublication(frozen, token));
-            Check(reply.Observation is { PublicationComplete: true, AcceptanceConfirmed: true },
-                "Publication incomplete. Preserve this session.");
-            var read = Require(await client.ReadEvent(frozen, 0, token)).PublishedEvent
-                ?? throw new IOException("Missing signed readback.");
-            var block = BlockCodec.Parse(read.Bytes, new ResourceLimits());
-            Check(!host.HasExited && read.Request == id && read.Block == id && block.Id == id &&
-                read.Hash == block.Hash && block.LedgerId == target.LedgerId &&
-                Convert.ToHexStringLower(block.Signer) == target.Signer && block.EventBytes.SequenceEqual(body),
-                "Signed readback mismatch.");
-            Console.WriteLine($"Verified signed event {i + 1}/9 ({block.Hash[..12]})");
-            if (i < 8) await Task.Delay(2000, token);
+            burst.Report(error);
+            throw;
         }
     }
 
@@ -162,6 +322,7 @@ internal static class DashboardDemo
     {
         try
         {
+            if (stage == "--check-budget") return await CheckBurst();
             Check(Environment.Is64BitProcess && !Console.IsInputRedirected && !Console.IsOutputRedirected &&
                 !Console.TreatControlCAsInput, "Use a dedicated interactive Windows console.");
             Check(Environment.Is64BitOperatingSystem && RuntimeInformation.ProcessArchitecture == Architecture.X64 &&
@@ -226,6 +387,7 @@ internal static class DashboardDemo
             // The child shares this dedicated console. Ctrl+C reaches its real service handler.
             ConsoleCancelEventHandler handler = (_, e) => e.Cancel = true;
             Console.CancelKeyPress += handler;
+            Exception? primary = null;
             try
             {
                 try
@@ -260,6 +422,11 @@ internal static class DashboardDemo
                     await ControlCommand(child, "stop", false);
                     await ControlCommand(child, "status", false);
                 }
+                catch (Exception failure)
+                {
+                    primary = failure;
+                    Console.Error.WriteLine("Demo interrupted. Close the viewer and preserve this session.");
+                }
                 finally
                 {
                     if (!child.HasExited)
@@ -268,9 +435,14 @@ internal static class DashboardDemo
                         await child.WaitForExitAsync();
                     }
                 }
-                Receipt(await child.StandardOutput.ReadLineAsync(), "service.stopped", id);
+                Receipt(await child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)), "service.stopped", id);
                 Check(child.ExitCode == 0, "Host exit failed.");
                 Free();
+                if (primary is not null)
+                {
+                    Console.WriteLine("Host drained. Endpoints released. Workload incomplete.");
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(primary);
+                }
                 Console.WriteLine("Demo stopped. Endpoints released. Private session retained.");
                 return 0;
             }
