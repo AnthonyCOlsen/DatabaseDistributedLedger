@@ -11,7 +11,7 @@ internal static class DashboardWeb
 {
     internal static Func<IDashboardActivation, Func<bool>, IDashboardModule> Factory(int port)
         => (activation, ready) => new DashboardModule(port,
-            new(16, 512, 520192, 32 * 1024 * 1024, 5000),
+            new(16, DashboardJson.MaximumRegistrations, 520192, 32 * 1024 * 1024, 5000),
             new KestrelBinding<DefaultHttpContext>((access, lifetime) =>
                 new DashboardApplication(access, port, lifetime)),
             activation, ready, TimeSpan.FromSeconds(1));

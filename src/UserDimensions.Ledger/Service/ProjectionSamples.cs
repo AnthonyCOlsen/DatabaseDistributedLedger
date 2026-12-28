@@ -22,7 +22,8 @@ internal sealed class ProjectionChange
     internal void Invalidate() => Volatile.Write(ref changed, 1);
 }
 
-// One slot per attached worker. No history, work queue or owner reference.
+// One projection slot per attached worker, alongside the bounded block feed.
+// No projection history, work queue or owner reference.
 // The single synchronous owner publishes in execution order. Retirement
 // competes only with publication, never waits for a reader and is terminal.
 internal sealed class ProjectionSamples(RegistrationSelection selection, long worker)
@@ -30,6 +31,7 @@ internal sealed class ProjectionSamples(RegistrationSelection selection, long wo
     private sealed record Entry(ProjectionSample? Value, ProjectionChange? Signal = null);
     private Entry? current = new(null);
 
+    internal BlockActivity Blocks { get; } = new(selection, worker, TimeProvider.System);
     internal RegistrationSelection Selection => selection;
     internal ProjectionReading? Last
     {
@@ -41,7 +43,11 @@ internal sealed class ProjectionSamples(RegistrationSelection selection, long wo
                 entry.Signal.Changed ? ProjectionFreshness.Invalidated : ProjectionFreshness.ObservedOnly);
         }
     }
-    internal void Retire() => Interlocked.Exchange(ref current, null);
+    internal void Retire()
+    {
+        Blocks.Retire();
+        Interlocked.Exchange(ref current, null);
+    }
 
     internal void Observe(MutationRoutedStatus status, ProjectionChange? signal = null) =>
         BeginPublication().Complete(status, signal);

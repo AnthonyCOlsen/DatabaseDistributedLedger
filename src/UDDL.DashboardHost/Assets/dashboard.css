@@ -37,6 +37,12 @@ table { width: 100%; border-collapse: collapse; text-align: left; }
 th,td { padding: .55rem; border-bottom: 1px solid #ccdce5; }
 th { background: #edf4f6; white-space: nowrap; }
 summary { cursor: pointer; color: #00546a; }
+#trend { white-space: pre; overflow: hidden; font: 1rem/1.6 monospace; letter-spacing: .05em; color: #00685e; }
+#blocks button { white-space: nowrap; font: .88rem monospace; color: #00546a; }
+#blocks button[aria-pressed="true"] { background: #d9f4ed; border-color: #007565; }
+#blockInfo { white-space: pre-line; margin-top: .45rem; }
+#recent .scroll { max-height: 21rem; overflow: auto; }
+#recent thead { position: sticky; top: 0; background: white; }
 @media (max-width: 60rem) {
   main,.pair { grid-template-columns: minmax(0,1fr); }
   nav { display: flex; flex-wrap: wrap; }

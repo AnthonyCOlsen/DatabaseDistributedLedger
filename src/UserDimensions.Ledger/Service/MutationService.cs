@@ -39,6 +39,8 @@ internal sealed record MutationRequestObservation(Guid Request, bool PreparedObs
 [SupportedOSPlatform("windows")]
 internal sealed partial class MutationService : IDisposable
 {
+    // Bound once by the registered context. This only reads its current passive slot.
+    internal Func<BlockActivity?>? BlockSource { private get; set; }
     private const int MaxRequests = MutationJournal.MaxRequestSlots;
     private readonly int ownerThread = Environment.CurrentManagedThreadId;
     private readonly LedgerInstance ledger;
@@ -1141,10 +1143,19 @@ internal sealed partial class MutationService : IDisposable
                 // Reserve immediately before entering the operation that can publish.
                 publicationObservation = PublicationEventLog.PrepareDurable(databaseTarget, stored.Intent, position);
                 bool publicationStarted = false;
-                try { hash = ledger.PublishMutationEvent(databaseTarget, acceptance, position, e.BlockId, e.Body, prerequisite, (prospective, candidate) => {
-                    ChangingSharedHistory(candidate);
-                    history.StagePublication(prospective, candidate, request, position, ledger.Limits);
-                }, out publicationStarted, e.Compress).Block.Hash; }
+                BlockActivity.Validation? validation = null;
+                SignedBlock published;
+                bool duplicate;
+                try
+                {
+                    published = ledger.PublishMutationEvent(databaseTarget, acceptance, position, e.BlockId, e.Body, prerequisite,
+                        (prospective, candidate, digest) => {
+                            validation = BlockSource?.Invoke()?.Validated(candidate.Id, digest);
+                            ChangingSharedHistory(candidate);
+                            history.StagePublication(prospective, candidate, request, position, ledger.Limits);
+                        }, out publicationStarted, out duplicate, e.Compress).Block;
+                    hash = published.Hash;
+                }
                 catch
                 {
                     publicationMayHaveOccurred=publicationStarted;
@@ -1157,6 +1168,9 @@ internal sealed partial class MutationService : IDisposable
                 // This receipt is created only after the real publication call has
                 // returned. A lost process/failed allocation cannot invent it.
                 currentPublicationReceipts.Add((request, position), hash);
+                // Fresh local publication only. The retained-receipt, import and
+                // reconciliation paths do not enter here. No log, ACK or SQL credit.
+                BlockSource?.Invoke()?.Published(validation, published, hash, duplicate);
             }
             PublicationEventLog.Durable(request,e.BlockId,position,stored.Intent.Count,retainedPublication,publicationObservation);
             journal.RecordPublication(acceptance, position, hash);
