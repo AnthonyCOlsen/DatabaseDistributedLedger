@@ -9,8 +9,6 @@ from threading import Event
 PIN = "7f26a37051ac798bbe82b870f1eb7743634ae79902c635f30235c96451b203d4"
 VERSION = "159.0.8154.59"
 BLANK = "about:blank"
-TOOLBAR = "chrome://webui-toolbar.top-chrome/"
-SHELL = "chrome://webui-browser/"
 FRAME, CHUNK, BUDGET, COUNT = 8 << 20, 65536, 64 << 20, 4096
 
 
@@ -170,6 +168,15 @@ class Command:
              and frame.origin >= self.watermark, "EARLY_LIFECYCLE")
 
 
+def target_filter():
+    # CDP first match. Preserve browser/tab defaults and exclude browser_ui only.
+    # The final catch-all keeps workers, frames and unexpected target types visible.
+    return [{"type": "browser", "exclude": True},
+            {"type": "tab", "exclude": True},
+            {"type": "browser_ui", "exclude": True},
+            {}]
+
+
 class Pipe:
     """One outstanding command. The mock returns ordered read chunks or explicit loss."""
     def __init__(self, io, limit):
@@ -237,10 +244,21 @@ class Pipe:
     def _exchange(self, method, session, params, until):
         self.check(until)
         need(method in {"Browser.getVersion", "Target.setDiscoverTargets",
-             "Target.getTargets", "Target.getTargetInfo", "Target.attachToTarget", "Network.enable",
+             "Target.getTargets", "Target.attachToTarget", "Network.enable",
              "Network.setCacheDisabled", "Page.enable", "Performance.enable",
              "Page.getFrameTree", "Runtime.evaluate", "Performance.getMetrics",
              "Target.createTarget", "Target.closeTarget", "Browser.close", "Page.captureScreenshot"}, "COMMAND")
+        if method in ("Target.setDiscoverTargets", "Target.getTargets"):
+            discover = method == "Target.setDiscoverTargets"
+            keys = {"discover", "filter"} if discover else {"filter"}
+            entries = params.get("filter")
+            need(session is None and set(params) == keys and
+                 (not discover or params["discover"] is True) and
+                 type(entries) is list and len(entries) == 4 and
+                 type(entries[-1]) is dict and not entries[-1], "TARGET_FILTER")
+            for item, kind in zip(entries[:3], ("browser", "tab", "browser_ui")):
+                need(type(item) is dict and set(item) == {"type", "exclude"} and
+                     item["type"] == kind and item["exclude"] is True, "TARGET_FILTER")
         self.sent += 1
         req = dict(id=self.sent, method=method, params=params)
         if session is not None:
@@ -282,10 +300,6 @@ class BlankProof(Pipe):
         self.tabs = set()
         self.settled = set()
         self.page_context = {}
-        # UI observations never enter tabs, sessions or the page creation count.
-        self.ui = {}
-        self.ui_dead = set()
-        self.components = {}
         self.seen = set()
         self.sessions = {}
         self.attaching = self.retiring = self.creating = None
@@ -295,35 +309,9 @@ class BlankProof(Pipe):
         self.disconnected = set()
         self.closing = False
 
-    def observe_ui(self, info, *, creating=False, provisional=False):
-        need(type(info) is dict and info.get("type") == "browser_ui", "UI_TYPE")
-        tid = ident(info.get("targetId"))
-        need(tid not in self.seen and tid not in self.sessions and tid not in self.ui_dead,
-             "UI_COLLISION")
-        need(info.get("attached") is False, "UI_ATTACHED")
-        need(info.get("canAccessOpener") is False and set(info) == {
-            "targetId", "type", "title", "url", "attached", "canAccessOpener", "browserContextId"
-        } and type(info["title"]) is str, "UI_FIELDS")
-        context = ident(info["browserContextId"])
-        url = info["url"]
-        if creating:
-            need(tid not in self.ui and len(self.ui) < 2, "UI_LIMIT")
-            self.ui[tid] = (context, "")
-        need(tid in self.ui, "UI_ORPHAN")
-        previous_context, previous_url = self.ui[tid]
-        need(context == previous_context, "UI_CONTEXT")
-        if not previous_url and url == "" and provisional:
-            return tid
-        need(url in (TOOLBAR, SHELL), "UI_LOCATION")
-        need(not previous_url or previous_url == url, "UI_DRIFT")
-        need(self.components.setdefault(url, tid) == tid, "UI_COMPONENT")
-        self.ui[tid] = (context, url)
-        return tid
-
     def target(self, info, pending=False):
         need(type(info) is dict, "TARGET_SHAPE")
         tid = ident(info.get("targetId"))
-        need(tid not in self.ui, "UI_COLLISION")
         kind = info.get("type")
         if kind != "page":
             if kind == "browser_ui":
@@ -377,16 +365,7 @@ class BlankProof(Pipe):
                     need(p["frameId"] == self.sessions[sid], "FOREIGN_FRAME")
             return
         if method in ("Target.targetCreated", "Target.targetInfoChanged"):
-            info = p["targetInfo"]
-            if type(info) is dict and info.get("type") == "browser_ui":
-                need(set(p) == {"targetInfo"}, "UI_FIELDS")
-                create = method == "Target.targetCreated"
-                if create:
-                    need(self.creating is not None, "BROWSER_UI")
-                    self.command.require(frame, "Target.createTarget")
-                self.observe_ui(info, creating=create, provisional=True)
-                return
-            tid = self.target(info, pending=self.creating is not None)
+            tid = self.target(p["targetInfo"], pending=self.creating is not None)
             if method == "Target.targetCreated":
                 need(self.creating is not None, "UNSOLICITED_TARGET")
                 need(tid not in self.seen and len(self.seen) == self.creating, "EXTRA_TARGET")
@@ -409,7 +388,6 @@ class BlankProof(Pipe):
         elif method == "Target.attachedToTarget":
             tid = self.target(p["targetInfo"])
             token = ident(p["sessionId"])
-            need(token not in self.ui, "UI_COLLISION")
             need(tid == self.attaching and tid in self.tabs and token not in self.sessions
                  and tid not in self.sessions.values() and p["waitingForDebugger"] is False, "ATTACH")
             self.command.require(frame, "Target.attachToTarget", tid)
@@ -425,11 +403,6 @@ class BlankProof(Pipe):
             self.detached.add(token)
         elif method == "Target.targetDestroyed":
             tid = ident(p["targetId"])
-            if tid in self.ui:
-                need(set(p) == {"targetId"} and tid not in self.ui_dead and
-                     self.ui[tid][1] in (TOOLBAR, SHELL), "UI_RETIRE")
-                self.ui_dead.add(tid)
-                return
             need(tid in self.tabs and (self.closing or tid == self.retiring), "LOST_TARGET")
             self.closing_event(frame, tid)
             self.destroyed.add(tid)
@@ -449,7 +422,6 @@ class BlankProof(Pipe):
         params = {"url": BLANK, "newWindow": not prior}
         reply = self.call("Target.createTarget", **params)
         tid = ident(reply.get("targetId"))
-        need(tid not in self.ui, "UI_COLLISION")
         need(tid not in prior, "SAME_TARGET")
         self.wait_for(lambda: len(self.seen) > len(prior))
         self.creating = None
@@ -457,35 +429,17 @@ class BlankProof(Pipe):
         return tid
 
     def inventory(self, expected):
-        infos = self.call("Target.getTargets")["targetInfos"]
-        need(type(infos) is list, "INVENTORY")
+        reply = self.call("Target.getTargets", filter=target_filter())
+        need(set(reply) == {"targetInfos"} and type(reply["targetInfos"]) is list, "INVENTORY")
+        infos = reply["targetInfos"]
         if not expected:
             need(not infos and not self.seen and not self.tabs, "INITIAL_INVENTORY")
-        pages, listed = [], set()
-        for info in infos:
-            if type(info) is dict and info.get("type") == "browser_ui":
-                tid = self.observe_ui(info)
-                need(tid not in listed, "UI_DUPLICATE")
-                listed.add(tid)
-            else:
-                pages.append(info)
-        need(len(pages) == len(expected) and {self.target(t) for t in pages}
+        need(len(infos) == len(expected) and {self.target(t) for t in infos}
              == self.tabs == expected, "INVENTORY")
         live = {tid for sid, tid in self.sessions.items() if sid not in self.detached
                 and sid not in self.inspectors_gone and tid not in self.disconnected}
-        need(all(t.get("attached") is (t["targetId"] in live) for t in pages),
+        need(all(t.get("attached") is (t["targetId"] in live) for t in infos),
              "INVENTORY_ATTACHMENT")
-        # Chromium 159 can omit initial toolbar WebUI from getTargets.
-        # Require positive same-ID metadata before crediting this inventory.
-        for tid in self.ui.keys() - self.ui_dead - listed:
-            need(self.ui[tid][1] in ("", TOOLBAR), "UI_MISSING")
-            data = self.call("Target.getTargetInfo", targetId=tid)
-            need(set(data) == {"targetInfo"} and type(data["targetInfo"]) is dict and
-                 data["targetInfo"].get("targetId") == tid and
-                 data["targetInfo"].get("url") == TOOLBAR, "UI_READBACK")
-            self.observe_ui(data["targetInfo"])
-            listed.add(tid)
-        need(listed == self.ui.keys() - self.ui_dead, "UI_INVENTORY")
 
     def attach(self, tid):
         self.attaching = tid
@@ -520,8 +474,10 @@ class BlankProof(Pipe):
     def prepare(self):
         need(self.call("Browser.getVersion")["product"] in
              ("Chrome/"+VERSION, "HeadlessChrome/"+VERSION), "VERSION")
-        # No spontaneous startup target is credited, even if omitted from getTargets.
-        self.call("Target.setDiscoverTargets", discover=True)
+        # Scope is the reported non-UI inventory and the two owned page sessions.
+        # No delivered target event is ignored, including any leaked browser_ui.
+        reply = self.call("Target.setDiscoverTargets", discover=True, filter=target_filter())
+        need(reply == {}, "DISCOVERY_ACK")
         self.inventory(set())
         first = self.create_blank(set())
         self.inventory({first})
