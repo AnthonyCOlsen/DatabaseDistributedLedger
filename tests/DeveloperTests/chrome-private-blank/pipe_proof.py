@@ -3,6 +3,8 @@ from dataclasses import dataclass
 from pathlib import PureWindowsPath as Path
 from math import isfinite
 import json
+import re
+from urllib.parse import urlsplit
 from queue import Empty, Full, Queue
 from threading import Event
 
@@ -168,6 +170,37 @@ class Command:
              and frame.origin >= self.watermark, "EARLY_LIFECYCLE")
 
 
+def worker_scheme(info):
+    # Lexical category only. Neither a validated origin nor a trust decision.
+    if "url" not in info:
+        return "NA"
+    raw = info["url"]
+    if type(raw) is not str or len(raw) > 4096 or not raw.isascii() or not raw.isprintable():
+        return "BAD"
+    if not raw:
+        return "EMPTY"
+    if " " in raw or "\\" in raw or re.search(r"%(?![0-9a-fA-F]{2})", raw):
+        return "BAD"
+    try:
+        u = urlsplit(raw)
+        if not u.scheme or not raw.partition(":")[2]:
+            return "BAD"
+        if u.scheme in ("http", "https", "chrome-extension", "chrome", "chrome-untrusted"):
+            if not u.hostname or u.username is not None or u.netloc.endswith(":"):
+                return "BAD"
+            if u.port is not None and u.scheme not in ("http", "https"):
+                return "BAD"
+            if u.scheme == "chrome-extension":
+                return "EXT" if re.fullmatch("[a-p]{32}", u.netloc) else "BAD"
+            return "WEB" if u.scheme in ("http", "https") else "UI"
+        return {"file": "FILE", "data": "DATA", "blob": "BLOB", "about": "ABOUT"}.get(u.scheme, "OTHER")
+    except ValueError:
+        return "BAD"
+
+
+WORKERS = (("worker", "DED"), ("shared_worker", "SHR"), ("service_worker", "SVC"))
+
+
 def target_filter():
     # CDP first match. Preserve browser/tab defaults and exclude browser_ui only.
     # The final catch-all keeps workers, frames and unexpected target types visible.
@@ -309,7 +342,43 @@ class BlankProof(Pipe):
         self.disconnected = set()
         self.closing = False
 
-    def target(self, info, pending=False):
+        self.window = "PRE"
+        self.proven_pages = set()
+        self.proven_frames = set()
+
+    def worker_fault(self, info, source, reason):
+        # Never grant ownership. Compare only against corroborated page IDs,
+        # including retired pages. Frames count only after a frame-tree check.
+        def valid(x):
+            return type(x) is str and 0 < len(x) <= 128 and x.isascii() and x.isalnum()
+
+        def relation(key, known):
+            if key not in info:
+                return "N"
+            x = info[key]
+            if not valid(x):
+                return "M"
+            return "Y" if x in known else "X"
+
+        kind = next(code for raw, code in WORKERS if raw == info.get("type"))
+        parent = relation("parentId", self.proven_pages)
+        frame = relation("parentFrameId", self.proven_frames)
+        contexts = {self.page_context.get(t) for t in self.proven_pages}
+        context = info.get("browserContextId")
+        match = "NA"
+        if valid(context) and contexts and None not in contexts:
+            match = "EQ" if context in contexts else "NE"
+        raise Hold(":".join((reason, self.window, source, kind, parent + frame, match,
+                             worker_scheme(info))))
+
+    def inventory_fault(self, infos, reason):
+        # Preserve the earlier shape/count fault, even with an extra worker.
+        for info in infos[:16]:
+            if type(info) is dict and any(info.get("type") == raw for raw, _ in WORKERS):
+                self.worker_fault(info, "LIST", reason)
+        raise Hold(reason)
+
+    def target(self, info, source, pending=False):
         need(type(info) is dict, "TARGET_SHAPE")
         tid = ident(info.get("targetId"))
         kind = info.get("type")
@@ -317,7 +386,7 @@ class BlankProof(Pipe):
             if kind == "browser_ui":
                 raise Hold("BROWSER_UI")
             if kind in ("worker", "shared_worker", "service_worker"):
-                raise Hold("WORKER")
+                self.worker_fault(info, source, "WORKER")
             raise Hold("TARGET_TYPE")
         need("parentId" not in info, "PAGE_PARENT")
         need("parentFrameId" not in info, "PAGE_PARENT_FRAME")
@@ -365,7 +434,8 @@ class BlankProof(Pipe):
                     need(p["frameId"] == self.sessions[sid], "FOREIGN_FRAME")
             return
         if method in ("Target.targetCreated", "Target.targetInfoChanged"):
-            tid = self.target(p["targetInfo"], pending=self.creating is not None)
+            source = "NEW" if method == "Target.targetCreated" else "CHG"
+            tid = self.target(p["targetInfo"], source, pending=self.creating is not None)
             if method == "Target.targetCreated":
                 need(self.creating is not None, "UNSOLICITED_TARGET")
                 need(tid not in self.seen and len(self.seen) == self.creating, "EXTRA_TARGET")
@@ -386,7 +456,7 @@ class BlankProof(Pipe):
                 elif attached:
                     self.command.require(frame, "Target.attachToTarget", tid)
         elif method == "Target.attachedToTarget":
-            tid = self.target(p["targetInfo"])
+            tid = self.target(p["targetInfo"], "ATT")
             token = ident(p["sessionId"])
             need(tid == self.attaching and tid in self.tabs and token not in self.sessions
                  and tid not in self.sessions.values() and p["waitingForDebugger"] is False, "ATTACH")
@@ -426,15 +496,18 @@ class BlankProof(Pipe):
         self.wait_for(lambda: len(self.seen) > len(prior))
         self.creating = None
         need(self.tabs == self.seen == prior | {tid}, "CREATE_ID")
+        self.proven_pages.add(tid)
         return tid
 
     def inventory(self, expected):
         reply = self.call("Target.getTargets", filter=target_filter())
         need(set(reply) == {"targetInfos"} and type(reply["targetInfos"]) is list, "INVENTORY")
         infos = reply["targetInfos"]
-        if not expected:
-            need(not infos and not self.seen and not self.tabs, "INITIAL_INVENTORY")
-        need(len(infos) == len(expected) and {self.target(t) for t in infos}
+        if not expected and (infos or self.seen or self.tabs):
+            self.inventory_fault(infos, "INITIAL_INVENTORY")
+        if len(infos) != len(expected):
+            self.inventory_fault(infos, "INVENTORY")
+        need({self.target(t, "LIST") for t in infos}
              == self.tabs == expected, "INVENTORY")
         live = {tid for sid, tid in self.sessions.items() if sid not in self.detached
                 and sid not in self.inspectors_gone and tid not in self.disconnected}
@@ -463,7 +536,9 @@ class BlankProof(Pipe):
         value = self.call("Runtime.evaluate", sid, expression=js, returnByValue=True)
         need("exceptionDetails" not in value and value["result"]["value"] == [BLANK,"complete",True]
              and value["result"]["value"][2] is True, "DOCUMENT")
-        return ident(frame["loaderId"])
+        loader = ident(frame["loaderId"])
+        self.proven_frames.add(frame["id"])
+        return loader
 
     def ticks(self, sid):
         metrics = self.call("Performance.getMetrics", sid)["metrics"]
@@ -478,23 +553,29 @@ class BlankProof(Pipe):
         # No delivered target event is ignored, including any leaked browser_ui.
         reply = self.call("Target.setDiscoverTargets", discover=True, filter=target_filter())
         need(reply == {}, "DISCOVERY_ACK")
+        self.window = "ZERO"
         self.inventory(set())
+        self.window = "ONE"
         first = self.create_blank(set())
         self.inventory({first})
         a = self.attach(first)
         old = self.blank(a)
         start = self.ticks(a)
         need(old == self.blank(a), "START_DRIFT")
+        self.window = "TWO"
         second = self.create_blank({first})
         self.inventory({first, second})
         b = self.attach(second)
         fresh = self.blank(b)
         need(fresh != old, "LOADER_REUSE")
+        self.window = "RET"
         self.retiring = first
         need(self.call("Target.closeTarget", targetId=first)["success"] is True, "RETIRE")
         self.wait_for(lambda: first in self.destroyed and a in self.detached)
         self.retiring = None
+        self.window = "SOLE"
         self.inventory({second})
+        self.window = "POST"
         after = self.ticks(b)
         need(self.blank(b) == fresh, "BLANK_DRIFT")
         fence = self.ticks(b)
