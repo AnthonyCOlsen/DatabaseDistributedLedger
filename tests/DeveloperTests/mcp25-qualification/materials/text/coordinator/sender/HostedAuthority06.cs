@@ -19,7 +19,7 @@ internal static partial class Coordinator01 {
 
     sealed class Hosted07:Authority {
         const string Repo="AnthonyCOlsen/DatabaseDistributedLedger";
-        const string Workflow=".github/workflows/mcp25-qualification-02.yml";
+        const string Workflow=".github/workflows/mcp25-qualification-03.yml";
         const string Base=@"C:\Program Files\dotnet";
         const string Fixture="15607F7EAB0161B57ECE71D20A471437473E48F51FF316BB43C1C392250086D4";
         const string Candidate="0FBDA41819719DFC2E8ED180D92C70034729363AFC6C5A0D6758801E4335E689";

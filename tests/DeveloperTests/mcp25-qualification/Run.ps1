@@ -134,7 +134,7 @@ public static class HeldDepot {
             $file=[IO.File]::Open($item,'Open','Read','Read')
             $locks.Push($file)
             [HeldDepot]::Verify($file.SafeFileHandle,$item,$false)
-            $pin=if($item -ceq $exe){'9047B0577976DA76263A68743EEEE06596C1485B11BFE5E8AE4B829D39B05EAA'}else{$env:MCP25_LAYOUT_SHA256}
+            $pin=if($item -ceq $exe){'AD25E2C28096A9BDB5B648C96ED17271467B0A50A93D5A959CCA68526CFEDE44'}else{$env:MCP25_LAYOUT_SHA256}
             Check ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($file)) -ceq $pin)
         }
         $info=[Diagnostics.ProcessStartInfo]::new($exe)
