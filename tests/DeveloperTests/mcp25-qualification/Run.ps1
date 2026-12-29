@@ -74,7 +74,8 @@ function Wait-Original([Diagnostics.ProcessStartInfo]$info,[int]$limit,[int]$max
         [void](Remaining $limit)
         if($rc -ne 0){
             $allowed='\AHOLD\|(?:ADMISSION|TOOLS|FEED|SOURCE|BUILD|RECEIVER|RETIRE|LAYOUT|WATCH|starting|create|identity|resume|principal|account|drain|streams|before-stop|stop|settle|close|returned)\|(?:main|both-products|[AB]-(?:B|[CD]\.(?:wrapper|observer|owner|supervisor)|sender|receiver|fixtures|products)|pair-(?:sender|receiver))\|(?:verify|admit|prepare|start|ready|retirement|accounting|membership|record|operation|win32|evidence|wait|exit-query|nonzero-exit|owner|deadline|attribute-cleanup|CloseHandle\.(?:process|thread|job))\|(?:JNA|JOK|JHOLD)\r?\n\z'
-            if($Phase -ceq 'Build' -and $text -cmatch $allowed){$script:BuildFailure=$text.TrimEnd()}
+            $senderAllowed='\AHOLD\|(?:BUILD|RETIRE)\|(?:[AB]-sender\|(?:files|lock|image|log|command|arguments|analyzer|output)|pair-sender\|compare)\|(?:JNA|JOK|JHOLD)\r?\n\z'
+            if($Phase -ceq 'Build' -and ($text -cmatch $allowed -or $text -cmatch $senderAllowed)){$script:BuildFailure=$text.TrimEnd()}
             throw 'HOLD'
         }
         return $text
