@@ -1,0 +1,157 @@
+name: Windows x64 MCP compiler lifecycle
+run-name: Compare two isolated compiler jobs and observe retirement
+on:
+  workflow_dispatch:
+    inputs:
+      measure:
+        description: Authorize one compile-only pair with no payload launch or artifacts
+        type: boolean
+        required: true
+        default: false
+      approved_pr:
+        description: Reviewed and merged test PR number
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  pair:
+    if: >-
+      github.repository_id == '1428503975' && github.repository == 'AnthonyCOlsen/DatabaseDistributedLedger' &&
+      github.event.repository.private == false && github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' && github.actor_id == '184775404' && github.event.sender.id == 184775404 &&
+      github.actor == 'AnthonyCOlsen' && github.triggering_actor == 'AnthonyCOlsen' &&
+      github.run_number == 1 && github.run_attempt == 1 && inputs.measure && inputs.approved_pr != ''
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      BASE: 'b3a7e08946c33b4e02b738af985dce99d7ec3425'
+      SOURCE: 'a98a0a380b8009f5c7cdc872fef1a1fab70ded40'
+      SOURCE_TREE: 'e3d1d58e9b1d6da06dfa7baa9b6a59c9fe4277f1'
+      PR_NUMBER: ${{ inputs.approved_pr }}
+      VSCMD_SKIP_SENDTELEMETRY: '1'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      POWERSHELL_TELEMETRY_OPTOUT: '1'
+    steps:
+      - name: Require one owner dispatch on the approved regular merge
+        id: authority
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          Set-StrictMode -Version Latest
+          try {
+            $repo = 'AnthonyCOlsen/DatabaseDistributedLedger'
+            $owner = 'AnthonyCOlsen'
+            $flow = '.github/workflows/mcp-compiler-lifecycle.yml'
+            $event = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json -AsHashtable
+            if (!$IsWindows -or $PSVersionTable.PSVersion -lt [semver]'7.4.0' -or
+                $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or
+                $env:RUNNER_ARCH -cne 'X64' -or $env:ImageVersion -cnotmatch '\A[0-9]{8}\.[0-9]{1,6}\.[0-9]{1,6}\z' -or
+                $env:GITHUB_WORKFLOW_REF -cne "$repo/$flow@refs/heads/main" -or $env:GITHUB_WORKFLOW_SHA -cne $env:GITHUB_SHA -or
+                $env:GITHUB_ACTOR -cne $owner -or $env:GITHUB_TRIGGERING_ACTOR -cne $owner -or
+                $event.sender.login -cne $owner -or $event.inputs.Count -ne 2 -or $event.inputs.measure -cne 'true' -or
+                $env:PR_NUMBER -cnotmatch '\A[1-9][0-9]{0,8}\z' -or $event.inputs.approved_pr -cne $env:PR_NUMBER) { throw 'event' }
+            function Read-Public([string]$resource) {
+              Invoke-RestMethod "https://api.github.com/repos/$repo/$resource" -MaximumRedirection 0 -MaximumRetryCount 0 -TimeoutSec 15
+            }
+            $pr = Read-Public "pulls/$env:PR_NUMBER"
+            $main = Read-Public 'git/ref/heads/main'
+            if ($main.object.sha -cne $env:GITHUB_SHA -or $pr.number -ne [int]$env:PR_NUMBER -or
+                $pr.merged -isnot [bool] -or !$pr.merged -or $pr.state -cne 'closed' -or
+                $pr.merged_by.id -ne 184775404 -or $pr.merged_by.login -cne $owner -or
+                $pr.base.repo.full_name -cne $repo -or $pr.head.repo.full_name -cne $repo -or
+                $pr.base.ref -cne 'main' -or $pr.head.ref -cne 'test/mcp-compiler-pair-e3d1d58e' -or
+                $pr.merge_commit_sha -cne $env:GITHUB_SHA -or $pr.head.sha -cnotmatch '\A[a-f0-9]{40}\z') { throw 'merge' }
+            $history = Read-Public 'actions/workflows/mcp-compiler-lifecycle.yml/runs?per_page=2'
+            $run = $history.workflow_runs[0]
+            if ($history.total_count -ne 1 -or $history.workflow_runs.Count -ne 1 -or
+                $run.id.ToString() -cne $env:GITHUB_RUN_ID -or $run.run_number -ne 1 -or $run.run_attempt -ne 1 -or
+                $run.event -cne 'workflow_dispatch' -or $run.path -cne $flow -or $run.head_branch -cne 'main' -or
+                $run.head_sha -cne $env:GITHUB_SHA -or $run.actor.id -ne 184775404 -or
+                $run.triggering_actor.id -ne 184775404) { throw 'history' }
+            "tip=$($pr.head.sha)" >> $env:GITHUB_OUTPUT
+            Write-Host "HOST WINDOWS_X64 $([Environment]::OSVersion.Version) IMAGE $env:ImageVersion"
+          } catch { Write-Host 'HOLD AUTHORITY'; exit 1 }
+      - name: Checkout the reviewed merge without credentials
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 4
+          persist-credentials: false
+          show-progress: false
+      - name: Verify exact source and supervise one compiler pair
+        shell: pwsh
+        timeout-minutes: 26
+        env:
+          TIP: ${{ steps.authority.outputs.tip }}
+          MCP_PAIR: COMPILE_ONLY
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+          $stage = 'SOURCE'
+          try {
+            function Git-One {
+              $out = @(& git.exe --no-replace-objects @args 2>&1)
+              if ($LASTEXITCODE -or $out.Count -ne 1 -or $out[0] -isnot [string]) { throw 'git' }
+              $out[0]
+            }
+            $base,$source,$tip,$merge = $env:BASE,$env:SOURCE,$env:TIP,$env:GITHUB_SHA
+            if ((Git-One rev-parse HEAD) -cne $merge -or (Git-One show -s '--format=%P' HEAD) -cne "$base $tip" -or
+                (Git-One show -s '--format=%P' $tip) -cne $source -or (Git-One show -s '--format=%P' $source) -cne $base -or
+                (Git-One rev-parse "$source^{tree}") -cne $env:SOURCE_TREE -or
+                (Git-One rev-parse "$tip^{tree}") -cne (Git-One rev-parse 'HEAD^{tree}') -or
+                (Git-One diff --name-only $source $tip) -cne '.github/workflows/mcp-compiler-lifecycle.yml') { throw 'ancestry' }
+            $dir = 'tests/DeveloperTests/mcp-compiler-lifecycle'
+            foreach ($file in 'fixture/owner-job.c','fixture/Creator02.h','fixture/trace04.h','watch.py','pair.py','setup.cmd','role.ps1') {
+              if ((Git-One hash-object --no-filters -- "$dir/$file") -cne (Git-One rev-parse "${source}:$dir/$file")) { throw 'bytes' }
+            }
+            $stage = 'MONITOR'
+            $env:MCP_PWSH = [Environment]::ProcessPath
+            $python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+            $info = [Diagnostics.ProcessStartInfo]::new($python)
+            $info.UseShellExecute = $false
+            $info.RedirectStandardOutput = $true
+            $info.RedirectStandardError = $true
+            foreach ($item in '-I','-B','-S',"$dir/pair.py") { $info.ArgumentList.Add($item) }
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            function Budget {
+              $left = 1500000 - $watch.ElapsedMilliseconds
+              if ($left -le 0) { throw 'deadline' }
+              [int]$left
+            }
+            $proc = [Diagnostics.Process]::Start($info)
+            try {
+              $out = $proc.StandardOutput.ReadToEndAsync()
+              $err = $proc.StandardError.ReadToEndAsync()
+              if (!$proc.WaitForExit((Budget)) -or !$out.Wait((Budget)) -or !$err.Wait((Budget))) { throw 'timeout' }
+              $code = $proc.ExitCode
+              if ($err.Result.Length -or $out.Result.Length -gt 8192) { throw 'streams' }
+              $lines = @($out.Result.TrimEnd() -split '\r?\n')
+              [void](Budget)
+            } finally {
+              try { if (!$proc.HasExited) { $proc.Kill($true); throw 'forced' } }
+              finally { $proc.Dispose() }
+            }
+            $stage = 'RECEIPT'
+            $pass = 'PASS HOSTED_PAIR NATURAL_DRAIN EQUAL_OUTPUTS'
+            foreach ($line in $lines) {
+              if ($line -cnotmatch '\A(?:VERSION (?:vs|vc|kit|sdk|pack|compiler|linker|ps) [0-9.]{3,27}|PYTHON [0-9.]{5,20}|TOOL (?:dev|cl|link|lib|nmake|dumpbin|c1|c1xx|c2|rc|header|kernel32|advapi32|bcrypt|onecore|psapi|hostexe|cli|nethost) [A-F0-9]{64}|ROLE (?:first|second-relocated)(?: [0-9]{1,12}){4}|SECOND_BEFORE_FIRST_FINAL [01]|LAST (?:first|second-relocated) (?:DISCOVERY|ENVIRONMENT|TOOLS|INVENTORY|COMPILER|VERIFY|RETURN)|HOLD (?:OUTPUT_DIFFERENCE NATURAL_DRAIN|(?:ADMISSION|WORKER|RECONCILE|CLEANUP) UNCONFIRMED))\z' -and $line -cne $pass) { throw 'output' }
+            }
+            if ($code -ne 0) {
+              foreach ($line in $lines) { if ($line -cne $pass) { Write-Host $line } }
+              exit 1
+            }
+            $names = 'PYTHON vs vc kit sdk pack compiler linker ps dev cl link lib nmake dumpbin c1 c1xx c2 rc header kernel32 advapi32 bcrypt onecore psapi hostexe cli nethost first second-relocated SECOND_BEFORE_FIRST_FINAL'
+            $actual = foreach ($line in $lines[0..30]) {
+              if ($line -cmatch '^(?:VERSION|TOOL|ROLE) ') { $line.Split(' ')[1] } else { $line.Split(' ')[0] }
+            }
+            if ($lines.Count -ne 32 -or ($actual -join ' ') -cne $names -or $lines[-1] -cne $pass) { throw 'incomplete' }
+            [void](Budget)
+            foreach ($line in $lines) { Write-Host $line }
+          } catch { Write-Host "HOLD $stage UNCONFIRMED"; exit 1 }
