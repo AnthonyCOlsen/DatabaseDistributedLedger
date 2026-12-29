@@ -46,7 +46,7 @@ function Confirm-LocalFeed {
     $sdk='C:\Program Files\dotnet\sdk\10.0.405'
     $feed=Join-Path $env:RUNNER_TEMP 'mcp25-reviewed-feed'
     $recipeFile="$PSScriptRoot\sender-recipe.json"
-    if((Get-FileHash -LiteralPath $recipeFile).Hash -cne '7B507852FEFC6D0D343E2E76BB85CF9AE1505FA88B26456BE252519D70BD3B20'){throw 'recipe'}
+    if((Get-FileHash -LiteralPath $recipeFile).Hash -cne 'EB5B1685E6037FC70D911361050A8F3F6E02181B5AFA17C53D9C12693E4CC2BA'){throw 'recipe'}
     $pins=(Get-Content -LiteralPath $recipeFile -Raw|ConvertFrom-Json -AsHashtable).feedSHA512
     $files=[ordered]@{
         'Microsoft.NET.ILLink.Tasks.10.0.16'=1538246
@@ -80,7 +80,7 @@ function Confirm-LocalFeed {
         $scope=[Text.Encoding]::ASCII.GetBytes(($terms -join [char]10))
         if([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($scope)) -cne
            'C030218B22CA0DA3954BE42E715823A4B32633F9EFF0DC72D93A32129D929A47'){throw 'scope'}
-        $approvedRelease='08340d99230740e69c0b96b5984d2d34'
+        $approvedRelease='7c69a505e24646018cb3d4d139531a28'
         if($approvedRelease -cnotmatch '\A[a-f0-9]{32}\z' -or
            $env:MCP25_RELEASE -cne $approvedRelease -or $env:MCP25_RELEASE_PIN -cne $approvedRelease -or
            $env:MCP25_ALLOCATION -cnotmatch '\A[A-F0-9]{64}\z' -or

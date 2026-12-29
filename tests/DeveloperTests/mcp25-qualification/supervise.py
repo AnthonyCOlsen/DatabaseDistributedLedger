@@ -9,7 +9,7 @@ DRAFT = Q / 'materials'     # Hash-bound test source only.
 ROOTS = dict(SDK=Path(r'C:\Program Files\dotnet'),
              VS=Path(r'C:\Program Files\Microsoft Visual Studio\18\Enterprise'),
              KIT=Path(r'C:\Program Files (x86)\Windows Kits\10'))
-SENDER = '9047B0577976DA76263A68743EEEE06596C1485B11BFE5E8AE4B829D39B05EAA'
+SENDER = 'AD25E2C28096A9BDB5B648C96ED17271467B0A50A93D5A959CCA68526CFEDE44'
 WITNESS = 'FCF6A381E010AB402591DD1F6FAE4078CE3005E32BC51D087BA411952E38FFF3'
 NATIVE = '5F66F1424D394B773BFCFB8CB3BC59332EFFC9479B0CFFD302430A35D4F10273'
 WATCH = 'CB425AC23F7F7D0C6BD60AA0751967AF5E4B52F14302DB5BDA391637F4763503'
@@ -518,14 +518,14 @@ def main():
     pins=parse(checked(Q/'inputs.json',WITNESS))
     proposal=parse(Q/'binding-proposal.json')
     inv=parse(Q/'source-inventory.json')
-    recipe=parse(checked(Q/'sender-recipe.json','7B507852FEFC6D0D343E2E76BB85CF9AE1505FA88B26456BE252519D70BD3B20'))
-    catalog=parse(checked(DRAFT/'catalog.json','23F5CB5EC53F11194EC48CCB828CCF29C739891EBF16485EA73B73F61BD289E3'))
+    recipe=parse(checked(Q/'sender-recipe.json','EB5B1685E6037FC70D911361050A8F3F6E02181B5AFA17C53D9C12693E4CC2BA'))
+    catalog=parse(checked(DRAFT/'catalog.json','BCF17D1DE167CAAC0B5BF7A5B934C2700CA87342FC29E5BFA96323CD82C231E7'))
     require(len(catalog['files'])==135 and len(catalog['bindings'])==169)
     require(set(catalog['files'])==set(catalog['bindings'].values()))
     for key,name in catalog['files'].items():
         require(catalog['bindings'][name]==key)
         source(key)
-    rx=parse(checked(Q/'receiver-recipe.json','155D22C4BA31CE2BEA2E3F1E23415E5C0F80D6618F1513985BF58D1468B36E24'))
+    rx=parse(checked(Q/'receiver-recipe.json','6CE081659795D59BB48BE34E91E5FF7D7DB464B79F395787955D544E6E252E44'))
     WORK.mkdir()
     STEP = 'FEED'
     missing=local_feed()
