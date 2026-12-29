@@ -1,0 +1,990 @@
+{
+  "scope": "UNISSUED PATH PROJECTION ONLY",
+  "release": null,
+  "reviewedLayoutSha256": null,
+  "allocation": null,
+  "job": "qualification",
+  "inputs": "FCF6A381E010AB402591DD1F6FAE4078CE3005E32BC51D087BA411952E38FFF3",
+  "coordinatorSet": "D7D17D336CB77B1E2DA24A3017C212694167B144452E8B1EBDFA4955895B9FBB",
+  "assets": {
+    "controller": {
+      "relative": "DirectSupervisor06.exe",
+      "sha256": "585AB841B4E94D1E845F188796BBC46B272064C196B3E2001BE2B083944ACFB6"
+    },
+    "coordinator/Coordinator.dll": {
+      "relative": "receiver\\Coordinator.dll",
+      "sha256": "CFF6EFEC824F6C6354B0D61CD07AFFE47A0D430797B48EF9D4C3A56AE3F9A371"
+    },
+    "coordinator/Coordinator.deps.json": {
+      "relative": "receiver\\Coordinator.deps.json",
+      "sha256": "ADF2C8BF4DEF3669489DBB5C58C8EA150A0EB403A3D3EDC26F958976B275F872"
+    },
+    "coordinator/Coordinator.runtimeconfig.json": {
+      "relative": "receiver\\Coordinator.runtimeconfig.json",
+      "sha256": "C230A317A54DD960BCBEB5F347F52E18DC665A26F7EFDA2159FCED9A5AC7E097"
+    },
+    "PACKAGE 1": {
+      "relative": "candidate\\PACKAGE\\app\\BouncyCastle.Cryptography.dll",
+      "sha256": "EF92FC661E8D7BA8EC4D39A7CDFCDBA41F14CB327F0D24FE79D0B5BB428899B5"
+    },
+    "PACKAGE 2": {
+      "relative": "candidate\\PACKAGE\\app\\embedded\\BouncyCastle.Cryptography.dll",
+      "sha256": "EF92FC661E8D7BA8EC4D39A7CDFCDBA41F14CB327F0D24FE79D0B5BB428899B5"
+    },
+    "PACKAGE 3": {
+      "relative": "candidate\\PACKAGE\\app\\embedded\\LICENSE",
+      "sha256": "4CFED77A06EA445447EF1A249F1D0127189B9BA5EDCFC5D123DAFC67E08A38DB"
+    },
+    "PACKAGE 4": {
+      "relative": "candidate\\PACKAGE\\app\\embedded\\nethost.dll",
+      "sha256": "8228F72D09036FEAE3F7FA5D07B9B214955A5CE347F5473B2C6E362F3720D408"
+    },
+    "PACKAGE 5": {
+      "relative": "candidate\\PACKAGE\\app\\embedded\\SharpCompress.dll",
+      "sha256": "994FE027E4ED80474C5BE3988E395403C2AC56055BB53629B610EA4FE0B75B4E"
+    },
+    "PACKAGE 6": {
+      "relative": "candidate\\PACKAGE\\app\\embedded\\sqlite3.dll",
+      "sha256": "7D181686A0E515C1A7F6789E40DA0596F95E98DE4B2312AFC6D6511F47CCC458"
+    },
+    "PACKAGE 7": {
+      "relative": "candidate\\PACKAGE\\app\\embedded\\THIRD_PARTY_NOTICES.txt",
+      "sha256": "CC8385ABCB6DBE56BEC2B176587DC52F85CE4C041C0E9EC59F92637E22221DEA"
+    },
+    "PACKAGE 8": {
+      "relative": "candidate\\PACKAGE\\app\\embedded\\uddl-embedded-read.exe",
+      "sha256": "3A215F4021028B4302EE4F475E776D94F9CACD6AA5C050E7F351D9C012BA08EE"
+    },
+    "PACKAGE 9": {
+      "relative": "candidate\\PACKAGE\\app\\embedded\\UserDimensions.Ledger.deps.json",
+      "sha256": "1967238E63D8E3437A286DEFB59E5EE2A4E93B6D4C497FF3C4099E7D8CABB2B8"
+    },
+    "PACKAGE 10": {
+      "relative": "candidate\\PACKAGE\\app\\embedded\\UserDimensions.Ledger.dll",
+      "sha256": "3FC40C2E57D31F1271D4B692B6FE351C9DFEE847D5A7B33E254CF23F66E5486D"
+    },
+    "PACKAGE 11": {
+      "relative": "candidate\\PACKAGE\\app\\embedded\\UserDimensions.Ledger.runtimeconfig.json",
+      "sha256": "C230A317A54DD960BCBEB5F347F52E18DC665A26F7EFDA2159FCED9A5AC7E097"
+    },
+    "PACKAGE 12": {
+      "relative": "candidate\\PACKAGE\\app\\LICENSE",
+      "sha256": "4CFED77A06EA445447EF1A249F1D0127189B9BA5EDCFC5D123DAFC67E08A38DB"
+    },
+    "PACKAGE 13": {
+      "relative": "candidate\\PACKAGE\\app\\SharpCompress.dll",
+      "sha256": "994FE027E4ED80474C5BE3988E395403C2AC56055BB53629B610EA4FE0B75B4E"
+    },
+    "PACKAGE 14": {
+      "relative": "candidate\\PACKAGE\\app\\THIRD_PARTY_NOTICES.txt",
+      "sha256": "CC8385ABCB6DBE56BEC2B176587DC52F85CE4C041C0E9EC59F92637E22221DEA"
+    },
+    "PACKAGE 15": {
+      "relative": "candidate\\PACKAGE\\app\\UserDimensions.Ledger.deps.json",
+      "sha256": "1967238E63D8E3437A286DEFB59E5EE2A4E93B6D4C497FF3C4099E7D8CABB2B8"
+    },
+    "PACKAGE 16": {
+      "relative": "candidate\\PACKAGE\\app\\UserDimensions.Ledger.dll",
+      "sha256": "B7A022956C22F66C94263078DDE14D33C522CBB2D9C28EFAFA7B7BDB3643539E"
+    },
+    "PACKAGE 17": {
+      "relative": "candidate\\PACKAGE\\app\\UserDimensions.Ledger.runtimeconfig.json",
+      "sha256": "C230A317A54DD960BCBEB5F347F52E18DC665A26F7EFDA2159FCED9A5AC7E097"
+    },
+    "PROOF 1": {
+      "relative": "candidate\\PROOF\\stage\\app\\BouncyCastle.Cryptography.dll",
+      "sha256": "EF92FC661E8D7BA8EC4D39A7CDFCDBA41F14CB327F0D24FE79D0B5BB428899B5"
+    },
+    "PROOF 2": {
+      "relative": "candidate\\PROOF\\stage\\app\\embedded\\BouncyCastle.Cryptography.dll",
+      "sha256": "EF92FC661E8D7BA8EC4D39A7CDFCDBA41F14CB327F0D24FE79D0B5BB428899B5"
+    },
+    "PROOF 3": {
+      "relative": "candidate\\PROOF\\stage\\app\\embedded\\LICENSE",
+      "sha256": "4CFED77A06EA445447EF1A249F1D0127189B9BA5EDCFC5D123DAFC67E08A38DB"
+    },
+    "PROOF 4": {
+      "relative": "candidate\\PROOF\\stage\\app\\embedded\\nethost.dll",
+      "sha256": "8228F72D09036FEAE3F7FA5D07B9B214955A5CE347F5473B2C6E362F3720D408"
+    },
+    "PROOF 5": {
+      "relative": "candidate\\PROOF\\stage\\app\\embedded\\SharpCompress.dll",
+      "sha256": "994FE027E4ED80474C5BE3988E395403C2AC56055BB53629B610EA4FE0B75B4E"
+    },
+    "PROOF 6": {
+      "relative": "candidate\\PROOF\\stage\\app\\embedded\\sqlite3.dll",
+      "sha256": "7D181686A0E515C1A7F6789E40DA0596F95E98DE4B2312AFC6D6511F47CCC458"
+    },
+    "PROOF 7": {
+      "relative": "candidate\\PROOF\\stage\\app\\embedded\\THIRD_PARTY_NOTICES.txt",
+      "sha256": "CC8385ABCB6DBE56BEC2B176587DC52F85CE4C041C0E9EC59F92637E22221DEA"
+    },
+    "PROOF 8": {
+      "relative": "candidate\\PROOF\\stage\\app\\embedded\\uddl-embedded-read.exe",
+      "sha256": "3A215F4021028B4302EE4F475E776D94F9CACD6AA5C050E7F351D9C012BA08EE"
+    },
+    "PROOF 9": {
+      "relative": "candidate\\PROOF\\stage\\app\\embedded\\UserDimensions.Ledger.deps.json",
+      "sha256": "1967238E63D8E3437A286DEFB59E5EE2A4E93B6D4C497FF3C4099E7D8CABB2B8"
+    },
+    "PROOF 10": {
+      "relative": "candidate\\PROOF\\stage\\app\\embedded\\UserDimensions.Ledger.dll",
+      "sha256": "3FC40C2E57D31F1271D4B692B6FE351C9DFEE847D5A7B33E254CF23F66E5486D"
+    },
+    "PROOF 11": {
+      "relative": "candidate\\PROOF\\stage\\app\\embedded\\UserDimensions.Ledger.runtimeconfig.json",
+      "sha256": "C230A317A54DD960BCBEB5F347F52E18DC665A26F7EFDA2159FCED9A5AC7E097"
+    },
+    "PROOF 12": {
+      "relative": "candidate\\PROOF\\stage\\app\\LICENSE",
+      "sha256": "4CFED77A06EA445447EF1A249F1D0127189B9BA5EDCFC5D123DAFC67E08A38DB"
+    },
+    "PROOF 13": {
+      "relative": "candidate\\PROOF\\stage\\app\\Proof.deps.json",
+      "sha256": "05E5275801BC5BE6A266AFAD8A896C771F761811B9672D34261220E14FFD6BBB"
+    },
+    "PROOF 14": {
+      "relative": "candidate\\PROOF\\stage\\app\\Proof.dll",
+      "sha256": "1F0E31CCA07FAEA93642C0D7C65F31BCA0E2F765C4A532E15F8C726DCAA02B69"
+    },
+    "PROOF 15": {
+      "relative": "candidate\\PROOF\\stage\\app\\Proof.runtimeconfig.json",
+      "sha256": "C230A317A54DD960BCBEB5F347F52E18DC665A26F7EFDA2159FCED9A5AC7E097"
+    },
+    "PROOF 16": {
+      "relative": "candidate\\PROOF\\stage\\app\\SharpCompress.dll",
+      "sha256": "994FE027E4ED80474C5BE3988E395403C2AC56055BB53629B610EA4FE0B75B4E"
+    },
+    "PROOF 17": {
+      "relative": "candidate\\PROOF\\stage\\app\\THIRD_PARTY_NOTICES.txt",
+      "sha256": "CC8385ABCB6DBE56BEC2B176587DC52F85CE4C041C0E9EC59F92637E22221DEA"
+    },
+    "PROOF 18": {
+      "relative": "candidate\\PROOF\\stage\\app\\UserDimensions.Ledger.deps.json",
+      "sha256": "1967238E63D8E3437A286DEFB59E5EE2A4E93B6D4C497FF3C4099E7D8CABB2B8"
+    },
+    "PROOF 19": {
+      "relative": "candidate\\PROOF\\stage\\app\\UserDimensions.Ledger.dll",
+      "sha256": "B7A022956C22F66C94263078DDE14D33C522CBB2D9C28EFAFA7B7BDB3643539E"
+    },
+    "PROOF 20": {
+      "relative": "candidate\\PROOF\\stage\\app\\UserDimensions.Ledger.runtimeconfig.json",
+      "sha256": "C230A317A54DD960BCBEB5F347F52E18DC665A26F7EFDA2159FCED9A5AC7E097"
+    },
+    "PROOF 21": {
+      "relative": "candidate\\PROOF\\stage\\job.exe",
+      "sha256": "4102682312D3BC301E5D059736C8A2A6C725C4A566AA502C28D7331D8E1D6A30"
+    },
+    "PROOF 22": {
+      "relative": "candidate\\PROOF\\stage\\role\\BouncyCastle.Cryptography.dll",
+      "sha256": "EF92FC661E8D7BA8EC4D39A7CDFCDBA41F14CB327F0D24FE79D0B5BB428899B5"
+    },
+    "PROOF 23": {
+      "relative": "candidate\\PROOF\\stage\\role\\nethost.dll",
+      "sha256": "8228F72D09036FEAE3F7FA5D07B9B214955A5CE347F5473B2C6E362F3720D408"
+    },
+    "PROOF 24": {
+      "relative": "candidate\\PROOF\\stage\\role\\probe.exe",
+      "sha256": "DC752D143CCD4FEDE4B6938661E946BAF3C37DD30CB42B528535EA8D95779497"
+    },
+    "PROOF 25": {
+      "relative": "candidate\\PROOF\\stage\\role\\SharpCompress.dll",
+      "sha256": "994FE027E4ED80474C5BE3988E395403C2AC56055BB53629B610EA4FE0B75B4E"
+    },
+    "PROOF 26": {
+      "relative": "candidate\\PROOF\\stage\\role\\UserDimensions.Ledger.deps.json",
+      "sha256": "1967238E63D8E3437A286DEFB59E5EE2A4E93B6D4C497FF3C4099E7D8CABB2B8"
+    },
+    "PROOF 27": {
+      "relative": "candidate\\PROOF\\stage\\role\\UserDimensions.Ledger.dll",
+      "sha256": "3FC40C2E57D31F1271D4B692B6FE351C9DFEE847D5A7B33E254CF23F66E5486D"
+    },
+    "PROOF 28": {
+      "relative": "candidate\\PROOF\\stage\\role\\UserDimensions.Ledger.runtimeconfig.json",
+      "sha256": "C230A317A54DD960BCBEB5F347F52E18DC665A26F7EFDA2159FCED9A5AC7E097"
+    },
+    "NORTH 1": {
+      "relative": "candidate\\NORTH\\stage\\app\\BouncyCastle.Cryptography.dll",
+      "sha256": "EF92FC661E8D7BA8EC4D39A7CDFCDBA41F14CB327F0D24FE79D0B5BB428899B5"
+    },
+    "NORTH 2": {
+      "relative": "candidate\\NORTH\\stage\\app\\embedded\\BouncyCastle.Cryptography.dll",
+      "sha256": "EF92FC661E8D7BA8EC4D39A7CDFCDBA41F14CB327F0D24FE79D0B5BB428899B5"
+    },
+    "NORTH 3": {
+      "relative": "candidate\\NORTH\\stage\\app\\embedded\\LICENSE",
+      "sha256": "4CFED77A06EA445447EF1A249F1D0127189B9BA5EDCFC5D123DAFC67E08A38DB"
+    },
+    "NORTH 4": {
+      "relative": "candidate\\NORTH\\stage\\app\\embedded\\nethost.dll",
+      "sha256": "8228F72D09036FEAE3F7FA5D07B9B214955A5CE347F5473B2C6E362F3720D408"
+    },
+    "NORTH 5": {
+      "relative": "candidate\\NORTH\\stage\\app\\embedded\\SharpCompress.dll",
+      "sha256": "994FE027E4ED80474C5BE3988E395403C2AC56055BB53629B610EA4FE0B75B4E"
+    },
+    "NORTH 6": {
+      "relative": "candidate\\NORTH\\stage\\app\\embedded\\sqlite3.dll",
+      "sha256": "7D181686A0E515C1A7F6789E40DA0596F95E98DE4B2312AFC6D6511F47CCC458"
+    },
+    "NORTH 7": {
+      "relative": "candidate\\NORTH\\stage\\app\\embedded\\THIRD_PARTY_NOTICES.txt",
+      "sha256": "CC8385ABCB6DBE56BEC2B176587DC52F85CE4C041C0E9EC59F92637E22221DEA"
+    },
+    "NORTH 8": {
+      "relative": "candidate\\NORTH\\stage\\app\\embedded\\uddl-embedded-read.exe",
+      "sha256": "3A215F4021028B4302EE4F475E776D94F9CACD6AA5C050E7F351D9C012BA08EE"
+    },
+    "NORTH 9": {
+      "relative": "candidate\\NORTH\\stage\\app\\embedded\\UserDimensions.Ledger.deps.json",
+      "sha256": "1967238E63D8E3437A286DEFB59E5EE2A4E93B6D4C497FF3C4099E7D8CABB2B8"
+    },
+    "NORTH 10": {
+      "relative": "candidate\\NORTH\\stage\\app\\embedded\\UserDimensions.Ledger.dll",
+      "sha256": "3FC40C2E57D31F1271D4B692B6FE351C9DFEE847D5A7B33E254CF23F66E5486D"
+    },
+    "NORTH 11": {
+      "relative": "candidate\\NORTH\\stage\\app\\embedded\\UserDimensions.Ledger.runtimeconfig.json",
+      "sha256": "C230A317A54DD960BCBEB5F347F52E18DC665A26F7EFDA2159FCED9A5AC7E097"
+    },
+    "NORTH 12": {
+      "relative": "candidate\\NORTH\\stage\\app\\LICENSE",
+      "sha256": "4CFED77A06EA445447EF1A249F1D0127189B9BA5EDCFC5D123DAFC67E08A38DB"
+    },
+    "NORTH 13": {
+      "relative": "candidate\\NORTH\\stage\\app\\projector\\projection-engine.v1.json",
+      "sha256": "27B58CCD2E33448A8C31E590D47D4F3CA0D81168591195499570CA693A7D0930"
+    },
+    "NORTH 14": {
+      "relative": "candidate\\NORTH\\stage\\app\\projector\\sqlite3.projector.dll",
+      "sha256": "FCBAF7B8F35F8C4B9BA5FB10ED53E0D4EBAF343A32F9D07AACCF3A6CC2139DB5"
+    },
+    "NORTH 15": {
+      "relative": "candidate\\NORTH\\stage\\app\\SharpCompress.dll",
+      "sha256": "994FE027E4ED80474C5BE3988E395403C2AC56055BB53629B610EA4FE0B75B4E"
+    },
+    "NORTH 16": {
+      "relative": "candidate\\NORTH\\stage\\app\\THIRD_PARTY_NOTICES.txt",
+      "sha256": "CC8385ABCB6DBE56BEC2B176587DC52F85CE4C041C0E9EC59F92637E22221DEA"
+    },
+    "NORTH 17": {
+      "relative": "candidate\\NORTH\\stage\\app\\UserDimensions.Ledger.deps.json",
+      "sha256": "1967238E63D8E3437A286DEFB59E5EE2A4E93B6D4C497FF3C4099E7D8CABB2B8"
+    },
+    "NORTH 18": {
+      "relative": "candidate\\NORTH\\stage\\app\\UserDimensions.Ledger.dll",
+      "sha256": "B7A022956C22F66C94263078DDE14D33C522CBB2D9C28EFAFA7B7BDB3643539E"
+    },
+    "NORTH 19": {
+      "relative": "candidate\\NORTH\\stage\\app\\UserDimensions.Ledger.runtimeconfig.json",
+      "sha256": "C230A317A54DD960BCBEB5F347F52E18DC665A26F7EFDA2159FCED9A5AC7E097"
+    },
+    "NORTH 20": {
+      "relative": "candidate\\NORTH\\stage\\app\\UserDimensions.Ledger.Tests.deps.json",
+      "sha256": "C17E315DE4682C8D7C441FAF9187CA1E082D6490C1C928EA184C49993C1ABB76"
+    },
+    "NORTH 21": {
+      "relative": "candidate\\NORTH\\stage\\app\\UserDimensions.Ledger.Tests.dll",
+      "sha256": "C0AB8EB4F0109F84349B5D4F03F2226C15CE082F9C00455D812EFAC7EACC7D29"
+    },
+    "NORTH 22": {
+      "relative": "candidate\\NORTH\\stage\\app\\UserDimensions.Ledger.Tests.runtimeconfig.json",
+      "sha256": "C230A317A54DD960BCBEB5F347F52E18DC665A26F7EFDA2159FCED9A5AC7E097"
+    },
+    "NORTH 23": {
+      "relative": "candidate\\NORTH\\stage\\writer\\BouncyCastle.Cryptography.dll",
+      "sha256": "EF92FC661E8D7BA8EC4D39A7CDFCDBA41F14CB327F0D24FE79D0B5BB428899B5"
+    },
+    "NORTH 24": {
+      "relative": "candidate\\NORTH\\stage\\writer\\LICENSE",
+      "sha256": "4CFED77A06EA445447EF1A249F1D0127189B9BA5EDCFC5D123DAFC67E08A38DB"
+    },
+    "NORTH 25": {
+      "relative": "candidate\\NORTH\\stage\\writer\\nethost.dll",
+      "sha256": "8228F72D09036FEAE3F7FA5D07B9B214955A5CE347F5473B2C6E362F3720D408"
+    },
+    "NORTH 26": {
+      "relative": "candidate\\NORTH\\stage\\writer\\SharpCompress.dll",
+      "sha256": "994FE027E4ED80474C5BE3988E395403C2AC56055BB53629B610EA4FE0B75B4E"
+    },
+    "NORTH 27": {
+      "relative": "candidate\\NORTH\\stage\\writer\\snapshot-seed.exe",
+      "sha256": "C315A27019D149DA71E611D543886DB82EE591C607FA4B7E8BFC14D8D7A63CAD"
+    },
+    "NORTH 28": {
+      "relative": "candidate\\NORTH\\stage\\writer\\sqlite3.dll",
+      "sha256": "BE267D1384396D699ED69C9BCEE2C52AD8676774BD29704E8BC6841429E39FCE"
+    },
+    "NORTH 29": {
+      "relative": "candidate\\NORTH\\stage\\writer\\THIRD_PARTY_NOTICES.txt",
+      "sha256": "CC8385ABCB6DBE56BEC2B176587DC52F85CE4C041C0E9EC59F92637E22221DEA"
+    },
+    "NORTH 30": {
+      "relative": "candidate\\NORTH\\stage\\writer\\UserDimensions.Ledger.deps.json",
+      "sha256": "1967238E63D8E3437A286DEFB59E5EE2A4E93B6D4C497FF3C4099E7D8CABB2B8"
+    },
+    "NORTH 31": {
+      "relative": "candidate\\NORTH\\stage\\writer\\UserDimensions.Ledger.dll",
+      "sha256": "B7A022956C22F66C94263078DDE14D33C522CBB2D9C28EFAFA7B7BDB3643539E"
+    },
+    "NORTH 32": {
+      "relative": "candidate\\NORTH\\stage\\writer\\UserDimensions.Ledger.runtimeconfig.json",
+      "sha256": "C230A317A54DD960BCBEB5F347F52E18DC665A26F7EFDA2159FCED9A5AC7E097"
+    },
+    "WRAPPER 1": {
+      "relative": "candidate\\WRAPPER\\job.exe",
+      "sha256": "2246D310EB81203FB800C004F2A102CA13E68D8AD60A76CEAA267640F300CD45"
+    },
+    "WRAPPER 2": {
+      "relative": "candidate\\WRAPPER\\supervisor\\Supervisor.dll",
+      "sha256": "ED5FDD652D5CF55F4D8B45F2DA3398ADE9D6914571DAFF0A23C62878724D9FC5"
+    },
+    "WRAPPER 3": {
+      "relative": "candidate\\WRAPPER\\supervisor\\Supervisor.deps.json",
+      "sha256": "558F9C22F042970C5F00FFC233A655EF38D095502C17B293856C2319F03BEB5E"
+    },
+    "WRAPPER 4": {
+      "relative": "candidate\\WRAPPER\\supervisor\\Supervisor.runtimeconfig.json",
+      "sha256": "C230A317A54DD960BCBEB5F347F52E18DC665A26F7EFDA2159FCED9A5AC7E097"
+    },
+    "observer/observer.exe": {
+      "relative": "B\\observer.exe",
+      "sha256": "FE80D2C4475B493ACC7A83C04BE6573A757D91A2C720673EC99647F3733281FB"
+    },
+    "B.wrapper/job.exe": {
+      "relative": "B\\job.exe",
+      "sha256": "7B0A7D201F78F1B96A3D2B9F05C12818627CD7EA2F8670637C8F31B98F6ADC37"
+    },
+    "B.proof/Proof.dll": {
+      "relative": "B\\app\\Proof.dll",
+      "sha256": "F465D5E2D85B92DE37666890243B601231F268458F41ABF4DB36BE4AD83B25F0"
+    },
+    "B.proof/Proof.deps.json": {
+      "relative": "B\\app\\Proof.deps.json",
+      "sha256": "05E5275801BC5BE6A266AFAD8A896C771F761811B9672D34261220E14FFD6BBB"
+    },
+    "B.proof/Proof.runtimeconfig.json": {
+      "relative": "B\\app\\Proof.runtimeconfig.json",
+      "sha256": "C230A317A54DD960BCBEB5F347F52E18DC665A26F7EFDA2159FCED9A5AC7E097"
+    },
+    "B.probe/probe.exe": {
+      "relative": "B\\role\\probe.exe",
+      "sha256": "DC752D143CCD4FEDE4B6938661E946BAF3C37DD30CB42B528535EA8D95779497"
+    },
+    "C.wrapper/job.exe": {
+      "relative": "C\\job.exe",
+      "sha256": "812D8590D5A405B42344A836CFC9A9348B89B4A7C75BC48ED995DBD26D2A84F8"
+    },
+    "C.supervisor/Supervisor.dll": {
+      "relative": "C\\supervisor\\Supervisor.dll",
+      "sha256": "6F1A038D1464590D8D263D0E702A2812E5973D1ECFC10D7CA29B779C1028C83C"
+    },
+    "C.supervisor/Supervisor.deps.json": {
+      "relative": "C\\supervisor\\Supervisor.deps.json",
+      "sha256": "558F9C22F042970C5F00FFC233A655EF38D095502C17B293856C2319F03BEB5E"
+    },
+    "C.supervisor/Supervisor.runtimeconfig.json": {
+      "relative": "C\\supervisor\\Supervisor.runtimeconfig.json",
+      "sha256": "C230A317A54DD960BCBEB5F347F52E18DC665A26F7EFDA2159FCED9A5AC7E097"
+    },
+    "C.owner/UserDimensions.Ledger.Tests.dll": {
+      "relative": "C\\stage\\app\\UserDimensions.Ledger.Tests.dll",
+      "sha256": "7F3F0C25BF013F56835600AAA91C77C17769A64F0E580B7331BA7B258E54AE9E"
+    },
+    "C.owner/UserDimensions.Ledger.Tests.deps.json": {
+      "relative": "C\\stage\\app\\UserDimensions.Ledger.Tests.deps.json",
+      "sha256": "C17E315DE4682C8D7C441FAF9187CA1E082D6490C1C928EA184C49993C1ABB76"
+    },
+    "C.owner/UserDimensions.Ledger.Tests.runtimeconfig.json": {
+      "relative": "C\\stage\\app\\UserDimensions.Ledger.Tests.runtimeconfig.json",
+      "sha256": "C230A317A54DD960BCBEB5F347F52E18DC665A26F7EFDA2159FCED9A5AC7E097"
+    },
+    "D.wrapper/job.exe": {
+      "relative": "D\\job.exe",
+      "sha256": "5093193F523B7FAEA4030560A16334BAF197D0D36CF3AC0F28200EBDF9380A9F"
+    },
+    "D.supervisor/Supervisor.dll": {
+      "relative": "D\\supervisor\\Supervisor.dll",
+      "sha256": "E73ED5591EB41D402818DF368D7588FA3F08D5D47FAE421B7C139FB51C379BAB"
+    },
+    "D.supervisor/Supervisor.deps.json": {
+      "relative": "D\\supervisor\\Supervisor.deps.json",
+      "sha256": "558F9C22F042970C5F00FFC233A655EF38D095502C17B293856C2319F03BEB5E"
+    },
+    "D.supervisor/Supervisor.runtimeconfig.json": {
+      "relative": "D\\supervisor\\Supervisor.runtimeconfig.json",
+      "sha256": "C230A317A54DD960BCBEB5F347F52E18DC665A26F7EFDA2159FCED9A5AC7E097"
+    },
+    "D.owner/UserDimensions.Ledger.Tests.dll": {
+      "relative": "D\\stage\\app\\UserDimensions.Ledger.Tests.dll",
+      "sha256": "1A9A28BDB7F50F785FC5898D753C32C8CA981FCF546BF60E8A272A2357521EA4"
+    },
+    "D.owner/UserDimensions.Ledger.Tests.deps.json": {
+      "relative": "D\\stage\\app\\UserDimensions.Ledger.Tests.deps.json",
+      "sha256": "C17E315DE4682C8D7C441FAF9187CA1E082D6490C1C928EA184C49993C1ABB76"
+    },
+    "D.owner/UserDimensions.Ledger.Tests.runtimeconfig.json": {
+      "relative": "D\\stage\\app\\UserDimensions.Ledger.Tests.runtimeconfig.json",
+      "sha256": "C230A317A54DD960BCBEB5F347F52E18DC665A26F7EFDA2159FCED9A5AC7E097"
+    },
+    "C.observer/observer.exe": {
+      "relative": "C\\observer.exe",
+      "sha256": "21C532D387B6E328C69978F4986526FA22CE0B27442A1451BF645BC0D4C6F770"
+    },
+    "D.observer/observer.exe": {
+      "relative": "D\\observer.exe",
+      "sha256": "C5C2909892C32340A26D3F9F88A7FFFCD8C87B7E2F8881C31535C1ED7C3557AD"
+    },
+    "installed/Policy.ps1": {
+      "relative": "scripts\\installed\\Policy.ps1",
+      "sha256": "C38502B3B82F191BB66BADA5E6AC19CDF82A66BB62ACE3DF316AF8978C9971AB"
+    },
+    "D/policy.ps1": {
+      "relative": "scripts\\D\\policy.ps1",
+      "sha256": "EFEB783E9C98CB96EEB6655B1DB4705E5EE11979354B55260D56C030E70B5376"
+    },
+    "B/BufferedB.ps1": {
+      "relative": "scripts\\B\\BufferedB.ps1",
+      "sha256": "C3384C68D02C25E1E6B1F1E01F5FFE6ABBDB4617B797E1B7FA399E32AB816CDA"
+    },
+    "B/Join05.ps1": {
+      "relative": "scripts\\B\\Join05.ps1",
+      "sha256": "749F424720AB57F7C68C6DA9921FC2B8DAAA764D511BEA89F146620BE79AAA02"
+    },
+    "Verify03.ps1": {
+      "relative": "scripts\\Verify03.ps1",
+      "sha256": "33E575A4868E75122A0D1A27C57B4AB2530730D8D218909D7E68767DCB0DFD6E"
+    },
+    "D/JoinOwner.ps1": {
+      "relative": "scripts\\D\\JoinOwner.ps1",
+      "sha256": "4F8E9D31EA6A5F0009EF2C4A8737CCF95732EF32A02941624CA401C78B225FFF"
+    },
+    "D/Timing.ps1": {
+      "relative": "scripts\\D\\Timing.ps1",
+      "sha256": "0A1E53D6EDA6C5DCDFD83AEBF10B187D756AFC29F6363C5C21D0202431497539"
+    },
+    "D/JoinD03.ps1": {
+      "relative": "scripts\\D\\JoinD03.ps1",
+      "sha256": "DAECDFC7C09295DE572B737FD529BC555BCA834DFA305B5FF4C308AFFE21A03E"
+    },
+    "Site05.ps1": {
+      "relative": "scripts\\Site05.ps1",
+      "sha256": "AFA2222FD25DEF4AA2F03060FA61D82A57C6039A7C76D4FE3410302888CDACD5"
+    },
+    "powerShell/Humanizer.dll": {
+      "relative": "powershell\\Humanizer.dll",
+      "sha256": "EB306A2D4617B3A96A88A23B10FC4B0A7DF5249A56B85E3845E345CA316CF84E"
+    },
+    "powerShell/Json.More.dll": {
+      "relative": "powershell\\Json.More.dll",
+      "sha256": "F822CA68685BC733B5B27E67AC7ED5C7EB66B9DA0024E0EC04DB1ABC8E697841"
+    },
+    "powerShell/JsonPointer.Net.dll": {
+      "relative": "powershell\\JsonPointer.Net.dll",
+      "sha256": "BB0A79AE697565E80C99AFF164AD8B8B2CABA52AF5B9A72AD92846CC08C55535"
+    },
+    "powerShell/JsonSchema.Net.dll": {
+      "relative": "powershell\\JsonSchema.Net.dll",
+      "sha256": "C4083B2297D58F6C90EF06F962A35A17DEE44DC8AC21CBF384F479D59F0D271D"
+    },
+    "powerShell/Markdig.Signed.dll": {
+      "relative": "powershell\\Markdig.Signed.dll",
+      "sha256": "0AD2CF2CED2F5EAA71F7A8377639EA1CAD64E0B06E38AB3FE26A3FF427640BB3"
+    },
+    "powerShell/Microsoft.ApplicationInsights.dll": {
+      "relative": "powershell\\Microsoft.ApplicationInsights.dll",
+      "sha256": "5494A749802FED43E0B65BA8CD4444B807619E5CFD7DE21E14F86A2D094A0481"
+    },
+    "powerShell/Microsoft.CodeAnalysis.CSharp.dll": {
+      "relative": "powershell\\Microsoft.CodeAnalysis.CSharp.dll",
+      "sha256": "0E983DFB42546A31FA3DC1F15C0D728E088780CAEED298CE1EF81E92B54F9D30"
+    },
+    "powerShell/Microsoft.CodeAnalysis.dll": {
+      "relative": "powershell\\Microsoft.CodeAnalysis.dll",
+      "sha256": "9C293E6ACDF8D116428E8438684B9DD2AF3CD8C593A7FCC0BBE8F2F310F29EAA"
+    },
+    "powerShell/Microsoft.PowerShell.Commands.Management.dll": {
+      "relative": "powershell\\Microsoft.PowerShell.Commands.Management.dll",
+      "sha256": "31A8FEAE2ED0C94F75C7973B7EA57A29F56C1FFA6300FFF82564C81EB71AB115"
+    },
+    "powerShell/Microsoft.PowerShell.Commands.Utility.dll": {
+      "relative": "powershell\\Microsoft.PowerShell.Commands.Utility.dll",
+      "sha256": "C2B4FA714A5E0579A5EDDFEFFF5F3200ED686405A745319248925601DCF8DA20"
+    },
+    "powerShell/Microsoft.PowerShell.CoreCLR.Eventing.dll": {
+      "relative": "powershell\\Microsoft.PowerShell.CoreCLR.Eventing.dll",
+      "sha256": "70BEF770C8080CE67514585E99A5C30D96F220B8BCFED7E0B93CF6DF9F8774E8"
+    },
+    "powerShell/Microsoft.PowerShell.MarkdownRender.dll": {
+      "relative": "powershell\\Microsoft.PowerShell.MarkdownRender.dll",
+      "sha256": "C805B3D97E43F79F6EF1D1C6A54C42652C36A95FE4664B3AD278D3C2100DA53A"
+    },
+    "powerShell/Microsoft.PowerShell.Security.dll": {
+      "relative": "powershell\\Microsoft.PowerShell.Security.dll",
+      "sha256": "D74F408D35E40ACBECDD44901EC9CF203AD7ECFC8BF11D4FBF8918A7F08F1651"
+    },
+    "powerShell/Newtonsoft.Json.dll": {
+      "relative": "powershell\\Newtonsoft.Json.dll",
+      "sha256": "33EECAF5DF28462483CD683AFFBFA49D3FF0E421A2D7A6C8E9ACCAC00512AE67"
+    },
+    "powerShell/System.Management.Automation.dll": {
+      "relative": "powershell\\System.Management.Automation.dll",
+      "sha256": "F650C1E47A91991BB2ABEA37F1CBD3BC73C17D28C096D91F25896F37E0C34FCF"
+    },
+    "powerShell/System.Management.dll": {
+      "relative": "powershell\\System.Management.dll",
+      "sha256": "B19696050C7C881436FB7BD12CC71AABFEA2C93BFE96EBEEC89320E0DE9DAFF0"
+    },
+    "powerShell/System.ServiceProcess.ServiceController.dll": {
+      "relative": "powershell\\System.ServiceProcess.ServiceController.dll",
+      "sha256": "B5D20B4C4AFED43F20A9F445B78F3024BAECA06FC97CD981F9E7E17480334151"
+    },
+    "powerShell/getfilesiginforedist.dll": {
+      "relative": "powershell\\getfilesiginforedist.dll",
+      "sha256": "153EEFB2EAFA8B2B909854CC1F941350EFB1170E179A299DE8836B8EC5CE6A7A"
+    },
+    "powerShell/getfilesiginforedistwrapper.dll": {
+      "relative": "powershell\\getfilesiginforedistwrapper.dll",
+      "sha256": "1AD6D247015BCDE5BAE93BE9D44BB3E255E3BA4A7FCD53A19B00E505AF273143"
+    },
+    "powerShell/microsoft.management.infrastructure.dll": {
+      "relative": "powershell\\microsoft.management.infrastructure.dll",
+      "sha256": "C59B8958300665C000F1FD9111D091294F3A2D293311646BE5DDD39F4E30D637"
+    },
+    "powerShell/microsoft.management.infrastructure.native.dll": {
+      "relative": "powershell\\microsoft.management.infrastructure.native.dll",
+      "sha256": "65B1B05ABE89856A844E82A87971C85D0D79682315206F502F9FD56A26937E64"
+    },
+    "powerShell/microsoft.management.infrastructure.native.unmanaged.dll": {
+      "relative": "powershell\\microsoft.management.infrastructure.native.unmanaged.dll",
+      "sha256": "9BEE4E35576355156F00E2E47EF57AA2C8CA64390C112F083A772F2219026293"
+    },
+    "B/PROOF 1": {
+      "relative": "B\\app\\BouncyCastle.Cryptography.dll",
+      "sha256": "EF92FC661E8D7BA8EC4D39A7CDFCDBA41F14CB327F0D24FE79D0B5BB428899B5"
+    },
+    "B/PROOF 2": {
+      "relative": "B\\app\\embedded\\BouncyCastle.Cryptography.dll",
+      "sha256": "EF92FC661E8D7BA8EC4D39A7CDFCDBA41F14CB327F0D24FE79D0B5BB428899B5"
+    },
+    "B/PROOF 3": {
+      "relative": "B\\app\\embedded\\LICENSE",
+      "sha256": "4CFED77A06EA445447EF1A249F1D0127189B9BA5EDCFC5D123DAFC67E08A38DB"
+    },
+    "B/PROOF 4": {
+      "relative": "B\\app\\embedded\\nethost.dll",
+      "sha256": "8228F72D09036FEAE3F7FA5D07B9B214955A5CE347F5473B2C6E362F3720D408"
+    },
+    "B/PROOF 5": {
+      "relative": "B\\app\\embedded\\SharpCompress.dll",
+      "sha256": "994FE027E4ED80474C5BE3988E395403C2AC56055BB53629B610EA4FE0B75B4E"
+    },
+    "B/PROOF 6": {
+      "relative": "B\\app\\embedded\\sqlite3.dll",
+      "sha256": "7D181686A0E515C1A7F6789E40DA0596F95E98DE4B2312AFC6D6511F47CCC458"
+    },
+    "B/PROOF 7": {
+      "relative": "B\\app\\embedded\\THIRD_PARTY_NOTICES.txt",
+      "sha256": "CC8385ABCB6DBE56BEC2B176587DC52F85CE4C041C0E9EC59F92637E22221DEA"
+    },
+    "B/PROOF 8": {
+      "relative": "B\\app\\embedded\\uddl-embedded-read.exe",
+      "sha256": "3A215F4021028B4302EE4F475E776D94F9CACD6AA5C050E7F351D9C012BA08EE"
+    },
+    "B/PROOF 9": {
+      "relative": "B\\app\\embedded\\UserDimensions.Ledger.deps.json",
+      "sha256": "1967238E63D8E3437A286DEFB59E5EE2A4E93B6D4C497FF3C4099E7D8CABB2B8"
+    },
+    "B/PROOF 10": {
+      "relative": "B\\app\\embedded\\UserDimensions.Ledger.dll",
+      "sha256": "3FC40C2E57D31F1271D4B692B6FE351C9DFEE847D5A7B33E254CF23F66E5486D"
+    },
+    "B/PROOF 11": {
+      "relative": "B\\app\\embedded\\UserDimensions.Ledger.runtimeconfig.json",
+      "sha256": "C230A317A54DD960BCBEB5F347F52E18DC665A26F7EFDA2159FCED9A5AC7E097"
+    },
+    "B/PROOF 12": {
+      "relative": "B\\app\\LICENSE",
+      "sha256": "4CFED77A06EA445447EF1A249F1D0127189B9BA5EDCFC5D123DAFC67E08A38DB"
+    },
+    "B/PROOF 16": {
+      "relative": "B\\app\\SharpCompress.dll",
+      "sha256": "994FE027E4ED80474C5BE3988E395403C2AC56055BB53629B610EA4FE0B75B4E"
+    },
+    "B/PROOF 17": {
+      "relative": "B\\app\\THIRD_PARTY_NOTICES.txt",
+      "sha256": "CC8385ABCB6DBE56BEC2B176587DC52F85CE4C041C0E9EC59F92637E22221DEA"
+    },
+    "B/PROOF 18": {
+      "relative": "B\\app\\UserDimensions.Ledger.deps.json",
+      "sha256": "1967238E63D8E3437A286DEFB59E5EE2A4E93B6D4C497FF3C4099E7D8CABB2B8"
+    },
+    "B/PROOF 19": {
+      "relative": "B\\app\\UserDimensions.Ledger.dll",
+      "sha256": "B7A022956C22F66C94263078DDE14D33C522CBB2D9C28EFAFA7B7BDB3643539E"
+    },
+    "B/PROOF 20": {
+      "relative": "B\\app\\UserDimensions.Ledger.runtimeconfig.json",
+      "sha256": "C230A317A54DD960BCBEB5F347F52E18DC665A26F7EFDA2159FCED9A5AC7E097"
+    },
+    "B/PROOF 22": {
+      "relative": "B\\role\\BouncyCastle.Cryptography.dll",
+      "sha256": "EF92FC661E8D7BA8EC4D39A7CDFCDBA41F14CB327F0D24FE79D0B5BB428899B5"
+    },
+    "B/PROOF 23": {
+      "relative": "B\\role\\nethost.dll",
+      "sha256": "8228F72D09036FEAE3F7FA5D07B9B214955A5CE347F5473B2C6E362F3720D408"
+    },
+    "B/PROOF 25": {
+      "relative": "B\\role\\SharpCompress.dll",
+      "sha256": "994FE027E4ED80474C5BE3988E395403C2AC56055BB53629B610EA4FE0B75B4E"
+    },
+    "B/PROOF 26": {
+      "relative": "B\\role\\UserDimensions.Ledger.deps.json",
+      "sha256": "1967238E63D8E3437A286DEFB59E5EE2A4E93B6D4C497FF3C4099E7D8CABB2B8"
+    },
+    "B/PROOF 27": {
+      "relative": "B\\role\\UserDimensions.Ledger.dll",
+      "sha256": "3FC40C2E57D31F1271D4B692B6FE351C9DFEE847D5A7B33E254CF23F66E5486D"
+    },
+    "B/PROOF 28": {
+      "relative": "B\\role\\UserDimensions.Ledger.runtimeconfig.json",
+      "sha256": "C230A317A54DD960BCBEB5F347F52E18DC665A26F7EFDA2159FCED9A5AC7E097"
+    },
+    "C/NORTH 1": {
+      "relative": "C\\stage\\app\\BouncyCastle.Cryptography.dll",
+      "sha256": "EF92FC661E8D7BA8EC4D39A7CDFCDBA41F14CB327F0D24FE79D0B5BB428899B5"
+    },
+    "D/NORTH 1": {
+      "relative": "D\\stage\\app\\BouncyCastle.Cryptography.dll",
+      "sha256": "EF92FC661E8D7BA8EC4D39A7CDFCDBA41F14CB327F0D24FE79D0B5BB428899B5"
+    },
+    "C/NORTH 2": {
+      "relative": "C\\stage\\app\\embedded\\BouncyCastle.Cryptography.dll",
+      "sha256": "EF92FC661E8D7BA8EC4D39A7CDFCDBA41F14CB327F0D24FE79D0B5BB428899B5"
+    },
+    "D/NORTH 2": {
+      "relative": "D\\stage\\app\\embedded\\BouncyCastle.Cryptography.dll",
+      "sha256": "EF92FC661E8D7BA8EC4D39A7CDFCDBA41F14CB327F0D24FE79D0B5BB428899B5"
+    },
+    "C/NORTH 3": {
+      "relative": "C\\stage\\app\\embedded\\LICENSE",
+      "sha256": "4CFED77A06EA445447EF1A249F1D0127189B9BA5EDCFC5D123DAFC67E08A38DB"
+    },
+    "D/NORTH 3": {
+      "relative": "D\\stage\\app\\embedded\\LICENSE",
+      "sha256": "4CFED77A06EA445447EF1A249F1D0127189B9BA5EDCFC5D123DAFC67E08A38DB"
+    },
+    "C/NORTH 4": {
+      "relative": "C\\stage\\app\\embedded\\nethost.dll",
+      "sha256": "8228F72D09036FEAE3F7FA5D07B9B214955A5CE347F5473B2C6E362F3720D408"
+    },
+    "D/NORTH 4": {
+      "relative": "D\\stage\\app\\embedded\\nethost.dll",
+      "sha256": "8228F72D09036FEAE3F7FA5D07B9B214955A5CE347F5473B2C6E362F3720D408"
+    },
+    "C/NORTH 5": {
+      "relative": "C\\stage\\app\\embedded\\SharpCompress.dll",
+      "sha256": "994FE027E4ED80474C5BE3988E395403C2AC56055BB53629B610EA4FE0B75B4E"
+    },
+    "D/NORTH 5": {
+      "relative": "D\\stage\\app\\embedded\\SharpCompress.dll",
+      "sha256": "994FE027E4ED80474C5BE3988E395403C2AC56055BB53629B610EA4FE0B75B4E"
+    },
+    "C/NORTH 6": {
+      "relative": "C\\stage\\app\\embedded\\sqlite3.dll",
+      "sha256": "7D181686A0E515C1A7F6789E40DA0596F95E98DE4B2312AFC6D6511F47CCC458"
+    },
+    "D/NORTH 6": {
+      "relative": "D\\stage\\app\\embedded\\sqlite3.dll",
+      "sha256": "7D181686A0E515C1A7F6789E40DA0596F95E98DE4B2312AFC6D6511F47CCC458"
+    },
+    "C/NORTH 7": {
+      "relative": "C\\stage\\app\\embedded\\THIRD_PARTY_NOTICES.txt",
+      "sha256": "CC8385ABCB6DBE56BEC2B176587DC52F85CE4C041C0E9EC59F92637E22221DEA"
+    },
+    "D/NORTH 7": {
+      "relative": "D\\stage\\app\\embedded\\THIRD_PARTY_NOTICES.txt",
+      "sha256": "CC8385ABCB6DBE56BEC2B176587DC52F85CE4C041C0E9EC59F92637E22221DEA"
+    },
+    "C/NORTH 8": {
+      "relative": "C\\stage\\app\\embedded\\uddl-embedded-read.exe",
+      "sha256": "3A215F4021028B4302EE4F475E776D94F9CACD6AA5C050E7F351D9C012BA08EE"
+    },
+    "D/NORTH 8": {
+      "relative": "D\\stage\\app\\embedded\\uddl-embedded-read.exe",
+      "sha256": "3A215F4021028B4302EE4F475E776D94F9CACD6AA5C050E7F351D9C012BA08EE"
+    },
+    "C/NORTH 9": {
+      "relative": "C\\stage\\app\\embedded\\UserDimensions.Ledger.deps.json",
+      "sha256": "1967238E63D8E3437A286DEFB59E5EE2A4E93B6D4C497FF3C4099E7D8CABB2B8"
+    },
+    "D/NORTH 9": {
+      "relative": "D\\stage\\app\\embedded\\UserDimensions.Ledger.deps.json",
+      "sha256": "1967238E63D8E3437A286DEFB59E5EE2A4E93B6D4C497FF3C4099E7D8CABB2B8"
+    },
+    "C/NORTH 10": {
+      "relative": "C\\stage\\app\\embedded\\UserDimensions.Ledger.dll",
+      "sha256": "3FC40C2E57D31F1271D4B692B6FE351C9DFEE847D5A7B33E254CF23F66E5486D"
+    },
+    "D/NORTH 10": {
+      "relative": "D\\stage\\app\\embedded\\UserDimensions.Ledger.dll",
+      "sha256": "3FC40C2E57D31F1271D4B692B6FE351C9DFEE847D5A7B33E254CF23F66E5486D"
+    },
+    "C/NORTH 11": {
+      "relative": "C\\stage\\app\\embedded\\UserDimensions.Ledger.runtimeconfig.json",
+      "sha256": "C230A317A54DD960BCBEB5F347F52E18DC665A26F7EFDA2159FCED9A5AC7E097"
+    },
+    "D/NORTH 11": {
+      "relative": "D\\stage\\app\\embedded\\UserDimensions.Ledger.runtimeconfig.json",
+      "sha256": "C230A317A54DD960BCBEB5F347F52E18DC665A26F7EFDA2159FCED9A5AC7E097"
+    },
+    "C/NORTH 12": {
+      "relative": "C\\stage\\app\\LICENSE",
+      "sha256": "4CFED77A06EA445447EF1A249F1D0127189B9BA5EDCFC5D123DAFC67E08A38DB"
+    },
+    "D/NORTH 12": {
+      "relative": "D\\stage\\app\\LICENSE",
+      "sha256": "4CFED77A06EA445447EF1A249F1D0127189B9BA5EDCFC5D123DAFC67E08A38DB"
+    },
+    "C/NORTH 13": {
+      "relative": "C\\stage\\app\\projector\\projection-engine.v1.json",
+      "sha256": "27B58CCD2E33448A8C31E590D47D4F3CA0D81168591195499570CA693A7D0930"
+    },
+    "D/NORTH 13": {
+      "relative": "D\\stage\\app\\projector\\projection-engine.v1.json",
+      "sha256": "27B58CCD2E33448A8C31E590D47D4F3CA0D81168591195499570CA693A7D0930"
+    },
+    "C/NORTH 14": {
+      "relative": "C\\stage\\app\\projector\\sqlite3.projector.dll",
+      "sha256": "FCBAF7B8F35F8C4B9BA5FB10ED53E0D4EBAF343A32F9D07AACCF3A6CC2139DB5"
+    },
+    "D/NORTH 14": {
+      "relative": "D\\stage\\app\\projector\\sqlite3.projector.dll",
+      "sha256": "FCBAF7B8F35F8C4B9BA5FB10ED53E0D4EBAF343A32F9D07AACCF3A6CC2139DB5"
+    },
+    "C/NORTH 15": {
+      "relative": "C\\stage\\app\\SharpCompress.dll",
+      "sha256": "994FE027E4ED80474C5BE3988E395403C2AC56055BB53629B610EA4FE0B75B4E"
+    },
+    "D/NORTH 15": {
+      "relative": "D\\stage\\app\\SharpCompress.dll",
+      "sha256": "994FE027E4ED80474C5BE3988E395403C2AC56055BB53629B610EA4FE0B75B4E"
+    },
+    "C/NORTH 16": {
+      "relative": "C\\stage\\app\\THIRD_PARTY_NOTICES.txt",
+      "sha256": "CC8385ABCB6DBE56BEC2B176587DC52F85CE4C041C0E9EC59F92637E22221DEA"
+    },
+    "D/NORTH 16": {
+      "relative": "D\\stage\\app\\THIRD_PARTY_NOTICES.txt",
+      "sha256": "CC8385ABCB6DBE56BEC2B176587DC52F85CE4C041C0E9EC59F92637E22221DEA"
+    },
+    "C/NORTH 17": {
+      "relative": "C\\stage\\app\\UserDimensions.Ledger.deps.json",
+      "sha256": "1967238E63D8E3437A286DEFB59E5EE2A4E93B6D4C497FF3C4099E7D8CABB2B8"
+    },
+    "D/NORTH 17": {
+      "relative": "D\\stage\\app\\UserDimensions.Ledger.deps.json",
+      "sha256": "1967238E63D8E3437A286DEFB59E5EE2A4E93B6D4C497FF3C4099E7D8CABB2B8"
+    },
+    "C/NORTH 18": {
+      "relative": "C\\stage\\app\\UserDimensions.Ledger.dll",
+      "sha256": "B7A022956C22F66C94263078DDE14D33C522CBB2D9C28EFAFA7B7BDB3643539E"
+    },
+    "D/NORTH 18": {
+      "relative": "D\\stage\\app\\UserDimensions.Ledger.dll",
+      "sha256": "B7A022956C22F66C94263078DDE14D33C522CBB2D9C28EFAFA7B7BDB3643539E"
+    },
+    "C/NORTH 19": {
+      "relative": "C\\stage\\app\\UserDimensions.Ledger.runtimeconfig.json",
+      "sha256": "C230A317A54DD960BCBEB5F347F52E18DC665A26F7EFDA2159FCED9A5AC7E097"
+    },
+    "D/NORTH 19": {
+      "relative": "D\\stage\\app\\UserDimensions.Ledger.runtimeconfig.json",
+      "sha256": "C230A317A54DD960BCBEB5F347F52E18DC665A26F7EFDA2159FCED9A5AC7E097"
+    },
+    "C/NORTH 23": {
+      "relative": "C\\stage\\writer\\BouncyCastle.Cryptography.dll",
+      "sha256": "EF92FC661E8D7BA8EC4D39A7CDFCDBA41F14CB327F0D24FE79D0B5BB428899B5"
+    },
+    "D/NORTH 23": {
+      "relative": "D\\stage\\writer\\BouncyCastle.Cryptography.dll",
+      "sha256": "EF92FC661E8D7BA8EC4D39A7CDFCDBA41F14CB327F0D24FE79D0B5BB428899B5"
+    },
+    "C/NORTH 24": {
+      "relative": "C\\stage\\writer\\LICENSE",
+      "sha256": "4CFED77A06EA445447EF1A249F1D0127189B9BA5EDCFC5D123DAFC67E08A38DB"
+    },
+    "D/NORTH 24": {
+      "relative": "D\\stage\\writer\\LICENSE",
+      "sha256": "4CFED77A06EA445447EF1A249F1D0127189B9BA5EDCFC5D123DAFC67E08A38DB"
+    },
+    "C/NORTH 25": {
+      "relative": "C\\stage\\writer\\nethost.dll",
+      "sha256": "8228F72D09036FEAE3F7FA5D07B9B214955A5CE347F5473B2C6E362F3720D408"
+    },
+    "D/NORTH 25": {
+      "relative": "D\\stage\\writer\\nethost.dll",
+      "sha256": "8228F72D09036FEAE3F7FA5D07B9B214955A5CE347F5473B2C6E362F3720D408"
+    },
+    "C/NORTH 26": {
+      "relative": "C\\stage\\writer\\SharpCompress.dll",
+      "sha256": "994FE027E4ED80474C5BE3988E395403C2AC56055BB53629B610EA4FE0B75B4E"
+    },
+    "D/NORTH 26": {
+      "relative": "D\\stage\\writer\\SharpCompress.dll",
+      "sha256": "994FE027E4ED80474C5BE3988E395403C2AC56055BB53629B610EA4FE0B75B4E"
+    },
+    "C/NORTH 27": {
+      "relative": "C\\stage\\writer\\snapshot-seed.exe",
+      "sha256": "C315A27019D149DA71E611D543886DB82EE591C607FA4B7E8BFC14D8D7A63CAD"
+    },
+    "D/NORTH 27": {
+      "relative": "D\\stage\\writer\\snapshot-seed.exe",
+      "sha256": "C315A27019D149DA71E611D543886DB82EE591C607FA4B7E8BFC14D8D7A63CAD"
+    },
+    "C/NORTH 28": {
+      "relative": "C\\stage\\writer\\sqlite3.dll",
+      "sha256": "BE267D1384396D699ED69C9BCEE2C52AD8676774BD29704E8BC6841429E39FCE"
+    },
+    "D/NORTH 28": {
+      "relative": "D\\stage\\writer\\sqlite3.dll",
+      "sha256": "BE267D1384396D699ED69C9BCEE2C52AD8676774BD29704E8BC6841429E39FCE"
+    },
+    "C/NORTH 29": {
+      "relative": "C\\stage\\writer\\THIRD_PARTY_NOTICES.txt",
+      "sha256": "CC8385ABCB6DBE56BEC2B176587DC52F85CE4C041C0E9EC59F92637E22221DEA"
+    },
+    "D/NORTH 29": {
+      "relative": "D\\stage\\writer\\THIRD_PARTY_NOTICES.txt",
+      "sha256": "CC8385ABCB6DBE56BEC2B176587DC52F85CE4C041C0E9EC59F92637E22221DEA"
+    },
+    "C/NORTH 30": {
+      "relative": "C\\stage\\writer\\UserDimensions.Ledger.deps.json",
+      "sha256": "1967238E63D8E3437A286DEFB59E5EE2A4E93B6D4C497FF3C4099E7D8CABB2B8"
+    },
+    "D/NORTH 30": {
+      "relative": "D\\stage\\writer\\UserDimensions.Ledger.deps.json",
+      "sha256": "1967238E63D8E3437A286DEFB59E5EE2A4E93B6D4C497FF3C4099E7D8CABB2B8"
+    },
+    "C/NORTH 31": {
+      "relative": "C\\stage\\writer\\UserDimensions.Ledger.dll",
+      "sha256": "B7A022956C22F66C94263078DDE14D33C522CBB2D9C28EFAFA7B7BDB3643539E"
+    },
+    "D/NORTH 31": {
+      "relative": "D\\stage\\writer\\UserDimensions.Ledger.dll",
+      "sha256": "B7A022956C22F66C94263078DDE14D33C522CBB2D9C28EFAFA7B7BDB3643539E"
+    },
+    "C/NORTH 32": {
+      "relative": "C\\stage\\writer\\UserDimensions.Ledger.runtimeconfig.json",
+      "sha256": "C230A317A54DD960BCBEB5F347F52E18DC665A26F7EFDA2159FCED9A5AC7E097"
+    },
+    "D/NORTH 32": {
+      "relative": "D\\stage\\writer\\UserDimensions.Ledger.runtimeconfig.json",
+      "sha256": "C230A317A54DD960BCBEB5F347F52E18DC665A26F7EFDA2159FCED9A5AC7E097"
+    },
+    "PG14/D.owner/TypedRead.cs": {
+      "relative": "D\\sources\\TypedRead.cs",
+      "sha256": "C59A3BCD35022FD3F32B318C42C1A47A01A2A8B3428F8A2B899B68CE7642C0F0"
+    },
+    "PG14/D.owner/North.cs": {
+      "relative": "D\\sources\\North.cs",
+      "sha256": "9C642B0803BCCBC52D98B99E5A24D2EDC243FB83ED66FE85B59E6C1766DFAA85"
+    },
+    "PG14/D.supervisor/Supervisor.cs": {
+      "relative": "D\\sources\\Supervisor.cs",
+      "sha256": "C4BAA7E49AB4AFCD642D6735098B5F26BC9365D9324A8004AFC70B82F4C56FD2"
+    },
+    "fixtureInventory": {
+      "relative": "D\\fixture-inventory.txt",
+      "sha256": "15607F7EAB0161B57ECE71D20A471437473E48F51FF316BB43C1C392250086D4"
+    },
+    "north32": {
+      "relative": "D\\north.sha256",
+      "sha256": "12F5A4655E65E6BDFB3F62E22BF8EADAEC4B5A48EE31B62E5E6B380A6419476E"
+    }
+  },
+  "liveAliases": [
+    ":muxer",
+    ":fxr",
+    ":policy",
+    ":core",
+    ":C.runtime",
+    ":D.runtime",
+    ":D.observed"
+  ],
+  "slots": [
+    {
+      "stage": "B",
+      "release": null,
+      "directory": "B",
+      "fileCounts": [
+        1,
+        4,
+        1,
+        5,
+        5,
+        5
+      ],
+      "untilMs": 1550000,
+      "cleanupMs": 1570000,
+      "maxSeconds": 50,
+      "files": null,
+      "roles": null,
+      "approval": null,
+      "measures": null,
+      "custody": null
+    },
+    {
+      "stage": "C",
+      "release": null,
+      "directory": "C",
+      "fileCounts": [
+        1,
+        4,
+        4,
+        6
+      ],
+      "untilMs": 1780000,
+      "cleanupMs": 1800000,
+      "maxSeconds": 210,
+      "files": null,
+      "roles": null,
+      "approval": null,
+      "measures": null,
+      "custody": null
+    },
+    {
+      "stage": "D",
+      "release": null,
+      "directory": "D",
+      "fileCounts": [
+        1,
+        4,
+        4,
+        6,
+        6
+      ],
+      "untilMs": 2010000,
+      "cleanupMs": 2030000,
+      "maxSeconds": 210,
+      "files": null,
+      "roles": null,
+      "approval": null,
+      "measures": null,
+      "custody": null
+    }
+  ],
+  "orderedDFields": [
+    "typedSource",
+    "northSource",
+    "supervisorSource",
+    "typedOwner",
+    "supervisor",
+    "helper",
+    "runtimePolicyV2",
+    "runtimeObservation",
+    "fixtureInventory",
+    "package"
+  ]
+}

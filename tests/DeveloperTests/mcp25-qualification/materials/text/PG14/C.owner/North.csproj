@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+<PropertyGroup>
+<OutputType>Exe</OutputType><UseAppHost>false</UseAppHost><TargetFramework>net10.0</TargetFramework>
+<AssemblyName>UserDimensions.Ledger.Tests</AssemblyName>
+<ImplicitUsings>enable</ImplicitUsings>
+<Nullable>enable</Nullable>
+<EnableDefaultItems>false</EnableDefaultItems>
+<RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+<NuGetAudit>true</NuGetAudit>
+<TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+</PropertyGroup>
+<ItemGroup>
+<Compile Include="TypedRead.cs"/><Compile Include="North.cs"/><Compile Include="Stage02.cs"/>
+<Reference Include="UserDimensions.Ledger">
+<HintPath>stage\app\UserDimensions.Ledger.dll</HintPath>
+<Private>true</Private>
+</Reference>
+<Reference Include="BouncyCastle.Cryptography"><HintPath>stage\app\BouncyCastle.Cryptography.dll</HintPath></Reference>
+<Reference Include="SharpCompress"><HintPath>stage\app\SharpCompress.dll</HintPath></Reference>
+</ItemGroup>
+</Project>
