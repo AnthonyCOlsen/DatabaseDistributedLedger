@@ -20,6 +20,8 @@ JOINS = 'JNA'
 ROLE,OP = 'main','verify'
 ALLOWED = re.compile(r'(?:ADMISSION|TOOLS|FEED|SOURCE|BUILD|RECEIVER|RETIRE|LAYOUT|WATCH|starting|create|identity|resume|principal|account|drain|streams|before-stop|stop|settle|close|returned)\|(?:main|both-products|[AB]-(?:B|[CD]\.(?:wrapper|observer|owner|supervisor)|sender|receiver|fixtures|products)|pair-(?:sender|receiver))\|(?:verify|admit|prepare|start|ready|retirement|accounting|membership|record|operation|win32|evidence|wait|exit-query|nonzero-exit|owner|deadline|attribute-cleanup|CloseHandle\.(?:process|thread|job))')
 
+SENDER_FAILURE = re.compile(r'(?:BUILD|RETIRE)\|(?:[AB]-sender\|(?:files|lock|image|log|command|arguments|analyzer|output)|pair-sender\|compare)')
+
 def require(ok):
     if not ok:
         raise ValueError('incomplete')
@@ -254,26 +256,79 @@ def fixtures(side):
     require(digest(table['B.probe/probe.exe'])==digest(product(side)['PROOF 24']))
     return table
 
+def compiler_command(log, csc):
+    # MSBuild logs the tool path separately from its arguments. Do not split
+    # an unquoted Program Files path, or mistake PathToTool for a command.
+    prefix = re.compile(r'^(?:' + re.escape(csc) + r'|"' + re.escape(csc) + r'")[ \t]+')
+    candidates = []
+    for raw in re.split(r'\r\n|\n', log):
+        line = raw.strip(' \t')
+        # An isolated tool path could be a second command cut before its
+        # arguments. PathToTool and CompilerServer messages include context.
+        require(line not in (csc, '"'+csc+'"'))
+        match = prefix.match(line)
+        if match:
+            candidates.append(line[match.end():])
+        else:
+            # A second, conflicting command cannot hide behind another path,
+            # executable, task prefix, or malformed quoting.
+            require(not re.search(r'(?i)(?:^|[ \t"])[/-](?:noconfig\b|out:|analyzer:)|'
+                                  r'csc\.(?:exe|dll)"?[ \t]+', line))
+    require(len(candidates) == 1)
+    return candidates[0]
+
+def compiler_arguments(tail, r):
+    global OP
+    require(not any(ord(c) < 32 and c != '\t' for c in tail))
+    tokens = re.findall(r'(?:[^\s"]|"[^"]*")+', tail)
+    require(' '.join(tokens) == re.sub(r'[ \t]+', ' ', tail))
+    args = [s.replace('"', '') for s in tokens]
+    flags = [s.lower() for s in args]
+    require(args[:1] == ['/noconfig'] and
+            sum(f in ('/noconfig','-noconfig') for f in flags) == 1)
+    require(all(f and f != '--' and not f.startswith(('@','/skipanalyzers','-skipanalyzers'))
+                and not f.endswith(('csc.exe','csc.dll')) for f in flags))
+    OP = 'analyzer'
+    analyzer = r/'packages/microsoft.net.illink.tasks/10.0.16/analyzers/dotnet/cs/ILLink.RoslynAnalyzer.dll'
+    require(args.count('/analyzer:' + str(analyzer)) == 1)
+    require(sum(f.count('illink.roslynanalyzer.dll') for f in flags
+                if f.startswith(('/analyzer:', '-analyzer:', '/a:', '-a:'))) == 1)
+    OP = 'output'
+    require(args.count('/out:' + str(r/'out/obj/DirectSupervisor06/release_win-x64/DirectSupervisor06.dll')) == 1)
+    require(sum(f.startswith(('/out:', '-out:')) for f in flags) == 1)
+    # Explicit Compile items in DirectSupervisor06.csproj. Both measured
+    # publish logs place these source operands after the ILLink analyzer.
+    OP = 'arguments'
+    start = args.index('/analyzer:' + str(analyzer))
+    for source in ('../src/Locks02.cs', 'Admission06.cs', 'Original06.cs',
+                   'Serve06.cs', 'North06.cs', 'HostedAuthority06.cs'):
+        require(args.count(source) == 1 and args.index(source) > start)
+
 def sender(side):
+    global ROLE, OP
+    ROLE, OP = side+'-sender', 'files'
     r=WORK/side/'sender'
     name='DirectSupervisor06.exe'
     require({p.name for p in (r/'published').iterdir()} <= {name,'DirectSupervisor06.pdb'})
+    OP = 'lock'
     checked(r/'sender/packages.lock.json',inv['supervisorLock'])
+    OP = 'image'
     checked(r/'published'/name,SENDER)
-    # SDK on this VM is in Program Files. Preserve the quoted command boundary.
-    csc=str(ROOTS['SDK']/'sdk/10.0.405/Roslyn/bincore/csc.exe')
+    OP = 'log'
     log=(r/'build.log').read_text('utf-8-sig')
-    line,=[s.strip() for s in log.splitlines() if s.strip().startswith('"'+csc+'" ')]
-    tokens=re.findall(r'(?:[^\s"]|"[^"]*")+',line)
-    require(' '.join(tokens)==re.sub(r'[ \t]+',' ',line))
-    args=[s.replace('"','') for s in tokens]
-    require(args[:2]==[csc,'/noconfig'])
-    flags=[s.lower() for s in args[1:]]
-    require(not any(s=='--' or s.startswith(('@','/skipanalyzers','-skipanalyzers')) for s in flags))
-    require(args.count('/analyzer:'+str(r/'packages/microsoft.net.illink.tasks/10.0.16/analyzers/dotnet/cs/ILLink.RoslynAnalyzer.dll'))==1)
-    require(args.count('/out:'+str(r/'out/obj/DirectSupervisor06/release_win-x64/DirectSupervisor06.dll'))==1)
-    require(sum(s.startswith(('/out:','-out:')) for s in flags)==1)
+    OP = 'command'
+    tail = compiler_command(log, str(ROOTS['SDK']/'sdk/10.0.405/Roslyn/bincore/csc.exe'))
+    OP = 'arguments'
+    compiler_arguments(tail, r)
+    OP = 'files'
     return {p.name:digest(p) for p in (r/'published').iterdir()}
+
+def verify_senders():
+    global ROLE, OP
+    a, b = sender('A'), sender('B')
+    ROLE, OP = 'pair-sender', 'compare'
+    require(a == b)
+    OP = 'verify'
 
 def build(cut,missing):
     global STEP,FIRST,JOINS,ROLE,OP
@@ -325,8 +380,7 @@ def build(cut,missing):
         for side in SIDES:
             ROLE,OP=side+'-fixtures','verify'
             fixtures(side)
-        ROLE='pair-sender'
-        require(sender('A')==sender('B'))
+        verify_senders()
         STEP='RECEIVER'
         for side in SIDES:
             start(side,'receiver')
@@ -359,8 +413,7 @@ def build(cut,missing):
         product(side)
         ROLE=side+'-fixtures'
         fixtures(side)
-    ROLE='pair-sender'
-    require(sender('A')==sender('B'))
+    verify_senders()
     ROLE='pair-receiver'
     require(receiver('A')==receiver('B'))
     ROLE='main'
@@ -479,12 +532,15 @@ def main():
     fixed_inputs(missing)
     build(cut,missing)
 
+def failure_line():
+    reason='|'.join(FIRST or (STEP,ROLE,OP))
+    if not (ALLOWED.fullmatch(reason) or SENDER_FAILURE.fullmatch(reason)):
+        reason='WATCH|main|operation'
+    return 'HOLD|'+reason+'|'+JOINS
+
 if __name__=='__main__':
     try:
         main()
     except BaseException:
-        reason='|'.join(FIRST or (STEP,ROLE,OP))
-        if not ALLOWED.fullmatch(reason):
-            reason='WATCH|main|operation'
-        print('HOLD|'+reason+'|'+JOINS,flush=True)
+        print(failure_line(),flush=True)
         sys.exit(1)
