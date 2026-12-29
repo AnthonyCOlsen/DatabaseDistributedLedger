@@ -9,12 +9,16 @@ DRAFT = Q / 'materials'     # Hash-bound test source only.
 ROOTS = dict(SDK=Path(r'C:\Program Files\dotnet'),
              VS=Path(r'C:\Program Files\Microsoft Visual Studio\18\Enterprise'),
              KIT=Path(r'C:\Program Files (x86)\Windows Kits\10'))
-SENDER = '585AB841B4E94D1E845F188796BBC46B272064C196B3E2001BE2B083944ACFB6'
+SENDER = '9047B0577976DA76263A68743EEEE06596C1485B11BFE5E8AE4B829D39B05EAA'
 WITNESS = 'FCF6A381E010AB402591DD1F6FAE4078CE3005E32BC51D087BA411952E38FFF3'
 NATIVE = '5F66F1424D394B773BFCFB8CB3BC59332EFFC9479B0CFFD302430A35D4F10273'
-WATCH = 'EB3B83A032827CE515E317D6F0AB835B9CAC67FE359CE8D978CD23933279E53D'
+WATCH = 'CB425AC23F7F7D0C6BD60AA0751967AF5E4B52F14302DB5BDA391637F4763503'
 SIDES = ('A','B')
 STEP = 'ADMISSION'
+FIRST = None
+JOINS = 'JNA'
+ROLE,OP = 'main','verify'
+ALLOWED = re.compile(r'(?:ADMISSION|TOOLS|FEED|SOURCE|BUILD|RECEIVER|RETIRE|LAYOUT|WATCH|starting|create|identity|resume|principal|account|drain|streams|before-stop|stop|settle|close|returned)\|(?:main|both-products|[AB]-(?:B|[CD]\.(?:wrapper|observer|owner|supervisor)|sender|receiver|fixtures|products)|pair-(?:sender|receiver))\|(?:verify|admit|prepare|start|ready|retirement|accounting|membership|record|operation|win32|evidence|wait|exit-query|nonzero-exit|owner|deadline|attribute-cleanup|CloseHandle\.(?:process|thread|job))')
 
 def require(ok):
     if not ok:
@@ -272,33 +276,45 @@ def sender(side):
     return {p.name:digest(p) for p in (r/'published').iterdir()}
 
 def build(cut,missing):
-    global STEP
+    global STEP,FIRST,JOINS,ROLE,OP
     watcher=runpy.run_path(str(checked(Q/'build_watch.py',WATCH)))
     gate=watcher['Admission'](cut)
     finishes=[]
+    pending=unwinding=False
     def start(side,role):
-        global STEP
-        STEP='BUILD'
+        global STEP,ROLE,OP
+        nonlocal pending
+        STEP='RECEIVER' if role=='receiver' else 'BUILD'
+        ROLE,OP=side+'-'+role,'admit'
         folder=WORK/side/role
         with gate.lock:
             gate.check(role,gate.work)
+        OP='prepare'
         prepare(folder,side,role)
         argv=[str(shell),'-NoProfile','-NonInteractive','-File',str(Q/'BuildRole.ps1'),str(folder),role]
         if role=='products' and missing:
             argv.extend(['-Missing','+'.join(missing)])
+        OP='admit'
         with gate.lock:
             gate.check(role,gate.work)
             gate.ready.clear()
             before=gate.eligible
-        finishes.append(watcher['_bounded'](argv,folder,side+'-'+role,cut,gate))
+        OP='start'
+        pending=True
+        finishes.append((ROLE,watcher['_bounded'](argv,folder,side+'-'+role,cut,gate)))
+        pending=False
+        OP='ready'
         require(gate.ready.wait(watcher['left'](gate.work)/1000))
         with gate.lock:
             gate.check(role,gate.work)
             require(gate.eligible>before)
     try:
         start('both','products')
+        ROLE,OP='main','verify'
         fixed_inputs()  # Both verified archives mandatory from here through retirement.
+        STEP='BUILD'
         for side in SIDES:
+            ROLE=side+'-products'
             product(side)
         # Front-load native work. Exit zero and the first accounting observation
         # admit the next principal. Each previous OS job continues draining.
@@ -307,33 +323,47 @@ def build(cut,missing):
             for side in SIDES:
                 start(side,role)
         for side in SIDES:
+            ROLE,OP=side+'-fixtures','verify'
             fixtures(side)
+        ROLE='pair-sender'
         require(sender('A')==sender('B'))
         STEP='RECEIVER'
         for side in SIDES:
             start(side,'receiver')
     except BaseException:
-        gate.stop('main',STEP)
+        unwinding=True
+        FIRST=(STEP,ROLE,OP)
+        gate.stop('main',STEP,FIRST)
         raise
     finally:
         bad=False
-        for finish in finishes:
+        for label,finish in finishes:
             try:
                 require(finish()>=1)
             except BaseException:
-                gate.stop('join','retirement')
+                gate.stop('join','retirement',('RETIRE',label,'retirement'))
                 bad=True
-        if bad:
+        JOINS='JHOLD' if bad or pending else ('JOK' if finishes else 'JNA')
+        first=gate.diagnostic.get('first')
+        if first is not None:FIRST=first[3]
+        if bad and not unwinding:
             raise RuntimeError('unresolved retirement')
     STEP='RETIRE'
-    require(len(finishes)==23 and not gate.rejected.is_set() and gate.failure is None)
+    ROLE,OP='main','verify'
+    require(len(finishes)==23 and not gate.rejected.is_set() and gate.failure is None and not gate.diagnostic)
     watcher['left'](gate.work)
     fixed_inputs()
+    STEP='RETIRE'
     for side in SIDES:
+        ROLE=side+'-products'
         product(side)
+        ROLE=side+'-fixtures'
         fixtures(side)
+    ROLE='pair-sender'
     require(sender('A')==sender('B'))
+    ROLE='pair-receiver'
     require(receiver('A')==receiver('B'))
+    ROLE='main'
     watcher['left'](gate.work)
     STEP='LAYOUT'
     # Only a source path projection exists. Grants and reviewed layout remain unbound.
@@ -435,14 +465,14 @@ def main():
     pins=parse(checked(Q/'inputs.json',WITNESS))
     proposal=parse(Q/'binding-proposal.json')
     inv=parse(Q/'source-inventory.json')
-    recipe=parse(checked(Q/'sender-recipe.json','675A43CD8787E3B178B40D522C3610DD743DD776F391216EDB10B9CE4281735B'))
-    catalog=parse(checked(DRAFT/'catalog.json','F2F97452342AA00CB6806DC430199A11C5BD74C63E816D885E5A466C4944945A'))
+    recipe=parse(checked(Q/'sender-recipe.json','7B507852FEFC6D0D343E2E76BB85CF9AE1505FA88B26456BE252519D70BD3B20'))
+    catalog=parse(checked(DRAFT/'catalog.json','23F5CB5EC53F11194EC48CCB828CCF29C739891EBF16485EA73B73F61BD289E3'))
     require(len(catalog['files'])==135 and len(catalog['bindings'])==169)
     require(set(catalog['files'])==set(catalog['bindings'].values()))
     for key,name in catalog['files'].items():
         require(catalog['bindings'][name]==key)
         source(key)
-    rx=parse(checked(Q/'receiver-recipe.json','F2AC09C9BA8671C8ED1DD2560261777EE007F88EA06401F110CEEF5044C0E625'))
+    rx=parse(checked(Q/'receiver-recipe.json','155D22C4BA31CE2BEA2E3F1E23415E5C0F80D6618F1513985BF58D1468B36E24'))
     WORK.mkdir()
     STEP = 'FEED'
     missing=local_feed()
@@ -453,5 +483,8 @@ if __name__=='__main__':
     try:
         main()
     except BaseException:
-        print('HOLD '+STEP+' UNCONFIRMED',flush=True)
+        reason='|'.join(FIRST or (STEP,ROLE,OP))
+        if not ALLOWED.fullmatch(reason):
+            reason='WATCH|main|operation'
+        print('HOLD|'+reason+'|'+JOINS,flush=True)
         sys.exit(1)

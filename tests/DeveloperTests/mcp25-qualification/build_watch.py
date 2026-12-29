@@ -25,19 +25,24 @@ class Admission:
   self.eligible=0
   self.failure=None
   self.rejected=threading.Event()
- def stop(self,side,kind):
+  self.diagnostic={}
+ def stop(self,side,kind,detail=None):
   # Never wait beyond the work deadline for a stalled resume. After
   # that instant the immutable cutoff itself forbids any admission.
+  # CPython dict.setdefault on a fixed str key publishes one immutable
+  # origin and fences check() even before the event becomes visible.
+  reason=detail or ('WATCH',side,kind.replace(' ','-'))
+  first=self.diagnostic.setdefault('first',(side,kind,time.monotonic_ns(),reason))
   self.rejected.set()
   stamp=time.monotonic_ns()
   if self.lock.acquire(timeout=max(0,self.work-stamp)/1e9):
    try:
-    if self.failure is None:self.failure=(side,kind,stamp)
+    if self.failure is None:self.failure=first[:3]
    finally:self.lock.release()
   self.ready.set()
  def check(self,side,work):
   # Called with lock held. A suspended creation never by itself grants execution.
-  need(not self.rejected.is_set() and self.failure is None,'admission closed')
+  need(not self.rejected.is_set() and self.failure is None and not self.diagnostic,'admission closed')
   left(work)
 def _bounded(argv,folder,role,cut,gate):
  side=role
@@ -74,7 +79,10 @@ def _bounded(argv,folder,role,cut,gate):
   closed={};null=log=None;first=None;settling=False;op=None
   def fault(kind,**values):
    nonlocal first
-   gate.stop(side,kind)
+   category=kind
+   if kind=='principal':
+    category='wait' if values['wait'] else ('exit-query' if values['code'] is None else 'nonzero-exit')
+   gate.stop(side,kind,(phase,side,category))
    failure=dict(phase=phase,kind=kind,observedNs=clock(),**values)
    if first is None:first=failure
    else:errors.append(failure)
