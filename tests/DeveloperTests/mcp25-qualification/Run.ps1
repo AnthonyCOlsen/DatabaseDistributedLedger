@@ -45,6 +45,7 @@ function Installed {
         Check (![Environment]::GetEnvironmentVariable($key))
     }
 }
+$script:BuildFailure=$null
 function Wait-Original([Diagnostics.ProcessStartInfo]$info,[int]$limit,[int]$max){
     $info.UseShellExecute=$false
     $info.RedirectStandardOutput=$true
@@ -63,12 +64,19 @@ function Wait-Original([Diagnostics.ProcessStartInfo]$info,[int]$limit,[int]$max
         # A completed short ReadAtLeastAsync implies EOF. Hitting either cap fails.
         $out=$output.ReadAtLeastAsync([Memory[byte]]::new($buffer),$buffer.Length,$false,[Threading.CancellationToken]::None).AsTask()
         $err=$errorStream.ReadAsync($bad,0,1)
-        Check ($proc.WaitForExit((Remaining $limit)) -and $proc.ExitCode -eq 0)
+        Check ($proc.WaitForExit((Remaining $limit)))
+        $rc=$proc.ExitCode
+        if($Phase -cne 'Build'){Check ($rc -eq 0)}
         Check ($out.Wait((Remaining $limit)) -and $err.Wait((Remaining $limit)) -and $err.Result -eq 0 -and $out.Result -le $max)
         $output.Dispose()
         $errorStream.Dispose()
         $text=[Text.UTF8Encoding]::new($false,$true).GetString($buffer,0,$out.Result)
         [void](Remaining $limit)
+        if($rc -ne 0){
+            $allowed='\AHOLD\|(?:ADMISSION|TOOLS|FEED|SOURCE|BUILD|RECEIVER|RETIRE|LAYOUT|WATCH|starting|create|identity|resume|principal|account|drain|streams|before-stop|stop|settle|close|returned)\|(?:main|both-products|[AB]-(?:B|[CD]\.(?:wrapper|observer|owner|supervisor)|sender|receiver|fixtures|products)|pair-(?:sender|receiver))\|(?:verify|admit|prepare|start|ready|retirement|accounting|membership|record|operation|win32|evidence|wait|exit-query|nonzero-exit|owner|deadline|attribute-cleanup|CloseHandle\.(?:process|thread|job))\|(?:JNA|JOK|JHOLD)\r?\n\z'
+            if($Phase -ceq 'Build' -and $text -cmatch $allowed){$script:BuildFailure=$text.TrimEnd()}
+            throw 'HOLD'
+        }
         return $text
     }finally{
         try{if($started -and !$proc.HasExited){$proc.Kill($true);throw 'HOLD FORCED'}}
@@ -125,7 +133,7 @@ public static class HeldDepot {
             $file=[IO.File]::Open($item,'Open','Read','Read')
             $locks.Push($file)
             [HeldDepot]::Verify($file.SafeFileHandle,$item,$false)
-            $pin=if($item -ceq $exe){'585AB841B4E94D1E845F188796BBC46B272064C196B3E2001BE2B083944ACFB6'}else{$env:MCP25_LAYOUT_SHA256}
+            $pin=if($item -ceq $exe){'9047B0577976DA76263A68743EEEE06596C1485B11BFE5E8AE4B829D39B05EAA'}else{$env:MCP25_LAYOUT_SHA256}
             Check ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($file)) -ceq $pin)
         }
         $info=[Diagnostics.ProcessStartInfo]::new($exe)
@@ -156,5 +164,8 @@ try{
       $env:MCP25_RELEASE -cmatch '\A[a-f0-9]{32}\z' -and $env:MCP25_ALLOCATION -cmatch '\A[A-F0-9]{64}\z')
     Installed
     if($Phase -ceq 'Build'){Build}else{Foreground}
-}catch{Write-Host "HOLD $Phase UNCONFIRMED";exit 1}
+}catch{
+    if($script:BuildFailure){Write-Host $script:BuildFailure}else{Write-Host "HOLD $Phase UNCONFIRMED"}
+    exit 1
+}
 exit 0
