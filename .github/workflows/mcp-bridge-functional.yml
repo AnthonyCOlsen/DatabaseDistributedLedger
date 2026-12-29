@@ -1,0 +1,231 @@
+name: Windows x64 MCP managed bridge functional
+run-name: Check MCP25 managed role addresses and synthetic binding
+on:
+  workflow_dispatch:
+    inputs:
+      bridge:
+        description: Run the isolated managed selectors once, without the helper or a database
+        type: boolean
+        required: true
+        default: false
+      approved_pr:
+        description: Reviewed and merged test PR number
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  managed:
+    if: >-
+      github.repository_id == '1428503975' && github.repository == 'AnthonyCOlsen/DatabaseDistributedLedger' &&
+      github.event.repository.private == false && github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' && github.actor_id == '184775404' && github.event.sender.id == 184775404 &&
+      github.actor == 'AnthonyCOlsen' && github.triggering_actor == 'AnthonyCOlsen' &&
+      github.run_number == 1 && github.run_attempt == 1 && inputs.bridge && inputs.approved_pr != ''
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      BASE: '64c77a09e8746351d6d9686ab9c2bdc0ad2c2055'
+      SPECIMEN: '65b540a576142d123c68d7c6c32b121a0c5fe7ba'
+      SPECIMEN_TREE: '84d9ae4fa43ee3336eb0cdb52f2250d11afefb31'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+      DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE: 'true'
+      DOTNET_NOLOGO: '1'
+      POWERSHELL_TELEMETRY_OPTOUT: '1'
+    steps:
+      - name: Verify owner, new attempt and one-file regular merge
+        shell: pwsh
+        timeout-minutes: 2
+        env:
+          PR_NUMBER: ${{ inputs.approved_pr }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          Set-StrictMode -Version Latest
+          try {
+            $repo = 'AnthonyCOlsen/DatabaseDistributedLedger'
+            $flow = '.github/workflows/mcp-bridge-functional.yml'
+            $event = Get-Content -Raw -LiteralPath $env:GITHUB_EVENT_PATH | ConvertFrom-Json -AsHashtable
+            if (!$IsWindows -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+                $env:RUNNER_ARCH -cne 'X64' -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64' -or
+                $env:ImageVersion -cnotmatch '\A[0-9]{8}\.[0-9]{1,6}\.[0-9]{1,6}\z' -or
+                $env:GITHUB_WORKFLOW_REF -cne "$repo/$flow@refs/heads/main" -or $env:GITHUB_WORKFLOW_SHA -cne $env:GITHUB_SHA -or
+                $event.sender.login -cne 'AnthonyCOlsen' -or $event.inputs.Count -ne 2 -or $event.inputs.bridge -cne 'true' -or
+                $env:PR_NUMBER -cnotmatch '\A[1-9][0-9]{0,8}\z' -or $event.inputs.approved_pr -cne $env:PR_NUMBER) { throw 'dispatch' }
+            function Read-Public([string]$resource) {
+              Invoke-RestMethod "https://api.github.com/repos/$repo/$resource" -MaximumRedirection 0 -MaximumRetryCount 0 -TimeoutSec 12
+            }
+            $pr = Read-Public "pulls/$env:PR_NUMBER"
+            if ($pr.number -ne [int]$env:PR_NUMBER -or $pr.merged -isnot [bool] -or !$pr.merged -or
+                $pr.merged_by.id -ne 184775404 -or $pr.merged_by.login -cne 'AnthonyCOlsen' -or
+                $pr.base.repo.full_name -cne $repo -or $pr.head.repo.full_name -cne $repo -or
+                $pr.base.ref -cne 'main' -or $pr.head.ref -cne 'test/mcp-bridge-functional-64c77a09' -or
+                $pr.merge_commit_sha -cne $env:GITHUB_SHA -or $pr.commits -ne 1 -or $pr.changed_files -ne 1) { throw 'PR' }
+            $merge = Read-Public "git/commits/$env:GITHUB_SHA"
+            $tip = Read-Public "git/commits/$($pr.head.sha)"
+            $files = @(Read-Public "pulls/$env:PR_NUMBER/files" | ForEach-Object { $_ })
+            if ($merge.sha -cne $env:GITHUB_SHA -or $tip.sha -cne $pr.head.sha -or
+                $merge.parents.Count -ne 2 -or $merge.parents[0].sha -cne $env:BASE -or $merge.parents[1].sha -cne $tip.sha -or
+                $tip.parents.Count -ne 1 -or $tip.parents[0].sha -cne $env:BASE -or $merge.tree.sha -cne $tip.tree.sha -or
+                $files.Count -ne 1 -or $files[0].filename -cne $flow -or $files[0].status -cne 'added') { throw 'merge' }
+            $history = Read-Public 'actions/workflows/mcp-bridge-functional.yml/runs?per_page=2'
+            $run = $history.workflow_runs[0]
+            if ($history.total_count -ne 1 -or $history.workflow_runs.Count -ne 1 -or
+                $run.id.ToString() -cne $env:GITHUB_RUN_ID -or $run.run_number -ne 1 -or $run.run_attempt -ne 1 -or
+                $run.event -cne 'workflow_dispatch' -or $run.path -cne $flow -or $run.head_branch -cne 'main' -or
+                $run.head_sha -cne $env:GITHUB_SHA -or $run.actor.id -ne 184775404 -or $run.triggering_actor.id -ne 184775404 -or
+                (Read-Public 'git/ref/heads/main').object.sha -cne $env:GITHUB_SHA) { throw 'history' }
+            Write-Host "HOST WINDOWS_X64 $([Environment]::OSVersion.Version) IMAGE $env:ImageVersion PS $($PSVersionTable.PSVersion)"
+          } catch { Write-Host 'HOLD AUTHORITY'; exit 1 }
+      - name: Checkout the public specimen without persisted credentials
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          ref: ${{ env.SPECIMEN }}
+          fetch-depth: 1
+          persist-credentials: false
+          show-progress: false
+      - name: Build isolated Release assemblies and exercise managed entry points
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          Set-StrictMode -Version Latest
+          $stage = 'SOURCE'
+          try {
+            function Require([bool]$ok) { if (!$ok) { throw 'refused' } }
+            function Digest([string]$path) { (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() }
+            Require ((git rev-parse HEAD) -ceq $env:SPECIMEN -and (git rev-parse 'HEAD^{tree}') -ceq $env:SPECIMEN_TREE)
+            git --no-replace-objects diff --quiet --no-ext-diff HEAD -- *> $null
+            Require ($LASTEXITCODE -eq 0)
+            # NORTH 14 in the candidate inventory, used solely for assembly metadata.
+            $projector = 'fcbaf7b8f35f8c4b9ba5fb10ed53e0d4ebaf343a32f9d07aaccf3a6cc2139db5'
+            $pins = Get-Content -LiteralPath 'tests/DeveloperTests/mcp-hosted/build/candidate.sha256'
+            Require ($pins.Count -eq 81 -and $pins[58] -ceq "NORTH 14 $($projector.ToUpperInvariant())")
+            $temp = Join-Path $env:RUNNER_TEMP 'managed-bridge'
+            New-Item -ItemType Directory -Path $temp | Out-Null
+            $env:DOTNET_CLI_HOME = "$temp\home"
+            $env:NUGET_PACKAGES = "$temp\packages"
+            $env:NUGET_HTTP_CACHE_PATH = "$temp\http"
+
+            $stage = 'TOOLCHAIN'
+            Require (!$env:DOTNET_ROLL_FORWARD -and !$env:DOTNET_ROLL_FORWARD_TO_PRERELEASE -and !$env:DOTNET_STARTUP_HOOKS)
+            $reg = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine','Registry32')
+            try {
+              $key = $reg.OpenSubKey('SOFTWARE\dotnet\Setup\InstalledVersions\x64')
+              try { $root = $key.GetValue('InstallLocation').TrimEnd('\') } finally { $key.Dispose() }
+            } finally { $reg.Dispose() }
+            Require ($root -ieq "$env:ProgramFiles\dotnet")
+            $dotnet = "$root\dotnet.exe"
+            function Version-Of([string]$image) {
+              $stream = [IO.File]::OpenRead($image)
+              try {
+                $pe = [System.Reflection.PortableExecutable.PEReader]::new($stream)
+                try { Require ($pe.PEHeaders.CoffHeader.Machine.ToString() -ceq 'Amd64') } finally { $pe.Dispose() }
+              } finally { $stream.Dispose() }
+              $v = [Diagnostics.FileVersionInfo]::GetVersionInfo($image).ProductVersion
+              Require ($v -cmatch '\A(1[01]\.0\.[0-9]{1,8})(?: @Commit: [a-f0-9]{40})?\z')
+              $number = [version]$Matches[1]
+              Require (($number.Major -eq 10 -and $number.Build -ge 16) -or ($number.Major -eq 11 -and $number.Build -ge 1))
+              $number.ToString()
+            }
+            function Latest([string]$folder,[string]$pattern) {
+              $versions = Get-ChildItem -Directory -LiteralPath $folder -Name | Where-Object { $_ -cmatch $pattern }
+              ($versions | ForEach-Object { [version]$_ } | Sort-Object -Descending | Select-Object -First 1).ToString()
+            }
+            $mux = Version-Of $dotnet
+            $fx = Latest "$root\host\fxr" '\A[0-9]+\.[0-9]+\.[0-9]+\z'
+            $fw = Latest "$root\shared\Microsoft.NETCore.App" '\A10\.0\.[0-9]+\z'
+            $fxr = "$root\host\fxr\$fx\hostfxr.dll"
+            $runtime = "$root\shared\Microsoft.NETCore.App\$fw"
+            Require ((Version-Of $fxr) -ceq $fx -and (Version-Of "$runtime\hostpolicy.dll") -ceq $fw)
+            $sdk = @(& $dotnet --version 2>&1)
+            Require ($LASTEXITCODE -eq 0 -and $sdk.Count -eq 1 -and $sdk[0] -cmatch '\A(10\.0\.4(0[3-9]|[1-9][0-9])|11\.0\.101)\z')
+            Write-Host "SDK $($sdk[0]) MUXER $mux FXR $fx NET $fw"
+            $clrPin = Digest "$runtime\coreclr.dll"
+            Write-Host "DOTNET $(Digest $dotnet) HOSTFXR $(Digest $fxr) CORECLR $clrPin"
+
+            function Build-Managed([string]$project,[string]$name,[string[]]$properties) {
+              $flags = @('--artifacts-path',"$temp\$name",'--disable-build-servers','-p:NuGetAudit=true',
+                '-p:Deterministic=true',"-p:PathMap=$env:GITHUB_WORKSPACE=X:\src%2C$temp=X:\out") + $properties
+              & $dotnet restore $project --locked-mode @flags *> "$temp\$name.restore"
+              Require ($LASTEXITCODE -eq 0)
+              & $dotnet build $project -c Release --no-restore @flags *> "$temp\$name.build"
+              Require ($LASTEXITCODE -eq 0)
+            }
+            $stage = 'ORDINARY'
+            Build-Managed 'tests/UserDimensions.Ledger.Tests/UserDimensions.Ledger.Tests.csproj' 'ordinary' @()
+            $app = "$temp\ordinary\bin\UserDimensions.Ledger.Tests\release"
+            $tests = "$app\UserDimensions.Ledger.Tests.dll"
+            $ordinary = "$app\UserDimensions.Ledger.dll"
+            $stage = 'DEDICATED'
+            Build-Managed 'src/UserDimensions.Ledger/UserDimensions.Ledger.csproj' 'bridge' @(
+              '-p:UddlWindowsWalCompileOnly=true',"-p:UddlWindowsProjectorSha256=$projector",'-p:UddlEmbeddedMcpBridge=true')
+            $bridge = "$temp\bridge\bin\UserDimensions.Ledger\release\UserDimensions.Ledger.dll"
+            $testPin,$ordinaryPin,$bridgePin = (Digest $tests),(Digest $ordinary),(Digest $bridge)
+            Require ($ordinaryPin -cne $bridgePin)
+            function Read-Role([string]$file,[int]$expected) {
+              $stream = [IO.File]::OpenRead($file)
+              try {
+                $pe = [System.Reflection.PortableExecutable.PEReader]::new($stream)
+                try {
+                  $md = [System.Reflection.Metadata.PEReaderExtensions]::GetMetadataReader($pe)
+                  $roles = @($md.MethodDefinitions | ForEach-Object { $md.GetString($md.GetMethodDefinition($_).Name) } |
+                    Where-Object { $_ -ceq 'EmbeddedReadRoleV1' })
+                  $id = $md.GetGuid($md.GetModuleDefinition().Mvid)
+                  Require ($roles.Count -eq $expected -and $id -ne [guid]::Empty)
+                  $id
+                } finally { $pe.Dispose() }
+              } finally { $stream.Dispose() }
+            }
+            $regularId = Read-Role $ordinary 0
+            $dedicatedId = Read-Role $bridge 1
+            Require ($regularId -ne $dedicatedId)
+            Write-Host "TESTS $testPin ORDINARY $ordinaryPin BRIDGE $bridgePin MVID $dedicatedId"
+
+            # Keep raw output and .NET resolution traces on this disposable VM only.
+            Set-Location -LiteralPath $temp
+            function Check-Selector([int]$expected,[string[]]$arguments) {
+              $trace = "$temp\$stage.trace"
+              $env:DOTNET_HOST_TRACE = '1'
+              $env:DOTNET_HOST_TRACE_VERBOSITY = '4'
+              $env:DOTNET_HOST_TRACEFILE = $trace
+              & $dotnet $tests @arguments 1> "$temp\$stage.out" 2> "$temp\$stage.err"
+              $rc = $LASTEXITCODE
+              Require ($rc -eq $expected -and (Get-Item -LiteralPath "$temp\$stage.err").Length -eq 0)
+              $events = [IO.File]::ReadAllLines($trace)
+              $resolvers = @($events -like 'Invoking fx resolver *')
+              $cores = @($events -like 'CoreCLR path = *')
+              Require ($resolvers.Count -eq 1 -and $resolvers[0] -ieq "Invoking fx resolver [$fxr] hostfxr_main_startupinfo" -and
+                       $cores.Count -eq 1 -and $cores[0].StartsWith("CoreCLR path = '$runtime\coreclr.dll',", [StringComparison]::OrdinalIgnoreCase))
+              $rows = [IO.File]::ReadAllLines("$temp\$stage.out")
+              if ($expected -ne 0) { Require ($rows.Count -eq 0) }
+              elseif ($arguments[0] -ceq '--mcp-binding') {
+                Require ($rows.Count -eq 149 -and @($rows -cnotmatch '^PASS .+').Count -eq 0 -and
+                         $rows[0] -ceq 'PASS decoder accepts 64 bytes and rejects 32' -and
+                         $rows[-1] -ceq 'PASS activation turnover fences late delivery')
+              } else {
+                Require ($rows.Count -eq 1 -and $rows[0] -ceq 'PASS pinned image, same-name ordinary excluded, two independent entry addresses, wrong ID/length refused')
+              }
+              Write-Host "CHECK $stage EXIT $rc LINES $($rows.Count)"
+            }
+            $stage = 'BINDING'
+            Check-Selector 0 @('--mcp-binding')
+            $stage = 'BRIDGE_ROLE'
+            Check-Selector 0 @('--mcp-bridge-role',$bridge,$bridgePin)
+            $stage = 'SWAPPED_IMAGE'
+            Check-Selector 3 @('--mcp-bridge-role',$ordinary,$bridgePin)
+            $stage = 'ORDINARY_ROLE'
+            Check-Selector 4 @('--mcp-bridge-role',$ordinary,$ordinaryPin)
+            $stage = 'WRONG_DIGEST'
+            Check-Selector 3 @('--mcp-bridge-role',$bridge,$ordinaryPin)
+            $stage = 'RECHECK'
+            Require ((Digest $tests) -ceq $testPin -and (Digest $ordinary) -ceq $ordinaryPin -and (Digest $bridge) -ceq $bridgePin)
+            Write-Host 'PASS MANAGED_BINDING_149 BRIDGE_ADDRESS ROLE_EXCLUSION NEGATIVES_3 NO_EXPORT'
+            exit 0
+          } catch { Write-Host "HOLD MANAGED $stage"; exit 1 }
