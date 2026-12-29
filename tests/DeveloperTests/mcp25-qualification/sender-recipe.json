@@ -1,0 +1,78 @@
+{
+  "sdk": "10.0.405",
+  "workingDirectory": "{R}\\sender",
+  "environment": {
+    "DOTNET_CLI_HOME": "{R}\\home",
+    "NUGET_PACKAGES": "{R}\\packages",
+    "NUGET_HTTP_CACHE_PATH": "{R}\\http",
+    "TEMP": "{R}\\temp",
+    "TMP": "{R}\\temp",
+    "DOTNET_GENERATE_ASPNET_CERTIFICATE": "false",
+    "DOTNET_ADD_GLOBAL_TOOLS_TO_PATH": "false",
+    "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
+    "DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE": "true",
+    "POWERSHELL_TELEMETRY_OPTOUT": "1",
+    "VSCMD_SKIP_SENDTELEMETRY": "1",
+    "MSBUILDDISABLENODEREUSE": "1",
+    "APPDATA": "{R}\\app",
+    "LOCALAPPDATA": "{R}\\local",
+    "NUGET_PLUGINS_CACHE_PATH": "{R}\\plugins"
+  },
+  "commands": {
+    "version": [
+      "--version"
+    ],
+    "restore": [
+      "restore",
+      "DirectSupervisor06.csproj",
+      "--locked-mode",
+      "--configfile",
+      "{R}\\NuGet.Config",
+      "--source",
+      "{R}\\feed",
+      "--artifacts-path",
+      "{R}\\out",
+      "--disable-build-servers",
+      "-p:Configuration=Release",
+      "-p:NuGetAudit=true",
+      "-p:Deterministic=true",
+      "-p:DisableTransitiveFrameworkReferenceDownloads=true",
+      "-p:TreatWarningsAsErrors=true",
+      "-p:ImportDirectoryBuildProps=false",
+      "-p:ImportDirectoryBuildTargets=false",
+      "-p:ManagePackageVersionsCentrally=false",
+      "-p:UseSharedCompilation=false",
+      "-p:PathMap={R}=X:\\measure"
+    ],
+    "publish": [
+      "publish",
+      "DirectSupervisor06.csproj",
+      "-c",
+      "Release",
+      "--no-restore",
+      "--artifacts-path",
+      "{R}\\out",
+      "--output",
+      "{R}\\published",
+      "--disable-build-servers",
+      "-p:NuGetAudit=true",
+      "-p:Deterministic=true",
+      "-p:DisableTransitiveFrameworkReferenceDownloads=true",
+      "-p:TreatWarningsAsErrors=true",
+      "-p:ImportDirectoryBuildProps=false",
+      "-p:ImportDirectoryBuildTargets=false",
+      "-p:ManagePackageVersionsCentrally=false",
+      "-p:UseSharedCompilation=false",
+      "-p:PathMap={R}=X:\\measure",
+      "--verbosity",
+      "normal"
+    ]
+  },
+  "lockSha256": "3F7A5DCFBBB3C57A9D7A9DC1024F2DD85626CBA1A46AC885B0B517BA1FAA1E4D",
+  "feedSHA512": {
+    "microsoft.net.illink.tasks.10.0.16.nupkg": "B2023CADC3F15CB00E3884AA214F9D91EA67A0871B95733C273B630C47976AECC1614E426B7A0AC4F39ECD9A9A77F4261AB8C5852E430B8DAB3626AC8CE07CAA",
+    "microsoft.netcore.app.runtime.win-x64.10.0.16.nupkg": "827548A84EFCC434130D8BE0B4F997783DF862F3133AC344DF53059A76130370BE5AD7D6F3D64E75A35A4AC038E2AE5D289C3112DC72D562A0561250985C56F4"
+  },
+  "exe": "585AB841B4E94D1E845F188796BBC46B272064C196B3E2001BE2B083944ACFB6",
+  "role": "direct supervisor only"
+}

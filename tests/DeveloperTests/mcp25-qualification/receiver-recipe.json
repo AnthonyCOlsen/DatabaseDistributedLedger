@@ -1,0 +1,84 @@
+{
+  "scope": "compiler-only",
+  "workingDirectory": "{R}\\src",
+  "commands": [
+    [
+      "--version"
+    ],
+    [
+      "restore",
+      "Coordinator.csproj",
+      "--locked-mode",
+      "--configfile",
+      "{R}\\src\\NuGet.Config",
+      "--source",
+      "{R}\\feed",
+      "--artifacts-path",
+      "{R}\\out",
+      "--disable-build-servers",
+      "-p:VerifiedSma76={R}\\ref\\System.Management.Automation.dll",
+      "-p:NuGetAudit=true",
+      "-p:Deterministic=true",
+      "-p:TreatWarningsAsErrors=true",
+      "-p:Nullable=annotations",
+      "-p:ImportDirectoryBuildProps=false",
+      "-p:ImportDirectoryBuildTargets=false",
+      "-p:ManagePackageVersionsCentrally=false",
+      "-p:UseSharedCompilation=false",
+      "-p:DefineConstants=TRACE%3BRELEASE",
+      "-p:PathMap={R}\\src=X:\\src%2C{R}\\out=X:\\out"
+    ],
+    [
+      "build",
+      "Coordinator.csproj",
+      "-c",
+      "Release",
+      "--no-restore",
+      "--artifacts-path",
+      "{R}\\out",
+      "--disable-build-servers",
+      "-p:VerifiedSma76={R}\\ref\\System.Management.Automation.dll",
+      "-p:NuGetAudit=true",
+      "-p:Deterministic=true",
+      "-p:TreatWarningsAsErrors=true",
+      "-p:Nullable=annotations",
+      "-p:ImportDirectoryBuildProps=false",
+      "-p:ImportDirectoryBuildTargets=false",
+      "-p:ManagePackageVersionsCentrally=false",
+      "-p:UseSharedCompilation=false",
+      "-p:DefineConstants=TRACE%3BRELEASE",
+      "-p:PathMap={R}\\src=X:\\src%2C{R}\\out=X:\\out"
+    ]
+  ],
+  "childSettings": {
+    "DOTNET_CLI_HOME": "{R}\\home",
+    "NUGET_PACKAGES": "{R}\\packages",
+    "NUGET_HTTP_CACHE_PATH": "{R}\\http",
+    "TEMP": "{R}\\temp",
+    "TMP": "{R}\\temp",
+    "DOTNET_GENERATE_ASPNET_CERTIFICATE": "false",
+    "DOTNET_ADD_GLOBAL_TOOLS_TO_PATH": "false",
+    "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
+    "DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE": "true",
+    "POWERSHELL_TELEMETRY_OPTOUT": "1",
+    "VSCMD_SKIP_SENDTELEMETRY": "1",
+    "MSBUILDDISABLENODEREUSE": "1"
+  },
+  "rawFolder": "{R}\\out\\bin\\Coordinator\\release",
+  "images": [
+    {
+      "Name": "Coordinator.dll",
+      "Hash": "CFF6EFEC824F6C6354B0D61CD07AFFE47A0D430797B48EF9D4C3A56AE3F9A371"
+    },
+    {
+      "Name": "Coordinator.deps.json",
+      "Hash": "ADF2C8BF4DEF3669489DBB5C58C8EA150A0EB403A3D3EDC26F958976B275F872"
+    },
+    {
+      "Name": "Coordinator.runtimeconfig.json",
+      "Hash": "C230A317A54DD960BCBEB5F347F52E18DC665A26F7EFDA2159FCED9A5AC7E097"
+    }
+  ],
+  "coordinatorSet": "D7D17D336CB77B1E2DA24A3017C212694167B144452E8B1EBDFA4955895B9FBB",
+  "resource": "E692E060F97D85030AEE40E2A171F7F7C50552E1FEC220E6BA17FE56AA9D1876"
+}
