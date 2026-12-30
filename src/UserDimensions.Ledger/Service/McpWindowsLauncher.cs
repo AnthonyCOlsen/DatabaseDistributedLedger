@@ -150,6 +150,34 @@ internal sealed class McpWindowsLauncher
             Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(15);
     }
 
+    // The loader may not have populated MainModule yet. Query the original
+    // process handle in Win32 path format before transferring any pipe ends.
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern bool QueryFullProcessImageNameW(SafeProcessHandle process, uint flags,
+        [Out] char[] path, ref uint length);
+
+    internal static string ImagePath(SafeProcessHandle process)
+    {
+        var path = new char[32768];
+        uint length = (uint)path.Length;
+        if (!QueryFullProcessImageNameW(process, 0, path, ref length))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError(), "Helper image query failed.");
+        return new string(path, 0, checked((int)length));
+    }
+
+    internal static void VerifyStartedImage(Process child, string executable)
+    {
+        string actual;
+        try { actual = ImagePath(child.SafeHandle); }
+        catch (System.ComponentModel.Win32Exception error) when (child.HasExited)
+        {
+            throw new IOException("Helper exited before bootstrap.", error);
+        }
+        if (child.HasExited) throw new IOException("Helper exited before bootstrap.");
+        if (!string.Equals(actual, executable, StringComparison.Ordinal))
+            throw new IOException("Unverified helper image.");
+    }
+
     // Duplicate only the four anonymous pipe ends into the just-started private
     // child using its own Process handle. No listener, implicit inheritance of
     // unrelated handles, PID lookup, credential option or environment switch.
@@ -207,8 +235,8 @@ internal sealed class McpWindowsLauncher
             stop.ThrowIfCancellationRequested();
             attempted = true;
             started = child.Start();
-            if (!started || child.MainModule?.FileName != executable || child.HasExited)
-                throw new IOException("Unverified helper image.");
+            if (!started) throw new IOException("Helper did not start.");
+            VerifyStartedImage(child, executable);
             redirects.Input = child.StandardInput;
             redirects.Output = child.StandardOutput;
             redirects.Error = child.StandardError;
