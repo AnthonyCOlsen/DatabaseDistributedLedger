@@ -7,7 +7,7 @@ namespace UDDL.DashboardHost;
 // Pass only Access to the request application, never the owner or its callbacks.
 internal sealed class DashboardRoutes
 {
-    internal sealed record Route(string MediaType, string? Resource);
+    internal sealed record Route(string MediaType, string? Resource, DashboardQueue.Selection? Selected = null);
     private readonly object gate;
     private readonly DashboardQueue queue;
     private readonly int payloadBytes;
@@ -45,6 +45,7 @@ internal sealed class DashboardRoutes
         {
             key = null;
             if (method != "GET" || target.Length is 0 or > 1038) return null;
+            DashboardQueue.Selection? selected = null;
             int split = target.IndexOf('?');
             var path = split < 0 ? target : target[..split];
             if (split >= 0)
@@ -52,6 +53,16 @@ internal sealed class DashboardRoutes
                 if (path is not ("/snapshot" or "/events") ||
                     !target.AsSpan(split).StartsWith("?key=", StringComparison.Ordinal)) return null;
                 var hex = target.AsSpan(split + 5);
+                int suffix = hex.IndexOf("&block=", StringComparison.Ordinal);
+                if (suffix >= 0)
+                {
+                    if (path != "/snapshot") return null;
+                    var parts = hex[(suffix + 7)..].ToString().Split('.');
+                    if (parts.Length != 2 || parts.Any(p => p.Length is 0 or > 19 ||
+                        p[0] == '0' || !p.All(char.IsAsciiDigit))) return null;
+                    selected = new(parts[0], parts[1]);
+                    hex = hex[..suffix];
+                }
                 if (hex.Length is 0 or > 1024 || hex.Length % 2 != 0 ||
                     hex.ContainsAnyExcept("0123456789ABCDEF")) return null;
                 try { key = new UTF8Encoding(false, true).GetString(Convert.FromHexString(hex)); }
@@ -66,7 +77,7 @@ internal sealed class DashboardRoutes
                 "/wire.mjs" => new("text/javascript; charset=utf-8", "Dashboard.wire.mjs"),
                 "/bootstrap.mjs" => new("text/javascript; charset=utf-8", "Dashboard.bootstrap.mjs"),
                 "/receiver.mjs" => new("text/javascript; charset=utf-8", "Dashboard.receiver.mjs"),
-                "/snapshot" => new("application/json", null),
+                "/snapshot" => new("application/json", null, selected),
                 "/events" => new("text/event-stream", null),
                 _ => null
             };
@@ -83,7 +94,7 @@ internal sealed class DashboardRoutes
             if (Parse(method, rawTarget, out var key) is not { Resource: null } route) return null;
             lock (routes.gate)
             {
-                if (!routes.Admitted || routes.queue.Subscribe(key, reconnect) is not { } id) return null;
+                if (!routes.Admitted || routes.queue.Subscribe(key, reconnect, route.Selected) is not { } id) return null;
                 if (!routes.Admitted)
                 {
                     routes.queue.Unsubscribe(id);
@@ -168,6 +179,16 @@ internal sealed class DashboardRoutes
                 bool delivered = await routes.queue.SendAsync(id, (frame, token) =>
                 {
                     var message = Encode(frame, events);
+                    if (frame.Selected is { } selected)
+                    {
+                        // A one-shot read through the same viewer and write lifetime as a snapshot.
+                        var bytes = JsonSerializer.SerializeToUtf8Bytes(new {
+                            hostRun = frame.HostRun, feed = frame.Feed, worker = selected.Worker,
+                            position = selected.Position, detail = frame.Detail
+                        });
+                        if (bytes.Length > routes.payloadBytes) throw new InvalidOperationException();
+                        message = message with { Snapshot = bytes };
+                    }
                     lock (routes.gate)
                     {
                         // Owner cancellation can precede module shutdown. Check it

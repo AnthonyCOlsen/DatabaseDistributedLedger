@@ -4,7 +4,7 @@ namespace UserDimensions.Ledger;
 
 // Keep exact correlation private. No SignedBlock, payload, signer or application references.
 internal sealed record LocalBlock(long Position, Guid Id, string Digest, byte Kind, int Bytes,
-    long SignedUtcMs, long ValidatedUtcMs, long DurableUtcMs);
+    long SignedUtcMs, long ValidatedUtcMs, long DurableUtcMs, DashboardEventDetail? Detail = null);
 internal sealed record BlockWindow(RegistrationSelection Selection, long Worker, bool Restarted,
     long CapturedUtcMs, long Evicted, ImmutableArray<LocalBlock> Recent, ImmutableArray<long> Seconds);
 
@@ -59,7 +59,8 @@ internal sealed class BlockActivity(RegistrationSelection selection, long worker
             }
             long second = Second();
             var entry = new LocalBlock(position + 1, block.Id, digest, item.Kind, block.Raw.Length,
-                block.Timestamp, check.UtcMs, clock.GetUtcNow().ToUnixTimeMilliseconds());
+                block.Timestamp, check.UtcMs, clock.GetUtcNow().ToUnixTimeMilliseconds(),
+                DashboardEventDetail.Capture(item));
             ref var bucket = ref buckets[second % buckets.Length];
             bucket = (second, bucket.Second == second ? bucket.Count + 1 : 1);
             recent[position % Capacity] = entry;

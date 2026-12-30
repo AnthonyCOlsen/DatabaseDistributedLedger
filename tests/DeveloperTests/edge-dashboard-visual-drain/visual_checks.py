@@ -412,7 +412,7 @@ class Observation:
         need(dom['count']=='0' and dom['disabled'] is True and dom.get('pause')=='false' and
              type(dom['index']) is int and dom['index']==0 and
              all(dom[k] is True for k in ('visible','fits','unclipped')) and
-             dom['label']==dom['status']=='No registrations observed' and
+             dom['label']=='Choose a registration' and dom['status']=='No registrations observed' and
              all(dom[k]=='Unknown' for k in ('applied','revision','freshness','observed')),'DOM')
         s = docs[seq]
         need(dom['membershipRevision']==s['membershipRevision']==self.snapshot[3] and

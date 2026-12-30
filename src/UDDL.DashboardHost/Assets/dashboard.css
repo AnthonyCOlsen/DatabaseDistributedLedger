@@ -40,7 +40,8 @@ summary { cursor: pointer; color: #00546a; }
 #trend { white-space: pre; overflow: hidden; font: 1rem/1.6 monospace; letter-spacing: .05em; color: #00685e; }
 #blocks button { white-space: nowrap; font: .88rem monospace; color: #00546a; }
 #blocks button[aria-pressed="true"] { background: #d9f4ed; border-color: #007565; }
-#blockInfo { white-space: pre-line; margin-top: .45rem; }
+[hidden] { display: none !important; }
+#blockInfo { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: .45rem; }
 #recent .scroll { max-height: 21rem; overflow: auto; }
 #recent thead { position: sticky; top: 0; background: white; }
 @media (max-width: 60rem) {

@@ -9,11 +9,18 @@ internal sealed class DashboardQueue
     internal sealed record Limits(int Viewers, int Rows, int PayloadBytes, long BufferBudget, int WriteMs);
     internal sealed record Frame(Guid Activation, Guid HostRun, Guid Feed, Guid Subscription,
         string? Key, ulong Sequence,
-        bool Baseline, bool HistoryGap, ReadOnlyMemory<byte> Snapshot);
+        bool Baseline, bool HistoryGap, ReadOnlyMemory<byte> Snapshot)
+    {
+        internal Selection? Selected { get; init; }
+        internal string? Detail { get; init; }
+    }
 
-    private sealed class Viewer(string? key, bool reconnect)
+    internal sealed record Selection(string Worker, string Position);
+
+    private sealed class Viewer(string? key, bool reconnect, Selection? selected)
     {
         internal readonly string? Key = key;
+        internal readonly Selection? Selected = selected;
         internal readonly bool Reconnect = reconnect;
         internal CancellationTokenSource? WriteSource;
         internal Task? Cancellation;
@@ -46,13 +53,13 @@ internal sealed class DashboardQueue
         this.clock = clock ?? TimeProvider.System;
     }
 
-    internal Guid? Subscribe(string? key, bool reconnect)
+    internal Guid? Subscribe(string? key, bool reconnect, Selection? selected = null)
     {
         lock (gate)
         {
             if (stopped || viewers.Count >= limits.Viewers || key is { Length: 0 or > 128 }) return null;
             var id = Guid.NewGuid();
-            viewers.Add(id, new(key, reconnect));
+            viewers.Add(id, new(key, reconnect, selected));
             return id;
         }
     }
@@ -106,7 +113,7 @@ internal sealed class DashboardQueue
             var display = reader.Capture();
             if (display is null || DashboardJson.Snapshot(display, activation, next, gap,
                 limits.Rows, limits.PayloadBytes, stop) is not { } payload) return false;
-            var keys = display.Rows.Select(row => row.Key).ToHashSet(StringComparer.Ordinal);
+            var rows = display.Rows.ToDictionary(row => row.Key, StringComparer.Ordinal);
             lock (gate)
             {
                 stop.ThrowIfCancellationRequested();
@@ -117,13 +124,19 @@ internal sealed class DashboardQueue
                 foreach (var id in audience)
                 {
                     if (!viewers.TryGetValue(id, out var v) || v.Closed) continue;
-                    if (v.Pending is not null || (v.Key is not null && !keys.Contains(v.Key)))
+                    if (v.Pending is not null || (v.Key is not null && !rows.ContainsKey(v.Key)))
                     {
                         Close(id, v);
                         continue;
                     }
+                    // Resolve against this capture only, never an abbreviated digest or a prior window.
+                    string? detail = null;
+                    if (v.Selected is { } selected && v.Key is { } key &&
+                        rows[key].Activity is { } activity && activity.Worker == selected.Worker)
+                        detail = activity.Recent.FirstOrDefault(b => b.Position == selected.Position)?.Detail;
                     v.Pending = new(activation, display.HostRun, display.Feed, id, v.Key, next,
-                        !v.Started, gap || v.Reconnect, payload);
+                        !v.Started, gap || v.Reconnect, payload)
+                        { Selected = v.Selected, Detail = detail };
                     v.Started = true;
                 }
                 committed = true;

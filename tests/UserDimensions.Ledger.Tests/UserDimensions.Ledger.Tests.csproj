@@ -6,6 +6,8 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/UserDimensions.Ledger/UserDimensions.Ledger.csproj"/>
+    <Compile Include="../../src/UDDL.DashboardHost/DashboardQueue.cs" Link="Fixtures/DashboardQueue.cs"/>
+    <Compile Include="../../src/UDDL.DashboardHost/DashboardRoutes.cs" Link="Fixtures/DashboardRoutes.cs"/>
     <Compile Include="../../src/UDDL.DashboardHost/DashboardJson.cs" Link="Fixtures/DashboardJson.cs"/>
     <Compile Include="../../src/ledgerctl/Step2aCommand.cs" Link="Fixtures/Step2aCommand.cs"/>
   </ItemGroup>

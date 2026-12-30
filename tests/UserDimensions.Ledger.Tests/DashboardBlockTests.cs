@@ -106,6 +106,82 @@ internal static partial class Tests
         var rows = reader.Capture()!.Rows;
         Check(rows[0].Activity!.Recent.Single().Reference == first.Hash[..8] + ".." + first.Hash[^8..] &&
             rows[1].Activity!.Recent.IsEmpty && rows[0].Key != rows[1].Key, "physical alias");
+        // Decoded fields are available only through an exact selection, never in the shared feed.
+        var schemaEvent = new LedgerEvent(0x10, Id(20), Name: "samples",
+            Columns: [new(Id(21), "description", "TEXT", true, LedgerValue.Null)]);
+        var rowEvent = new LedgerEvent(1, Id(20), Id(22), Fields: [
+            new(Id(21), LedgerValue.Text("<sample>")), new(Id(23), LedgerValue.Integer(long.MaxValue)),
+            new(Id(24), LedgerValue.Real(1.5)), new(Id(25), LedgerValue.Blob([0, 255]))]);
+        var seed = Enumerable.Repeat((byte)24, 32).ToArray();
+        var ledgerId = Binary.Hex(Signing.PublicKey(seed));
+        SignedBlock Signed(int n, LedgerEvent e) =>
+            BlockCodec.Parse(BlockCodec.Create(ledgerId, Id(n), n, seed, EventCodec.Encode(e)));
+        var schemaBlock = Signed(2, schemaEvent);
+        var rowBlock = Signed(3, rowEvent);
+        Publish(original!.Blocks, schemaBlock);
+        Publish(original!.Blocks, rowBlock);
+        var observed = reader.Capture()!.Rows[0].Activity!;
+        Check(observed.Recent[1].Reference == schemaBlock.Hash[..8] + ".." + schemaBlock.Hash[^8..] &&
+            observed.Recent[2].Reference == rowBlock.Hash[..8] + ".." + rowBlock.Hash[^8..] &&
+            observed.Recent[2].Kind == rowBlock.Event!.Kind, "signed event identity");
+        Check(observed.Recent[1].Detail is { } definition && definition.Contains("samples") &&
+            definition.Contains(schemaBlock.Event!.Columns![0].Name) && definition.Contains("TEXT") &&
+            definition.Contains("nullable default NULL"), "stored schema");
+        Check(observed.Recent[2].Detail is { } typed && typed.Contains(Id(20).ToString()) &&
+            typed.Contains(rowBlock.Event!.Fields![0].ColumnId.ToString()) && typed.Contains(Id(22).ToString()) &&
+            typed.Contains("INTEGER 9223372036854775807") && typed.Contains("REAL 1.5") &&
+            typed.Contains("TEXT") && typed.Contains("sample") && typed.Contains("00FF") &&
+            !typed.Contains("INSERT INTO"), "typed event, no inferred SQL");
+        Check(DashboardEventDetail.Capture(rowEvent with {
+            Fields = [new(Id(21), LedgerValue.Text(new string('a', 300)))] })!.Describe().Contains("Truncated"),
+            "long text");
+        var blob = new byte[] { 0xAB, 0xCD };
+        var frozen = DashboardEventDetail.Capture(rowEvent with {
+            Fields = [new(Id(21), LedgerValue.Blob(blob))] });
+        blob[0] = 0;
+        Check(frozen!.Describe().Contains("ABCD"), "detached binary value");
+        var wideRow = DashboardEventDetail.Capture(rowEvent with {
+            Fields = Enumerable.Range(1, 50).Select(i =>
+                new RowField(Id(i), LedgerValue.Integer(long.MinValue))).ToArray() })!.Describe();
+        string[] lines = wideRow.Split('\n');
+        Check(wideRow.Length <= 2048 && lines.Length > 3 && lines[^1] == "Truncated" &&
+            lines[2..^1].Select((line, i) =>
+                line == $"Column {Id(i + 1)}: INTEGER -9223372036854775808").All(ok => ok),
+            "no partial identifier or integer at display limit");
+        var wideSchema = DashboardEventDetail.Capture(schemaEvent with {
+            Columns = Enumerable.Range(1, 40).Select(i =>
+                new ColumnDefinition(Id(i), "description", "INTEGER", false,
+                    LedgerValue.Integer(long.MaxValue))).ToArray() })!.Describe();
+        lines = wideSchema.Split('\n');
+        Check(wideSchema.Length <= 2048 && lines.Length > 3 && lines[^1] == "Truncated" &&
+            lines[2..^1].Select((line, i) => line ==
+                $"Column {Id(i + 1)}: \"description\" type \"INTEGER\" not null default INTEGER 9223372036854775807")
+                .All(ok => ok), "no partial column definition");
+        var queue = new DashboardQueue(new(3, 64, 520192, 4194304, 5000));
+        var routes = new DashboardRoutes(new object(), queue, 520192, () => true);
+        routes.Admit(CancellationToken.None);
+        string Read(string selection)
+        {
+            var view = routes.Requests.OpenSubscription("GET", "/snapshot" + selection, false)
+                ?? throw new InvalidOperationException("missing subscription");
+            Check(queue.Produce(reader, CancellationToken.None), "capture");
+            string? response = null;
+            Check(view.WriteAsync(CancellationToken.None, (message, _) =>
+            {
+                response = System.Text.Encoding.UTF8.GetString(message.Snapshot.Span);
+                return Task.CompletedTask;
+            }).GetAwaiter().GetResult(), "delivery");
+            return response!;
+        }
+        string SelectBlock(int index) => "?key=" + Convert.ToHexString(
+            System.Text.Encoding.UTF8.GetBytes(rows[index].Key)) + "&block=" + observed.Worker + ".3";
+        Check(!Read("").Contains("description") && !Read("").Contains("INTEGER 9223372036854775807"), "unselected value leaked");
+        using var selected = JsonDocument.Parse(Read(SelectBlock(0)));
+        Check(selected.RootElement.GetProperty("detail").GetString() == observed.Recent[2].Detail,
+            "selected event");
+        using var missing = JsonDocument.Parse(Read(SelectBlock(1)));
+        Check(missing.RootElement.GetProperty("detail").ValueKind == JsonValueKind.Null, "alias detail");
+        queue.Stop().GetAwaiter().GetResult();
         original!.Retire();
         publisher.Publish([north], DateTimeOffset.UnixEpoch, (_, k, w) => new(k, w));
         var reopened = reader.Capture()!.Rows.Single();

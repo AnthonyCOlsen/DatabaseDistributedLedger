@@ -15,15 +15,16 @@ const windowOf = (evicted = 0n, size = 16) => ({
 const row = (activity, key='north') => ({key,label:key,freshness:'unknown',
   historicalApplied:null,sampleRevision:null,observedUtcMs:null,activity});
 
-function fixture() {
+function fixture(loadDetail) {
   const nodes = new Map(), paints = [];
-  const node = () => ({dataset:{},value:'all',addEventListener(){},setAttribute(){},
-    contains:()=>false, querySelectorAll:()=>[], append(){}, replaceChildren(){}});
+  const node = () => ({dataset:{},value:'all',addEventListener(name,fn){this[name]=fn;},setAttribute(){},
+    contains(item){return !!item && this.children?.some(x=>x===item || x.contains(item));},
+    querySelectorAll:()=>[], append(x){(this.children??=[]).push(x);}, replaceChildren(...xs){this.children=xs;}});
   function get(id) {
     if (!nodes.has(id)) nodes.set(id,node());
     return nodes.get(id);
   }
-  const page = receiver({getElementById:get,createElement:node}, f=>paints.push(f), assert.fail);
+  const page = receiver({getElementById:get,createElement:node}, f=>paints.push(f), assert.fail, loadDetail);
   const paint = () => { while (paints.length) paints.shift()(); };
   let seq = 0, expired = 0;
   function stream(key) {
@@ -56,7 +57,7 @@ function fixture() {
     assert.equal(get('created').textContent,'Unavailable');
     assert.equal(send([row(windowOf())]),false);
   }
-  return {send,refuse,paint,page,text:id=>get(id).textContent};
+  return {send,refuse,paint,page,get,stream,text:id=>get(id).textContent};
 }
 
 // The older browser sample has no block observation. The field is still mandatory.
@@ -111,6 +112,45 @@ for (const change of [{reference:'11111111..22222222'}, {kind:2}, {bytes:241},
     f.refuse([row(altered)]);
   }
 }
+// A paused table must not retain expired detail, even if the old reply arrives late.
+let resolve;
+const inspected = fixture((key, worker, position) => new Promise(done => {
+  resolve = detail => done({key, activation, snapshot:{hostRun,feed,worker,position,detail}});
+}));
+assert(inspected.send([row(windowOf())]));
+inspected.paint();
+const select = () => inspected.get('blocks').children[0].children[1].children[0].click();
+select();
+resolve('TEXT "<tag>" [Truncated]');
+await new Promise(done => setImmediate(done));
+assert.match(inspected.text('blockInfo'), /TEXT "<tag>" \[Truncated\]/);
+select();
+assert.match(inspected.text('blockInfo'), /Unavailable/);
+inspected.page.pauseScrolling(true);
+assert(inspected.send([row(windowOf(16n))]));
+inspected.paint();
+resolve('expired');
+await new Promise(done => setImmediate(done));
+assert.equal(inspected.text('blockInfo'),'No selection.');
+assert.equal(inspected.get('blockDetails').open,false);
+
+for (const lost of [true,false]) {
+  const view = fixture(async (key,worker,position) =>
+    ({key,activation,snapshot:{hostRun,feed,worker,position,detail:'prior row'}}));
+  const south = row(windowOf(),'south');
+  assert(view.send([row(windowOf()),south]));
+  view.paint();
+  view.get('blocks').children[0].children[1].children[0].click();
+  await new Promise(done => setImmediate(done));
+  assert.match(view.text('blockInfo'),/prior row/);
+  if (lost) assert.equal(view.send([south]),false);
+  else assert(view.stream('south')([south]));
+  view.paint();
+  assert.equal(view.text('blockInfo'),'No selection.');
+  assert.equal(view.get('blockDetails').open,false);
+  assert.equal(view.get('recent').hidden,lost);
+}
+
 const delayed = fixture();
 assert.equal(delayed.send([row(windowOf())]),true);
 assert.equal(delayed.send([row(null)]),true);
