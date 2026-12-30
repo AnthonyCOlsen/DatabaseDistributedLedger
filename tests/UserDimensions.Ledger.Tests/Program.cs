@@ -2,6 +2,32 @@ using System.Security.Cryptography;
 using UserDimensions.Ledger;
 
 if (args is ["--windows-setup-evidence"]) return OperatingSystem.IsWindows() ? Tests.WindowsSetupEvidence() : 2;
+#if UDDL_WIN_REGISTERED_WAL
+if (args is ["--retired-fork-sink"] && OperatingSystem.IsWindows()) return Tests.RetiredForkSink();
+if (args is ["--windows-first-open-parent"] && OperatingSystem.IsWindows())
+{
+    var profile = Directory.CreateTempSubdirectory("uddl-first-open-").FullName;
+    var app = Path.Combine(profile, "UDDL");
+    var requests = Path.Combine(app, "ClientRequests");
+    var marker = Path.Combine(app, "client-request-parent.v1");
+    Tests.Assert(EventLogWriter.ForkStagingRoot(profile) == Path.Combine(app, "eventlog"));
+    MutationServiceStorage.ValidatePrivateRoot(app, requireProtected: true);
+    MutationServiceStorage.ValidatePrivateRoot(requests, requireProtected: true);
+    MutationServiceStorage.ValidatePrivateFile(marker);
+    using var evidence = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(marker));
+    var row = evidence.RootElement;
+    Tests.Assert(row.GetProperty("principal").GetString() == MutationServiceStorage.ServicePrincipal() &&
+        row.GetProperty("application_root").GetString() == app && row.GetProperty("spool_parent").GetString() == requests &&
+        !Directory.EnumerateFileSystemEntries(requests).Any());
+
+    var incomplete = Directory.CreateTempSubdirectory("uddl-existing-").FullName;
+    var prior = Directory.CreateDirectory(Path.Combine(incomplete, "UDDL"));
+    MutationClientSetup.EnsureFreshLogParent(incomplete, new DurableFiles());
+    Tests.Assert(!prior.EnumerateFileSystemInfos().Any());
+    Console.WriteLine("PASS fresh Windows fork parent and unchanged incomplete parent");
+    return 0;
+}
+#endif
 if (args is ["--dashboard-demo", ..])
 {
     if (!OperatingSystem.IsWindows() || args.Length != 2) return 2;

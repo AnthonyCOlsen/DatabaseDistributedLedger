@@ -368,6 +368,15 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
     internal bool WalAppendAvailable => admission.CanAdvanceWal;
 #endif
 
+#if UDDL_WIN_REGISTERED_WAL
+    // Only a lost application session, never a failed or superseded cut.
+    internal bool DetachedWalOwner(ProjectionApplicationContext next, ProjectionStagingWriter.VerifiedProgress prior)
+    {
+        lock (sync) return !draining && !reconciliationRequired && installedOwner is { Connected: false } &&
+            ReferenceEquals(lastProgress, prior) && CanRestoreAppend(next) && admission.Drained && admission.CanAdvanceWal;
+    }
+#endif
+
     internal bool CanRestoreAppend(ProjectionApplicationContext context)
     {
         lock (sync) return !diagnosticTransition && diagnosticFailure is null &&

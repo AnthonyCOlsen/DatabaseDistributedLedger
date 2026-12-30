@@ -26,12 +26,23 @@ internal sealed partial class MutationService
     private void ChangingSharedHistory(SignedBlock? fresh = null)
     {
         // Shared authority can invalidate another registered cut before a swap.
-        if (sharedHistory?.HasOtherLocations == true) sharedHistory.RevalidateReaders();
-        else if (fresh is null || !reconstruction.IsLaterEvent(fresh)) RevalidateReaders();
+        bool shared = sharedHistory?.HasOtherLocations == true;
+        bool later = !shared && fresh is not null && reconstruction.IsLaterEvent(fresh);
+        if (shared) sharedHistory!.RevalidateReaders();
+        else if (!later) RevalidateReaders();
         long observation = checked(sharedHistoryObservationVersion + 1);
         long safety = copyingAlreadyKnownHistory ? sharedHistoryVersion : checked(sharedHistoryVersion + 1);
         sharedHistoryObservationVersion = observation;
         sharedHistoryVersion = safety;
+#if UDDL_WIN_REGISTERED_WAL
+        // A pre-persistence wake would start the worker's RPC deadline while
+        // this same serialized owner is still publishing an ineligible event.
+        if (later && reconstruction.Observe().Ready)
+        {
+            projectionAdvisory.SignalLaterEvent(fresh!.Timestamp, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            return;
+        }
+#endif
         projectionAdvisory.Signal();
     }
 

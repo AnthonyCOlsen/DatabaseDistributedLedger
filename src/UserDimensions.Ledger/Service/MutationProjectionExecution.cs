@@ -204,8 +204,23 @@ internal sealed partial class MutationService
                     "The original live application still controls this checkpoint.");
                 Errors.Require(recovery.Evidence.Generation == latest.Generation, "PROJECTION_RECOVERY_REQUIRED", 4,
                     "The recovered ordinary checkpoint differs from the original generation.");
+#if UDDL_WIN_REGISTERED_WAL
+                // Rebinding a lost application to the exact still-open, confirmed writer
+                // changes no file or SQLite transaction. Never open a new writer here.
+                bool reattach = !recovery.PendingWitness && !recovery.CandidatePresent && permit is null &&
+                    last is not null && recovery.Evidence.ReplayId == replayId &&
+                    last.WalSnapshot?.Confirms(databaseTarget, last, recovery.Evidence) == true &&
+                    reconstruction.DetachedWalOwner(owner, last) && sqlEngine.HasWriter &&
+                    receipts.ReadConfirmedEvidence() == recovery.Evidence &&
+                    CheckWalDebt(recovery.Evidence, owner, pending: false) is null &&
+                    ProjectionSchedule.Observe(history, last, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                        config.ProjectionDelaySeconds).Required != ProjectionSchedule.Work.Reconstruct &&
+                    ReferenceEquals(sqlEngine.OpenVerified(recovery.Evidence, engine), last);
+#else
+                const bool reattach = false;
+#endif
                 using var drain = reconstruction.BeginDrain(recovering: true);
-                using var fence = ProjectionReadFence.AcquireWriter(databaseTarget, serviceFiles);
+                using var fence = reattach ? null : ProjectionReadFence.AcquireWriter(databaseTarget, serviceFiles);
                 EventDiagnostics.Phase("RECONCILING",replayId,recovery.Evidence.Generation);
 #if UDDL_WAL_TARGET_READER
                 var restored = RecoverWal(recovery, receipts, engine, owner, candidate =>

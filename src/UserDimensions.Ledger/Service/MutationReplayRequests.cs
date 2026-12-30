@@ -56,6 +56,9 @@ internal sealed partial class MutationService
 #if UDDL_WAL_TARGET_READER
             var evaluatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             long delay = config.ProjectionDelaySeconds * 1000L;
+#if UDDL_WIN_REGISTERED_WAL
+            projectionAdvisory.ObservedDelayMs = delay;
+#endif
             foreach (var block in active)
             {
                 if (block.Event is not { Kind: < 0x20 } || block.Timestamp <= evaluatedAt - delay ||

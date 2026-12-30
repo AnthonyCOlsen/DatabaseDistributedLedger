@@ -64,8 +64,12 @@ internal sealed partial class EventLogWriter
 
     private static string ForkStagingRoot()
     {
-        var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData,
-            Environment.SpecialFolderOption.DoNotVerify);
+        return ForkStagingRoot(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData,
+            Environment.SpecialFolderOption.DoNotVerify));
+    }
+
+    internal static string ForkStagingRoot(string local)
+    {
         if (!Path.IsPathFullyQualified(local)) throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
         Paths.Safe(local);
         var parent = Path.Combine(local, "UDDL");
@@ -73,7 +77,7 @@ internal sealed partial class EventLogWriter
         else MutationPrivateStorage.ValidatePrivateRoot(local);
         var files = new DurableFiles();
 #if UDDL_WAL_TARGET_READER
-        if (OperatingSystem.IsLinux()) MutationClientSetup.EnsureFreshLogParent(local, files);
+        if (OperatingSystem.IsLinux() || OperatingSystem.IsWindows()) MutationClientSetup.EnsureFreshLogParent(local, files);
         else
 #endif
             files.Directory(parent);
@@ -141,10 +145,11 @@ internal sealed partial class EventLogWriter
                 throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
             if (id == writer) continue;
             EventLogCustody old;
-            try { old = new(store.Root, id, recover: true); }
+            try { old = new(store.Root, id, recover: true, forkScanRoot: job.Root); }
             catch (IOException e) when ((e.HResult & 0xffff) is 11 or 32 or 33) { continue; }
             using (old)
             {
+                if (old.SkipForkRecovery) continue;
                 old.ReconcilePruning(job.Root);
                 foreach (var original in old.Pending().OrderBy(t => t.Sequence))
                 {
