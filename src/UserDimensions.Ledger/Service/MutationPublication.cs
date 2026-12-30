@@ -138,9 +138,27 @@ public sealed partial class LedgerInstance
     // observations on each side of their transitions, never this view.
     internal void ObserveMutationOriginals(FrozenIntent intent, Action<int, BlockDisposition?> observe,
         Action<Guid>? beforeLocal = null)
+        => ObserveMutationOriginals(intent, observe, beforeLocal, null);
+
+    // Stack-local to one exclusive ObserveCore. Local history and shared authority
+    // remain distinct. Never retain this inventory across a storage transition.
+    internal readonly ref struct RetainedObservation(LedgerInstance owner)
+    {
+        private readonly LedgerInstance ledger = owner;
+        private readonly List<(SignedBlock Block, string Path)> inventory =
+            owner.Inventory(allowMutationConfirmation: owner.mutationConfirmationEvidence is not null);
+
+        internal AuthorizationSnapshot EvaluateLocal() =>
+            AuthorizationReplay.Evaluate(inventory.Select(x => x.Block), ledger.Manifest.Binding);
+
+        internal void Visit(FrozenIntent intent, Action<int, BlockDisposition?> observe, bool refresh = false)
+            => ledger.ObserveMutationOriginals(intent, observe, null, refresh ? null : inventory);
+    }
+
+    private void ObserveMutationOriginals(FrozenIntent intent, Action<int, BlockDisposition?> observe,
+        Action<Guid>? beforeLocal, List<(SignedBlock Block, string Path)>? inventory)
     {
         LedgerBinding? binding = null;
-        List<(SignedBlock Block, string Path)>? inventory = null;
         AuthorizationSnapshot? authorization = null;
         for (int i = 0; i < intent.Count; i++)
         {

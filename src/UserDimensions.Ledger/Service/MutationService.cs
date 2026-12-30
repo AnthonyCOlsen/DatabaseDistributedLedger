@@ -988,17 +988,18 @@ internal sealed partial class MutationService : IDisposable
         var resetFence = ReadOriginalResetFence(stored.Intent.Request);
         var abandonment = journal.ReadResetAbandonment(stored.Intent.Request);
         Errors.Require(!historyUncertain, "HISTORY_CHECKPOINT_UNKNOWN", 4, "Known history must be reconciled before publication facts are returned.");
-        history.Verify(ledger.EvaluateRetained());
+        var retained = new LedgerInstance.RetainedObservation(ledger);
+        history.Verify(retained.EvaluateLocal());
         var events = new List<MutationEventObservation>();
         var obsolete = ReadObsoleteEvidence(stored.Intent).ToDictionary(item => item.Position);
-        var projection = ObserveRequestProjection();
+        var projection = ObserveRequestProjection(out bool refreshOriginals);
         int remainingOmissions = MutationEventProjection.DetailLimit;
         var confirmed = new MutationTerminalProgress(stored.Intent,
             stored.RecordedPublications.Take(stored.ConfirmedPublicationCount),
             obsolete.Values.Select(item => (item.Position, item.Block)));
         bool complete = stored.AcceptanceConfirmed && stored.Ahead is null && confirmed.AllPublished;
         bool archived = false;
-        ledger.ObserveMutationOriginals(stored.Intent, (i, original) =>
+        retained.Visit(stored.Intent, (i, original) =>
         {
             var e = stored.Intent.EventAt(i);
             var receipt = stored.RecordedPublications.SingleOrDefault(x => x.Position == i);
@@ -1018,7 +1019,7 @@ internal sealed partial class MutationService : IDisposable
                 original?.Block.Hash, original?.Status, projection, obsoleteEvidence, ref remainingOmissions) : null;
             events.Add(new(i, e.BlockId, original?.Block.Hash, proven,
                 unsigned ? "obsolete_not_published" : original?.Status ?? "unproven", disposition));
-        });
+        }, refreshOriginals);
         return new(stored.Intent.Request, true, stored.HeadPresent, complete,
             complete ? (archived ? "ORIGINAL_ARCHIVED" : "PUBLICATION_COMPLETE") :
             abandonment is not null ? (abandonment.Confirmed ? "REQUEST_RESET_ABANDONED" : "REQUEST_RESET_ABANDONMENT_UNCONFIRMED") :

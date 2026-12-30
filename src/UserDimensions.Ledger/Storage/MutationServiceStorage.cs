@@ -258,12 +258,16 @@ internal static partial class MutationServiceStorage
         Errors.Require(StrictJson.Integer(document.RootElement, "version") ==
             (Path.GetFileName(path) == BindingName ? 1 : 2),
             "SERVICE_BINDING_MISMATCH", 4, "Binding filename and private format version differ.");
-        ValidateBindingBytes(ledger, serviceRoot, checkpointRoot, bytes, target);
+        if (target is not null) ValidateStorageTarget(ledger, target);
+        ValidatePrivateRoot(serviceRoot, requireProtected: true);
+        ValidateBindingDocument(ledger.Manifest, serviceRoot, checkpointRoot, document.RootElement, target);
     }
     private static void ValidateBindingBytes(LedgerInstance ledger, string serviceRoot, string checkpointRoot, byte[] bytes, MutationDatabaseTarget? target)
     {
         if (target is not null) ValidateStorageTarget(ledger, target);
-        ValidateBindingBytesCore(ledger.Manifest, serviceRoot, checkpointRoot, bytes, target);
+        ValidatePrivateRoot(serviceRoot, requireProtected: true);
+        using var doc = StrictJson.Parse(bytes, 8192);
+        ValidateBindingDocument(ledger.Manifest, serviceRoot, checkpointRoot, doc.RootElement, target);
     }
 
     // Offline, service-owned diagnostics only. This intentionally needs no ledger
@@ -283,15 +287,13 @@ internal static partial class MutationServiceStorage
         using var doc = StrictJson.Parse(bytes, 8192);
         Errors.Require(StrictJson.Integer(doc.RootElement, "version") == 2,
             "SERVICE_BINDING_MISMATCH", 4, "Keyless inspection requires the exact location-bound version.");
-        ValidateBindingBytesCore(original, registration.ServiceRoot, registration.CheckpointRoot, bytes, target);
+        ValidatePrivateRoot(registration.ServiceRoot, requireProtected: true);
+        ValidateBindingDocument(original, registration.ServiceRoot, registration.CheckpointRoot, doc.RootElement, target);
     }
 
-    private static void ValidateBindingBytesCore(InstanceManifest original, string serviceRoot, string checkpointRoot,
-        byte[] bytes, MutationDatabaseTarget? target)
+    private static void ValidateBindingDocument(InstanceManifest original, string serviceRoot, string checkpointRoot,
+        System.Text.Json.JsonElement b, MutationDatabaseTarget? target)
     {
-        ValidatePrivateRoot(serviceRoot, requireProtected: true);
-        using var doc = StrictJson.Parse(bytes, 8192);
-        var b = doc.RootElement;
         long version = StrictJson.Integer(b, "version");
         string[] fields = ["format", "version", "service_id", "instance_guid", "public_key_hex", "ledger_id_hex",
             "genesis_sha512", "service_root", "checkpoint_root", "service_principal", "credential_sha256"];

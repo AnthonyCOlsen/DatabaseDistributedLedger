@@ -40,8 +40,9 @@ internal sealed partial class MutationService
         }
     }
 
-    private ProjectionStagingWriter.VerifiedProgress? ObserveRequestProjection()
+    private ProjectionStagingWriter.VerifiedProgress? ObserveRequestProjection(out bool refreshOriginals)
     {
+        refreshOriginals = false;
         var (progress, ready) = reconstruction.Observe();
         if (!ready || progress is null) return null;
         try
@@ -51,6 +52,8 @@ internal sealed partial class MutationService
         }
         catch (Exception e) when (e is LedgerException or IOException or UnauthorizedAccessException)
         {
+            // The failed check may have seen new storage damage. Re-read originals.
+            refreshOriginals = true;
             return null;
         }
     }
