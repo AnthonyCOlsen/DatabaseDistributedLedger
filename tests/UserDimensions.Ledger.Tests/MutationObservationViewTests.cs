@@ -120,6 +120,47 @@ internal static partial class Tests
             Console.WriteLine($"OBSERVATION_COST events=128 before_inventory={oldInventories} after_inventory={inventories} before_authorization={oldAuthorizations} after_authorization={authorizations}");
         });
 
+        Check("one retained scan for local history and originals, fresh evidence on failure", () =>
+        {
+            var root = Path.Combine(Scratch, "one-view-" + Guid.NewGuid().ToString("N"));
+            LedgerInstance.Initialize(root);
+            using var ledger = LedgerInstance.Open(root);
+            var genesis = ledger.InitializeLedger();
+            var body = EventCodec.Encode(new(0x11, Guid.NewGuid()));
+            var block = ledger.PublishForTesting(body, Guid.NewGuid(), genesis.Timestamp + 1).Block;
+            var intent = ObservationIntent(ledger, new IntentEvent(block.Id, body));
+            var path = ledger.BlockPath(block, false);
+            var marker = Path.Combine(Path.GetDirectoryName(path)!, ".confirm-" + Path.GetFileName(path));
+            File.Move(path, marker);
+            int scans = 0, shared = 0;
+            ledger.BindMutationConfirmationEvidence(b => { scans++; return b.Hash == block.Hash; });
+            ledger.BindMutationSharedHistory(local => { shared++; return local; });
+            var expected = ledger.EvaluateRetained().Blocks.Select(ObservationValue).ToArray();
+            var originals = ObserveBatch(ledger, intent);
+            int baseline = scans;
+            scans = shared = 0;
+            var view = new LedgerInstance.RetainedObservation(ledger);
+            Assert(expected.SequenceEqual(view.EvaluateLocal().Blocks.Select(ObservationValue)));
+            Assert(shared == 0);
+            var actual = new List<string>();
+            view.Visit(intent, (_, value) => actual.Add(ObservationValue(value)));
+            Assert(originals.SequenceEqual(actual) && shared == 1 && baseline == 2 && scans == 1);
+            Console.WriteLine($"RETAINED_COST before_inventory={baseline} after_inventory={scans}");
+
+            File.WriteAllBytes(marker, block.Raw[..20]);
+            string Refusal(LedgerInstance.RetainedObservation prior, bool fresh)
+            {
+                try
+                {
+                    if (fresh) _ = new LedgerInstance.RetainedObservation(ledger);
+                    else prior.Visit(intent, (_, _) => throw new Exception("Stale original"), refresh: true);
+                }
+                catch (LedgerException e) { return e.Code; }
+                throw new Exception("Expected corrupt history refusal");
+            }
+            Assert(Refusal(view, false) == "RECOVERY_REQUIRED" && Refusal(view, true) == "RECOVERY_REQUIRED");
+        });
+
         Check("observation view refreshes after publication and confirmation recovery", () =>
         {
             var root = Path.Combine(Scratch, "observation-fresh-" + Guid.NewGuid().ToString("N"));

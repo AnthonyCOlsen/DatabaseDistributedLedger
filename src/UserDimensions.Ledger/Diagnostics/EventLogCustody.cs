@@ -243,7 +243,6 @@ internal sealed class EventLogCustody : IDisposable
         {
             MutationPrivateStorage.ValidatePrivateRoot(path);
             string index=Path.Combine(path,"state.v3.json");
-            MutationPrivateStorage.ValidatePrivateFile(index);
             var value=ReadState(index,Guid.ParseExact(Path.GetFileName(path),"D"),accountingOnly: forkInventory);
             slots=checked(slots+(value.Pending.Count+value.Prepared.Count));
             // Include retained/orphan payloads and conservative reserved capacity.
