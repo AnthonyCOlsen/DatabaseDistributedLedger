@@ -157,7 +157,20 @@ int wmain(int argc, wchar_t **argv) {
         expect("append\n");
         sqlite3 *writer = open_db(path, 0);
         base_value = 100;
-        populate(writer);
+        inserts(writer);
+        rc = sqlite3_exec(writer, "COMMIT", NULL, NULL, NULL);
+        if (rc != SQLITE_OK) {
+            /* Freeze evidence before cleanup. Only the controller performs lookup. */
+            sqlite3_uddl_request_v2 q = control(writer, SQLITE_UDDL_REQUEST_SNAPSHOT, NULL);
+            CHECK(q.base.flags & SQLITE_UDDL_POSSIBLE_SUBMISSION);
+            printf("uncertain %d ", rc);
+            for (int i = 0; i < 16; ++i) printf("%02x", (unsigned)q.base.requestId[i]);
+            puts("");
+            CHECK(sqlite3_close(writer) == SQLITE_OK);
+            CHECK(sqlite3_shutdown() == SQLITE_OK);
+            return 1;
+        }
+        CHECK(sqlite3_get_autocommit(writer));
         CHECK(sqlite3_close(writer) == SQLITE_OK);
         puts("committed");
         expect("finish\n");

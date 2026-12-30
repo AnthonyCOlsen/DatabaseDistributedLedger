@@ -287,21 +287,45 @@ async def client(lease, mode):
         check(await asyncio.wait_for(proc.wait(), 30) == 0, "native shutdown")
 
 
-async def manage(lease, *args, timeout=45):
-    global writer_stage
+async def require_append(lease, signal):
+    if signal == "committed":
+        return
+    match = re.fullmatch(r"uncertain ([1-9][0-9]*) ([0-9a-f]{32})", signal)
+    check(match is not None, "append failed")
+    original = UUID(hex=match[2])
+    check(original.int != 0, "missing original request")
+    rc, reply = await cli_reply(lease, "request-lookup", "service", "request-lookup",
+                                "--database", str(lease.root.with_suffix(".DLDB")),
+                                "--request", str(original))
+    check(rc == 0 and reply.get("ok") is True and reply.get("operation") == "service.request-lookup"
+          and reply.get("request") == str(original) and reply.get("service_retrieved") is True,
+          "original request unresolved; do not resend")
+    check(reply.get("known_publication_complete") is True and
+          reply.get("code") == "RETAINED_PUBLICATION_NATIVE_UNKNOWN" and
+          reply.get("native_result_known") is False, "publication unresolved; do not resend")
+    # Retrieval proves publication only. Never credit a failed native COMMIT.
+    raise RuntimeError(f"native COMMIT {match[1]}; publication complete; do not resend")
+
+
+async def cli_reply(lease, role, *args, timeout=45):
     proc = await asyncio.create_subprocess_exec(
-        str(lease.package / "ledgerctl.exe"), "--instance-root", str(lease.root), *args,
+        str(lease.package / "ledgerctl.exe"), *args,
         cwd=lease.package, stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-    async with supervise(proc, args[0]):
+    async with supervise(proc, role):
         async with asyncio.timeout(timeout):
             raw = bytearray()
             while chunk := await proc.stdout.read(8192):
                 check(len(raw) + len(chunk) <= 1048576, "management response too large")
                 raw.extend(chunk)
             await proc.wait()
-    reply = json.loads(raw)
-    if proc.returncode or not reply.get("ok"):
+    return proc.returncode, json.loads(raw)
+
+
+async def manage(lease, *args, timeout=45):
+    global writer_stage
+    rc, reply = await cli_reply(lease, args[0], "--instance-root", str(lease.root), *args, timeout=timeout)
+    if rc or not reply.get("ok"):
         if writer_stage in ("INITIAL_STATUS", "RECONSTRUCT_STATUS"):
             writer_stage = "STATUS_REPLY"
         code = reply.get("code")
@@ -469,7 +493,7 @@ async def exercise(lease, batches):
                 nonlocal attempted
                 check(not attempted and len(batches) == 1, "duplicate append")
                 attempted = True  # Even an incomplete writer reply consumes this attempt.
-                check(await message(writer, "append") == "committed", "append failed")
+                await require_append(lease, await message(writer, "append"))
                 append_stage = "APPEND_HISTORY"
                 history = await lease.verified_history()
                 append_stage = "APPEND_EFFECTS"
