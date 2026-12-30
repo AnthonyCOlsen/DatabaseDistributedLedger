@@ -22,8 +22,29 @@ internal sealed class ProjectionAdvisory
         Notify?.Invoke();
     }
 #endif
+#if UDDL_WIN_REGISTERED_WAL
+    // Only a hint from the most recent authenticated scan. The scheduler
+    // wakes discovery, which still recomputes eligibility from actual UTC.
+    internal long ObservedDelayMs { private get; set; }
+
+    internal void SignalLaterEvent(long timestamp, long now)
+    {
+        long delay = ObservedDelayMs;
+        if (delay > 0 && timestamp < long.MaxValue - delay && timestamp + delay > now)
+        {
+            Schedule(timestamp + delay);
+            Interlocked.Exchange(ref pulse, NewPulse()).TrySetResult();
+            return;
+        }
+        Signal();
+    }
+#endif
+
     internal void Signal()
     {
+#if UDDL_WIN_REGISTERED_WAL
+        ObservedDelayMs = 0; // Includes configuration changes: rescan immediately.
+#endif
         Interlocked.Exchange(ref pulse, NewPulse()).TrySetResult();
 #if UDDL_WAL_TARGET_READER
         Notify?.Invoke();

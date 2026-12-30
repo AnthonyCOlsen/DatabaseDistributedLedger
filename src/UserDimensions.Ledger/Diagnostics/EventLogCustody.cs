@@ -60,11 +60,12 @@ internal sealed class EventLogCustody : IDisposable
     internal string Root => root;
     internal Guid Writer => writer;
     internal long Allocated => state.Allocated;
+    internal bool SkipForkRecovery { get; }
     internal bool OsAccepted => state.Version == 4;
 
     // Ownership is exclusive for the incarnation or its dead-writer recovery.
     // The caller establishes and validates the protected capture root first.
-    internal EventLogCustody(string root, Guid writer, bool recover = false, DurableFiles? durable = null, int eventVersion = 2)
+    internal EventLogCustody(string root, Guid writer, bool recover = false, DurableFiles? durable = null, int eventVersion = 2, string? forkScanRoot = null)
     {
         this.root = root; this.writer = writer; this.durable = durable ?? new();
         MutationPrivateStorage.ValidatePrivateRoot(root);
@@ -82,7 +83,19 @@ internal sealed class EventLogCustody : IDisposable
         try
         {
             if(!recover)this.durable.Publish(Path.Combine(directory,"state.lock"),Array.Empty<byte>());
-            if (recover) state = Load();
+            if (recover && forkScanRoot is not null)
+            {
+                // Inspect private metadata under owner.lock before touching a former sink.
+                // Never skip debt, pruning, or a route belonging to this destination.
+                state = ReadState(StatePath, writer, accountingOnly: true);
+                SkipForkRecovery = state.Pending.Count == 0 && state.Prepared.Count == 0 &&
+                    state.Deleting.Count == 0 && state.Allocated == state.Captured &&
+                    state.Captured == state.Readable && state.Health is "HEALTHY" or "CLOSED" &&
+                    !Paths.Comparer.Equals(state.HealthRoot, forkScanRoot) &&
+                    !state.Retained.Keys.Any(p => Paths.Comparer.Equals(Path.GetDirectoryName(p), forkScanRoot));
+                if (!SkipForkRecovery) state = Load();
+            }
+            else if (recover) state = Load();
             else
             {
                 state = new() { Writer = writer, Version = eventVersion==4 ? 4 : 3 };
@@ -223,7 +236,7 @@ internal sealed class EventLogCustody : IDisposable
         MutationPrivateStorage.ValidatePrivateFile(path);
         return new(path,FileMode.Open,FileAccess.ReadWrite,FileShare.None);
     }
-    private void CheckBudget(bool unboundFork=false)
+    private void CheckBudget(bool forkInventory=false)
     {
         long bytes=0,slots=0;
         foreach(string path in System.IO.Directory.GetDirectories(Path.Combine(root,"custody.v3")))
@@ -231,7 +244,7 @@ internal sealed class EventLogCustody : IDisposable
             MutationPrivateStorage.ValidatePrivateRoot(path);
             string index=Path.Combine(path,"state.v3.json");
             MutationPrivateStorage.ValidatePrivateFile(index);
-            var value=ReadState(index,Guid.ParseExact(Path.GetFileName(path),"D"),unboundFork);
+            var value=ReadState(index,Guid.ParseExact(Path.GetFileName(path),"D"),accountingOnly: forkInventory);
             slots=checked(slots+(value.Pending.Count+value.Prepared.Count));
             // Include retained/orphan payloads and conservative reserved capacity.
             long physical=0;
@@ -253,14 +266,14 @@ internal sealed class EventLogCustody : IDisposable
     // is accepted here. Bound work and all recovery use the full validator.
     internal Ticket ReserveUnboundFork(string name, EventLogSchema.Correlation correlation,
         ServiceRecoveryProof? recovery, bool durableReservation)
-        => ReserveCore(name,correlation,recovery,null,EventLogSchema.CurrentVersion,durableReservation,OperatingSystem.IsLinux());
+        => ReserveCore(name,correlation,recovery,null,EventLogSchema.CurrentVersion,durableReservation,true);
 #endif
 
     private Ticket ReserveCore(string name, EventLogSchema.Correlation correlation, ServiceRecoveryProof? recovery,
         string? destination, int recordVersion, bool durableReservation, bool unboundFork)
     {
         using var budget=BudgetLock();
-        CheckBudget(unboundFork);
+        CheckBudget(unboundFork || destination is not null);
         using var held=StateLock();state=Load();
         return ReserveHeld(name,correlation,recovery,destination,recordVersion,durableReservation,true);
     }
@@ -273,7 +286,7 @@ internal sealed class EventLogCustody : IDisposable
         string? destination,Func<Ticket,byte[]> encode)
     {
         using var budget=BudgetLock();
-        CheckBudget();
+        CheckBudget(destination is not null);
         using var held=StateLock();state=Load();
         if(!OsAccepted)throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
         var ticket=ReserveHeld(name,correlation,null,destination,4,false,false);

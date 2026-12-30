@@ -22,7 +22,6 @@ internal static class MutationClientSetup
     // Module startup can precede the first managed open. Initialize only
     // the neutral private parent in a fresh profile, under the same lease
     // as explicit provisioning. An existing parent is never adopted here.
-    [SupportedOSPlatform("linux")]
     internal static void EnsureFreshLogParent(string local, DurableFiles files)
     {
         var application = Path.Combine(local, "UDDL");
@@ -30,14 +29,18 @@ internal static class MutationClientSetup
         if (Exists(application)) return;
         using var lease = Acquire("client-spool-parent:" + Paths.LeaseName(parent));
         if (Exists(application)) return;
-        var uid = LinuxServicePaths.EffectiveUid();
-        LinuxServicePaths.RequireParents(application, uid);
-        Errors.Require(LinuxServicePaths.Inspect(local).Owner == uid, "CLIENT_CONFIGURATION_UNAVAILABLE", 4,
-            "The local application directory must belong to the client.");
         var bytes = ParentBytes(MutationServiceStorage.ServicePrincipal(), application, parent);
         Errors.Require(bytes.Length <= 128 * 1024, "RESOURCE_LIMIT", 5, "Client setup evidence exceeds its bound.");
-        files.Directory(application);
-        LinuxServicePaths.RequirePrivateRoot(application);
+        if (OperatingSystem.IsLinux())
+        {
+            var uid = LinuxServicePaths.EffectiveUid();
+            LinuxServicePaths.RequireParents(application, uid);
+            Errors.Require(LinuxServicePaths.Inspect(local).Owner == uid, "CLIENT_CONFIGURATION_UNAVAILABLE", 4,
+                "The local application directory must belong to the client.");
+            files.Directory(application);
+            LinuxServicePaths.RequirePrivateRoot(application);
+        }
+        else MutationServiceStorage.CreatePrivateRoot(application, files);
         var marker = Path.Combine(application, ParentMarker);
         files.Publish(marker, bytes);
         files.ConfirmNamespace(marker, bytes);
