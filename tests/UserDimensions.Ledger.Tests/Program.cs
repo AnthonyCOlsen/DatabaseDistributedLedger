@@ -3,6 +3,12 @@ using UserDimensions.Ledger;
 
 if (args is ["--windows-setup-evidence"]) return OperatingSystem.IsWindows() ? Tests.WindowsSetupEvidence() : 2;
 #if UDDL_WIN_REGISTERED_WAL
+if (OperatingSystem.IsWindows())
+{
+    if (args is ["--mcp-image-child"]) return Console.OpenStandardInput().ReadByte() == -1 ? 0 : 2;
+    if (args is ["--mcp-image"]) return McpImage.Run();
+    if (args is ["--mcp-initial-open", var openScenario]) return McpInitialOpen.Run(openScenario);
+}
 if (args is ["--retired-fork-sink"] && OperatingSystem.IsWindows()) return Tests.RetiredForkSink();
 if (args is ["--unrelated-fork-health"] && OperatingSystem.IsWindows()) return Tests.UnrelatedForkHealth();
 if (args is ["--fork-retirement"] && OperatingSystem.IsWindows()) return Tests.ForkRetirement();
