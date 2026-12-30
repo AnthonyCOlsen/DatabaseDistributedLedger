@@ -16,7 +16,11 @@ public static class MutationNativeBridge
 {
     internal static MutationDatabaseTarget? DiagnosticTarget(long handle)
     {
+#if UDDL_MCP_BOUND_BRIDGE
+        return OperatingSystem.IsWindows() ? McpNativeRead.Dedicated.Target(handle) : null;
+#else
         try{lock(gate)return connections.TryGetValue(handle,out var c)?c.Client?.DiagnosticTarget:null;}catch{return null;}
+#endif
     }
 
     [ThreadStatic] private static int callLogFailure;
@@ -112,9 +116,32 @@ public static class MutationNativeBridge
     // A successful Lookup/Snapshot is NOT SQL COMMIT success. Submit/Resume
     // success additionally requires all exact frozen events durably published
     // and successful native evaluation. Actual autocommit remains SQLite-owned.
+#if UDDL_MCP_BOUND_BRIDGE
+    // Resolve by the same hostfxr delegate and assembly path as Invoke.
+    // Match both the pinned image's MVID and the actual entry address. A
+    // matching build ID is not a substitute for independently pinning bytes.
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static IntPtr EmbeddedReadRoleV1(IntPtr mvid, int length)
+    {
+        if (mvid == IntPtr.Zero || length != 16) return IntPtr.Zero;
+        try
+        {
+            var type = typeof(MutationNativeBridge);
+            var expected = new byte[16];
+            Marshal.Copy(mvid, expected, 0, expected.Length);
+            if (type.Module.ModuleVersionId != new Guid(expected)) return IntPtr.Zero;
+            return type.GetMethod(nameof(Invoke))!.MethodHandle.GetFunctionPointer();
+        }
+        catch { return IntPtr.Zero; }
+    }
+#endif
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
     public static int Invoke(IntPtr input, int inputLength, IntPtr output, int outputCapacity)
     {
+#if UDDL_MCP_BOUND_BRIDGE
+        if (!OperatingSystem.IsWindows()) return Misuse;
+        return McpNativeRead.Exchange(input, inputLength, output, outputCapacity, ref callLogFailure);
+#else
         using var diagnosticCall=EventCallCorrelation.Enter(NativeEventLog.TakeCallContext());
         if (input == IntPtr.Zero || output == IntPtr.Zero || inputLength < Header ||
             inputLength > MaximumInput || outputCapacity < ResultSize) return Misuse;
@@ -207,6 +234,7 @@ public static class MutationNativeBridge
             Marshal.Copy(result, 0, output, result.Length);
         }
         return rc;
+#endif
     }
 
 
