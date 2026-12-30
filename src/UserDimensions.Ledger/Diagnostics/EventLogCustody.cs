@@ -61,6 +61,25 @@ internal sealed class EventLogCustody : IDisposable
     internal Guid Writer => writer;
     internal long Allocated => state.Allocated;
     internal bool SkipForkRecovery { get; }
+
+    // Only an older, never-bound fork startup. A missing route by itself is
+    // not evidence that an outstanding operation belongs to another context.
+    internal bool UnboundForkStartup()
+    {
+        static bool Local(Entry e) =>
+            e.Destination is null && e.Recovery is null && !e.Readable &&
+            (e.Event == "COMPONENT_STARTED" && e.Correlation == new EventLogSchema.Correlation() ||
+             e.Event is ("SQL_ADMISSION_DECIDED" or "CONNECTION_CLEANUP") &&
+             e.Correlation is { DatabaseId: null, LocationId: null, StatementId: null,
+                 RequestId: null, ReplayId: null, GenerationId: null, ConnectionId: not null, AttemptId: not null });
+        return state.Version == 4 && state.Health == "RECOVERING" && state.HealthRoot is null && state.Revision == 0 &&
+            state.Captured == 0 && state.Readable == 0 && state.RetentionRevision == 0 &&
+            state.Retained.Count == 0 && state.Deleting.Count == 0 &&
+            state.Pending.TryGetValue(1, out var start) && start.Event == "COMPONENT_STARTED" &&
+            state.Pending.Values.All(e => e.Digest is not null && Local(e)) &&
+            state.Prepared.Values.All(e => e.Event == "CONNECTION_CLEANUP" && Local(e));
+    }
+
     internal bool OsAccepted => state.Version == 4;
 
     // Ownership is exclusive for the incarnation or its dead-writer recovery.
@@ -90,7 +109,12 @@ internal sealed class EventLogCustody : IDisposable
                 state = ReadState(StatePath, writer, accountingOnly: true);
                 SkipForkRecovery = state.Pending.Count == 0 && state.Prepared.Count == 0 &&
                     state.Deleting.Count == 0 && state.Allocated == state.Captured &&
-                    state.Captured == state.Readable && state.Health is "HEALTHY" or "CLOSED" &&
+                    state.Captured == state.Readable &&
+                    // A drained V4 writer can still report historical uncertainty. Leave its
+                    // health untouched and require positive route evidence before skipping.
+                    (state.Health is "HEALTHY" or "CLOSED" ||
+                     (state.Version == 4 && state.Health is ("RECOVERING" or "UNAVAILABLE") &&
+                      state.HealthRoot is not null && state.Retained.Count != 0)) &&
                     !Paths.Comparer.Equals(state.HealthRoot, forkScanRoot) &&
                     !state.Retained.Keys.Any(p => Paths.Comparer.Equals(Path.GetDirectoryName(p), forkScanRoot));
                 if (!SkipForkRecovery) state = Load();
