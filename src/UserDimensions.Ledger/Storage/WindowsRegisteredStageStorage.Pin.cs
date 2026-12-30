@@ -10,7 +10,7 @@ internal static partial class MutationServiceStorage
     // non-null DACL policy as ValidatePrivateFile, without changing either.
     [SupportedOSPlatform("windows")]
     internal static void ValidateHeldStage(FileStream file) =>
-        ValidateSecurity(file.GetAccessControl(), requireProtected: false);
+        ValidateSecurity(file.GetAccessControl());
 }
 
 internal sealed partial class WindowsRegisteredStageStorage

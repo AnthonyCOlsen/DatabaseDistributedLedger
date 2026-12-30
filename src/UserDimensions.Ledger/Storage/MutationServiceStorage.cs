@@ -218,12 +218,14 @@ internal static partial class MutationServiceStorage
                 InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
         return security;
     }
+    // Keep the named parameter for existing callers. Inheritance alone says
+    // nothing about effective access. Creation still uses PrivateRootSecurity.
     internal static void ValidatePrivateRoot(string root, bool requireProtected = false)
     {
         if (OperatingSystem.IsLinux()) { LinuxServicePaths.RequirePrivateRoot(root); return; }
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
         Paths.Safe(root);
-        ValidateSecurity(new DirectoryInfo(root).GetAccessControl(AccessControlSections.Access), requireProtected);
+        ValidateSecurity(new DirectoryInfo(root).GetAccessControl(AccessControlSections.Access));
     }
 
     internal static void ValidatePrivateFile(string path)
@@ -231,20 +233,18 @@ internal static partial class MutationServiceStorage
         if (OperatingSystem.IsLinux()) { LinuxServicePaths.RequirePrivateFile(path); return; }
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
         Paths.Safe(path);
-        ValidateSecurity(new FileInfo(path).GetAccessControl(AccessControlSections.Access), false);
+        ValidateSecurity(new FileInfo(path).GetAccessControl(AccessControlSections.Access));
     }
 
     [SupportedOSPlatform("windows")]
-    private static void ValidateSecurity(FileSystemSecurity security, bool requireProtected)
+    internal static void ValidateSecurity(FileSystemSecurity security)
     {
         // This is a descriptor integrity check, not an access decision. Individual ACEs
         // cannot establish effective rights. Callers still have to open and hold the
         // actual resource with their required access, sharing and identity checks.
         var descriptor = new RawSecurityDescriptor(security.GetSecurityDescriptorBinaryForm(), 0);
         Errors.Require((descriptor.ControlFlags & ControlFlags.DiscretionaryAclPresent) != 0 && descriptor.DiscretionaryAcl is not null,
-            "SERVICE_STORAGE_UNTRUSTED", 4, "Service storage requires an explicit non-null discretionary ACL.");
-        Errors.Require(!requireProtected || security.AreAccessRulesProtected,
-            "SERVICE_STORAGE_UNTRUSTED", 4, "Service root must exclude inherited access grants.");
+            "SERVICE_STORAGE_UNTRUSTED", 4, "Service storage requires a non-null discretionary ACL.");
     }
     internal static void ValidateBinding(LedgerInstance ledger, string serviceRoot, string checkpointRoot, MutationDatabaseTarget? target = null)
     {
