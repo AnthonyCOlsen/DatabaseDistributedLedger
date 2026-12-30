@@ -7,4 +7,7 @@
     <Error Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(UddlWindowsProjectorSha256)', '^[0-9a-f]{64}$'))"
            Text="The private Windows WAL package requires the matching projector SHA-256." />
   </Target>
+  <PropertyGroup Condition="'$(UddlEmbeddedMcpBridge)' == 'true'">
+    <DefineConstants>$(DefineConstants);UDDL_MCP_BOUND_BRIDGE</DefineConstants>
+  </PropertyGroup>
 </Project>
