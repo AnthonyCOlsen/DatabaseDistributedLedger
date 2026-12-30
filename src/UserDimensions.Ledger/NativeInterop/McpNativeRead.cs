@@ -72,11 +72,18 @@ internal sealed class McpNativeRead(Func<string, McpNativeRead.Binding> identify
                         owner = BinaryPrimitives.ReadInt64LittleEndian(frame.AsSpan(12));
                         var context = NativeEventLog.Context(session.Target(owner), EventCallCorrelation.Current);
                         using var diagnostics = EventDiagnostics.Enter(context);
-                        context?.Check();
+                        // OPEN has no public log destination until identification succeeds.
+                        bool opening = session.phase == Phase.Empty && owner == 0 &&
+                            BinaryPrimitives.ReadInt32LittleEndian(frame.AsSpan(8)) == 1;
+                        if (opening) context?.RequireHealthy();
+                        else context?.Check();
                         reply = session.Process(frame, capacity, out terminal);
-                        if (owner == 0)
+                        if (opening)
+                        {
+                            context?.RequireHealthy();
                             NativeEventLog.Context(session.Target(Connection), EventCallCorrelation.Current)?.Check();
-                        context?.Check();
+                        }
+                        else context?.Check();
                     }
                     if (logging != 0) throw new InvalidDataException();
 #if !UDDL_MCP_BOUND_BRIDGE
