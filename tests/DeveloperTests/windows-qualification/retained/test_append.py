@@ -166,6 +166,8 @@ class Fixture:
             assert self.events.count("append") == 1
             if self.case == "uncertain":
                 raise TimeoutError()
+            if self.case == "lost_commit":
+                return "uncertain 1 0123456789abcdef8123456789abcdef"
             self.appended = True
             self.history.update({i: b"b" for i in range(5, 8)})
         if command in ("appended", "refresh", "retire", "reopen") and self.case == command:
@@ -229,6 +231,23 @@ class Checks(unittest.IsolatedAsyncioTestCase):
                     await f.exercise()
                 self.assertNotIn("append", f.events)
                 self.assertNotIn("replay", f.events)
+
+    async def test_original_lookup_only(self):
+        original = "01234567-89ab-cdef-8123-456789abcdef"
+        for returned in (original, str(UUID(int=1))):
+            f = Fixture("lost_commit")
+            reply = dict(ok=True, operation="service.request-lookup", request=returned,
+                         service_retrieved=True, known_publication_complete=True,
+                         code="RETAINED_PUBLICATION_NATIVE_UNKNOWN", native_result_known=False)
+            expected = "publication complete" if returned == original else "original request unresolved"
+            with patch.object(c, "cli_reply", return_value=(0, reply)) as lookup:
+                with self.assertRaisesRegex(RuntimeError, expected):
+                    await f.exercise()
+                lookup.assert_awaited_once_with(f, "request-lookup", "service", "request-lookup",
+                                                "--database", f.target["database_path"],
+                                                "--request", original)
+            self.assertEqual(f.events.count("append"), 1)
+            self.assertNotIn("replay", f.events)
 
     async def test_one_attempt(self):
         for case in ("uncertain", "generation", "stale_cp", "replaced", "stale", "typed", "wrong_id",
@@ -353,7 +372,13 @@ class Checks(unittest.IsolatedAsyncioTestCase):
                       'sqlite3_close(idle)', 'sqlite3_close(cursor)', 'sqlite3_close(transaction)',
                       'puts("refreshed")', 'expect("retire\\n")', 'puts("reopened")'):
             position = s.index(token, position) + len(token)
-        self.assertEqual(s[s.index('    expect("retire\\n")'):], old[old.index('    expect("retire\\n")'):])
+        start = s.index("        inserts(writer);")
+        end = s.index("        CHECK(sqlite3_get_autocommit(writer));", start) + len("        CHECK(sqlite3_get_autocommit(writer));")
+        self.assertEqual(s[start:end].count('"COMMIT"'), 1)
+        self.assertIn("SQLITE_UDDL_REQUEST_SNAPSHOT", s[start:end])
+        # Only append result reporting differs in the shared tail.
+        common = s[:start] + "        populate(writer);" + s[end:]
+        self.assertEqual(common[common.index('    expect("retire\\n")'):], old[old.index('    expect("retire\\n")'):])
         self.assertEqual(s.count('finish(prepare(idle), 0, 6)'), 1)
 
     def test_post_replay_refusal(self):
