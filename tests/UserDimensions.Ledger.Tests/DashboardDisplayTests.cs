@@ -177,8 +177,40 @@ internal static partial class Tests
                 Freshness: DashboardFreshness.Historical } &&
             later.Rows.Single().History is { Revision: "9007199254740993",
                 Freshness: DashboardFreshness.Invalidated }, "precision or freshness");
+        static System.Text.Json.JsonElement Wire(DashboardDisplay display)
+        {
+            var bytes = UDDL.DashboardHost.DashboardJson.Snapshot(display, Guid.NewGuid(), 1, false,
+                64, 520192, CancellationToken.None) ?? throw new InvalidOperationException("projection encoding");
+            using var json = System.Text.Json.JsonDocument.Parse(bytes);
+            return json.RootElement.GetProperty("rows")[0].Clone();
+        }
+        var generation = Guid.NewGuid();
+        var checkpoint = Guid.NewGuid();
+        sample = sample with { Availability = "available", PendingByAge = 0, PendingAuthorization = 2,
+            Checkpoint = new(checkpoint, generation, "private", 6) };
+        frame = Frame(ProjectionFreshness.ObservedOnly);
+        var ready = Wire(reader.Capture()!);
+        var projection = ready.GetProperty("projection");
+        Check(projection.GetProperty("generation").GetGuid() == generation &&
+            projection.GetProperty("checkpoint").GetGuid() == checkpoint &&
+            projection.GetProperty("age").GetString() == "0" &&
+            projection.GetProperty("authority").GetString() == "2" &&
+            projection.GetProperty("dependency").ValueKind == System.Text.Json.JsonValueKind.Null &&
+            !ready.GetRawText().Contains("private", StringComparison.Ordinal), "sampled fields");
+        frame = Frame(ProjectionFreshness.Invalidated);
+        Check(Wire(reader.Capture()!).GetProperty("freshness").GetString() == "invalidated", "stale sample");
+        // Even a previous checkpoint cannot be displayed as progress for a closed gate.
+        sample = sample with { State = "rebuilding", ReadGateReason = "REPLAY_IN_PROGRESS",
+            LastCompletedGeneration = generation, PendingByAge = null };
+        frame = Frame(ProjectionFreshness.ObservedOnly);
+        var blocked = Wire(reader.Capture()!);
+        Check(blocked.GetProperty("projection").GetProperty("reason").GetString() == "REPLAY_IN_PROGRESS" &&
+            blocked.GetProperty("historicalApplied").GetString() is null &&
+            blocked.GetProperty("projection").GetProperty("generation").GetString() is null &&
+            blocked.GetProperty("projection").GetProperty("checkpoint").GetString() is null, "closed gate");
         frame = Frame(ProjectionFreshness.Unknown);
-        Check(reader.Capture()!.Rows.Single().History!.AppliedEventCount is null, "untracked count");
+        Check(reader.Capture()!.Rows.Single().History!.AppliedEventCount is null &&
+            !Wire(reader.Capture()!).TryGetProperty("projection", out _), "untracked sample");
         frame = empty with { Feed = Guid.Empty, Rows = frame.Rows };
         Check(reader.Capture() is null, "foreign feed");
 

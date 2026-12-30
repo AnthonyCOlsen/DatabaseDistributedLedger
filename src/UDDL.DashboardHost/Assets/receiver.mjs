@@ -202,6 +202,12 @@ function valid(s) {
         !(r.historicalApplied === null || number(r.historicalApplied)) ||
         (r.freshness !== 'unknown' && (r.sampleRevision === null || r.observedUtcMs === null)) ||
         (r.freshness === 'unknown' && r.historicalApplied !== null)) return false;
+    const p = r.projection;
+    if (p != null && (r.freshness === 'unknown' || !field(p.state) || !field(p.availability) ||
+        !(p.reason === null || field(p.reason)) ||
+        ![p.age,p.authority,p.dependency].every(v => v === null || number(v)) ||
+        !(r.historicalApplied === null ? p.generation === null && p.checkpoint === null :
+          p.state === 'ready' && p.reason === null && uuid(p.generation) && uuid(p.checkpoint)))) return false;
     keys.add(r.key);
   }
   return true;
@@ -227,6 +233,21 @@ export function receiver(doc, schedule, request, loadDetail = async () => null) 
     for (const id of ['panes','recent','reads','blocksLink','projectionLink','readsLink'])
       get(id).hidden = !row;
     activity.show(row?.activity ?? null);
+    const p = row?.projection;
+    const when = row?.freshness === 'invalidated' ? 'stale sample' : 'at sample';
+    const unknown = 'Unavailable';
+    text('pending', (p
+      ? 'Pending (' + when + ') \u00b7 Age ' + (p.age ?? unknown) + ', authority ' +
+        (p.authority ?? unknown) + ', dependency ' + (p.dependency ?? unknown)
+      : 'Pending by age, authority and dependency unknown') + ' \u00b7 Categories may overlap');
+    const gate = p?.state === 'ready' && p.reason === null ? 'open' :
+      p?.reason ? 'blocked (' + p.reason + ')' : 'unknown';
+    text('gate', p ? 'Read gate ' + when + ': ' + gate : 'Read gate unknown');
+    text('progress', p
+      ? 'Projection ' + when + ': ' + p.state + ' \u00b7 Projector ' + p.availability +
+        ' \u00b7 Generation ' + (p.generation ?? unknown) + ' \u00b7 Checkpoint ' +
+        (p.checkpoint ?? unknown) + ' \u00b7 Last apply time unavailable'
+      : 'Generation, checkpoint and last apply time unavailable');
   }
   function invalidate(gap) {
     scope(null);

@@ -59,6 +59,19 @@ internal static class DashboardJson
                 json.WriteString("sampleRevision", sample?.Revision);
                 json.WriteString("observedUtcMs", sample?.ObservedUtcMs);
                 json.WriteString("historicalApplied", count);
+                if (freshness != "unknown" && sample?.Projection is { } p)
+                {
+                    json.WriteStartObject("projection");
+                    json.WriteString("state", p.State);
+                    json.WriteString("reason", p.GateReason);
+                    json.WriteString("availability", p.Availability);
+                    json.WriteString("generation", p.Generation?.ToString("D"));
+                    json.WriteString("checkpoint", p.Checkpoint?.ToString("D"));
+                    json.WriteString("age", p.PendingAge?.ToString(CultureInfo.InvariantCulture));
+                    json.WriteString("authority", p.PendingAuthority?.ToString(CultureInfo.InvariantCulture));
+                    json.WriteString("dependency", p.PendingDependency?.ToString(CultureInfo.InvariantCulture));
+                    json.WriteEndObject();
+                }
                 if (!WriteActivity(json, row.Activity)) return null;
                 json.WriteEndObject();
                 json.Flush();
