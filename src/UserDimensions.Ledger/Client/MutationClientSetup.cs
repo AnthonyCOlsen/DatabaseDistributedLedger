@@ -75,12 +75,10 @@ internal static class MutationClientSetup
             Errors.Require(!Overlaps(application, path), "INVALID_ARGUMENT", 2,
                 "Client setup must remain outside the database and its support tree.");
         var sid = MutationServiceStorage.ServicePrincipal();
-        var parentBytes = ParentBytes(sid, application, parent);
+        byte[] parentBytes;
         var marker = Path.Combine(application, ParentMarker);
         var reservation = Reservation(application, target);
         var reservationBytes = ReservationBytes(target, sid, root, route);
-        Errors.Require(parentBytes.Length <= 128 * 1024 && reservationBytes.Length <= 128 * 1024,
-            "RESOURCE_LIMIT", 5, "Client setup evidence exceeds its bound.");
         var files = new DurableFiles();
         if (applicationExists)
         {
@@ -93,8 +91,8 @@ internal static class MutationClientSetup
             MutationServiceStorage.ValidatePrivateRoot(parent, requireProtected: true);
             var markerSource = DurableFiles.ConfirmationSource(marker);
             MutationServiceStorage.ValidatePrivateFile(markerSource);
-            Errors.Require(Paths.ReadBounded(markerSource, 128 * 1024).AsSpan().SequenceEqual(parentBytes),
-                "CLIENT_SETUP_RECOVERY_REQUIRED", 4, "Client setup parent binding differs.");
+            parentBytes = Paths.ReadBounded(markerSource, 128 * 1024);
+            ValidateParent(parentBytes, application, parent);
             int count = 0;
             foreach (var entry in Directory.EnumerateFileSystemEntries(application))
             {
@@ -107,6 +105,9 @@ internal static class MutationClientSetup
                 "CLIENT_SETUP_RECOVERY_REQUIRED", 4,
                 "This target was already reserved; missing client requests cannot become a fresh spool.");
         }
+        else parentBytes = ParentBytes(sid, application, parent);
+        Errors.Require(parentBytes.Length <= 128 * 1024 && reservationBytes.Length <= 128 * 1024,
+            "RESOURCE_LIMIT", 5, "Client setup evidence exceeds its bound.");
         // The reservation lives outside the per-target spool and its parent, so
         // loss of either never authorizes regeneration. Loss/rollback of the
         // whole user application tree and every witness is not detected locally.
@@ -153,10 +154,7 @@ internal static class MutationClientSetup
             {
                 var source = DurableFiles.ConfirmationSource(reservation);
                 MutationServiceStorage.ValidatePrivateFile(source);
-                var sid = MutationServiceStorage.ServicePrincipal();
-                Errors.Require(Paths.ReadBounded(source, 128 * 1024).AsSpan().SequenceEqual(
-                    ReservationBytes(target, sid, root, route)), "CLIENT_CORRELATION_INVALID", 4,
-                    "The retained client setup belongs to another original host or target.");
+                ValidateReservation(Paths.ReadBounded(source, 128 * 1024), target, root, route);
             }
             if (Exists(parent) && Exists(root))
             {
@@ -167,6 +165,40 @@ internal static class MutationClientSetup
         }
         Errors.Require(!requireSpool, "CLIENT_CORRELATION_INVALID", 4,
             "The original disposable client spool is unavailable.");
+    }
+
+    // A Windows setup SID records who created the evidence. Validate its
+    // canonical spelling in the exact original record without requiring the
+    // same caller. The disposable service principal still comes from the route.
+    private static string EvidencePrincipal(byte[] bytes, string code)
+    {
+        if (!OperatingSystem.IsWindows()) return MutationServiceStorage.ServicePrincipal();
+        try
+        {
+            using var document = StrictJson.Parse(bytes, 128 * 1024);
+            return new SecurityIdentifier(StrictJson.Text(document.RootElement, "principal")).Value;
+        }
+        catch (Exception e) when (e is LedgerException or KeyNotFoundException or InvalidOperationException or ArgumentException)
+        {
+            throw new LedgerException(code, 4, "Invalid client setup evidence.");
+        }
+    }
+
+    internal static void ValidateParent(byte[] bytes, string application, string parent)
+    {
+        const string code = "CLIENT_SETUP_RECOVERY_REQUIRED";
+        var principal = EvidencePrincipal(bytes, code);
+        Errors.Require(bytes.AsSpan().SequenceEqual(ParentBytes(principal, application, parent)),
+            code, 4, "Client setup parent binding differs.");
+    }
+
+    internal static void ValidateReservation(byte[] bytes, MutationDatabaseTarget target, string root,
+        MutationClientRoute? route)
+    {
+        const string code = "CLIENT_CORRELATION_INVALID";
+        var principal = EvidencePrincipal(bytes, code);
+        Errors.Require(bytes.AsSpan().SequenceEqual(ReservationBytes(target, principal, root, route)),
+            code, 4, "The retained client setup belongs to another original host or target.");
     }
 
     private static string Reservation(string application, MutationDatabaseTarget target)

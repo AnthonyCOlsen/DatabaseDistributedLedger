@@ -115,8 +115,6 @@ internal sealed record MutationRegistry(Guid Id, string ServicePrincipal,
         else if (OperatingSystem.IsWindows())
         {
             excludedDisposable = MutationDisposableHost.Read();
-            Errors.Require(excludedDisposable is null || principal != excludedDisposable.Principal,
-                "SERVICE_IDENTITY_REQUIRED", 4, "The disposable service identity cannot activate the normal host.");
             excludedDisposable?.RequireOutside(path);
         }
         var rows = root.GetProperty("databases");

@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using UserDimensions.Ledger;
 
+if (args is ["--windows-setup-evidence"]) return OperatingSystem.IsWindows() ? Tests.WindowsSetupEvidence() : 2;
 if (args is ["--dashboard-demo", ..])
 {
     if (!OperatingSystem.IsWindows() || args.Length != 2) return 2;

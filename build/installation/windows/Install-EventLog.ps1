@@ -264,8 +264,6 @@ if ($dashboard) {
 foreach ($binary in $argv[0..($argv.Count-5)]) { Protected $binary $false }
 $registry=$argv[-1]
 Require ([IO.Path]::GetDirectoryName($registry) -ceq $StateRoot) 'Effective registry disagrees with independently selected host state.'
-$stateAcl = Get-Acl -LiteralPath $StateRoot
-Require ($stateAcl.AreAccessRulesProtected) 'State root must have a protected ACL.'
 $marker=[IO.Path]::Combine($StateRoot,'eventlog-host.v1.json')
 foreach ($file in @($registry,$marker,[IO.Path]::Combine($log,'rotation.v1.json'),[IO.Path]::Combine($log,'allocation.lock'))) {
     Protected $file $false

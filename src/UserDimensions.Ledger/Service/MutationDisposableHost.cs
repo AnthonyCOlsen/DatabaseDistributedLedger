@@ -108,8 +108,7 @@ internal sealed record MutationDisposableHost(Guid Id, string PipeName, string P
     internal void RequireService()
     {
         using var current = WindowsIdentity.GetCurrent();
-        Errors.Require(Read() == this && current.User?.Value == Principal &&
-            MutationInstalledClient.ServicePrincipalIfInstalled() != Principal,
+        Errors.Require(Read() == this && current.User?.Value == Principal,
             "SERVICE_IDENTITY_REQUIRED", 4, "Disposable hosting requires its independently provisioned Windows identity.");
         MutationServiceStorage.ValidatePrivateRoot(Root, requireProtected: true);
     }
