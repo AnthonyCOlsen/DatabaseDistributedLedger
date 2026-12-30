@@ -350,7 +350,7 @@ internal sealed partial class EventLogWriter : IDisposable
         }
         custody.PublishHealth(output.Root,"RECOVERING",unknown:remaining.Length!=0 || unresolved.Count!=0);
         custody.RetireReadable();
-        bool otherFailures=failedTargets.Any(target=>target!=key);
+        bool otherFailures=failedTargets.Any(target=>target!=key) || priorUnbound.Count!=0;
         var details=EventLogSchema.Capture("EVENT_LOG_RESUMED",new {
             recovered_count=EventLogSchema.Number(recovered),
             unresolved_count=otherFailures?null:EventLogSchema.Number(remaining.Length+unresolved.Count),
@@ -438,7 +438,8 @@ internal sealed partial class EventLogWriter : IDisposable
         // Recovery has to authenticate the original block bytes. Its read-only
         // validation records still require full custody, deadlines and readability.
         // This exception grants no admission or publication capability.
-        if (unresolved.Any(c => SameTarget(c, job.Correlation)) && !IsValidationObservation(job)
+        if ((unresolved.Any(c => SameTarget(c, job.Correlation)) || MatchesPriorUnbound(job.Correlation))
+            && !IsValidationObservation(job)
 #if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
             && !PilotAllows(job)
 #endif

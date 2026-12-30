@@ -7,6 +7,11 @@ internal sealed partial class EventLogWriter
     private readonly Dictionary<string, (string Digest, Guid Database)> targetBindings = new(Paths.Comparer);
     private readonly HashSet<string> scannedBindings = new(StringComparer.Ordinal);
     private bool stagedUnbound;
+    private readonly HashSet<EventLogSchema.Correlation> priorUnbound = new();
+
+    private bool MatchesPriorUnbound(EventLogSchema.Correlation current) =>
+        priorUnbound.Any(old => old.ConnectionId is { } connection && connection == current.ConnectionId ||
+                                 old.AttemptId is { } attempt && attempt == current.AttemptId);
     private readonly Dictionary<Guid,string> ownedConnections = new();
 
     // Called with the original authenticated target. The private route digest includes
@@ -151,6 +156,7 @@ internal sealed partial class EventLogWriter
             {
                 if (old.SkipForkRecovery) continue;
                 old.ReconcilePruning(job.Root);
+                bool preTarget = old.UnboundForkStartup();
                 foreach (var original in old.Pending().OrderBy(t => t.Sequence))
                 {
                     if (Stopwatch.GetTimestamp() >= job.Deadline) throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
@@ -166,7 +172,10 @@ internal sealed partial class EventLogWriter
                     }
                     if (route is null || !old.IsCaptured(old.ReconcileCapturedPayload(original)))
                     {
-                        if (!unresolved.Contains(original.Correlation)) unresolved.Add(original.Correlation);
+                        // Keep historical coverage unknown and the tickets in their
+                        // original outbox. No target or shutdown debt transfers.
+                        if (preTarget) priorUnbound.Add(original.Correlation);
+                        else if (!unresolved.Contains(original.Correlation)) unresolved.Add(original.Correlation);
                         continue;
                     }
                     DeliverSavedForkRecord(old, old.Pending().Single(t => t.Record == original.Record), job.Root);

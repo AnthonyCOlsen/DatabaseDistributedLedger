@@ -4,6 +4,8 @@ using UserDimensions.Ledger;
 if (args is ["--windows-setup-evidence"]) return OperatingSystem.IsWindows() ? Tests.WindowsSetupEvidence() : 2;
 #if UDDL_WIN_REGISTERED_WAL
 if (args is ["--retired-fork-sink"] && OperatingSystem.IsWindows()) return Tests.RetiredForkSink();
+if (args is ["--unrelated-fork-health"] && OperatingSystem.IsWindows()) return Tests.UnrelatedForkHealth();
+if (args is ["--fork-retirement"] && OperatingSystem.IsWindows()) return Tests.ForkRetirement();
 if (args is ["--windows-first-open-parent"] && OperatingSystem.IsWindows())
 {
     var profile = Directory.CreateTempSubdirectory("uddl-first-open-").FullName;
