@@ -543,7 +543,7 @@ class Page:
             need(d['visible'],'VISIBLE')
             need(d['fits'],'FIT')
             need(d['unclipped'],'CLIPPED')
-            need(d['label']==d['status']=='No registrations observed','LABEL')
+            need(d['label']=='Choose a registration' and d['status']=='No registrations observed','LABEL')
             need(all(d[k]=='Unknown' for k in ('applied','revision','freshness','observed')),'UNKNOWN_FIELDS')
             self.paints.append([width,d['sequence'],frame_at,prior,owner_after])
             s=x['snapshot']

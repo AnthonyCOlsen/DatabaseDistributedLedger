@@ -32,43 +32,62 @@ function stream(key,bind,id) {
     return accepted;
   };
 }
+const prompt='Choose a registration';
 const list=get('database');
+function scoped(hidden) {
+  for (const id of ['panes','recent','reads','blocksLink','projectionLink','readsLink'])
+    assert.equal(get(id).hidden,hidden);
+  assert.notEqual(get('availability').hidden,true);
+}
+// The empty catalog status is distinct from the selector's only prompt.
+const empty = stream(null,page.begin(),9);
+assert(empty('1',[]));
+scoped(true);
+assert.equal(list.disabled,true);
+assert.equal(list.children.length,1);
+assert.equal(list.children[0].textContent,prompt);
+assert.equal(get('status').textContent,'No registrations observed');
+assert.equal(get('count').textContent,'0');
+
 const first=stream(null,page.begin(),4);
 const name='<img src=x onerror=bad()>';
-assert(first('1',[row('north',name)]));
+assert(first('2',[row('north',name)]));
+scoped(true);
+assert.equal(list.children[0].textContent,'Choose a registration');
 assert.equal(list.children[1].textContent,name);
 list.selectedIndex=1;
 list.change();
 assert.equal(chosen.key,'north');
 const selected=stream(chosen.key,chosen.bind,5);
-assert(selected('2',[row('south','South/'+name),row('north','North/'+name)]));
+assert(selected('3',[row('south','South/'+name),row('north','North/'+name)]));
+scoped(false);
 assert.equal(list.selectedIndex,2);
 assert.equal(list.children[2].textContent,'North/'+name);
-assert(selected('3',[row('north',name)]));
+assert(selected('4',[row('north',name)]));
 assert.equal(list.selectedIndex,1);
-assert.equal(selected('4',[row('replacement',name)]),false);
+assert.equal(selected('5',[row('replacement',name)]),false);
+scoped(true);
 assert.equal(list.disabled,true);
-assert.equal(selected('5',[row('north',name)]),false);
+assert.equal(selected('6',[row('north',name)]),false);
 
 // A real filename may match the prompt or any of its alternatives.
-const prompt='Choose a registration';
 const catalog=stream(null,page.begin(),6);
-assert(catalog('6',[row('unrelated','North')]));
+assert(catalog('7',[row('unrelated','North')]));
 assert.equal(list.children[0].textContent,prompt);
 const occupied=Array.from({length:64},(_,i)=>row('id'+i,i ? prompt+' (prompt '+i+')' : prompt));
-assert(catalog('7',occupied));
+assert(catalog('8',occupied));
 assert.equal(list.children[0].textContent,prompt+' (prompt 64)');
 assert.deepEqual(list.children.slice(1).map(o=>o.textContent),occupied.map(r=>r.label));
 list.selectedIndex=1;
 list.change();
 assert.equal(chosen.key,'id0');
 const keep=stream(chosen.key,chosen.bind,7);
-assert(keep('8',[row('sibling','South/'+prompt),row('id0','North/'+prompt)]));
+assert(keep('9',[row('sibling','South/'+prompt),row('id0','North/'+prompt)]));
 assert.equal(list.children[0].textContent,prompt);
 assert.equal(list.selectedIndex,2);
-assert(keep('9',[row('id0',prompt)]));
+assert(keep('10',[row('id0',prompt)]));
 assert.equal(list.children[0].textContent,prompt+' (prompt 1)');
 assert.equal(list.children[1].textContent,prompt);
 assert.equal(list.selectedIndex,1);
-assert.equal(keep('10',[row('replacement',prompt)]),false);
+assert.equal(keep('11',[row('replacement',prompt)]),false);
 assert.equal(list.disabled,true);

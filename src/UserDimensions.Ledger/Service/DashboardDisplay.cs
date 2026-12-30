@@ -27,7 +27,10 @@ public sealed record DashboardDisplayRow(string Key, string Label, DashboardHist
 
 // Observation position is unique within a selection and worker. Never join on the shortened digest.
 public sealed record DashboardBlock(string Position, string Reference, byte Kind, int Bytes,
-    string SignedUtcMs, string ValidatedUtcMs, string DurableUtcMs);
+    string SignedUtcMs, string ValidatedUtcMs, string DurableUtcMs)
+{
+    public string? Detail { get; init; }
+}
 public sealed record DashboardBlockWindow(string Worker, bool Gap, string CapturedUtcMs, string Evicted,
     ImmutableArray<DashboardBlock> Recent, ImmutableArray<string> Seconds);
 public sealed record DashboardHistory(string Worker, string Revision, string ObservedUtcMs,
@@ -75,7 +78,8 @@ internal sealed class DashboardReader(IDashboardObservations source) : IDashboar
                 activity = new(Number(window.Worker), window.Restarted, Number(window.CapturedUtcMs),
                     Number(window.Evicted), window.Recent.Select(b => new DashboardBlock(
                         Number(b.Position), b.Digest[..8] + ".." + b.Digest[^8..], b.Kind, b.Bytes,
-                        Number(b.SignedUtcMs), Number(b.ValidatedUtcMs), Number(b.DurableUtcMs))).ToImmutableArray(),
+                        Number(b.SignedUtcMs), Number(b.ValidatedUtcMs), Number(b.DurableUtcMs))
+                        { Detail = b.Detail?.Describe() }).ToImmutableArray(),
                     window.Seconds.Select(Number).ToImmutableArray());
             }
             var ordinal = Number(id.Ordinal);

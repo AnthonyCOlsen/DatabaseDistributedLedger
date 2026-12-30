@@ -10,7 +10,15 @@ export function mount(doc, env) {
     // Timers can be throttled in background tabs. Check before painting too.
     current?.check();
     paint();
-  }), connect);
+  }), connect, async (key, worker, position, signal) => {
+    const path = target('/snapshot', key) + '&block=' + worker + '.' + position;
+    const reply = await env.fetch(path, {
+      method:'GET', mode:'same-origin', credentials:'omit', redirect:'error',
+      cache:'no-store', referrerPolicy:'no-referrer', signal
+    });
+    if (!reply.ok || reply.headers.get('Cache-Control') !== 'no-store') return null;
+    return reply.json();
+  });
 
   function retire() {
     const previous = current;

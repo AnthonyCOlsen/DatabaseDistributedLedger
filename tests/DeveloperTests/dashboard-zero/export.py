@@ -28,7 +28,7 @@ def stage(root,policy,invocation):
         grade=grades[0 if width==1440 else 1]
         dom=grade[4]
         need(grade[-2]==sha(raw) and grade[-1]==raster and dom['width']==width and dom['height']==820
-             and dom['label']==dom['status']=='No registrations observed' and dom['count']=='0'
+             and dom['label']=='Choose a registration' and dom['status']=='No registrations observed' and dom['count']=='0'
              and dom['scrollX']==dom['scroll']==0,'empty-view')
         # Only critical RGB(A) image chunks. No profile, annotation or text metadata.
         image=raw[:8]

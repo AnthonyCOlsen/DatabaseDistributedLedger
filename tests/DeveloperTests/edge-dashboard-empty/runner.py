@@ -21,7 +21,7 @@ PINS = {
     "contracts.py": "7765857cf7c7a76e191026951f7a839fbb7f20328596d7ea348464659f82c05a",
     "controller.py": "d0ef9173c9cbb30340d6343d81f88e793f53dbfe94f7137a80950afc113bf46e",
     "dashboard_observe.py": "178101c4da028c23bc19ccace4ef4daeeb830dec2d12fe694da1494ceaea2914",
-    "dom.js": "e3dc17f75684af949017efa97fee61b71f4180f01b55ed02e77289a919ca55a3",
+    "dom.js": "1fbafb02c4a81033ed3f4218f9d79698daaac23454129d9b5e2423b4e554751d",
     "edge_blank.py": "0683558f6c2aec00c2a725badbf728f2f21a8a1cc6c9887e66e9f2ca087aaa03",
     "edge_modules.py": "8eeb04793e41f6040a63577a9a7945360f8a6b0df65af6f4ddf56ef9cfe9d8cc",
     "edge_proof.py": "235bd5cce3d3e2709358a2f8618cd3e597367b74871106632ee5cb8da8cebe54",
@@ -33,7 +33,7 @@ PINS = {
     "roots.ps1": "85a4d19a5518e3b16ad5b242b0f965aa5979acdf008488ec458f93d58c442645",
     "stage.ps1": "684271a1eaab039daac47e670d18018a0c099ba21700df9b326127682af56312",
     "trial_port.py": "5c1e60de70e923f8d355ae5e1ce4bb9e52c60d3fc5f98a20ee860c0d1e2218bd",
-    "visual_checks.py": "14c684fce34d8f2029b753ce64bbfae40980468fca9887f00be9dd117f413ee4",
+    "visual_checks.py": "dd9551ed7ec4e79f5f104848bb7b8a2b92a4e6e65bb52c9fd41769ff0543b5ae",
     "win_owner.py": "b6991c02a9218c3e404e2213bc7bd7d73e68c95da7acaa2c5a5d017294430f9e"
 }
 SEC = 1_000_000_000

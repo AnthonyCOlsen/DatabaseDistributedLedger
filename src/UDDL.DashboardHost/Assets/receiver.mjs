@@ -76,11 +76,14 @@ function utc(ms) {
     ? new Date(Number(ms)).toISOString() : ms + ' ms UTC';
 }
 
-function activityPanel(doc, text) {
+function activityPanel(doc, text, inspect) {
   const get = id => doc.getElementById(id);
   const filter = get('blockFilter'), body = get('blocks');
   let current, visible, chosen, paused = false;
+  let pendingDetail;
   function detail(b) {
+    pendingDetail?.abort();
+    pendingDetail = null;
     chosen = b?.position;
     text('blockInfo', b ? [
       'Local · ' + kindName.get(b.kind) + ' · ' + b.bytes + ' signed bytes · ' + b.reference,
@@ -89,7 +92,18 @@ function activityPanel(doc, text) {
       'Durable publication observed ' + utc(b.durableUtcMs),
       'Projection unknown · Client acknowledgment unknown'
     ].join('\n') : 'No selection.');
-    if (b) get('blockDetails').open = true;
+    get('blockDetails').open = !!b;
+    if (b) {
+      const metadata = get('blockInfo').textContent;
+      const ticket = pendingDetail = new AbortController();
+      text('blockInfo', metadata + '\nUnavailable');
+      if (current?.recent.some(item => item.position === b.position)) {
+        inspect(current.worker, b.position, ticket.signal).then(value => {
+          if (!ticket.signal.aborted && value)
+            text('blockInfo', metadata + '\n' + value);
+        }).catch(() => {}); // Missing or expired detail stays unavailable.
+      }
+    }
     for (const button of body.querySelectorAll('button'))
       button.setAttribute('aria-pressed', String(button.dataset.position === chosen));
   }
@@ -141,6 +155,7 @@ function activityPanel(doc, text) {
       get('blockDetails').open = false;
     }
     current = a;
+    if (changed || !a?.recent.some(b => b.position === chosen)) detail(null);
     filter.disabled = !a;
     if (!a) {
       text('created','Unavailable');
@@ -192,16 +207,29 @@ function valid(s) {
   return true;
 }
 
-export function receiver(doc, schedule, request) {
+export function receiver(doc, schedule, request, loadDetail = async () => null) {
   const get = id => doc.getElementById(id);
   const text = (id, s) => { get(id).textContent = s; };
   const list = get('database');
   let epoch, active, floor, last, pending, scheduled = false, incomplete = false;
   let shown = [], selected = null, paused = false;
 
-  const activity = activityPanel(doc,text);
+  const activity = activityPanel(doc,text, async (worker, position, signal) => {
+    const key = selected, origin = floor?.origin;
+    const frame = await loadDetail(key, worker, position, signal);
+    const s = frame?.snapshot;
+    if (!s || frame.key !== key || [frame.activation,s.hostRun,s.feed].join(':') !== origin ||
+        s.worker !== worker || s.position !== position || typeof s.detail !== 'string' ||
+        s.detail.length > 2100) return null;
+    return s.detail;
+  });
+  function scope(row) {
+    for (const id of ['panes','recent','reads','blocksLink','projectionLink','readsLink'])
+      get(id).hidden = !row;
+    activity.show(row?.activity ?? null);
+  }
   function invalidate(gap) {
-    activity.show(null);
+    scope(null);
     incomplete ||= gap;
     epoch = {};
     active = last = pending = null;
@@ -295,7 +323,7 @@ export function receiver(doc, schedule, request) {
   function clearChoices() {
     shown = [];
     selected = null;
-    choices(['Observation unavailable'],0);
+    choices(['Choose a registration'],0);
   }
   function paint(s) {
     const changed = shown.length !== s.rows.length ||
@@ -305,13 +333,13 @@ export function receiver(doc, schedule, request) {
     if (changed || !shown.length || list.selectedIndex !== index + 1) {
       const labels = shown.map(r => r.label);
       // Only the placeholder may change. Row text and selection keys stay intact.
-      let prompt = shown.length ? 'Choose a registration' : 'No registrations observed';
+      let prompt = 'Choose a registration';
       for (let n = 1; labels.includes(prompt); n++)
         prompt = 'Choose a registration (prompt ' + n + ')';
       choices([prompt,...labels],index + 1);
     }
     const row = shown[index];
-    activity.show(row?.activity ?? null);
+    scope(row);
     const stale = row?.freshness === 'invalidated';
     text('count',String(shown.length));
     text('revision', row?.sampleRevision ?? 'Unknown');

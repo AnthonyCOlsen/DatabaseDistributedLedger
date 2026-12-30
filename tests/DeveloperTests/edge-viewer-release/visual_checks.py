@@ -397,7 +397,8 @@ class Observation:
         need(str(n)==dom["sequence"] and n in docs and n>=floor and
              n>self.snapshot[0] and dom["count"]=="0" and dom["disabled"] is True and
              dom["pause"]=="false" and type(dom["index"]) is int and dom["index"]==0 and
-             dom["label"]==dom["status"]=="No registrations observed" and
+             dom["visible"] is True and dom["label"]=="Choose a registration" and
+             dom["status"]=="No registrations observed" and
              all(dom[k]=="Unknown" for k in ("applied","revision","freshness","observed")),
              "DOM")
         row=docs[n]
