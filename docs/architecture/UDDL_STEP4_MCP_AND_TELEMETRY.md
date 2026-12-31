@@ -86,7 +86,12 @@ can cross process boundaries when propagated. [OTLP](https://opentelemetry.io/do
 transports telemetry. Sharing a process cannot supply missing token counts
 or establish a link between unrelated observations.
 
-## First Windows implementation
+## Shared MCP and telemetry contract
+
+The same endpoints, tool schemas, measurement semantics and provisional
+limits apply on Windows, Linux and other supported platforms. Existing
+platform-specific hosting, transport and deployment requirements remain
+unchanged. Qualification is reported separately for each environment.
 
 Offer one shared loopback MCP Streamable HTTP endpoint at `/mcp` in the
 optional Ledger module. Keep the standalone stdio interface unchanged.
@@ -112,7 +117,7 @@ in telemetry. Count each distinct model response once. Cached input is part
 of input. Compare turn totals separately. Join only through actual shared
 identifiers. Never apportion turn usage across calls or registrations.
 
-**Compatibility evidence — Export38.** Codex CLI 0.180.0-alpha.5.1 exported
+**Windows compatibility evidence — Export38.** Codex CLI 0.180.0-alpha.5.1 exported
 two OTLP/HTTP JSON trace batches containing 922 spans. The largest batch
 was 1,223,166 bytes. Three model responses accounted for 24,479 input
 tokens, including 22,861 cached, and 84 output tokens. The resulting
@@ -120,8 +125,9 @@ tokens, including 22,861 cached, and 84 output tokens. The resulting
 was correlated. Independent review confirmed these measurements and cleanup.
 Successful database querying, per-call token and retry attribution, and
 production capacity remain unverified.
+Export38 did not test Linux or Docker environments.
 
-**Provisional Windows limits.** Accept one trace batch at a time, at most
+**Provisional limits.** Accept one trace batch at a time, at most
 4 MiB of JSON. Parse incrementally. Queue at most 1,024 compact observations
 without blocking producers. One background writer commits up to 100 records
 at a time or flushes after one second. Retain at most 24 hours or 100,000
