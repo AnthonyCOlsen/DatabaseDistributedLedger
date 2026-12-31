@@ -72,6 +72,22 @@ const missing = {...sample};
 delete missing.activity;
 unknown.refuse([missing]);
 
+// The count is independent of the 16 displayed rows, even when paused.
+const minute = fixture();
+function measured(seconds, value) {
+  assert(minute.send([row({...windowOf(5n),seconds})]));
+  minute.paint();
+  assert.equal(minute.text('created'),value);
+}
+measured(Array(59).fill('0'),'Warming up');
+minute.page.pauseScrolling(true);
+measured(['21',...Array(59).fill('0')],'21');
+measured([...Array(53).fill('0'),...Array(7).fill('1')],'7');
+measured(Array(60).fill('0'),'0');
+assert(minute.send([row(null)]));
+minute.paint();
+assert.equal(minute.text('created'),'Unavailable');
+
 // Delivery continuity, worker coverage and bounded retention are independent.
 for (const delivery of [false,true]) for (const gap of [false,true]) for (const evicted of [0n,1n]) {
   const f = fixture();

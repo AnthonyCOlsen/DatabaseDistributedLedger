@@ -180,9 +180,7 @@ function activityPanel(doc, text, inspect) {
       return;
     }
     const s = a.seconds.map(BigInt), total = s.reduce((n,v) => n + v, 0n);
-    const hundredths = (total * 100n + 30n) / 60n;
-    text('created', s.length === 60 ?
-      (hundredths / 100n) + '.' + String(hundredths % 100n).padStart(2,'0') : 'Warming up');
+    text('created', s.length === 60 ? String(total) : 'Warming up');
     const groups = [];
     for (let end = s.length; end >= 5; end -= 5)
       groups.unshift(s.slice(end-5,end).reduce((n,v) => n + v, 0n));

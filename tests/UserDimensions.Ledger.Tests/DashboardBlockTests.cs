@@ -36,6 +36,22 @@ internal static partial class Tests
 
         var clock = new ActivityClock();
         var key = new RegistrationSelection(Id(1), Id(2), 1);
+        // Seven publications span a UTC minute boundary. Each expires only
+        // after its complete second rolls out of the measured window.
+        var rollingClock = new ActivityClock();
+        var rolling = new BlockActivity(key, 1, rollingClock);
+        for (int i = 0; i < 7; i++)
+        {
+            rollingClock.Milliseconds = 57500 + i * 1000;
+            Publish(rolling, Event(i + 1));
+            Check(rolling.Capture()!.Seconds.Sum() == i, "current partial second");
+        }
+        for (int second = 64; second <= 124; second++)
+        {
+            rollingClock.Milliseconds = second * 1000;
+            var seconds = rolling.Capture()!.Seconds;
+            Check(seconds.Length == 60 && seconds.Sum() == Math.Min(7, 124 - second), "rolling expiry");
+        }
         var sink = new BlockActivity(key, 1, clock);
         var first = Event(1);
         Check(sink.Capture() is { Seconds.Length: 0, Recent.Length: 0 }, "partial initial second");
