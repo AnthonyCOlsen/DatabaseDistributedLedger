@@ -21,7 +21,7 @@ If the file is unreadable or invalid, keep Ledger running and report the Dashboa
 
 Package the dashboard separately from the dependencies required for normal Ledger and CLI startup. Both must work without web assets or an ASP.NET Core runtime.
 
-**Optional service host.** The dashboard-capable host uses the same Ledger implementation as the standard host and bundles the required web runtime. Prefer a self-contained package for each supported platform. This avoids a machine-wide ASP.NET Core installation, but increases package size and makes the distributor responsible for shipping runtime updates. The standard Ledger and CLI packages remain unchanged.
+**Optional service host.** The [self-contained host](UDDL_STEP4_MCP_AND_TELEMETRY.md#optional-host-and-settings) runs the same Ledger implementation as the standard host and bundles the required web runtime for each supported platform. Dashboard, MCP and telemetry each have their own settings, listener and lifecycle. This avoids a machine-wide ASP.NET Core installation, but increases package size and makes the distributor responsible for shipping runtime updates. The standard Ledger and CLI packages remain unchanged.
 
 Adding or removing dashboard capability may require one normal Ledger Service restart per switch. Validate the target package and runtime compatibility before stopping the current host. If validation fails, report the failure and leave the current host running. Retain the standard host for operator-directed recovery. Never switch hosts automatically or allow two hosts to own the same installation. Both hosts preserve existing authorization and recovery rules. Once the dashboard-capable host is running, starting, stopping or restarting the dashboard leaves Ledger running.
 
@@ -98,6 +98,8 @@ Under [Technical Design §6.1](Database_Distributed_Ledger_Technical_Design.md),
 | Peers and network | Separate candidates, live services and confirmed offers for the selected ledger. Distinguish the last inventory comparison from observed transfers and repair. No inference of remote topology or worldwide completeness. Follow the [peer proposal §§3, 5–6](UDDL_STEP4_PEER_DISCOVERY_AND_SYNC.md). |
 | MCP and AI telemetry | Distinguish observed tool calls from client-supplied measurements. Show tokens only when supplied and attributed reliably. Repeated calls alone do not establish retries. Use a bounded read-only reporting interface over the separate local upstream SQLite telemetry store. Keep historical reports separate from the live feed. Dashboard reads must not inflate the workload measured. Users alone configure agent exports. Distinguish disabled, unsupported, unavailable, stale, unknown and measured zero. |
 | Diagnostics | Component state, bounded failure categories, last successful observation and gaps in display coverage. Distinguish a detached viewer from a stopped service and a dashboard failure from a Ledger failure. |
+
+**Telemetry summaries.** Use the same read-only aggregates as [`uddl_telemetry`](UDDL_STEP4_MCP_AND_TELEMETRY.md#shared-mcp-and-telemetry-contract). Run indexed aggregation asynchronously with bounded results. While viewed, refresh at most once per second per requested scope and share its latest immutable summary across viewers. Synchronous capture reads only that summary. It never waits on database I/O, materializes the retained observations or calls MCP. Preserve coverage, freshness and missing values.
 
 ### Reading a block's timeline
 

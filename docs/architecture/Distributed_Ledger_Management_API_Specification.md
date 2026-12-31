@@ -695,4 +695,27 @@ These finite commands control [Dashboard delivery](UDDL_STEP4_LEDGER_DASHBOARD.m
 
 **Results.** Use the finite UTF-8 JSON envelope and exit groups in §§2–3. For these commands, success returns `data.state`, `data.effective_url` and `data.failure`. Distinguish `disabled` (delivery has not been selected), `stopped`, `starting`, `running`, `stopping` and `failed`. Return the effective loopback URL only while serving and a bounded failure category when applicable. Use JSON null for either absent value. A failed command returns a nonzero exit and the failure in `error`, with the observed state in `error.details.state` when known. If the channel is unreachable or a reply is lost, report the control failure with `error.details.state` set to `unknown`. Never infer a successful stop or retry a change automatically. Use a fresh status request to observe the current state.
 
+## 20. Step 4 local MCP and telemetry management
+
+Use the existing service-wide local management channel for the
+[optional host](UDDL_STEP4_MCP_AND_TELEMETRY.md#optional-host-and-settings).
+Choose one component and one verb from the following forms.
+
+```text
+ledgerctl service mcp start|stop|restart|status
+ledgerctl service telemetry start|stop|restart|status
+```
+
+For the selected component, use the command semantics, local scope, OS
+permissions, result envelope and failure handling defined in §19. Commands
+work with zero registrations. They leave persistent settings and other
+components unchanged.
+Keep database authorization unchanged. Do not expose HTTP administration.
+
+Allow 16 seconds total per command, including connection and reply. Confirm
+startup within 4 seconds and allow 5 seconds for stop and drain. Restart
+requires confirmed cleanup before starting again. Status remains available
+during transitions and after listener failure. A lost reply leaves the
+outcome unknown. Request fresh status. Never retry a change automatically.
+
 END-OF-DOCUMENT: 2026-11-24-Distributed_Ledger_Management_API_Specification-v3
