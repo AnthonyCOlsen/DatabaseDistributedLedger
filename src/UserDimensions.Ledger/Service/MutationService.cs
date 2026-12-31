@@ -327,14 +327,20 @@ internal sealed partial class MutationService : IDisposable
         history.VerifySharedCandidates(snapshot, ledger.Limits);
     }
 
-    private void RequireHistoryFacts()
+    private void RequireHistoryBinding()
     {
         // Producer permission uncertainty cannot prevent an otherwise independent
         // authenticated revocation/import from being processed promptly.
         Errors.Require(!historyUncertain, "RECOVERY_REQUIRED", 4, "Shared history needs reconciliation.");
         MutationServiceStorage.ValidateBinding(ledger, serviceRoot, checkpointRoot, databaseTarget);
+    }
+
+    private void RequireHistoryFacts()
+    {
+        RequireHistoryBinding();
         history.Verify(ledger.EvaluateRetained());
     }
+
     private MutationRegistration DatabaseBinding()
     {
         Errors.Require(!registrationUncertain, "REGISTRATION_RECOVERY_REQUIRED", 4,
