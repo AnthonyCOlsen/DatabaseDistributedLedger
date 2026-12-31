@@ -23,6 +23,42 @@ at that time. It neither authorizes a query nor guarantees that a target is
 still available. These interfaces give MCP no control over signing, publication,
 replay or peer synchronization. A separate host remains a future option.
 
+### Optional host and settings
+
+Offer one self-contained `UDDL.DashboardHost` package per supported operating
+system and architecture. It runs the same Ledger Service with independent
+Dashboard, MCP and telemetry components. Keep the standard Ledger and CLI
+usable without this package. Follow the existing
+[host lifecycle and deployment rules](UDDL_STEP4_LEDGER_DASHBOARD.md#1-hosting-and-lifecycle).
+
+| Package location | Contents |
+| --- | --- |
+| Host root | `UDDL.DashboardHost.exe` on Windows or `UDDL.DashboardHost` on Linux, with the managed and ASP.NET Core runtimes |
+| `embedded/` | Matching platform-native MCP helper, UDDL reader and bridge |
+| `telemetry/` | The [ordinary SQLite library](#sqlite-dependency-for-optional-telemetry) for this target |
+
+Store telemetry data separately at
+`<protected-service-state>/telemetry/telemetry.sqlite3` in the existing
+installation-wide service state root. Use Kestrel, the existing JSON
+facilities and the available MCP SDK where compatible.
+
+Each component has its own optional file beside the selected service
+registry. Append the indicated suffix to the registry filename.
+
+| Component | Settings for `registry.json` | Default loopback URL |
+| --- | --- | --- |
+| Dashboard | `registry.json.dashboard.json` | `http://127.0.0.1:8787` |
+| MCP | `registry.json.mcp.json` | `http://127.0.0.1:8788/mcp` |
+| Telemetry | `registry.json.telemetry.json` | `http://127.0.0.1:4318/v1/traces` |
+
+Use the Dashboard settings model for each file. Read `autostart` (boolean,
+default `false`) at service startup and `port` (integer 1–65535) at each
+activation. Missing files or fields use the corresponding defaults.
+Invalid settings or an occupied port fail only the affected component.
+Keep loopback binding in the host's network namespace. Never substitute
+another port. Use [local management commands](Distributed_Ledger_Management_API_Specification.md#20-step-4-local-mcp-and-telemetry-management)
+independently of the HTTP listeners.
+
 ## Routing and independent queries
 
 Apply the [managed database filename rules](SQLite_Architecture_and_Implementation_Plan.md#managed-database-filenames) to the standalone adapter and the embedded server. Require the exact uppercase `.DLDB` suffix on the bound database path, including the existing file's actual name. Reject a mismatch without rewriting the path or substituting a similarly named target.
@@ -64,6 +100,22 @@ exhaustion can interrupt Ledger too. Resource limits reduce that risk without
 guaranteeing process isolation. Reconsider separate hosting if surviving those
 faults independently becomes a requirement.
 
+### Provisional operating limits
+
+| Operation | Limit |
+| --- | --- |
+| MCP HTTP | 64 KiB request body, 1 MiB response, 8 concurrent requests, 20 seconds total per request |
+| SQL queries | 2 concurrent across MCP, at most 1 per physical registration. Preserve smaller SQL result limits. |
+| SQL helper | 15-second lifetime. Preserve the existing 2-second retirement limit. |
+| OTLP HTTP | 10 seconds total per request. The batch and queue limits below still apply. |
+| Each optional component | 4 seconds to confirm startup, 5 seconds to stop and drain |
+| Local management | 16 seconds total per command |
+
+The HTTP budget does not extend helper deadlines. On stop, close admission
+and cancel outstanding work. The five seconds include any telemetry drain.
+If cleanup is incomplete, report it and retain ownership. Do not start a
+replacement until cleanup completes.
+
 ## Local telemetry
 
 Use a central, ordinary upstream SQLite database in the installation-wide
@@ -102,10 +154,8 @@ SQLite library name or the UDDL fork. Open only the separate telemetry
 store through this binding, never a managed `.DLDB`. No additional system
 SQLite or OpenTelemetry Collector installation is required.
 
-The shared measurement semantics and provisional limits remain unchanged.
-Qualify each environment separately. The combined host and installer layout,
-distribution, additional dependencies, remaining MCP execution and shutdown
-limits, and production packaging actions still require Owner approval.
+The shared measurement semantics and provisional limits apply across
+platforms. Qualify Windows first and each other environment separately.
 
 ## Shared MCP and telemetry contract
 
@@ -189,9 +239,10 @@ Dashboard reads the same summaries directly, outside the MCP workload.
   unknown and receiver loss is visible while ordinary reads continue.
 
 This first demonstration does not qualify production capacity or replace
-the concurrent routing and lifecycle checks above. Other clients, changes
-to these budgets, remaining MCP execution and shutdown limits, and release
-packaging remain subject to Owner review. Scope additions require approval.
+the concurrent routing and lifecycle checks above. Other clients, budget
+changes and scope additions require Owner approval. Additional dependencies,
+product publication, production packaging, installation, distribution and
+release remain subject to separate Owner approval.
 
 The optional [UDDL Ledger Dashboard](UDDL_STEP4_LEDGER_DASHBOARD.md) shares
 read-only operational observations with MCP. Neither module requires the
