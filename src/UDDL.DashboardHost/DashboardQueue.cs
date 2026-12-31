@@ -13,6 +13,7 @@ internal sealed class DashboardQueue
     {
         internal Selection? Selected { get; init; }
         internal string? Detail { get; init; }
+        internal string? RegisteredPath { get; init; }
     }
 
     internal sealed record Selection(string Worker, string Position);
@@ -136,7 +137,10 @@ internal sealed class DashboardQueue
                         detail = activity.Recent.FirstOrDefault(b => b.Position == selected.Position)?.Detail;
                     v.Pending = new(activation, display.HostRun, display.Feed, id, v.Key, next,
                         !v.Started, gap || v.Reconnect, payload)
-                        { Selected = v.Selected, Detail = detail };
+                    {
+                        Selected = v.Selected, Detail = detail,
+                        RegisteredPath = v.Selected is null && v.Key is { } target ? rows[target].RegisteredPath : null
+                    };
                     v.Started = true;
                 }
                 committed = true;

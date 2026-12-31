@@ -23,6 +23,10 @@ public sealed record DashboardDisplay(Guid HostRun, Guid Feed, string Membership
 public sealed record DashboardDisplayRow(string Key, string Label, DashboardHistory? History)
 {
     public DashboardBlockWindow? Activity { get; init; }
+
+    // Only the selected subscription may carry this value, never the row list.
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? RegisteredPath { get; init; }
 }
 
 // Observation position is unique within a selection and worker. Never join on the shortened digest.
@@ -104,7 +108,7 @@ internal sealed class DashboardReader(IDashboardObservations source) : IDashboar
             }
             var ordinal = Number(id.Ordinal);
             rows.Add(new DashboardDisplayRow($"{id.HostRun:N}/{id.Feed:N}/{ordinal}", row.Label ?? $"Registration {ordinal}", history)
-                { Activity = activity });
+                { Activity = activity, RegisteredPath = row.RegisteredPath });
         }
         var result = new DashboardDisplay(snapshot.HostRun, snapshot.Feed,
             Number(snapshot.MembershipRevision), snapshot.MembershipObservedAt, rows.MoveToImmutable());

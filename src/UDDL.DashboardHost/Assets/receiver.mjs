@@ -244,7 +244,10 @@ export function receiver(doc, schedule, request, loadDetail = async () => null) 
         s.detail.length > 2100) return null;
     return s.detail;
   });
-  function scope(row) {
+  function scope(row, path) {
+    const location = row && typeof path === 'string' ? path : '';
+    text('registeredPath', location);
+    get('databaseLocation').hidden = !location;
     for (const id of ['panes','recent','reads','blocksLink','projectionLink','readsLink'])
       get(id).hidden = !row;
     activity.show(row?.activity ?? null);
@@ -375,7 +378,7 @@ export function receiver(doc, schedule, request, loadDetail = async () => null) 
       choices([prompt,...labels],index + 1);
     }
     const row = shown[index];
-    scope(row);
+    scope(row, s.registeredPath);
     const stale = row?.freshness === 'invalidated';
     text('count',String(shown.length));
     text('revision', row?.sampleRevision ?? 'Unknown');

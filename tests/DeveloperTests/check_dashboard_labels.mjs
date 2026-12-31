@@ -23,9 +23,9 @@ function stream(key,bind,id) {
   const subscription=uuid(id);
   const channel=bind({activation,hostRun,feed,subscription});
   let baseline=true;
-  return (sequence,rows)=>{
+  return (sequence,rows,registeredPath)=>{
     const snapshot={activation,hostRun,feed,sequence,historyGap:false,membershipRevision:sequence,
-      membershipObservedAt:'2026-12-28T00:00:00+00:00',rows};
+      membershipObservedAt:'2026-12-28T00:00:00+00:00',rows,registeredPath};
     const accepted=channel.receive(JSON.stringify({activation,subscription,key,sequence,
       baseline,historyGap:false,snapshot}));
     baseline=false;
@@ -37,6 +37,10 @@ const list=get('database');
 function scoped(hidden) {
   for (const id of ['panes','recent','reads','blocksLink','projectionLink','readsLink'])
     assert.equal(get(id).hidden,hidden);
+  if (hidden) {
+    assert.equal(get('registeredPath').textContent,'');
+    assert.equal(get('databaseLocation').hidden,true);
+  }
   assert.notEqual(get('availability').hidden,true);
 }
 // The empty catalog status is distinct from the selector's only prompt.
@@ -59,16 +63,21 @@ list.selectedIndex=1;
 list.change();
 assert.equal(chosen.key,'north');
 const selected=stream(chosen.key,chosen.bind,5);
-assert(selected('3',[row('south','South/'+name),row('north','North/'+name)]));
+const path='/private/North/'+name+'.DLDB';
+assert(selected('3',[row('south','South/'+name),row('north','North/'+name)],path));
+assert.equal(get('registeredPath').textContent,path);
+assert.equal(get('databaseLocation').hidden,false);
 scoped(false);
 assert.equal(list.selectedIndex,2);
 assert.equal(list.children[2].textContent,'North/'+name);
-assert(selected('4',[row('north',name)]));
+assert(selected('4',[row('north',name)],path));
+assert.equal(get('registeredPath').textContent,path);
 assert.equal(list.selectedIndex,1);
-assert.equal(selected('5',[row('replacement',name)]),false);
+assert.equal(selected('5',[row('replacement',name)],path),false);
 scoped(true);
 assert.equal(list.disabled,true);
-assert.equal(selected('6',[row('north',name)]),false);
+assert.equal(selected('6',[row('north',name)],path),false);
+scoped(true);
 
 // A real filename may match the prompt or any of its alternatives.
 const catalog=stream(null,page.begin(),6);
@@ -91,3 +100,23 @@ assert.equal(list.children[1].textContent,prompt);
 assert.equal(list.selectedIndex,1);
 assert.equal(keep('11',[row('replacement',prompt)]),false);
 assert.equal(list.disabled,true);
+
+// Switch before the next delivery. Even a late update with a valid old key must be ignored.
+const pair=[row('north','North/ABC'),row('south','South/ABC')];
+assert(stream(null,page.begin(),10)('12',pair));
+list.selectedIndex=1;
+list.change();
+const north=stream(chosen.key,chosen.bind,11);
+assert(north('13',pair,'/private/North/ABC.DLDB'));
+list.selectedIndex=2;
+list.change();
+scoped(true);
+const south=stream(chosen.key,chosen.bind,12);
+assert(south('14',pair,'/private/South/ABC.DLDB'));
+assert.equal(north('15',pair,'/private/North/ABC.DLDB'),false);
+assert.equal(get('registeredPath').textContent,'/private/South/ABC.DLDB');
+list.selectedIndex=0;
+list.change();
+scoped(true);
+assert.equal(south('16',pair,'/private/South/ABC.DLDB'),false);
+scoped(true);

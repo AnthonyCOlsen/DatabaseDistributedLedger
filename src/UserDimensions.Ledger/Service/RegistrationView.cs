@@ -12,11 +12,12 @@ internal sealed record RegistrationSnapshot(Guid HostRun, Guid Feed, long Revisi
     ImmutableDictionary<RegistrationSelection, string> Labels);
 
 // A reader retains only the latest immutable publication, never the host,
-// registration records, source paths or a callback into service operations.
+// registration records or a callback into service operations. Keep paths off the shared MCP catalog.
 internal sealed class RegistrationView
 {
     private sealed record Publication(RegistrationSnapshot Snapshot,
-        Dictionary<RegistrationSelection, ProjectionSamples> Sources);
+        Dictionary<RegistrationSelection, ProjectionSamples> Sources,
+        Dictionary<RegistrationSelection, string> DashboardPaths);
     private Publication? current;
     internal RegistrationSnapshot? Current => Volatile.Read(ref current)?.Snapshot;
 
@@ -29,6 +30,13 @@ internal sealed class RegistrationView
             !publication.Sources.TryGetValue(selection, out var source)) return null;
         var sample = source.Last;
         return IsCurrent(snapshot) ? sample : null;
+    }
+
+    internal string? DashboardPath(RegistrationSnapshot snapshot, RegistrationSelection selection)
+    {
+        var publication = Volatile.Read(ref current);
+        return publication is not null && ReferenceEquals(publication.Snapshot, snapshot)
+            ? publication.DashboardPaths.GetValueOrDefault(selection) : null;
     }
 
     internal BlockWindow? Recent(RegistrationSnapshot snapshot, RegistrationSelection selection)
@@ -93,7 +101,8 @@ internal sealed class RegistrationView
             bindings = next;
             var snapshot = new RegistrationSnapshot(hostRun, feed, ++revision, observedAt,
                 rows.ToImmutable(), DashboardLabels.Build(next));
-            Volatile.Write(ref View.current, new Publication(snapshot, sources));
+            Volatile.Write(ref View.current, new Publication(snapshot, sources,
+                next.ToDictionary(pair => pair.Value, pair => pair.Key.Target.DatabasePath)));
         }
 
         internal void Close()
