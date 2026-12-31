@@ -86,6 +86,27 @@ can cross process boundaries when propagated. [OTLP](https://opentelemetry.io/do
 transports telemetry. Sharing a process cannot supply missing token counts
 or establish a link between unrelated observations.
 
+### SQLite dependency for optional telemetry
+
+Build ordinary SQLite 3.54.1 separately for each target from the repository’s
+[pristine upstream baseline](../upstream/SQLITE_PROVENANCE.md#original-upstream-baseline),
+tag `sqlite/upstream-3.54.1`, commit `cc0dd4aa2103947dfc019d8e8103c298906ccf36`.
+Name the library `uddl_telemetry_sqlite3.dll` on Windows and
+`libuddl_telemetry_sqlite3.so` on Linux. For Docker, use the native build
+for the container’s operating system and architecture. Record the source,
+target architecture and artifact hash with the applicable notices.
+
+Resolve the library’s explicit package-relative location to an absolute
+path and bind telemetry calls to that library. Never fall back to a generic
+SQLite library name or the UDDL fork. Open only the separate telemetry
+store through this binding, never a managed `.DLDB`. No additional system
+SQLite or OpenTelemetry Collector installation is required.
+
+The shared measurement semantics and provisional limits remain unchanged.
+Qualify each environment separately. The combined host and installer layout,
+distribution, additional dependencies, remaining MCP execution and shutdown
+limits, and production packaging actions still require Owner approval.
+
 ## Shared MCP and telemetry contract
 
 The same endpoints, tool schemas, measurement semantics and provisional
