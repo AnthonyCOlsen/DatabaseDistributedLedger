@@ -242,6 +242,55 @@ static sqlite3_uddl_request_v2 control(sqlite3 *db, int operation, const unsigne
     return q;
 }
 
+/* The controller confirms signed projection after each checkpoint. Keep
+ * the same handle across all three publications and the final typed read. */
+static void continued_publication(sqlite3 *db, const char *path) {
+    static const unsigned char empty[16] = {0};
+    expect("seed\n");
+    sql(db, "BEGIN");
+    sql(db, "CREATE TABLE samples(i INTEGER,t TEXT,v BLOB)");
+    sql(db, "COMMIT");
+    sqlite3_uddl_request_v2 schema = control(db, SQLITE_UDDL_REQUEST_SNAPSHOT, NULL);
+    CHECK(schema.autoCommit && (schema.base.flags & SQLITE_UDDL_PUBLICATION_COMPLETE));
+    CHECK(memcmp(schema.base.requestId, empty, 16));
+    puts("schema");
+    expect("insert\n");
+    populate(db);
+    sqlite3_uddl_request_v2 rows = control(db, SQLITE_UDDL_REQUEST_SNAPSHOT, NULL);
+    CHECK(rows.autoCommit && (rows.base.flags & SQLITE_UDDL_PUBLICATION_COMPLETE));
+    CHECK(memcmp(rows.base.requestId, empty, 16));
+    CHECK(memcmp(schema.base.requestId, rows.base.requestId, 16));
+    puts("inserted");
+    expect("read\n");
+    read_rows(db);
+    sqlite3_uddl_request_v2 prior = control(db, SQLITE_UDDL_REQUEST_SNAPSHOT, rows.base.requestId);
+    CHECK((prior.base.flags & SQLITE_UDDL_PUBLICATION_COMPLETE) && prior.diagnosticStored == 1);
+    inserts(db);
+    sql(db, "ROLLBACK");
+    CHECK(sqlite3_get_autocommit(db));
+    control(db, SQLITE_UDDL_REQUEST_SNAPSHOT, rows.base.requestId);
+    read_rows(db);
+    sqlite3 *fresh = open_db(path, 0);
+    read_rows(fresh);
+    CHECK(sqlite3_close(fresh) == SQLITE_OK);
+    puts("verified");
+
+    expect("update\n");
+    CHECK(sqlite3_get_autocommit(db));
+    sql(db, "UPDATE samples SET t='amber' WHERE i=1");
+    sqlite3_uddl_request_v2 update = control(db, SQLITE_UDDL_REQUEST_SNAPSHOT, NULL);
+    CHECK(update.autoCommit && (update.base.flags & SQLITE_UDDL_PUBLICATION_COMPLETE));
+    CHECK(memcmp(update.base.requestId, empty, 16));
+    CHECK(memcmp(update.base.requestId, schema.base.requestId, 16));
+    CHECK(memcmp(update.base.requestId, rows.base.requestId, 16));
+    puts("updated");
+    expect("final\n");
+    read_expected(db, 1, "amber");
+    fresh = open_db(path, 0);
+    read_expected(fresh, 1, "amber");
+    CHECK(sqlite3_close(fresh) == SQLITE_OK);
+}
+
 static void uncertain(sqlite3 *db, const unsigned char *id) {
     sqlite3_uddl_request_v2 q = control(db, SQLITE_UDDL_REQUEST_SNAPSHOT, id);
     CHECK(!q.autoCommit && q.localState == 1 && q.base.eNext == SQLITE_UDDL_NEXT_LOOKUP);
@@ -374,19 +423,14 @@ int main(int argc, char **argv) {
         expect("abandon\n");
         CHECK(sqlite3_close(db) == SQLITE_OK);
         puts("abandoned");
-    } else if (interrupt || strcmp(argv[2], "replay") == 0 || strcmp(argv[2], "publication") == 0) {
+    } else if (strcmp(argv[2], "publication") == 0) {
+        continued_publication(db, argv[1]);
+        CHECK(sqlite3_close(db) == SQLITE_OK);
+        puts("parity");
+    } else if (interrupt || strcmp(argv[2], "replay") == 0) {
         expect("seed\n");
         seed(argv[1]);
-        if (interrupt || strcmp(argv[2], "replay") == 0) {
-            replay(argv[1], db, interrupt);
-        } else {
-            expect("read\n");
-            sqlite3 *fresh = open_db(argv[1], 0);
-            read_rows(fresh);
-            CHECK(sqlite3_close(fresh) == SQLITE_OK);
-            CHECK(sqlite3_close(db) == SQLITE_OK);
-            puts("verified");
-        }
+        replay(argv[1], db, interrupt);
     } else {
         expect("close\n");
         CHECK(sqlite3_close(db) == SQLITE_OK);
