@@ -23,6 +23,9 @@ variant+=(-p:UddlWalTargetReader=true -p:UddlWalPilot=false)
 test ! -e "$src/$package_name"
 export SOURCE_DATE_EPOCH=0 LC_ALL=C TZ=UTC
 export HOME=/app/eventlog/home DOTNET_CLI_HOME=/app/eventlog/home NUGET_PACKAGES=/app/eventlog/packages DOTNET_NOLOGO=1 DOTNET_CLI_TELEMETRY_OPTOUT=1
+dotnet_root=/usr/share/dotnet
+inputs=$(python3 -I "$src/build/installation/linux_dotnet.py" "$dotnet_root")
+mapfile -t runtime_paths <<< "$inputs"
 P="$src/package"
 managed="$P/managed"
 if $isolated; then
@@ -36,17 +39,17 @@ if $isolated; then
 fi
 mkdir -p "$P/installation" "$managed" "$P/projector" "$P/receipts" artifacts/native-eventlog
 if $isolated; then
-    dotnet build src/ledgerctl/ledgerctl.csproj "${variant[@]}" -c Release -p:RestoreSources=/opt/uddl-nuget -p:RestoreLockedMode=true -p:NuGetAudit=false -p:UseSharedCompilation=false -m:1
+    "$dotnet_root/dotnet" build src/ledgerctl/ledgerctl.csproj "${variant[@]}" -c Release -p:RestoreSources=/opt/uddl-nuget -p:RestoreLockedMode=true -p:NuGetAudit=false -p:UseSharedCompilation=false -m:1
     cp src/UserDimensions.Ledger/bin/Release/net10.0/UserDimensions.Ledger.{runtimeconfig,deps}.json "$managed/"
 else
-    dotnet publish src/ledgerctl/ledgerctl.csproj "${variant[@]}" -c Release --no-self-contained -o "$managed" --artifacts-path "$src/artifacts" -p:RestoreSources=/opt/uddl-nuget -p:RestoreLockedMode=true -p:NuGetAudit=false -p:UseSharedCompilation=false -m:1
+    "$dotnet_root/dotnet" publish src/ledgerctl/ledgerctl.csproj "${variant[@]}" -c Release --no-self-contained -o "$managed" --artifacts-path "$src/artifacts" -p:RestoreSources=/opt/uddl-nuget -p:RestoreLockedMode=true -p:NuGetAudit=false -p:UseSharedCompilation=false -m:1
     cp artifacts/bin/UserDimensions.Ledger/release/UserDimensions.Ledger.{runtimeconfig,deps}.json "$managed/"
 fi
 cp LICENSE THIRD_PARTY_NOTICES.txt "$managed/"
 install -m 0644 build/installation/receipt.py build/installation/linux_supervisor.py "$P/installation/"
 install -m 0755 build/installation/install-linux.py "$P/installation/"
 install -m 0644 docs/architecture/UDDL_EVENT_LOG_CONTRACT.md "$P/receipts/"
-dotnet --version > "$P/receipts/sdk.txt"
+"$dotnet_root/dotnet" --version > "$P/receipts/sdk.txt"
 chmod 0644 "$managed/LICENSE" "$managed/THIRD_PARTY_NOTICES.txt"
 cp uddl-projector-setup.json "$P/"
 cd artifacts/native-eventlog
@@ -58,7 +61,7 @@ writer="$P/projector/libsqlite3.projector.so"
 gcc-13 "${common[@]}" -DUDDL_WAL_TARGET_READER=1 -shared sqlite3.c -o "$reader" "${link[@]}"
 gcc-13 "${common[@]}" -Wl,-Bsymbolic -I. -shared "$src/src/UserDimensions.Ledger/NativeInterop/RegisteredWalProjector.c" -o "$writer" "${link[@]}"
 gcc-13 -D_GNU_SOURCE -include dlfcn.h -O2 -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION=1 -I. shell.c -L"$managed" -Wl,-rpath,'$ORIGIN' -l:libsqlite3-uddl.so -o "$managed/uddl-sqlite3" -ldl -lm -pthread
-cp /usr/share/dotnet/packs/Microsoft.NETCore.App.Host.linux-x64/10.0.14/runtimes/linux-x64/native/libnethost.so sqlite3.h "$managed/"
+cp "$dotnet_root/${runtime_paths[0]}" sqlite3.h "$managed/"
 nm -D --defined-only "$writer" > "$P/receipts/projector-exports.txt"
 nm -D --defined-only "$reader" > "$P/receipts/reader-exports.txt"
 grep -aFq WAL_SNAPSHOT_ACQUIRED "$reader"
@@ -88,8 +91,8 @@ chmod 0755 "$managed/uddl-sqlite3" "$managed/ledgerctl" "$P/installation/install
 if [[ "$package_name" == package-replay-test-linux-x64.tar.gz ]]; then
     install -m 0755 "$src/build/installation/launch-replay-test.py" "$P/installation/"
 fi
-cd /usr/share/dotnet
-find dotnet host/fxr/10.0.14 shared/Microsoft.NETCore.App/10.0.14 -type f -print0 |sort -z |xargs -0 sha256sum > "$P/receipts/runtime.SHA256SUMS"
+cd "$dotnet_root"
+find dotnet "${runtime_paths[1]}" "${runtime_paths[2]}" -type f -print0 |sort -z |xargs -0 sha256sum > "$P/receipts/runtime.SHA256SUMS"
 cd "$P"
 find . -type f ! -name SHA256SUMS -print0 |sort -z |xargs -0 sha256sum > SHA256SUMS
 sha256sum --check --quiet SHA256SUMS
