@@ -25,9 +25,8 @@ internal sealed partial class MutationService
 
     private OwnedProjectionHistory CaptureOwnedProjectionCohort()
     {
-        RequireHistoryFacts();
-        ledger.RequireSettledMutationArtifacts();
-        var captured = ledger.CaptureProjectionHistory();
+        RequireHistoryBinding();
+        var captured = ledger.CaptureSettledProjectionHistory(history);
         history.Verify(captured.Local);
         retainedGenerations.VerifyKnownHistory(captured.Local);
         history.VerifySharedCandidates(captured.Local, ledger.Limits);
@@ -61,13 +60,68 @@ public sealed partial class LedgerInstance
         return true;
     }
 
+    // Local to one owned cohort capture. The strict inventory still walks the namespace,
+    // applies current size limits and reads every file. Only identical owned bytes at
+    // the same ordered path can reuse a parse. Drop both references on first difference.
+    private sealed class ProjectionInventoryView
+    {
+        private List<(SignedBlock Block, string Path)>? entries;
+        private AuthorizationSnapshot? local;
+        internal ResourceLimits Limits { get; }
+        internal LedgerBinding? Binding { get; }
+
+        internal ProjectionInventoryView(List<(SignedBlock Block, string Path)> entries, AuthorizationSnapshot local,
+            ResourceLimits limits, LedgerBinding? binding)
+            => (this.entries, this.local, Limits, Binding) = (entries, local, limits, binding);
+
+        internal SignedBlock? Match(int index, string path, byte[] raw)
+        {
+            if (entries is { } prior && index < prior.Count && prior[index].Path == path &&
+                raw.AsSpan().SequenceEqual(prior[index].Block.Raw))
+                return prior[index].Block;
+            entries = null;
+            local = null;
+            return null;
+        }
+
+        internal AuthorizationSnapshot? Complete(int count) => entries?.Count == count ? local : null;
+    }
+
+    [SupportedOSPlatform("windows")]
+    [SupportedOSPlatform("linux")]
+    private ProjectionInventoryView? VerifyProjectionInputs(MutationHistory history)
+    {
+        var inventory = Inventory(allowMutationConfirmation: mutationConfirmationEvidence is not null);
+        var local = AuthorizationReplay.Evaluate(inventory.Select(entry => entry.Block), Manifest.Binding);
+        history.Verify(local);
+        // Confirmation callbacks can see mutable block arrays. A strict observation
+        // must never inherit a callback's evidence or an exception to the filename rule.
+        if (inventory.Any(entry => Path.GetFileName(entry.Path).StartsWith(".confirm-", StringComparison.OrdinalIgnoreCase)))
+            return null;
+        return new(inventory, local, Limits, Manifest.Binding);
+    }
+
+    [SupportedOSPlatform("windows")]
+    [SupportedOSPlatform("linux")]
+    internal (AuthorizationSnapshot Local, IReadOnlyList<SignedBlock> Active) CaptureSettledProjectionHistory(MutationHistory history)
+    {
+        var previous = VerifyProjectionInputs(history);
+        RequireSettledMutationArtifacts();
+        return CaptureProjectionHistory(previous);
+    }
+
     // Keep archived originals private. Prove the active originals reproduce
     // their dispositions before offering a cut to the authenticated client.
     internal (AuthorizationSnapshot Local, IReadOnlyList<SignedBlock> Active) CaptureProjectionHistory()
+        => CaptureProjectionHistory(null);
+
+    private (AuthorizationSnapshot Local, IReadOnlyList<SignedBlock> Active) CaptureProjectionHistory(ProjectionInventoryView? previous)
     {
         var binding = Bound();
-        var inventory = Inventory();
-        var local = AuthorizationReplay.Evaluate(inventory.Select(entry => entry.Block), binding);
+        if (previous?.Limits != Limits || previous.Binding != binding) previous = null;
+        var inventory = Inventory(previous: previous);
+        var local = previous?.Complete(inventory.Count) ??
+            AuthorizationReplay.Evaluate(inventory.Select(entry => entry.Block), binding);
         Errors.Require(local.Blocks.All(entry => entry.Reason != "GENESIS_CONFLICT"),
             "RECOVERY_REQUIRED", 4, "The projection cut has competing genesis evidence.");
         var knownBlocks = KnownMutationHistory(inventory);

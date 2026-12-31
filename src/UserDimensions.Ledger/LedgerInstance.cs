@@ -337,7 +337,7 @@ public sealed partial class LedgerInstance : IDisposable
             throw;
         }
     }
-    private List<(SignedBlock Block,string Path)> Inventory(bool allowMutationConfirmation = false)
+    private List<(SignedBlock Block,string Path)> Inventory(bool allowMutationConfirmation = false, ProjectionInventoryView? previous = null)
     {
         RequireLocalOwnership();
         EnsureConfig();
@@ -362,7 +362,8 @@ public sealed partial class LedgerInstance : IDisposable
             SignedBlock block;
             try
             {
-                block = BlockCodec.Parse(Paths.ReadBounded(path,Math.Min(Limits.MaxRawBlockBytes,Limits.MaxInflightImportBytes/4)),Limits);
+                var raw = Paths.ReadBounded(path,Math.Min(Limits.MaxRawBlockBytes,Limits.MaxInflightImportBytes/4));
+                block = previous?.Match(result.Count, path, raw) ?? BlockCodec.Parse(raw,Limits);
             }
             catch (LedgerException e) when (e.Code is "BAD_FRAME" or "HASH_MISMATCH" or "BAD_SIGNATURE" or "BAD_EVENT" or
                 "UNSUPPORTED_VERSION" or "LEDGER_IDENTITY_MISMATCH" or "CONSENT_EXPIRED")
