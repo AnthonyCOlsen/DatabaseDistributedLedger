@@ -394,7 +394,9 @@ public sealed partial class LedgerInstance
                 "Actual signing UTC does not yet order this event after its prerequisite.");
         }
         var atPosition = AuthorizationReplay.Evaluate(inventory.Select(x => x.Block).Where(Before), binding);
-        var sharedAtPosition = AuthorizationReplay.Evaluate(known.Where(Before), binding);
+        // Both prefixes use the already sampled signing UTC and the same ordering predicate.
+        var sharedAtPosition = (mutationKnownHistory is null || ownerHistorySource) && SameProjectionInputs(inventory, known)
+            ? atPosition : AuthorizationReplay.Evaluate(known.Where(Before), binding);
         Errors.Require(atPosition.AuthorizedKeys.Contains(PublicKey) && sharedAtPosition.AuthorizedKeys.Contains(PublicKey), "AUTHORITY_UNRESOLVED", 4,
             "Master authority is not established at the actual signing position in local and known shared history.");
         // Consent is checked at the real signing UTC, not at preparation time.
