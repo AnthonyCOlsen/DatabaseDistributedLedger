@@ -53,7 +53,12 @@ internal static partial class Tests
                 if (count > 0)
                 {
                     int position = order[count - 1];
-                    journal.RecordPublication(acceptance, position, blocks[position].Hash);
+                    var confirmed = journal.RecordPublication(acceptance, position, blocks[position].Hash);
+                    Assert(confirmed.Intent.Request == request && confirmed.Registration == registration &&
+                        confirmed.HeadPresent && confirmed.AcceptanceConfirmed && confirmed.Ahead is null &&
+                        confirmed.ConfirmedPublicationCount == count);
+                    Assert(confirmed.RecordedPublications.SequenceEqual(order.Take(count).Select(i =>
+                        new MutationRecordedPublication(i, events[i].BlockId, blocks[i].Hash))));
                 }
                 state = journal.Read(request);
             }
