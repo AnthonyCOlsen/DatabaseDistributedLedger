@@ -132,6 +132,25 @@ public sealed partial class LedgerInstance
             () => AuthorizationReplay.Evaluate(KnownMutationHistory(inventory), binding));
     }
 
+    // One uninterrupted, read-only receipt sequence on the exclusive owner.
+    // Keep shared authority fresh per receipt. Only the owner-backed history
+    // source can receive retained arrays without invalidating this local view.
+    internal void VerifyPublicationOriginals(FrozenIntent intent, IReadOnlyList<MutationRecordedPublication> receipts)
+    {
+        List<(SignedBlock Block, string Path)>? inventory = null;
+        foreach (var receipt in receipts)
+        {
+            var frozen = intent.EventAt(receipt.Position);
+            var binding = Bound();
+            var current = inventory ??= Inventory(allowMutationConfirmation: true);
+            var original = ObserveMutationOriginal(frozen.BlockId, frozen.Body, binding, current,
+                () => AuthorizationReplay.Evaluate(KnownMutationHistory(current), binding));
+            Errors.Require(receipt.Block == frozen.BlockId && original?.Block.Hash == receipt.Hash,
+                "REQUEST_HISTORY_INCOMPLETE", 4, "Authenticated publication receipt does not match its retained original.");
+            if (mutationKnownHistory is not null && !ownerHistorySource) inventory = null;
+        }
+    }
+
     // The exclusive ledger worker invokes this only for one read-only observation.
     // Neither the verified inventory nor its authorization view escapes this call.
     // The visitor must remain read-only; publication, import and recovery use fresh

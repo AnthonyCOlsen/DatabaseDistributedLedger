@@ -24,9 +24,132 @@ internal static partial class Tests
         throw new Exception("Expected a ledger refusal");
     }
 
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    [System.Runtime.Versioning.SupportedOSPlatform("linux")]
+    private static void CheckReceiptObservation()
+    {
+        var area = Path.Combine(Scratch, "receipts-" + Guid.NewGuid().ToString("N"));
+        var root = Path.Combine(area, "ledger");
+        var requests = Path.Combine(area, "requests");
+        var witness = Path.Combine(area, "witness");
+        var files = new DurableFiles(stage => {
+            if (stage == "after-publish:0002.event") throw new IOException("Interrupted before head");
+        });
+        files.Directory(requests);
+        files.Directory(witness);
+        LedgerInstance.Initialize(root);
+        using var ledger = LedgerInstance.Open(root);
+        var genesis = ledger.InitializeLedger();
+        var events = Enumerable.Range(0, 3).Select(_ =>
+            new IntentEvent(Guid.NewGuid(), EventCodec.Encode(new(0x11, Guid.NewGuid())))).ToArray();
+        var published = events.Select((e, i) =>
+            ledger.PublishForTesting(e.Body, e.BlockId, genesis.Timestamp + i + 1).Block).ToArray();
+        var intent = ObservationIntent(ledger, events);
+        var key = RandomNumberGenerator.GetBytes(32);
+        MutationCheckpoints.Provision(witness, ledger.Manifest, key, files);
+        using var checkpoints = new MutationCheckpoints(witness, ledger.Manifest, key, files);
+        using var journal = new MutationJournal(requests, ledger.Manifest, key, files, checkpoints);
+        journal.Prepare(intent, new(Guid.NewGuid(), "fixture", new string('0', 64), 17));
+        var path = ledger.BlockPath(published[2], false);
+        File.Move(path, Path.Combine(Path.GetDirectoryName(path)!, ".confirm-" + Path.GetFileName(path)));
+        int scans = 0;
+        ledger.BindMutationConfirmationEvidence(b => { scans++; return b.Hash == published[2].Hash; });
+
+        void Scalar(FrozenIntent source, IReadOnlyList<MutationRecordedPublication> receipts)
+        {
+            foreach (var r in receipts)
+            {
+                var e = source.EventAt(r.Position);
+                var original = ledger.ObserveMutationOriginal(e.BlockId, e.Body);
+                if (r.Block != e.BlockId || original?.Block.Hash != r.Hash)
+                    throw new LedgerException("REQUEST_HISTORY_INCOMPLETE", 4, "Unmatched original");
+            }
+        }
+        void Reconcile() => journal.ReconcilePublicationProgress(intent.Request,
+            receipts => ledger.VerifyPublicationOriginals(intent, receipts));
+        int Validations(Action observe)
+        {
+            var sink = LogRoot();
+            using (var writer = new EventLogWriter("LEDGER_SERVICE", "receipt-control", _ => { }))
+            {
+                using var scope = EventDiagnostics.Enter(new(writer, sink, "SERVICE", new()));
+                observe();
+                EventDiagnostics.RequireHealthy();
+            }
+            return TriggerRows(sink, "OPERATION_FINISHED").Count(row =>
+                row.GetProperty("details").GetProperty("operation").GetString() == "VALIDATE");
+        }
+        // Durable receipt sequence 2,0 deliberately skips position 1.
+        int[] order = [2, 0, 1];
+        for (int count = 0; count <= 2; count++)
+        {
+            var acceptance = journal.ConfirmAcceptance(intent.Request);
+            var recorded = journal.Read(intent.Request).RecordedPublications;
+            Assert(recorded.Select(r => r.Position).SequenceEqual(order.Take(count)));
+            var before = Qa014Inventory(area);
+            scans = 0;
+            int oldParses = Validations(() => Scalar(intent, recorded));
+            int oldScans = scans;
+            scans = 0;
+            int parses = Validations(Reconcile);
+            Assert(oldScans == count && scans == Math.Min(count, 1));
+            Assert(oldParses == 4 * oldScans && parses == 4 * scans);
+            Assert(before.SequenceEqual(Qa014Inventory(area)));
+            Console.WriteLine($"RECEIPT_COST count={count} before_inventory={oldScans} after_inventory={scans} before_validate={oldParses} after_validate={parses}");
+            int position = order[count];
+            try { journal.RecordPublication(acceptance, position, published[position].Hash); }
+            catch (IOException e) when (count == 2 && e.Message == "Interrupted before head") { }
+        }
+
+        var pending = journal.Read(intent.Request);
+        Assert(pending.Ahead?.Position == 1 && pending.RecordedPublications.Count == 2);
+        var prefix = pending.RecordedPublications;
+        var conflict = ObservationIntent(ledger, events[0] with { Body = events[1].Body }, events[1], events[2]);
+        void Refusal(IReadOnlyList<MutationRecordedPublication> receipts, string error)
+        {
+            Assert(ObservationError(() => Scalar(conflict, receipts)) == error);
+            Assert(ObservationError(() => ledger.VerifyPublicationOriginals(conflict, receipts)) == error);
+        }
+        Refusal(prefix, "BLOCK_GUID_CONFLICT:4");
+        Refusal([prefix[0] with { Hash = published[1].Hash }, prefix[1]], "REQUEST_HISTORY_INCOMPLETE:4");
+
+        // Removing a recorded original, then the ahead original, must prevent promotion.
+        var originals = Qa014Inventory(root);
+        foreach (int missing in new[] { 0, 1 })
+        {
+            var source = ledger.BlockPath(published[missing], false);
+            var held = Path.Combine(area, "held");
+            File.Move(source, held);
+            var before = Qa014Inventory(area);
+            scans = 0;
+            Assert(ObservationError(Reconcile) == "REQUEST_HISTORY_INCOMPLETE:4");
+            Assert(scans == missing + 1 && journal.Read(intent.Request).Ahead == pending.Ahead);
+            Assert(before.SequenceEqual(Qa014Inventory(area)));
+            File.Move(held, source);
+        }
+        scans = 0;
+        Reconcile();
+        var recovered = journal.Read(intent.Request);
+        Assert(scans == 2 && recovered.Ahead is null && recovered.ConfirmedPublicationCount == 3);
+        Assert(recovered.RecordedPublications.Select(r => r.Position).SequenceEqual(order));
+        Assert(originals.SequenceEqual(Qa014Inventory(root)));
+
+        // A general callback can mutate retained arrays. Reacquire before the next receipt.
+        int calls = 0;
+        ledger.BindMutationSharedHistory(local => {
+            if (++calls == 1) local.Single(b => b.Id == published[0].Id).EventBytes[0] ^= 1;
+            return local;
+        });
+        scans = 0;
+        ledger.VerifyPublicationOriginals(intent, prefix);
+        Assert(calls == 2 && scans == 2 && originals.SequenceEqual(Qa014Inventory(root)));
+    }
+
     public static void RunMutationObservationView()
     {
         Directory.CreateDirectory(Scratch);
+        if (OperatingSystem.IsWindows() || OperatingSystem.IsLinux())
+            Check("recorded receipts share one inventory, ahead recovery verifies fresh originals", CheckReceiptObservation);
         Check("projection validates every shared observation, including matching originals", () =>
         {
             var test = Qa014ActivePublication("projection-shared");
