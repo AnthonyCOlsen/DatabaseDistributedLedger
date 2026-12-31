@@ -86,21 +86,58 @@ can cross process boundaries when propagated. [OTLP](https://opentelemetry.io/do
 transports telemetry. Sharing a process cannot supply missing token counts
 or establish a link between unrelated observations.
 
-## Proposed sequence for review
+## First Windows implementation
 
-1. Use Codex CLI as the first interoperability example. Establish which
-   measurements can be associated with a turn and a tool call.
-2. Support concurrent clients on a shared local endpoint. MCP Streamable
-   HTTP is a candidate. The existing client-launched stdio arrangement
-   alone does not provide one shared process.
-3. Expose registered targets and carry an explicit selection on each
-   read-only query. Candidate tools are `uddl_databases` and `uddl_query`.
-4. Evaluate a local OpenTelemetry Collector receiving OTLP from configured
-   clients and the server.
-5. Connect local ingestion to the shared upstream SQLite store.
-6. Expose read-only summaries through a proposed `uddl_telemetry` tool.
-7. Check concurrent routing, measurement accuracy and independent operation
-   when a target or telemetry is unavailable.
+Offer one shared loopback MCP Streamable HTTP endpoint at `/mcp` in the
+optional Ledger module. Keep the standalone stdio interface unchanged.
+`uddl_databases` returns current choices with opaque registration selectors.
+`uddl_query` requires `registration` plus the existing `sql` and typed
+`parameters`. Bind the selector to one physical registration lifetime.
+
+Users may direct Codex CLI trace exports to a separately optional loopback
+OTLP/HTTP JSON receiver at `/v1/traces`. Use the same Ledger installation,
+without a separate Collector. Both components default off. Either may run
+alone. Ledger and ordinary queries never wait for telemetry or reporting.
+
+Record each observed `uddl_query` once at the server with completion time,
+elapsed milliseconds, outcome and any resolved registration. Exclude
+discovery, reporting, Dashboard reads and non-MCP tools from that count.
+A client span can corroborate a call but cannot add another server call.
+
+From agent exports extract only timestamps, opaque source and correlation IDs,
+outcome, duration, supplied input, cached input, output and total token
+counts, and explicit retry counts. Never persist or log raw exports, prompts,
+SQL, arguments, results, account data, credentials, database paths or labels
+in telemetry. Count each distinct model response once. Cached input is part
+of input. Compare turn totals separately. Join only through actual shared
+identifiers. Never apportion turn usage across calls or registrations.
+
+**Compatibility evidence — Export38.** Codex CLI 0.180.0-alpha.5.1 exported
+two OTLP/HTTP JSON trace batches containing 922 spans. The largest batch
+was 1,223,166 bytes. Three model responses accounted for 24,479 input
+tokens, including 22,861 cached, and 84 output tokens. The resulting
+24,563 total matched the independent turn summary. One failed MCP query
+was correlated. Independent review confirmed these measurements and cleanup.
+Successful database querying, per-call token and retry attribution, and
+production capacity remain unverified.
+
+**Provisional Windows limits.** Accept one trace batch at a time, at most
+4 MiB of JSON. Parse incrementally. Queue at most 1,024 compact observations
+without blocking producers. One background writer commits up to 100 records
+at a time or flushes after one second. Retain at most 24 hours or 100,000
+records, whichever expires first. Allow five seconds for telemetry drain.
+Report rejection, known losses, shortened coverage and incomplete shutdown.
+Production capacity remains unmeasured.
+
+`uddl_telemetry` returns one read-only aggregate for the trailing
+`window_minutes` (integer 1–60, default 60), optionally filtered by
+`registration` and/or an opaque `agent` identifier. Return UTC bounds,
+as-of time, coverage, known drops, query counts by outcome, total query
+duration in milliseconds, response count and the supplied usage fields
+above. Apply filters only to demonstrably associated observations. Return
+null for unknowns and zero only for measured zero. Identify partial results
+and distinguish disabled, unsupported, unavailable and stale sources.
+Dashboard reads the same summaries directly, outside the MCP workload.
 
 ## Proposed acceptance checks
 
@@ -117,10 +154,17 @@ or establish a link between unrelated observations.
   MCP reads still succeed. With agent measurements absent, verify that their
   values remain unknown.
 
-The shared transport, registration selector, tool schemas, resource and
-shutdown limits, packaging and telemetry ingestion remain open for Owner
-review. Other client trials remain future possibilities.
-Any scope addition requires explicit Owner approval.
+- With one real configured agent, discover and query a synthetic target,
+  verify its typed result, then call `uddl_telemetry`. Reconcile the same
+  completed interval with server calls, exported response usage and
+  independent turn totals. Check Dashboard agrees without adding calls.
+  Verify duplicate exports do not double-count, missing attribution stays
+  unknown and receiver loss is visible while ordinary reads continue.
+
+This first demonstration does not qualify production capacity or replace
+the concurrent routing and lifecycle checks above. Other clients, changes
+to these budgets, remaining MCP execution and shutdown limits, and release
+packaging remain subject to Owner review. Scope additions require approval.
 
 The optional [UDDL Ledger Dashboard](UDDL_STEP4_LEDGER_DASHBOARD.md) shares
 read-only operational observations with MCP. Neither module requires the
