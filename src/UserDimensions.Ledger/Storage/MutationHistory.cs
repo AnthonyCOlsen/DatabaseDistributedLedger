@@ -257,7 +257,7 @@ internal sealed class MutationHistory : IDisposable
 
     private sealed record CandidateArtifact(string Path, byte[] Packet, Candidate Value, bool Temporary);
 
-    private CandidateArtifact ReadCandidateArtifact(string path, ResourceLimits limits, bool temporary)
+    private CandidateArtifact ReadCandidateArtifact(string path, ResourceLimits limits, bool temporary, SignedBlock? retained = null)
     {
         MutationServiceStorage.ValidatePrivateFile(path);
         var bytes = Paths.ReadBounded(path, Math.Min(MaxCandidateBytes + 96, limits.MaxInflightImportBytes / 8));
@@ -269,7 +269,11 @@ internal sealed class MutationHistory : IDisposable
         int length = BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(60));
         if (length != bytes.Length - 96 || (request == Guid.Empty ? position != -1 : position < 0 || position >= FrozenIntent.MaxEvents))
             throw new InvalidDataException("Invalid signed candidate binding.");
-        var block = BlockCodec.Parse(bytes.AsSpan(64, length).ToArray(), limits);
+        // Only a canonical final in the current owned capture can supply a parse.
+        // The envelope, request and all identity checks still apply independently.
+        var payload = bytes.AsSpan(64, length);
+        var block = retained is not null && payload.SequenceEqual(retained.Raw)
+            ? retained : BlockCodec.Parse(payload.ToArray(), limits);
         Errors.Require(block.LedgerId == original.Binding!.LedgerId &&
             (request == Guid.Empty || (!block.IsGenesis && Binary.Hex(block.Signer) == original.PublicKey &&
                 block.Event?.Kind is >= 1 and <= 3 or >= 0x10 and <= 0x16)),
@@ -282,7 +286,7 @@ internal sealed class MutationHistory : IDisposable
     // temporary artifacts within explicit file/byte/time bounds; partial or
     // conflicting evidence prevents fresh signing and is never deleted here.
     private (int Count, CandidateArtifact? Match) InspectCandidates(Guid blockId, ResourceLimits limits,
-        Action<CandidateArtifact>? inspectAll = null)
+        Action<CandidateArtifact>? inspectAll = null, IReadOnlyDictionary<Guid, SignedBlock>? verified = null)
     {
         CheckOwner();
         var directory = Path.Combine(root, "candidates");
@@ -317,7 +321,8 @@ internal sealed class MutationHistory : IDisposable
             }
             else
             {
-                if (name.StartsWith(".confirm-", StringComparison.Ordinal)) name = name[9..];
+                bool confirming = name.StartsWith(".confirm-", StringComparison.Ordinal);
+                if (confirming) name = name[9..];
                 Errors.Require(name.EndsWith(".candidate", StringComparison.Ordinal) &&
                     Guid.TryParseExact(name[..^10], "N", out id) && id != Guid.Empty &&
                     name == id.ToString("N") + ".candidate", "REQUEST_RECOVERY_REQUIRED", 4,
@@ -325,7 +330,8 @@ internal sealed class MutationHistory : IDisposable
                 // Avoid parsing every historical final candidate on every read.
                 // Any final used as evidence is authenticated before it is returned.
                 id = Guid.ParseExact(name[..^10], "N");
-                if (id == blockId || inspectAll is not null) artifact = ReadCandidateArtifact(path, limits, false);
+                if (id == blockId || inspectAll is not null)
+                    artifact = ReadCandidateArtifact(path, limits, false, confirming ? null : verified?.GetValueOrDefault(id));
             }
             Errors.Require(ids.Add(id), "BLOCK_GUID_CONFLICT", 4,
                 "Multiple final/temporary candidates claim one GUID; preserve all originals.");
@@ -375,7 +381,25 @@ internal sealed class MutationHistory : IDisposable
         return match;
     }
 
+    // Keep the snapshot private until verification completes. Arbitrary callers
+    // of VerifySharedCandidates may have mutated the arrays or changed limits.
+    internal IReadOnlyList<SignedBlock> CaptureVerifiedProjection(LedgerInstance ledger,
+        MutationRetainedGenerations retainedGenerations)
+    {
+        var limits = ledger.Limits;
+        bool owned = ledger.HasOwnerOnlyHistory && ledger.Manifest == original;
+        var captured = ledger.CaptureSettledProjectionHistory(this);
+        Verify(captured.Local);
+        retainedGenerations.VerifyKnownHistory(captured.Local);
+        VerifySharedCandidates(captured.Local, ledger.Limits,
+            owned && ledger.HasOwnerOnlyHistory && ledger.Manifest == original && limits == ledger.Limits);
+        return captured.Active;
+    }
+
     internal void VerifySharedCandidates(AuthorizationSnapshot snapshot, ResourceLimits limits)
+        => VerifySharedCandidates(snapshot, limits, false);
+
+    private void VerifySharedCandidates(AuthorizationSnapshot snapshot, ResourceLimits limits, bool reuse)
     {
         var retained = snapshot.Blocks.ToDictionary(b => b.Block.Id, b => b.Block);
         _ = InspectCandidates(Guid.Empty, limits, artifact => {
@@ -383,7 +407,7 @@ internal sealed class MutationHistory : IDisposable
             Errors.Require(retained.TryGetValue(candidate.Id, out var original) && original.Hash == candidate.Hash &&
                 original.Raw.AsSpan().SequenceEqual(candidate.Raw), "SHARED_PUBLICATION_UNRESOLVED", 4,
                 "A privately retained original is not accounted for in the complete known local history.");
-        });
+        }, reuse ? retained : null);
     }
 
     // Observe the existing authenticated inventory without retaining all packet

@@ -26,11 +26,7 @@ internal sealed partial class MutationService
     private OwnedProjectionHistory CaptureOwnedProjectionCohort()
     {
         RequireHistoryBinding();
-        var captured = ledger.CaptureSettledProjectionHistory(history);
-        history.Verify(captured.Local);
-        retainedGenerations.VerifyKnownHistory(captured.Local);
-        history.VerifySharedCandidates(captured.Local, ledger.Limits);
-        return new(databaseTarget, captured.Active);
+        return new(databaseTarget, history.CaptureVerifiedProjection(ledger, retainedGenerations));
     }
 }
 
@@ -39,6 +35,7 @@ internal sealed record OwnedProjectionHistory(MutationDatabaseTarget Target, IRe
 public sealed partial class LedgerInstance
 {
     private bool ownerHistorySource;
+    internal bool HasOwnerOnlyHistory => mutationKnownHistory is null || ownerHistorySource;
 
     [SupportedOSPlatform("linux")]
     [SupportedOSPlatform("windows")]
