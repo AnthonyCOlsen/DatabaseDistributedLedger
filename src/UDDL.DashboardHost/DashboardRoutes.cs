@@ -140,7 +140,7 @@ internal sealed class DashboardRoutes
             frame.Subscription == id && frame.Key == key &&
             frame.Snapshot.Length <= routes.payloadBytes && routes.queue.IsSending(frame);
 
-        private static Message Encode(DashboardQueue.Frame frame, bool stream)
+        private Message Encode(DashboardQueue.Frame frame, bool stream)
         {
             // One bounded metadata segment. Borrow the immutable queue payload.
             var buffer = new byte[4096];
@@ -162,7 +162,18 @@ internal sealed class DashboardRoutes
             int length = checked((int)output.Position);
             if (length + suffix.Length > buffer.Length ||
                 frame.Snapshot.Length > 524288 - buffer.Length) throw new InvalidOperationException();
-            return new(buffer.AsMemory(0, length), frame.Snapshot, suffix, frame.Baseline
+            // Keep the shared rows untouched. Finish this viewer's snapshot in the
+            // suffix so long paths don't consume the fixed envelope/header buffer.
+            var snapshot = frame.Snapshot;
+            if (frame.RegisteredPath is { } path)
+            {
+                var field = JsonSerializer.SerializeToUtf8Bytes(new { registeredPath = path });
+                field[0] = (byte)','; // Replace the opening brace with a member separator.
+                snapshot = snapshot[..^1]; // The field supplies the snapshot's closing brace.
+                if (snapshot.Length + field.Length > routes.payloadBytes) throw new InvalidOperationException();
+                suffix = [.. field, .. suffix];
+            }
+            return new(buffer.AsMemory(0, length), snapshot, suffix, frame.Baseline
                 ? new ResponseIdentity(frame.Activation, frame.HostRun, frame.Feed, frame.Subscription)
                 : null);
         }

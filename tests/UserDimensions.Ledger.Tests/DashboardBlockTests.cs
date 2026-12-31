@@ -104,10 +104,10 @@ internal static partial class Tests
         Check(replacement.Capture()!.Seconds.Single() == 1, "complete interval after gap");
 
         static MutationDatabaseRegistration Registration(string name) =>
-            new(new(name + "/ABC.DLDB", name, Id(3), new string('b', 64), new string('a', 64),
+            new(new(Path.Combine(name, "ABC.DLDB"), name, Id(3), new string('b', 64), new string('a', 64),
                 new string('c', 128)), name + "/service", name + "/cp");
-        var north = Registration("North");
-        var south = Registration("South");
+        var north = Registration(OperatingSystem.IsWindows() ? @"C:\Private & One\North" : "/Private & One/North");
+        var south = Registration(OperatingSystem.IsWindows() ? @"D:\Private Two\South" : "/Private Two/South");
         var publisher = new RegistrationView.Publisher(key.HostRun, key.Feed);
         ProjectionSamples? original = null;
         publisher.Publish([north, south], DateTimeOffset.UnixEpoch, (r, k, w) =>
@@ -176,24 +176,37 @@ internal static partial class Tests
         var queue = new DashboardQueue(new(3, 64, 520192, 4194304, 5000));
         var routes = new DashboardRoutes(new object(), queue, 520192, () => true);
         routes.Admit(CancellationToken.None);
-        string Read(string selection)
+        string Read(string selection, bool events = false)
         {
-            var view = routes.Requests.OpenSubscription("GET", "/snapshot" + selection, false)
+            var view = routes.Requests.OpenSubscription("GET", (events ? "/events" : "/snapshot") + selection, false)
                 ?? throw new InvalidOperationException("missing subscription");
             Check(queue.Produce(reader, CancellationToken.None), "capture");
             string? response = null;
             Check(view.WriteAsync(CancellationToken.None, (message, _) =>
             {
-                response = System.Text.Encoding.UTF8.GetString(message.Snapshot.Span);
+                string body = System.Text.Encoding.UTF8.GetString(message.Prefix.Span) +
+                    System.Text.Encoding.UTF8.GetString(message.Snapshot.Span) +
+                    System.Text.Encoding.UTF8.GetString(message.Suffix.Span);
+                using var envelope = JsonDocument.Parse(events ? body["data: ".Length..] : body);
+                response = envelope.RootElement.GetProperty("snapshot").GetRawText();
                 return Task.CompletedTask;
             }).GetAwaiter().GetResult(), "delivery");
+            view.Close();
             return response!;
         }
-        string SelectBlock(int index) => "?key=" + Convert.ToHexString(
-            System.Text.Encoding.UTF8.GetBytes(rows[index].Key)) + "&block=" + observed.Worker + ".3";
+        string SelectRow(int index) => "?key=" + Convert.ToHexString(System.Text.Encoding.UTF8.GetBytes(rows[index].Key));
+        string SelectBlock(int index) => SelectRow(index) + "&block=" + observed.Worker + ".3";
+        Check(!Read("").Contains("Private"), "path in unselected catalog");
+        foreach (var (index, target) in new[] { (0, north), (1, south) })
+        {
+            using var page = JsonDocument.Parse(Read(SelectRow(index), events: index == 1));
+            Check(page.RootElement.GetProperty("registeredPath").GetString() == target.Target.DatabasePath &&
+                !page.RootElement.GetProperty("rows").GetRawText().Contains("Private"), "selected path isolation");
+        }
         Check(!Read("").Contains("description") && !Read("").Contains("INTEGER 9223372036854775807"), "unselected value leaked");
         using var selected = JsonDocument.Parse(Read(SelectBlock(0)));
-        Check(selected.RootElement.GetProperty("detail").GetString() == observed.Recent[2].Detail,
+        Check(selected.RootElement.GetProperty("detail").GetString() == observed.Recent[2].Detail &&
+            !selected.RootElement.TryGetProperty("registeredPath", out _),
             "selected event");
         using var missing = JsonDocument.Parse(Read(SelectBlock(1)));
         Check(missing.RootElement.GetProperty("detail").ValueKind == JsonValueKind.Null, "alias detail");
