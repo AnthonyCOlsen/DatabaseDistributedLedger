@@ -7544,14 +7544,81 @@ static int uddlRetireUnsubmitted(sqlite3 *db){
   return uddlRollbackPrivateScratch(db);
 }
 
+#if defined(UDDL_PROJECTION_NATIVE) && !defined(UDDL_WAL_READER)
+static int uddlRequestResult(const u8*,i64,i64,const u8*);
+static void uddlControlOutput(sqlite3*,sqlite3_uddl_request*,const u8*,int);
+
+/* Only a fully acknowledged, successfully returned native commit qualifies.
+** LOCAL_SETTLE, LOOKUP and a successful scratch rollback cannot set this latch. */
+static int uddlMayRetire(sqlite3 *db){
+  const u8 *r=db->uddlLast;
+  const u32 required=SQLITE_UDDL_PUBLICATION_COMPLETE|SQLITE_UDDL_ACCEPTANCE_CONFIRMED
+                   |SQLITE_UDDL_NATIVE_RESULT_KNOWN;
+  return db->uddlCommitDelivered && db->pUddlFrozen && !db->pUddlFrozenImage
+      && db->uddlCaptureAttempted && db->uddlRequest>0 && db->uddlIdentityKnown
+      && db->uddlLocalState==2 && !db->uddlLocalRc && !db->uddlRollbackRc
+      && db->autoCommit && !db->pVdbe && !db->nVdbeActive && !db->nStatement
+      && !db->uddlProjectionLeaseActive && !db->uddlProjectionProbeActive
+      && !db->pUddlCaptureOwner && !db->uddlBusy
+      && (!db->pUddlTrace || (!db->pUddlTrace->uncertain && !db->pUddlTrace->transactionActive))
+      && db->uddlDiagnosticKnown==1 && db->uddlDiagnosticStored==1
+      && !db->uddlDiagnosticRc && !db->uddlFinalRc && !db->uddlCleanupRc
+      && (db->uddlOriginalRc==SQLITE_OK || db->uddlOriginalRc==SQLITE_DONE)
+      && uddlRequestResult(r,db->uddlConnection,db->uddlRequest,db->pUddlFrozen->request)
+      && uddlGetLittle(r+8,4)==SQLITE_OK && uddlGetLittle(r+12,4)==(u32)db->uddlOriginalRc
+      && (uddlGetLittle(r+16,4)&required)==required
+      && uddlGetLittle(r+52,4)==SQLITE_UDDL_NEXT_NONE;
+}
+
+/* The newly acquired lease already proves the original generation. Close
+** only the managed request handle. The durable spool and diagnostics survive. */
+static int uddlRetirePublished(sqlite3 *db){
+  u8 call[32], result[136]={0};
+  int rc;
+  sqlite3_uddl_request *out=&db->uddlHistory.base;
+  assert( uddlMayRetire(db) );
+  uddlCallHeader(call,7,db->uddlConnection,db->uddlRequest,0);
+  db->uddlCommitDelivered=0; /* Never repeat a possibly completed close. */
+  db->uddlBusy=1;
+  sqlite3_mutex_leave(db->mutex);
+  rc=uddlBridgeInvokeFor(db,call,sizeof(call),result,sizeof(result));
+  sqlite3_mutex_enter(db->mutex);
+  db->uddlBusy=0;
+  if( rc!=SQLITE_OK ) return rc;
+  if( db->uddlLogFailure ) return db->uddlLogFailure;
+  if( db->eOpenState!=SQLITE_STATE_OPEN
+   || !uddlRequestResult(result,db->uddlConnection,db->uddlRequest,db->uddlLast+36)
+   || uddlGetLittle(result+8,4)!=SQLITE_OK
+   || memcmp(result+56,"HANDLE_CLOSED_EVIDENCE_RETAINED",sizeof("HANDLE_CLOSED_EVIDENCE_RETAINED")) ){
+    return SQLITE_IOERR;
+  }
+  out->iVersion=2;
+  uddlControlOutput(db,out,db->uddlLast,1);
+  sqlite3UddlEventBatchFree(db->pUddlFrozen);
+  db->pUddlFrozen=0;
+  sqlite3UddlTraceFree(db->pUddlTrace);
+  db->pUddlTrace=0;
+  db->uddlRequest=0;
+  db->uddlCaptureAttempted=db->uddlFrozenExplicit=db->uddlLocalState=0;
+  db->uddlDiagnosticKnown=db->uddlDiagnosticStored=0;
+  db->uddlOriginalRc=0;
+  memset(db->uddlLast,0,sizeof(db->uddlLast));
+  return SQLITE_OK;
+}
+#endif
+
 /* Acquire at an outer API boundary, without B-tree locks. A retained
 ** lease keeps active cursors/private transactions pinned, but every later
 ** outer call must still prove the opened generation has not been retired. */
 int sqlite3UddlReadBarrier(sqlite3 *db){
+  int retire=0;
   db->uddlLogReplayDenied=0;
   assert( sqlite3_mutex_held(db->mutex) );
   if( db->publicationManaged!=3 ) return SQLITE_OK;
-  if( db->eOpenState!=SQLITE_STATE_OPEN || sqlite3UddlHasRequest(db)
+#if defined(UDDL_PROJECTION_NATIVE) && !defined(UDDL_WAL_READER)
+  if( !db->uddlProjectionRetired ) retire=uddlMayRetire(db);
+#endif
+  if( db->eOpenState!=SQLITE_STATE_OPEN || (!retire && sqlite3UddlHasRequest(db))
    || db->uddlProjectionRetired ){
     int rc=sqlite3UddlEvaluationGuard(db);
     if( rc==SQLITE_ABORT && db->uddlProjectionRetired ){
@@ -7632,12 +7699,15 @@ int sqlite3UddlReadBarrier(sqlite3 *db){
 #endif
 #endif
 #ifndef UDDL_WAL_READER
-      }else if( memcmp(imageHash,db->uddlProjectionHash,64)!=0 ){
+      }else if( retire || memcmp(imageHash,db->uddlProjectionHash,64)!=0 ){
         if( db->pVdbe || db->uddlProjectionLeaseActive || !db->autoCommit ){
           rc=SQLITE_BUSY;
           sqlite3_snprintf(sizeof(code),code,"PROJECTION_CHECKPOINT_CHANGED: finalize statements and prepare again");
         }else{
-          rc=uddlProjectionImage(db,db->zUddlProjectionPath,imageHash,1);
+          /* A committed private image is not a projection, even when the
+          ** publisher has not advanced the previous projection hash yet. */
+          if( retire ) rc=uddlRetirePublished(db);
+          if( rc==SQLITE_OK ) rc=uddlProjectionImage(db,db->zUddlProjectionPath,imageHash,1);
           if( rc==SQLITE_OK ){
             /* Own this exact same-generation pin during schema recapture.
             ** The engine's sqlite_schema SELECT must not recursively enter
@@ -8310,7 +8380,17 @@ int sqlite3UddlNativeControl(sqlite3 *db, sqlite3_uddl_request *out){
   if( operation==SQLITE_UDDL_REQUEST_SNAPSHOT ){
     /* The snapshot remains available during I/O and after allocation failure.
     ** Historical evidence is not a fresh response or current applicability. */
-    uddlControlOutput(db,out,db->uddlLast,1);
+    if( !sqlite3UddlHasRequest(db) && db->uddlHistory.base.iVersion ){
+      sqlite3_uddl_request_v2 history=db->uddlHistory;
+      history.base.nByte=out->nByte;
+      history.base.iVersion=out->iVersion;
+      history.base.eOperation=operation;
+      history.autoCommit=db->autoCommit;
+      history.handleUsable=db->eOpenState==SQLITE_STATE_OPEN;
+      memcpy(out,&history,out->nByte);
+    }else{
+      uddlControlOutput(db,out,db->uddlLast,1);
+    }
     return SQLITE_OK;
   }
   memcpy(saved,db->uddlLast,sizeof(saved));
