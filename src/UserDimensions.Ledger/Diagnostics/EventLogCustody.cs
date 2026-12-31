@@ -66,10 +66,20 @@ internal sealed class EventLogCustody : IDisposable
     // not evidence that an outstanding operation belongs to another context.
     internal bool UnboundForkStartup()
     {
-        static bool Local(Entry e) =>
+        // The bridge can reject an OPEN before the fork records its admission
+        // decision. Match both IDs in this writer's captured, unbound startup.
+        HashSet<EventLogSchema.Correlation>? admissions = null;
+        bool MatchesAdmission(EventLogSchema.Correlation correlation)
+        {
+            admissions ??= state.Pending.Values.Where(p => p.Event == "SQL_ADMISSION_DECIDED")
+                .Select(p => p.Correlation).ToHashSet();
+            return admissions.Contains(correlation);
+        }
+        bool Local(Entry e) =>
             e.Destination is null && e.Recovery is null && !e.Readable &&
             (e.Event == "COMPONENT_STARTED" && e.Correlation == new EventLogSchema.Correlation() ||
-             e.Event is ("SQL_ADMISSION_DECIDED" or "CONNECTION_CLEANUP") &&
+             (e.Event is "SQL_ADMISSION_DECIDED" or "CONNECTION_CLEANUP" ||
+              e.Event == "REQUEST_REJECTED" && MatchesAdmission(e.Correlation)) &&
              e.Correlation is { DatabaseId: null, LocationId: null, StatementId: null,
                  RequestId: null, ReplayId: null, GenerationId: null, ConnectionId: not null, AttemptId: not null });
         return state.Version == 4 && state.Health == "RECOVERING" && state.HealthRoot is null && state.Revision == 0 &&
