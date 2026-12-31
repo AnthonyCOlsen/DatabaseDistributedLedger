@@ -610,15 +610,12 @@ internal sealed class EventLogCustody : IDisposable
         if (Paths.ExistsOrRefuse(path))
         {
             SinkStorage.ValidatePrivateFile(path);
-            var prior=EventLogSchema.ReadDetachedHealth(Paths.ReadBounded(path,8192));
+            var prior=EventLogSchema.ReadDetachedHealth(Paths.ReadBounded(path,8192),out var previous);
             if (prior.Status!=EventLogSchema.ReadStatus.ShapeOnly || prior.Version!=(state.Version==4 ? 2 : 1))
                 throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
-            using var doc=JsonDocument.Parse(prior.Original);
-            var previous=doc.RootElement;
-            long Number(string field)=>long.Parse(StrictJson.Text(previous,field),System.Globalization.CultureInfo.InvariantCulture);
-            if(previous.GetProperty("writer_id").GetGuid()!=state.Writer || Number("revision")>=state.Revision ||
-                Number("retention_revision")>state.RetentionRevision || Number("readable_through")>state.Readable ||
-                Number("captured_through")>state.Captured)
+            if(previous.Writer!=state.Writer || previous.Revision>=state.Revision ||
+                previous.RetentionRevision>state.RetentionRevision || previous.Readable>state.Readable ||
+                previous.Captured>state.Captured)
                 throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
         }
     }
