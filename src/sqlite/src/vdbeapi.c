@@ -1229,6 +1229,10 @@ int sqlite3_step(sqlite3_stmt *pStmt){
 #ifdef SQLITE_ENABLE_UDDL_NATIVE
   sqlite3UddlLogCommitFinish(v,rc);
   rc=sqlite3UddlLogResult(db,rc);
+  if( v->uddlCommitState==3 && rc==SQLITE_DONE && db->pUddlFrozen
+   && !db->pUddlFrozenImage && db->uddlLocalState==2 ){
+    db->uddlCommitDelivered=1;
+  }
   sqlite3UddlOperationLeave(db);
 #endif
   sqlite3_mutex_leave(db->mutex);

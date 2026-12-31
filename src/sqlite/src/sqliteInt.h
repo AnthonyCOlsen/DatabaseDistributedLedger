@@ -2098,6 +2098,8 @@ struct sqlite3 {
   sqlite3_mutex *pUddlOperationMutex; /* Serializes native operation lifetimes. */
   unsigned int uddlUsers, uddlWaiters; /* Pins owners and unlocked waiters. */
   u8 uddlBusy;        /* Keeps this connection alive across an unlocked RPC. */
+  u8 uddlCommitDelivered; /* Successful step after pager and result logging. */
+  sqlite3_uddl_request_v2 uddlHistory; /* Last retired result, never active F. */
   u8 uddlLast[136];   /* Allocation-independent diagnostic snapshot. */
 #endif
 #ifdef SQLITE_ENABLE_UDDL_STEP2A

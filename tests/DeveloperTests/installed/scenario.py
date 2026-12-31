@@ -667,7 +667,7 @@ def seed(client, target, publication):
     # Each non-genesis signed block is one event. Do not assume a DDL count.
     before = signed_history(target)
     schema_count = len(before) - 1
-    projected(target, schema_count, end)
+    schema = projected(target, schema_count, end)
     print("Signed schema baseline", schema_count, "events")
     if publication:
         print("PUBLICATION three inserts in one explicit COMMIT")
@@ -702,6 +702,16 @@ def seed(client, target, publication):
         exchange(client, "read", "verified", end)
         if os.environ.get("UDDL_TEST_VISIBILITY") == "1":
             return visibility(client, target, after, original, effects, end, VISIBILITY_LOG)
+        check(schema["generation"] == original["generation"], "generation changed after INSERT")
+        check(signed_history(target) == after, "same-connection rollback changed signed history")
+        exchange(client, "update", "updated", end)
+        updated = signed_history(target)
+        check(after.items() <= updated.items() and len(updated) == len(after) + 1,
+              "expected one signed UPDATE after rollback")
+        final = projected(target, len(updated) - 1, end)
+        check(final["generation"] == original["generation"], "generation changed after UPDATE")
+        exchange(client, "final", "parity", end)
+        check(signed_history(target) == updated, "final reads changed signed history")
         return effects
     exchange(client, "read", "prepared", end)
     return original, after
