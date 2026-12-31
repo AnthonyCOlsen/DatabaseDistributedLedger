@@ -30,6 +30,7 @@ public sealed record DashboardBlock(string Position, string Reference, byte Kind
     string SignedUtcMs, string ValidatedUtcMs, string DurableUtcMs)
 {
     public string? Detail { get; init; }
+    public string? Effect { get; init; }
 }
 public sealed record DashboardBlockWindow(string Worker, bool Gap, string CapturedUtcMs, string Evicted,
     ImmutableArray<DashboardBlock> Recent, ImmutableArray<string> Seconds);
@@ -89,11 +90,16 @@ internal sealed class DashboardReader(IDashboardObservations source) : IDashboar
             {
                 if (window.Selection != id || (history is not null && Number(window.Worker) != history.Worker))
                     return null;
+                var effects = row.LastObservation?.Historical.Effects;
+                if (history is not { Freshness: DashboardFreshness.Historical, Projection: { } projection } ||
+                    effects is null || effects.Selection != id || effects.Worker != window.Worker ||
+                    effects.Generation != projection.Generation || effects.Checkpoint != projection.Checkpoint)
+                    effects = null;
                 activity = new(Number(window.Worker), window.Restarted, Number(window.CapturedUtcMs),
                     Number(window.Evicted), window.Recent.Select(b => new DashboardBlock(
                         Number(b.Position), b.Digest[..8] + ".." + b.Digest[^8..], b.Kind, b.Bytes,
                         Number(b.SignedUtcMs), Number(b.ValidatedUtcMs), Number(b.DurableUtcMs))
-                        { Detail = b.Detail?.Describe() }).ToImmutableArray(),
+                        { Detail = b.Detail?.Describe(), Effect = effects?.Values.GetValueOrDefault((b.Id, b.Digest)) }).ToImmutableArray(),
                     window.Seconds.Select(Number).ToImmutableArray());
             }
             var ordinal = Number(id.Ordinal);

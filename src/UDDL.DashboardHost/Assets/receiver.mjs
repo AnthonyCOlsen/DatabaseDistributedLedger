@@ -45,7 +45,8 @@ function validActivity(a) {
   const total = previous + BigInt(a.recent.length);
   if (total > 9223372036854775807n ||
       a.seconds.reduce((n, value) => n + BigInt(value), 0n) > total) return false;
-  return a.recent.every(b => exact(b,7) && number(b.position) && BigInt(b.position) === ++previous &&
+  return a.recent.every(b => (b?.effect === undefined ? exact(b,7) :
+    exact(b,8) && ['applied','omitted','pending'].includes(b.effect) && b.kind < 32) && number(b.position) && BigInt(b.position) === ++previous &&
     typeof b.reference === 'string' && /^[0-9a-f]{8}\.\.[0-9a-f]{8}$/.test(b.reference) &&
     kindName.has(b.kind) && Number.isInteger(b.bytes) && b.bytes > 227 && b.bytes <= 2147483647 &&
     milliseconds(b.signedUtcMs) && milliseconds(b.validatedUtcMs) && milliseconds(b.durableUtcMs));
@@ -81,26 +82,38 @@ function activityPanel(doc, text, inspect) {
   const filter = get('blockFilter'), body = get('blocks');
   let current, visible, chosen, paused = false;
   let pendingDetail;
+  const effectCells = new Map();
+  function outcome(position) {
+    const value = current?.recent.find(b => b.position === position)?.effect;
+    return value ? value[0].toUpperCase() + value.slice(1) + ' (at sample)' : 'Unknown';
+  }
+  let updateDetail;
+  function refreshEffects() {
+    for (const [position, cell] of effectCells) cell.textContent = outcome(position);
+    updateDetail?.();
+  }
   function detail(b) {
     pendingDetail?.abort();
     pendingDetail = null;
     chosen = b?.position;
-    text('blockInfo', b ? [
+    let decoded = 'Unavailable';
+    updateDetail = () => text('blockInfo', b ? [
       'Local · ' + kindName.get(b.kind) + ' · ' + b.bytes + ' signed bytes · ' + b.reference,
       'Event time ' + utc(b.signedUtcMs),
       'Signature and authority validated locally ' + utc(b.validatedUtcMs),
       'Durable publication observed ' + utc(b.durableUtcMs),
-      'Projection unknown · Client acknowledgment unknown'
-    ].join('\n') : 'No selection.');
+      'Projection ' + outcome(chosen).toLowerCase() + ' · Client acknowledgment unknown'
+    ].join('\n') + '\n' + decoded : 'No selection.');
+    updateDetail();
     get('blockDetails').open = !!b;
     if (b) {
-      const metadata = get('blockInfo').textContent;
       const ticket = pendingDetail = new AbortController();
-      text('blockInfo', metadata + '\nUnavailable');
       if (current?.recent.some(item => item.position === b.position)) {
         inspect(current.worker, b.position, ticket.signal).then(value => {
-          if (!ticket.signal.aborted && value)
-            text('blockInfo', metadata + '\n' + value);
+          if (!ticket.signal.aborted && value) {
+            decoded = value;
+            updateDetail();
+          }
         }).catch(() => {}); // Missing or expired detail stays unavailable.
       }
     }
@@ -111,6 +124,7 @@ function activityPanel(doc, text, inspect) {
     const focus = body.contains(doc.activeElement) ? doc.activeElement.dataset.position : null;
     const rows = (visible?.recent ?? []).filter(b => filter.value === 'all' ||
       (b.kind < 16 ? 'rows' : b.kind < 32 ? 'schema' : 'authority') === filter.value);
+    effectCells.clear();
     const items = [];
     let restore;
     for (const b of rows.slice().reverse()) {
@@ -133,7 +147,7 @@ function activityPanel(doc, text, inspect) {
       cell('Local');
       cell(kindName.get(b.kind));
       cell('Durable');
-      cell('Unknown');
+      effectCells.set(b.position, cell(outcome(b.position)));
       items.push(tr);
     }
     if (!items.length) {
@@ -166,9 +180,7 @@ function activityPanel(doc, text, inspect) {
       return;
     }
     const s = a.seconds.map(BigInt), total = s.reduce((n,v) => n + v, 0n);
-    const hundredths = (total * 100n + 30n) / 60n;
-    text('created', s.length === 60 ?
-      (hundredths / 100n) + '.' + String(hundredths % 100n).padStart(2,'0') : 'Warming up');
+    text('created', s.length === 60 ? String(total) : 'Warming up');
     const groups = [];
     for (let end = s.length; end >= 5; end -= 5)
       groups.unshift(s.slice(end-5,end).reduce((n,v) => n + v, 0n));
@@ -180,6 +192,7 @@ function activityPanel(doc, text, inspect) {
       ' blocks · Dots indicate missing groups · Sample ' + utc(a.capturedUtcMs));
     text('coverage', (a.gap ? 'Worker observation gap · ' : '') + a.evicted + ' evicted from recent window · ' +
       (paused ? 'Table paused' : a.recent.length + ' recent local publications'));
+    refreshEffects();
     if (paused && visible) return;
     const redraw = !visible || visible.recent.at(-1)?.position !== a.recent.at(-1)?.position;
     visible = a;
@@ -208,6 +221,8 @@ function valid(s) {
         ![p.age,p.authority,p.dependency].every(v => v === null || number(v)) ||
         !(r.historicalApplied === null ? p.generation === null && p.checkpoint === null :
           p.state === 'ready' && p.reason === null && uuid(p.generation) && uuid(p.checkpoint)))) return false;
+    if (r.activity?.recent.some(b => b.effect !== undefined) &&
+        (r.freshness !== 'historical' || !p?.generation || !p.checkpoint)) return false;
     keys.add(r.key);
   }
   return true;

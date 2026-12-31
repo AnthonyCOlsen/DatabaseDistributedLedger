@@ -72,6 +72,22 @@ const missing = {...sample};
 delete missing.activity;
 unknown.refuse([missing]);
 
+// The count is independent of the 16 displayed rows, even when paused.
+const minute = fixture();
+function measured(seconds, value) {
+  assert(minute.send([row({...windowOf(5n),seconds})]));
+  minute.paint();
+  assert.equal(minute.text('created'),value);
+}
+measured(Array(59).fill('0'),'Warming up');
+minute.page.pauseScrolling(true);
+measured(['21',...Array(59).fill('0')],'21');
+measured([...Array(53).fill('0'),...Array(7).fill('1')],'7');
+measured(Array(60).fill('0'),'0');
+assert(minute.send([row(null)]));
+minute.paint();
+assert.equal(minute.text('created'),'Unavailable');
+
 // Delivery continuity, worker coverage and bounded retention are independent.
 for (const delivery of [false,true]) for (const gap of [false,true]) for (const evicted of [0n,1n]) {
   const f = fixture();
@@ -178,6 +194,30 @@ observed.paint();
 assert.equal(observed.text('gate'),'Read gate unknown');
 assert.equal(observed.get('reads').hidden,true);
 assert(!observed.text('pending').includes('dependency 3'));
+
+// Block position stays fixed as evidence changes. A paused table must shed stale effects too.
+const effects = fixture();
+const effectFrame = (revision, effect, freshness = 'historical') => ({...ready,
+  sampleRevision:String(revision), freshness, activity:{...windowOf(0n,1),
+    recent:[effect ? {...block(1),effect} : block(1)]}});
+const effectCell = () => effects.get('blocks').children[0].children[5].textContent;
+assert(effects.send([effectFrame(1,'pending')]));
+effects.paint();
+effects.get('blocks').children[0].children[1].children[0].click();
+assert.equal(effectCell(),'Pending (at sample)');
+assert(effects.send([effectFrame(2,'applied')]));
+effects.paint();
+assert.equal(effectCell(),'Applied (at sample)');
+assert(effects.text('blockInfo').includes('Projection applied (at sample)'));
+effects.page.pauseScrolling(true);
+assert(effects.send([effectFrame(2,null,'invalidated')]));
+effects.paint();
+assert.equal(effectCell(),'Unknown');
+assert(effects.text('blockInfo').includes('Projection unknown'));
+assert(effects.send([effectFrame(3,'omitted')]));
+effects.paint();
+assert.equal(effectCell(),'Omitted (at sample)');
+effects.refuse([effectFrame(4,'applied','invalidated')]);
 
 const delayed = fixture();
 assert.equal(delayed.send([row(windowOf())]),true);

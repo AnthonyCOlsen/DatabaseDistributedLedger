@@ -1,4 +1,43 @@
+using System.Collections.Immutable;
+
 namespace UserDimensions.Ledger;
+
+// A single status observation, scoped to the same worker and admitted cut.
+// Keep only exact recent identities, never the progress map or a writer reference.
+internal sealed record ProjectionEffects(RegistrationSelection Selection, long Worker, Guid Generation,
+    Guid Checkpoint, ImmutableDictionary<(Guid, string), string> Values)
+{
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    [System.Runtime.Versioning.SupportedOSPlatform("linux")]
+    internal static ProjectionEffects Capture(BlockWindow window, ProjectionStagingWriter.VerifiedProgress progress,
+        IReadOnlyDictionary<(Guid, string), bool> ages)
+    {
+        var values = ImmutableDictionary.CreateBuilder<(Guid, string), string>();
+        foreach (var block in window.Recent)
+        {
+            var id = block.Id;
+            var key = (id, block.Digest);
+            if (block.Kind >= 0x20) continue;
+            if (!progress.Applied.TryGetValue(id, out var digest))
+            {
+                if (ages.GetValueOrDefault(key)) values[key] = "pending";
+                continue;
+            }
+            // Evaluated does not mean applied. Require complete v5 disposition evidence.
+            if (digest != block.Digest || progress.FullyOmitted is null || progress.Deferred is null ||
+                progress.SchemaConflicts is null || progress.ValueConflicts is null || progress.OmissionCounts is null ||
+                progress.SchemaConflicts.Contains(id) || progress.ValueConflicts.Contains(id)) continue;
+            bool omitted = progress.FullyOmitted.Contains(id);
+            if (progress.OmissionCounts.ContainsKey(id) != omitted) continue; // partial or ambiguous
+            if (progress.Deferred.Contains(id))
+            {
+                if (!omitted) values[key] = "pending";
+            }
+            else values[key] = omitted ? "omitted" : "applied";
+        }
+        return new(window.Selection, window.Worker, progress.Generation, progress.Checkpoint, values.ToImmutable());
+    }
+}
 
 // A sample describes a past owner observation, never permission to read.
 // Worker and revision are local to this registration feed. Unknown until
@@ -7,7 +46,10 @@ internal sealed record ProjectionSample(RegistrationSelection Selection, long Wo
     long ObservedUtcMs, string State, string? ReadGateReason, string Availability,
     ProjectionStatusCheckpoint? Checkpoint, Guid? LastCompletedGeneration,
     int? PendingByAge, int? PendingAuthorization, int? PendingDependencies,
-    Guid? ActiveReplayId, string? ActivePhase);
+    Guid? ActiveReplayId, string? ActivePhase)
+{
+    internal ProjectionEffects? Effects { get; init; }
+}
 
 // Neither state is live. Even without an observed transition a historical
 // sample is never admission evidence. Re-read the source for invalidation.
@@ -73,7 +115,7 @@ internal sealed class ProjectionSamples(RegistrationSelection selection, long wo
         var sample = new ProjectionSample(selection, worker, (prior.Value?.Revision ?? 0) + 1,
             status.ObservedUtcMs, p.State, p.ReadGateReason, p.Availability,
             checkpoint, status.LastCompletedGeneration, p.PendingByAge, p.PendingAuthorization,
-            p.PendingDependencies, p.ActiveReplayId, p.ActivePhase);
+            p.PendingDependencies, p.ActiveReplayId, p.ActivePhase) { Effects = status.Effects };
         Interlocked.CompareExchange(ref current, new Entry(sample, signal), prior);
     }
 }

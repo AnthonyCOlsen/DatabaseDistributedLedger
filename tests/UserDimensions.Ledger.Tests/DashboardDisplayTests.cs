@@ -199,11 +199,48 @@ internal static partial class Tests
             !ready.GetRawText().Contains("private", StringComparison.Ordinal), "sampled fields");
         frame = Frame(ProjectionFreshness.Invalidated);
         Check(Wire(reader.Capture()!).GetProperty("freshness").GetString() == "invalidated", "stale sample");
+        // One exact local event. Membership in the evaluated cut alone is insufficient.
+        var original = new SignedBlock(new string('a', 64), Guid.NewGuid(), 1000,
+            new byte[32], 0, new LedgerEvent(1), [1], [1, 2, 3]);
+        var key = (original.Id, original.Hash);
+        var window = new BlockWindow(id, 1, false, 1001, 0,
+            [new(1, original.Id, original.Hash, 1, 240, 1000, 1000, 1001)], []);
+        var progress = new ProjectionStagingWriter.VerifiedProgress(generation, checkpoint, "image", "private",
+            1000, new Dictionary<Guid, string> { [original.Id] = original.Hash }, 0,
+            new Dictionary<Guid, int>(), null, new HashSet<Guid>(), new HashSet<Guid>(),
+            new HashSet<Guid>(), new HashSet<Guid>());
+        var ages = new Dictionary<(Guid, string), bool> { [key] = false };
+        string? Effect(ProjectionStagingWriter.VerifiedProgress cut,
+            ProjectionFreshness freshness = ProjectionFreshness.ObservedOnly)
+        {
+            var observation = sample with { Effects = ProjectionEffects.Capture(window, cut, ages) };
+            frame = empty with { Rows = [new(id, new(observation, freshness), window)] };
+            var item = Wire(reader.Capture()!).GetProperty("activity").GetProperty("recent")[0];
+            return item.TryGetProperty("effect", out var effect) ? effect.GetString() : null;
+        }
+        var held = new HashSet<Guid> { original.Id };
+        var partialCut = progress with { OmissionCounts = new Dictionary<Guid, int> { [original.Id] = 1 } };
+        Check(Effect(progress) == "applied" && Effect(partialCut) is null &&
+            Effect(partialCut with { FullyOmitted = held }) == "omitted" &&
+            Effect(progress with { Deferred = held }) == "pending", "exact dispositions");
+        Check(Effect(progress with { FullyOmitted = null }) is null &&
+            Effect(progress with { SchemaConflicts = held }) is null &&
+            Effect(progress with { ValueConflicts = held }) is null &&
+            Effect(progress with { Applied = new Dictionary<Guid, string> { [original.Id] = "other" } }) is null &&
+            Effect(progress with { Generation = Guid.NewGuid() }) is null &&
+            Effect(progress with { Checkpoint = Guid.NewGuid() }) is null &&
+            Effect(progress, ProjectionFreshness.Invalidated) is null, "ambiguous or stale effect");
+        var notEvaluated = progress with { Applied = new Dictionary<Guid, string>() };
+        Check(Effect(notEvaluated) is null, "missing original");
+        _ = ProjectionSchedule.Observe([original], notEvaluated, 1001, 60, ages);
+        Check(Effect(notEvaluated) == "pending", "exact age hold");
+
         // Even a previous checkpoint cannot be displayed as progress for a closed gate.
         sample = sample with { State = "rebuilding", ReadGateReason = "REPLAY_IN_PROGRESS",
             LastCompletedGeneration = generation, PendingByAge = null };
         frame = Frame(ProjectionFreshness.ObservedOnly);
         var blocked = Wire(reader.Capture()!);
+        Check(Effect(progress) is null, "closed gate effect");
         Check(blocked.GetProperty("projection").GetProperty("reason").GetString() == "REPLAY_IN_PROGRESS" &&
             blocked.GetProperty("historicalApplied").GetString() is null &&
             blocked.GetProperty("projection").GetProperty("generation").GetString() is null &&

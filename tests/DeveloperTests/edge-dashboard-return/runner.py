@@ -21,7 +21,7 @@ PINS = {
     "contracts.py": "7765857cf7c7a76e191026951f7a839fbb7f20328596d7ea348464659f82c05a",
     "controller.py": "d0ef9173c9cbb30340d6343d81f88e793f53dbfe94f7137a80950afc113bf46e",
     "dashboard_observe.py": "cf265cf3d40633013bcafa8fcc01dfd9d09d19dc17e540e1f0ff5519ed19181e",
-    "dom.js": "d6ade35c5283b4ec33e917227ee331e1c8cedbd5900b1864577182f762222e45",
+    "dom.js": "2b03e6f4bff6b0c301d94250cb59dba5f44e8e46b1187e28f8df565fd1c9dfd3",
     "edge_blank.py": "548b87adf9119b9115d138c8800facc5c81c76e712f6f5d8a6b3d7c5572689c6",
     "edge_modules.py": "8eeb04793e41f6040a63577a9a7945360f8a6b0df65af6f4ddf56ef9cfe9d8cc",
     "edge_proof.py": "72de91d44f461bf131e53af703d663f1a1b2fd20ec9117c209d8a7f1d8029240",
