@@ -4,6 +4,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __linux__
+#include <time.h>
+#endif
 
 #define CHECK(expr) do { if (!(expr)) { \
     fprintf(stderr, "client.c:%d: %s\n", __LINE__, #expr); exit(1); \
@@ -244,6 +247,14 @@ static sqlite3_uddl_request_v2 control(sqlite3 *db, int operation, const unsigne
 
 /* The controller confirms signed projection after each checkpoint. Keep
  * the same handle across all three publications and the final typed read. */
+#ifdef __linux__
+static long long monotonic_ns(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t) != 0) return -1;
+    return (long long)t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+#endif
+
 static void continued_publication(sqlite3 *db, const char *path) {
     static const unsigned char empty[16] = {0};
     expect("seed\n");
@@ -254,13 +265,38 @@ static void continued_publication(sqlite3 *db, const char *path) {
     CHECK(schema.autoCommit && (schema.base.flags & SQLITE_UDDL_PUBLICATION_COMPLETE));
     CHECK(memcmp(schema.base.requestId, empty, 16));
     puts("schema");
+#ifdef __linux__
+    char command[32];
+    CHECK(fgets(command, sizeof command, stdin));
+    int timed = strcmp(command, "timed-insert\n") == 0;
+    long long begin = -1, commit = -1, returned = -1;
+    if (timed) {
+        begin = monotonic_ns();
+        inserts(db);
+        commit = monotonic_ns();
+        sql(db, "COMMIT");
+        returned = monotonic_ns();
+        CHECK(sqlite3_get_autocommit(db));
+    } else {
+        CHECK(strcmp(command, "insert\n") == 0);
+        populate(db);
+    }
+#else
     expect("insert\n");
     populate(db);
+#endif
     sqlite3_uddl_request_v2 rows = control(db, SQLITE_UDDL_REQUEST_SNAPSHOT, NULL);
     CHECK(rows.autoCommit && (rows.base.flags & SQLITE_UDDL_PUBLICATION_COMPLETE));
     CHECK(memcmp(rows.base.requestId, empty, 16));
     CHECK(memcmp(schema.base.requestId, rows.base.requestId, 16));
     puts("inserted");
+#ifdef __linux__
+    if (timed) {
+        printf("commit-timing ");
+        for (int i = 0; i < 16; ++i) printf("%02x", (unsigned)rows.base.requestId[i]);
+        printf(" %lld %lld %lld\n", begin, commit, returned);
+    }
+#endif
     expect("read\n");
     read_rows(db);
     sqlite3_uddl_request_v2 prior = control(db, SQLITE_UDDL_REQUEST_SNAPSHOT, rows.base.requestId);
