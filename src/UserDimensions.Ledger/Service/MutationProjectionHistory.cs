@@ -18,15 +18,15 @@ internal sealed partial class MutationService
         finally { entered = false; }
     }
 
-    private IReadOnlyList<SignedBlock> CaptureOwnedProjectionHistory()
+    private IReadOnlyList<SignedBlock> CaptureOwnedProjectionHistory(LedgerInstance.RetainedObservation retained = default)
     {
-        return CaptureOwnedProjectionCohort().Blocks;
+        return CaptureOwnedProjectionCohort(retained).Blocks;
     }
 
-    private OwnedProjectionHistory CaptureOwnedProjectionCohort()
+    private OwnedProjectionHistory CaptureOwnedProjectionCohort(LedgerInstance.RetainedObservation retained = default)
     {
         RequireHistoryBinding();
-        return new(databaseTarget, history.CaptureVerifiedProjection(ledger, retainedGenerations));
+        return new(databaseTarget, history.CaptureVerifiedProjection(ledger, retainedGenerations, retained));
     }
 }
 
@@ -67,7 +67,7 @@ public sealed partial class LedgerInstance
         internal ResourceLimits Limits { get; }
         internal LedgerBinding? Binding { get; }
 
-        internal ProjectionInventoryView(List<(SignedBlock Block, string Path)> entries, AuthorizationSnapshot local,
+        internal ProjectionInventoryView(List<(SignedBlock Block, string Path)> entries, AuthorizationSnapshot? local,
             ResourceLimits limits, LedgerBinding? binding)
             => (this.entries, this.local, Limits, Binding) = (entries, local, limits, binding);
 
@@ -86,9 +86,9 @@ public sealed partial class LedgerInstance
 
     [SupportedOSPlatform("windows")]
     [SupportedOSPlatform("linux")]
-    private ProjectionInventoryView? VerifyProjectionInputs(MutationHistory history)
+    private ProjectionInventoryView? VerifyProjectionInputs(MutationHistory history, RetainedObservation retained)
     {
-        var inventory = Inventory(allowMutationConfirmation: mutationConfirmationEvidence is not null);
+        var inventory = retained.ReadProjectionInventory(this);
         var local = AuthorizationReplay.Evaluate(inventory.Select(entry => entry.Block), Manifest.Binding);
         history.Verify(local);
         // Confirmation callbacks can see mutable block arrays. A strict observation
@@ -100,9 +100,10 @@ public sealed partial class LedgerInstance
 
     [SupportedOSPlatform("windows")]
     [SupportedOSPlatform("linux")]
-    internal (AuthorizationSnapshot Local, IReadOnlyList<SignedBlock> Active) CaptureSettledProjectionHistory(MutationHistory history)
+    internal (AuthorizationSnapshot Local, IReadOnlyList<SignedBlock> Active) CaptureSettledProjectionHistory(
+        MutationHistory history, RetainedObservation retained = default)
     {
-        var previous = VerifyProjectionInputs(history);
+        var previous = VerifyProjectionInputs(history, retained);
         RequireSettledMutationArtifacts();
         return CaptureProjectionHistory(previous);
     }

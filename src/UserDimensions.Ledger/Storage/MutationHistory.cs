@@ -384,11 +384,11 @@ internal sealed class MutationHistory : IDisposable
     // Keep the snapshot private until verification completes. Arbitrary callers
     // of VerifySharedCandidates may have mutated the arrays or changed limits.
     internal IReadOnlyList<SignedBlock> CaptureVerifiedProjection(LedgerInstance ledger,
-        MutationRetainedGenerations retainedGenerations)
+        MutationRetainedGenerations retainedGenerations, LedgerInstance.RetainedObservation retained = default)
     {
         var limits = ledger.Limits;
         bool owned = ledger.HasOwnerOnlyHistory && ledger.Manifest == original;
-        var captured = ledger.CaptureSettledProjectionHistory(this);
+        var captured = ledger.CaptureSettledProjectionHistory(this, retained);
         Verify(captured.Local);
         retainedGenerations.VerifyKnownHistory(captured.Local);
         VerifySharedCandidates(captured.Local, ledger.Limits,

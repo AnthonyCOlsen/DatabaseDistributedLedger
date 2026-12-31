@@ -998,7 +998,7 @@ internal sealed partial class MutationService : IDisposable
         history.Verify(retained.EvaluateLocal());
         var events = new List<MutationEventObservation>();
         var obsolete = ReadObsoleteEvidence(stored.Intent).ToDictionary(item => item.Position);
-        var projection = ObserveRequestProjection(out bool refreshOriginals);
+        var projection = ObserveRequestProjection(out bool refreshOriginals, retained);
         int remainingOmissions = MutationEventProjection.DetailLimit;
         var confirmed = new MutationTerminalProgress(stored.Intent,
             stored.RecordedPublications.Take(stored.ConfirmedPublicationCount),

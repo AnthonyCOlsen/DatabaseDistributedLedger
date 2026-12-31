@@ -40,14 +40,14 @@ internal sealed partial class MutationService
         }
     }
 
-    private ProjectionStagingWriter.VerifiedProgress? ObserveRequestProjection(out bool refreshOriginals)
+    private ProjectionStagingWriter.VerifiedProgress? ObserveRequestProjection(out bool refreshOriginals, LedgerInstance.RetainedObservation retained)
     {
         refreshOriginals = false;
         var (progress, ready) = reconstruction.Observe();
         if (!ready || progress is null) return null;
         try
         {
-            _ = RequireAdmittedProjection(progress);
+            _ = RequireAdmittedProjection(progress, retained);
             return progress;
         }
         catch (Exception e) when (e is LedgerException or IOException or UnauthorizedAccessException)

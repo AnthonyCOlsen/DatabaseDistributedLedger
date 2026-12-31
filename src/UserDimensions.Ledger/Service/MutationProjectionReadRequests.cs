@@ -172,16 +172,17 @@ internal sealed partial class MutationService
             _ => engineInstalled ? "PROJECTOR_CONTEXT_UNAVAILABLE" : "PROJECTOR_NOT_INSTALLED"
         };
 
-    private IReadOnlyList<SignedBlock> RequireAdmittedProjection(ProjectionStagingWriter.VerifiedProgress progress)
+    private IReadOnlyList<SignedBlock> RequireAdmittedProjection(ProjectionStagingWriter.VerifiedProgress progress,
+        LedgerInstance.RetainedObservation retained = default)
     {
         var config = ledger.RefreshOwnedInstanceConfiguration();
-        return RequireAdmittedProjection(progress, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), config.ProjectionDelaySeconds);
+        return RequireAdmittedProjection(progress, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), config.ProjectionDelaySeconds, retained);
     }
 
     private IReadOnlyList<SignedBlock> RequireAdmittedProjection(ProjectionStagingWriter.VerifiedProgress progress,
-        long observedUtcMs, long delaySeconds)
+        long observedUtcMs, long delaySeconds, LedgerInstance.RetainedObservation retained = default)
     {
-        var active = CaptureOwnedProjectionHistory();
+        var active = CaptureOwnedProjectionHistory(retained);
         var required = ProjectionSchedule.Observe(active, progress, observedUtcMs, delaySeconds).Required;
 #if UDDL_WAL_TARGET_READER
         // A closed-stage receipt cannot authorize the live image. In particular,
