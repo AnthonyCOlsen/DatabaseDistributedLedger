@@ -1,5 +1,6 @@
 // In-memory handoff through the shipped browser receiver. No host or network.
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import {receiver} from '../../src/UDDL.DashboardHost/Assets/receiver.mjs';
 
 const nodes = new Map();
@@ -14,7 +15,10 @@ function get(id) {
   return nodes.get(id);
 }
 let chosen;
-const page=receiver({getElementById:get,createElement:node},fn=>fn(),(key,bind)=>{chosen={key,bind};});
+const writes=[];
+const clipboard={writeText(value){writes.push(value);}};
+const defaultView={navigator:{clipboard}};
+const page=receiver({getElementById:get,createElement:node,defaultView},fn=>fn(),(key,bind)=>{chosen={key,bind};});
 const uuid=n=>'00000000-0000-0000-0000-'+String(n).padStart(12,'0');
 const activation=uuid(1),hostRun=uuid(2),feed=uuid(3);
 const row=(key,label)=>({key,label,freshness:'unknown',historicalApplied:null,
@@ -120,3 +124,51 @@ list.change();
 scoped(true);
 assert.equal(south('16',pair,'/private/South/ABC.DLDB'),false);
 scoped(true);
+
+// The native button is keyboard accessible and shares the path's hidden container.
+const html=readFileSync(new URL('../../src/UDDL.DashboardHost/Assets/index.html',import.meta.url),'utf8');
+assert.match(html,/<div id="databaseLocation" hidden>\s*<div>Database path <bdi id="registeredPath"><\/bdi><\/div>\s*<button type="button" id="copyPath" aria-label="Copy database path"/);
+assert.match(html,/<span id="copyStatus" role="status"><\/span>/);
+const copy=get('copyPath'), status=get('copyStatus');
+const exact='C:\\North & East\\'+'長い名前 '.repeat(18)+'ABC.DLDB';
+assert(stream(null,page.begin(),13)('17',pair,exact));
+await copy.click();
+list.selectedIndex=1;
+list.change();
+const a=stream(chosen.key,chosen.bind,14);
+assert(a('18',pair,''));
+await copy.click();
+assert(a('19',pair,exact));
+assert.deepEqual(writes,[]);
+await copy.click();
+assert(a('20',pair,exact));
+assert.equal(status.textContent,'Copied');
+assert.deepEqual(writes,[exact]);
+
+// A pending write captures the displayed value immediately. Late feedback cannot
+// follow the selection, even if another database is already visible.
+let finish;
+clipboard.writeText=value=>new Promise(resolve=>{writes.push(value);finish=resolve;});
+const pending=copy.click();
+assert.deepEqual(writes,[exact,exact]);
+assert(a('21',pair,'C:\\North\\Moved.DLDB'));
+assert.equal(status.textContent,'');
+list.selectedIndex=2;
+list.change();
+await copy.click();
+const b=stream(chosen.key,chosen.bind,15);
+const next='/private/South/ABC.DLDB';
+assert(b('22',pair,next));
+clipboard.writeText=async value=>{writes.push(value);throw new Error('Denied');};
+await copy.click();
+finish();
+await pending;
+assert.equal(status.textContent,'Copy failed');
+defaultView.navigator.clipboard=undefined;
+await copy.click();
+assert.equal(status.textContent,'Copy failed');
+assert.equal(b('23',[pair[0]],next),false);
+scoped(true);
+assert.equal(status.textContent,'');
+await copy.click();
+assert.deepEqual(writes,[exact,exact,next]);
