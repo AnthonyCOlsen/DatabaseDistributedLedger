@@ -34,7 +34,14 @@ public sealed record DashboardBlock(string Position, string Reference, byte Kind
 public sealed record DashboardBlockWindow(string Worker, bool Gap, string CapturedUtcMs, string Evicted,
     ImmutableArray<DashboardBlock> Recent, ImmutableArray<string> Seconds);
 public sealed record DashboardHistory(string Worker, string Revision, string ObservedUtcMs,
-    DashboardFreshness Freshness, string? AppliedEventCount);
+    DashboardFreshness Freshness, string? AppliedEventCount)
+{
+    public DashboardProjection? Projection { get; init; }
+}
+
+// Fields belong to the same historical observation. Never a read grant.
+public sealed record DashboardProjection(string State, string? GateReason, string Availability,
+    Guid? Generation, Guid? Checkpoint, int? PendingAge, int? PendingAuthority, int? PendingDependency);
 public enum DashboardFreshness { Unknown, Historical, Invalidated }
 
 // One reader per attachment. Never retarget a previously borrowed reader.
@@ -69,6 +76,13 @@ internal sealed class DashboardReader(IDashboardObservations source) : IDashboar
                     ? Number(sample.Checkpoint.AppliedEventCount) : null;
                 history = new(Number(sample.Worker), Number(sample.Revision),
                     Number(sample.ObservedUtcMs), freshness, count);
+                if (freshness != DashboardFreshness.Unknown)
+                {
+                    var checkpoint = count is null ? null : sample.Checkpoint;
+                    history = history with { Projection = new(sample.State, sample.ReadGateReason,
+                        sample.Availability, checkpoint?.Generation, checkpoint?.Id,
+                        sample.PendingByAge, sample.PendingAuthorization, sample.PendingDependencies) };
+                }
             }
             DashboardBlockWindow? activity = null;
             if (row.Activity is { } window)

@@ -51,7 +51,7 @@
           <div><dt>Sample time</dt><dd id="observed">Unknown</dd></div>
           <div><dt>Applied events/s · 60 s</dt><dd>Unavailable</dd></div>
         </dl>
-        <p>Pending by age, authority and dependency unknown · Categories may overlap</p>
+        <p id="pending">Pending by age, authority and dependency unknown · Categories may overlap</p>
       </section>
     </div>
     <section id="recent" hidden>
@@ -69,8 +69,8 @@
       </div>
       <details id="blockDetails"><summary>Selected block</summary><p id="blockInfo">No selection.</p></details>
     </section>
-    <section hidden id="reads" class="bar"><h2>Read gate unknown</h2>
-      <span>Generation, checkpoint and last apply time unavailable</span></section>
+    <section hidden id="reads" class="bar"><h2 id="gate">Read gate unknown</h2>
+      <span id="progress">Generation, checkpoint and last apply time unavailable</span></section>
     <section id="availability">
       <h2>Diagnostics <small>Service state unknown</small></h2>
       <dl>

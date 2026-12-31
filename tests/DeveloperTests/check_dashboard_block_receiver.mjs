@@ -151,6 +151,34 @@ for (const lost of [true,false]) {
   assert.equal(view.get('recent').hidden,lost);
 }
 
+const observed = fixture();
+const projection = {state:'ready',reason:null,availability:'available',generation:uuid(8),
+  checkpoint:uuid(9),age:'0',authority:'2',dependency:null};
+const ready = {...row(null),freshness:'historical',sampleRevision:'1',observedUtcMs:'42',
+  historicalApplied:'6',projection};
+assert(observed.send([ready]));
+observed.paint();
+assert.equal(observed.text('gate'),'Read gate at sample: open');
+assert.match(observed.text('pending'),/Age 0, authority 2, dependency Unavailable/);
+assert(observed.text('progress').includes(uuid(8)) && observed.text('progress').includes(uuid(9)));
+assert(observed.send([{...ready,freshness:'invalidated'}]));
+observed.paint();
+assert.match(observed.text('gate'),/stale sample/);
+assert.match(observed.text('pending'),/stale sample/);
+const blocked = {...ready,sampleRevision:'2',historicalApplied:null,projection:{...projection,
+  state:'rebuilding',reason:'REPLAY_IN_PROGRESS',generation:null,checkpoint:null,age:null,dependency:'3'}};
+assert(observed.send([blocked]));
+observed.paint();
+assert.match(observed.text('gate'),/blocked \(REPLAY_IN_PROGRESS\)/);
+assert.match(observed.text('progress'),/Generation Unavailable .* Checkpoint Unavailable/);
+assert.match(observed.text('pending'),/Age Unavailable, authority 2, dependency 3/);
+assert.equal(observed.text('applied'),'Unknown');
+assert.equal(observed.send([]),false);
+observed.paint();
+assert.equal(observed.text('gate'),'Read gate unknown');
+assert.equal(observed.get('reads').hidden,true);
+assert(!observed.text('pending').includes('dependency 3'));
+
 const delayed = fixture();
 assert.equal(delayed.send([row(windowOf())]),true);
 assert.equal(delayed.send([row(null)]),true);
