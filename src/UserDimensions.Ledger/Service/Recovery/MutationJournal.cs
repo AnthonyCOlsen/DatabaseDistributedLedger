@@ -891,7 +891,7 @@ internal sealed partial class MutationJournal : IDisposable
     // The caller independently verifies signed bytes and qualified publication.
     // These authenticated records retain the resulting service assertions; they
     // never prove absence of unrecorded publications or historical applicability.
-    internal void RecordPublication(Acceptance acceptance, int position, string hash)
+    internal MutationJournalRead RecordPublication(Acceptance acceptance, int position, string hash)
     {
         RequireExecutionAllowed(acceptance.Request);
         _ = Slot(acceptance.Request);
@@ -929,6 +929,7 @@ internal sealed partial class MutationJournal : IDisposable
         if (confirmed.RecordedPublications.Count != sequence + 1 ||
             confirmed.RecordedPublications[sequence] != new MutationRecordedPublication(position, read.Intent.EventAt(position).BlockId, hash) || confirmed.Ahead is not null)
             throw new IOException("Publication checkpoint confirmation failed.");
+        return confirmed;
     }
     public void Dispose()
     {

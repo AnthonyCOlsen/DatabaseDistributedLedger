@@ -1190,13 +1190,17 @@ internal sealed partial class MutationService : IDisposable
                 BlockSource?.Invoke()?.Published(validation, published, hash, duplicate);
             }
             PublicationEventLog.Durable(request,e.BlockId,position,stored.Intent.Count,retainedPublication,publicationObservation);
-            journal.RecordPublication(acceptance, position, hash);
+            var postCommit = journal.RecordPublication(acceptance, position, hash);
             currentPublicationReceipts.Remove((request, position));
 #if UDDL_REPLAY_TEST && UDDL_WAL_TARGET_READER && !UDDL_WIN_REGISTERED_WAL
-            if (EventDiagnostics.Current?.Correlation.LocationId is Guid location)
-                ledger.CustodyObserver?.Mark("PARTIAL", databaseTarget, stored.Intent, location);
+            if (EventDiagnostics.Current?.Correlation.LocationId is Guid location && ledger.CustodyObserver is { } observer)
+            {
+                observer.Mark("PARTIAL", databaseTarget, stored.Intent, location);
+                // A callback separates confirmation from observation. Read fresh evidence.
+                postCommit = journal.Read(request);
+            }
 #endif
-            return ObserveCore(journal.Read(request));
+            return ObserveCore(postCommit);
             }
             catch
             {
@@ -1290,10 +1294,10 @@ internal sealed partial class MutationService : IDisposable
             historyUncertain = false;
             currentPublicationReceipts[(request, position)] = result.Block.Hash;
             PublicationEventLog.Durable(request,frozen.BlockId,position,stored.Intent.Count,retained:true,obligation:publicationObservation);
-            journal.RecordPublication(acceptance ?? throw new InvalidOperationException("Original completion lacks confirmed acceptance."),
+            var postCommit = journal.RecordPublication(acceptance ?? throw new InvalidOperationException("Original completion lacks confirmed acceptance."),
                 position, result.Block.Hash);
             currentPublicationReceipts.Remove((request, position));
-            return ObserveCore(journal.Read(request));
+            return ObserveCore(postCommit);
         }
         catch
         {
