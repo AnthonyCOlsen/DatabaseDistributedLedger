@@ -167,15 +167,15 @@ internal sealed partial class MutationJournal
     // compaction, and a failure here cannot turn a published request into new work.
     // Exact payloads (optionally packed), original P, business/GUID ownership,
     // diagnostics and covered artifacts remain. This is not expiry/secure erasure.
-    internal bool CompactCompleted(Guid request, Action<MutationRecordedPublication> verifyOriginal)
+    internal bool CompactCompleted(Guid request, Action<IReadOnlyList<MutationRecordedPublication>> verifyOriginals)
     {
-        ArgumentNullException.ThrowIfNull(verifyOriginal);
+        ArgumentNullException.ThrowIfNull(verifyOriginals);
         var read = Read(request);
         Errors.Require(read.PreparationConfirmed && read.AcceptanceConfirmed && read.Ahead is null &&
             read.ConfirmedPublicationCount == read.Intent.Count,
             "REQUEST_NOT_COMPLETE", 4, "Unresolved publication/custody cannot be compacted.");
         if (read.CompletionRetired && read.PayloadRetired) return false;
-        foreach (var publication in read.RecordedPublications) verifyOriginal(publication);
+        verifyOriginals(read.RecordedPublications);
         if (read.CompletionRetired)
         {
             RetirePlaintextPacket(request);

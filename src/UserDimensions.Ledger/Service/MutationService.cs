@@ -1410,14 +1410,10 @@ internal sealed partial class MutationService : IDisposable
             Errors.Require(abandoned ? observed.AbandonmentConfirmed && observed.ExecutionFenceConfirmed :
                 observed.PublicationComplete, "REQUEST_NOT_COMPLETE", 4,
                 "Retirement requires exact confirmed terminal execution and preserved publication evidence.");
-            Action<MutationRecordedPublication> verifyOriginal = receipt => {
-                var frozen = stored.Intent.EventAt(receipt.Position);
-                var original = ledger.ObserveMutationOriginal(frozen.BlockId, frozen.Body);
-                Errors.Require(receipt.Block == frozen.BlockId && original?.Block.Hash == receipt.Hash,
-                    "REQUEST_HISTORY_INCOMPLETE", 4, "Terminal evidence differs from its retained signed original.");
-            };
-            bool changed = abandoned ? journal.CompactAbandoned(request, verifyOriginal) :
-                journal.CompactCompleted(request, verifyOriginal);
+            void VerifyOriginals(IReadOnlyList<MutationRecordedPublication> receipts)
+                => ledger.VerifyTerminalOriginals(stored.Intent, receipts);
+            bool changed = abandoned ? journal.CompactAbandoned(request, VerifyOriginals) :
+                journal.CompactCompleted(request, VerifyOriginals);
             return new(request, abandoned ? "ABANDONED_PAYLOAD_PACKED" : "PUBLICATION_JOURNAL_COMPACTED", changed);
         }
         finally { entered = false; }

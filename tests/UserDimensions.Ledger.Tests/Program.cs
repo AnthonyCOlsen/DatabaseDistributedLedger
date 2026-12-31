@@ -421,6 +421,7 @@ if(args.Length==1 && args[0]=="--event-log-v2") {
 }
 if(args.Length==1 && args[0]=="--event-log") { Tests.RunEventLog(); return Tests.Finish(); }
 if (args is ["--projection-cohort-comparison"] && OperatingSystem.IsWindows()) { Tests.RunProjectionCohortComparison(); return Tests.Finish(); }
+if (args is ["--terminal-compaction-comparison"] && OperatingSystem.IsWindows()) { Tests.TerminalBatchComparison(); return Tests.Finish(); }
 if(args.Length==1 && args[0]=="--mutation-observation-view") { Tests.RunMutationObservationView(); return Tests.Finish(); }
 if(args.Length==1 && args[0]=="--intent-progress-journal") { Tests.RunProgressJournal(); return Tests.Finish(); }
 if(args.Length==1 && args[0]=="--frozen-intent-store") { Tests.RunFrozenIntentStore(); return Tests.Finish(); }

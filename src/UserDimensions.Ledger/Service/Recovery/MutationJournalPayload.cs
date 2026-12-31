@@ -121,14 +121,14 @@ internal sealed partial class MutationJournal
     // Abandonment retains all original progress records and publication receipts.
     // Only the redundant uncompressed F copy is retired, using the same exact-byte
     // envelope as completed requests. No completed-publication base is fabricated.
-    internal bool CompactAbandoned(Guid request, Action<MutationRecordedPublication> verifyOriginal)
+    internal bool CompactAbandoned(Guid request, Action<IReadOnlyList<MutationRecordedPublication>> verifyOriginals)
     {
-        ArgumentNullException.ThrowIfNull(verifyOriginal);
+        ArgumentNullException.ThrowIfNull(verifyOriginals);
         var disposition = ReadResetAbandonment(request);
         Errors.Require(disposition?.Confirmed == true, "RESET_ABANDONMENT_UNRESOLVED", 4,
             "Payload packing requires independently confirmed execution abandonment.");
         var stored = Read(request);
-        foreach (var publication in stored.RecordedPublications) verifyOriginal(publication);
+        if (stored.RecordedPublications.Count > 0) verifyOriginals(stored.RecordedPublications);
         if (stored.PayloadRetired) return false;
         RetirePlaintextPacket(request, disposition!.PacketDigest);
         return true;

@@ -136,6 +136,13 @@ public sealed partial class LedgerInstance
     // Keep shared authority fresh per receipt. Only the owner-backed history
     // source can receive retained arrays without invalidating this local view.
     internal void VerifyPublicationOriginals(FrozenIntent intent, IReadOnlyList<MutationRecordedPublication> receipts)
+        => VerifyPublicationOriginals(intent, receipts, "Authenticated publication receipt does not match its retained original.");
+
+    internal void VerifyTerminalOriginals(FrozenIntent intent, IReadOnlyList<MutationRecordedPublication> receipts)
+        => VerifyPublicationOriginals(intent, receipts, "Terminal evidence differs from its retained signed original.");
+
+    private void VerifyPublicationOriginals(FrozenIntent intent, IReadOnlyList<MutationRecordedPublication> receipts,
+        string mismatchMessage)
     {
         List<(SignedBlock Block, string Path)>? inventory = null;
         foreach (var receipt in receipts)
@@ -146,7 +153,7 @@ public sealed partial class LedgerInstance
             var original = ObserveMutationOriginal(frozen.BlockId, frozen.Body, binding, current,
                 () => AuthorizationReplay.Evaluate(KnownMutationHistory(current), binding));
             Errors.Require(receipt.Block == frozen.BlockId && original?.Block.Hash == receipt.Hash,
-                "REQUEST_HISTORY_INCOMPLETE", 4, "Authenticated publication receipt does not match its retained original.");
+                "REQUEST_HISTORY_INCOMPLETE", 4, mismatchMessage);
             if (mutationKnownHistory is not null && !ownerHistorySource) inventory = null;
         }
     }
