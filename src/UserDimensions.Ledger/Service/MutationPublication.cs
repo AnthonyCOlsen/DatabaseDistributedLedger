@@ -379,7 +379,10 @@ public sealed partial class LedgerInstance
         Errors.Require(!known.Any(b => b.Id == blockId), "ORIGINAL_REQUIRES_RECONCILIATION", 4,
             "Known history at another location already owns this event GUID.");
         var shared = AuthorizationReplay.Evaluate(known, binding);
-        var current = AuthorizationReplay.Evaluate(inventory.Select(x => x.Block), binding);
+        // Shared replay stays first. Reuse only this full-history result for identical
+        // owner-controlled inputs. Signing-position replay follows acceptance below.
+        var current = HasOwnerOnlyHistory && SameProjectionInputs(inventory, known)
+            ? shared : AuthorizationReplay.Evaluate(inventory.Select(x => x.Block), binding);
         Errors.Require(current.AuthorizedKeys.Contains(PublicKey) && shared.AuthorizedKeys.Contains(PublicKey), "NOT_AUTHORIZED", 4,
             "The original identity is not a canonical master in local and known shared history.");
         // Recheck the exact F/P/A before sampling signing UTC. The service owns

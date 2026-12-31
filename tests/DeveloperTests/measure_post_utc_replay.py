@@ -25,6 +25,7 @@ for old in ["known, binding", "inventory.Select(x => x.Block), binding",
 replace("long utc = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();",
         "long utc = SigningReplayProbe.FixedUtc ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();")
 replace("        var atPosition =", "        var measuredStart = System.Diagnostics.Stopwatch.GetTimestamp();\n        var atPosition =")
+replace("var current = HasOwnerOnlyHistory", "var current = !SigningReplayProbe.Reference && HasOwnerOnlyHistory")
 replace("var sharedAtPosition = (mutationKnownHistory", "var sharedAtPosition = !SigningReplayProbe.Reference && (mutationKnownHistory")
 replace("        Errors.Require(atPosition.", "        SigningReplayProbe.PostTicks = System.Diagnostics.Stopwatch.GetTimestamp() - measuredStart;\n        Errors.Require(atPosition.")
 probe = """

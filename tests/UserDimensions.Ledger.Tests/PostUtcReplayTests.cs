@@ -79,7 +79,7 @@ internal static partial class Tests
         catch(IOException e) when(ReferenceEquals(e,stop)) { }
         var elapsed=Stopwatch.GetElapsedTime(start).TotalMilliseconds;
         Console.WriteLine(FormattableString.Invariant($"POSTUTC owner={(peerExtra ? "shared-only-block" : "equal")} replay={SigningReplayProbe.Calls} post_us={SigningReplayProbe.PostTicks*1_000_000.0/Stopwatch.Frequency:F2} advance_ms={elapsed:F3}"));
-        Assert(SigningReplayProbe.Calls==(peerExtra ? 4 : 3) && SigningReplayProbe.PostTicks>=0);
+        Assert(SigningReplayProbe.Calls==(peerExtra ? 4 : 2) && SigningReplayProbe.PostTicks>=0);
     }
 
     [SupportedOSPlatform("windows")]
@@ -169,11 +169,11 @@ internal static partial class Tests
         switch (source)
         {
             case "local":
-                Pair("live-A", null, false, null, "PRE_SIGN", 4, 3);
-                Pair("live-B", null, false, null, "PRE_SIGN", 4, 3);
-                Pair("before-grant", 200, true, null, "AUTHORITY_UNRESOLVED:4", 4, 3);
-                Pair("after-grant", 200, false, grant.Hash, "PRE_SIGN", 4, 3);
-                Pair("prerequisite-first", 200, true, grant.Hash, "SIGNING_ORDER_BLOCKED:4", 2, 2);
+                Pair("live-A", null, false, null, "PRE_SIGN", 4, 2);
+                Pair("live-B", null, false, null, "PRE_SIGN", 4, 2);
+                Pair("before-grant", 200, true, null, "AUTHORITY_UNRESOLVED:4", 4, 2);
+                Pair("after-grant", 200, false, grant.Hash, "PRE_SIGN", 4, 2);
+                Pair("prerequisite-first", 200, true, grant.Hash, "SIGNING_ORDER_BLOCKED:4", 2, 1);
                 break;
             case "general-revoked":
                 Pair("tip-denial-first", null, false, genesis.Hash, "NOT_AUTHORIZED:4", 2, 2);
