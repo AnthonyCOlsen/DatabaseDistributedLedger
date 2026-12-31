@@ -846,15 +846,16 @@ internal sealed partial class MutationJournal : IDisposable
     // returned its durability acknowledgment. A candidate or block's mere presence
     // is insufficient. The service must independently match each asserted receipt
     // to the exact retained original while holding the same context ownership.
-    internal void ReconcilePublicationProgress(Guid request, Action<MutationRecordedPublication> verifyOriginal)
+    internal void ReconcilePublicationProgress(Guid request, Action<IReadOnlyList<MutationRecordedPublication>> verifyOriginals)
     {
         RequireExecutionAllowed(request);
-        ArgumentNullException.ThrowIfNull(verifyOriginal);
+        ArgumentNullException.ThrowIfNull(verifyOriginals);
         var read = Read(request);
         if (!read.HeadPresent) return;
-        foreach (var receipt in read.RecordedPublications) verifyOriginal(receipt);
+        if (read.RecordedPublications.Count != 0) verifyOriginals(read.RecordedPublications);
         if (read.Ahead is null) return;
-        verifyOriginal(read.Ahead);
+        // Never carry the recorded prefix's inventory into recovery of an ahead receipt.
+        verifyOriginals([read.Ahead]);
         var slot = Slot(request);
         var packet = ReadPacket(slot, request);
         var digest = SHA256.HashData(packet);

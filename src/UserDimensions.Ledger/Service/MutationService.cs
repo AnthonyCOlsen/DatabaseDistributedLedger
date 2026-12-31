@@ -1082,12 +1082,7 @@ internal sealed partial class MutationService : IDisposable
             SamePermission(stored.Registration, permission);
             var observed = ObserveCore(stored);
             if (observed.PublicationComplete || observed.Code == "OBSOLETE_NOT_PUBLISHED") return observed;
-            journal.ReconcilePublicationProgress(request, receipt => {
-                var frozen = stored.Intent.EventAt(receipt.Position);
-                var original = ledger.ObserveMutationOriginal(frozen.BlockId, frozen.Body);
-                Errors.Require(receipt.Block == frozen.BlockId && original?.Block.Hash == receipt.Hash,
-                    "REQUEST_HISTORY_INCOMPLETE", 4, "Authenticated publication receipt does not match its retained original.");
-            });
+            journal.ReconcilePublicationProgress(request, receipts => ledger.VerifyPublicationOriginals(stored.Intent, receipts));
             var acceptanceObservation=EventDiagnostics.Current?.Prepare("SERVICE_REQUEST_STATE",request:request,
                 recovery:ServiceLogRecovery.For("A",databaseTarget,stored.Intent));
             var acceptance = journal.ConfirmAcceptance(request);
