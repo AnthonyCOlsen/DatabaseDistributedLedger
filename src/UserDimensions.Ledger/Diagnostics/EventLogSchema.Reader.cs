@@ -42,8 +42,14 @@ internal static partial class EventLogSchema
 
     // A valid receipt describes the writer at one revision. It cannot qualify
     // a later operation, close a gap or establish persistence on its own.
-    internal static LineRead ReadDetachedHealth(ReadOnlySpan<byte> bytes)
+    internal readonly record struct HealthFields(Guid Writer,long Revision,long RetentionRevision,
+        long Readable,long Captured);
+
+    internal static LineRead ReadDetachedHealth(ReadOnlySpan<byte> bytes) => ReadDetachedHealth(bytes,out _);
+
+    internal static LineRead ReadDetachedHealth(ReadOnlySpan<byte> bytes,out HealthFields fields)
     {
+        fields=default;
         var original = bytes.ToArray();
         int? version = null;
         try
@@ -63,13 +69,15 @@ internal static partial class EventLogSchema
                 Decimal(h.GetProperty(field),nullable:false);
             Decimal(h.GetProperty("pending_count"));
             Decimal(h.GetProperty("oldest_retained_sequence"));
+            long Number(string field)=>long.Parse(Text(h,field),System.Globalization.CultureInfo.InvariantCulture);
+            long readable=Number("readable_through"), captured=Number("captured_through");
             if (Text(h,"revision")=="0" || Text(h,"oldest_retained_sequence")=="0" ||
-                long.Parse(Text(h,"readable_through"),System.Globalization.CultureInfo.InvariantCulture) >
-                long.Parse(Text(h,"captured_through"),System.Globalization.CultureInfo.InvariantCulture) ||
+                readable>captured ||
                 Text(h,"state")=="CLOSED" && Text(h,"pending_count")!="0" ||
                 Text(h,"state")=="UNAVAILABLE" && Text(h,"error_code")!="EVENT_LOG_PERSISTENCE_FAILED" ||
                 (Text(h,"state") is "HEALTHY" or "CLOSED") && Text(h,"error_code")!="")
                 throw new InvalidDataException();
+            fields=new(h.GetProperty("writer_id").GetGuid(),Number("revision"),Number("retention_revision"),readable,captured);
             return new(ReadStatus.ShapeOnly,original,version);
         }
         catch (Exception ex) when (ex is JsonException or InvalidDataException or InvalidOperationException

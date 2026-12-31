@@ -90,6 +90,8 @@ internal static class EventLogReaderTests
             Require(S.ReadDetachedHealth(JsonSerializer.SerializeToUtf8Bytes(malformed)).Status==State.Malformed);
         }
         Console.WriteLine("PASS v1/v2 health, unsupported preserved, inconsistent watermarks and extra fields refused");
+        PriorHealth(3);
+        PriorHealth(4);
         Restart(false);
         Restart(true);
         RecoverStaged(3);
@@ -124,6 +126,56 @@ internal static class EventLogReaderTests
             "LEDGER_SERVICE",null,assigned.Writer,"SERVICE");
         return Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(raw).Replace("PROCESS_START","PROCESS_ST\\u0041RT"));
     }
+
+    private static void PriorHealth(int version)
+    {
+        var root=Fresh();
+        var writer=Guid.NewGuid();
+        using var custody=new EventLogCustody(root,writer,eventVersion:version);
+        var path=Path.Combine(root,"health",writer.ToString("D")+".json");
+        custody.PublishHealth(root,"HEALTHY");
+        var original=File.ReadAllBytes(path);
+        var valid=JsonNode.Parse(original)!.AsObject();
+        Require(valid["revision"]!.GetValue<string>()=="1");
+
+        void Refuse(byte[] changed)
+        {
+            File.WriteAllBytes(path,changed);
+            try { custody.PublishHealth(root,"HEALTHY"); }
+            catch (EventLogFailure e) when (e.Token=="EVENT_LOG_UNAVAILABLE")
+            {
+                Require(File.ReadAllBytes(path).SequenceEqual(changed));
+                return;
+            }
+            throw new Exception("Conflicting health receipt overwritten");
+        }
+        void Conflict(string field,JsonNode value)
+        {
+            var changed=valid.DeepClone();
+            changed[field]=value;
+            var bytes=JsonSerializer.SerializeToUtf8Bytes(changed);
+            Require(S.ReadDetachedHealth(bytes).Status==State.ShapeOnly);
+            Refuse(bytes);
+        }
+        Refuse("{"u8.ToArray());
+        Conflict("writer_id",Guid.NewGuid().ToString("D"));
+        Conflict("schema_version",version==4 ? 1 : 2);
+        Conflict("revision","2");
+        Conflict("revision","3");
+        Conflict("retention_revision","1");
+        Conflict("captured_through","1");
+        var ahead=valid.DeepClone();
+        ahead["captured_through"]="1";
+        ahead["readable_through"]="1";
+        Refuse(JsonSerializer.SerializeToUtf8Bytes(ahead));
+
+        File.WriteAllBytes(path,original);
+        custody.PublishHealth(root,"HEALTHY");
+        valid["revision"]="2";
+        Require(JsonNode.DeepEquals(valid,JsonNode.Parse(File.ReadAllBytes(path))));
+        Console.WriteLine($"PASS prior health v{version} fresh read, refusal without overwrite, revision recovery");
+    }
+
 
     private static void Restart(bool interrupt)
     {
