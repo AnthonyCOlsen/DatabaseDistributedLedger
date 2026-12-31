@@ -1,6 +1,9 @@
 using System.Security.Cryptography;
 using UserDimensions.Ledger;
 
+#if UDDL_POST_UTC_PROBE
+if (args is ["--post-utc-replay"] && OperatingSystem.IsWindows()) { Tests.RunPostUtcComparison(); return Tests.Finish(); }
+#endif
 if (args is ["--windows-setup-evidence"]) return OperatingSystem.IsWindows() ? Tests.WindowsSetupEvidence() : 2;
 #if UDDL_WIN_REGISTERED_WAL
 if (OperatingSystem.IsWindows())
