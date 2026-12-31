@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 
 class CheckFailure(RuntimeError):
@@ -45,6 +46,7 @@ def main(mode, dll):
     p = subprocess.Popen([os.path.join(env["DOTNET_ROOT"], "dotnet") if mode == "fixture" else "dotnet", dll], env=env, stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     ordinal = 0
+    calls = []
 
     def send(message):
         p.stdin.write(json.dumps(dict(jsonrpc="2.0", **message)).encode() + b"\n")
@@ -62,8 +64,14 @@ def main(mode, dll):
     def query(sql, values=None, reject=False, extra=None):
         args = dict(sql=sql, parameters=[] if values is None else values)
         args.update(extra or {})
+        # Client round trip through JSON-RPC envelope validation, before printing.
+        started = time.monotonic_ns() if mode == "offline" else None
         answer = rpc("tools/call", dict(name="uddl_query", arguments=args))
+        elapsed = time.monotonic_ns() - started if started is not None else None
         text = response_text(answer, reject, ordinal)
+        if elapsed is not None:
+            outcome = text if answer.get("isError") else "SUCCESS"
+            calls.append(dict(request_id=ordinal, elapsed_ns=elapsed, outcome=outcome))
         return text if reject else json.loads(text)
 
     try:
@@ -119,6 +127,10 @@ def main(mode, dll):
         p.stdin.close()
         require(p.wait(timeout=15) == 0 and not p.stderr.read() and not p.stdout.read(),
                 "unexpected stream or shutdown")
+        if mode == "offline":
+            # Only validated tool replies. No agent measurements or retry attribution.
+            print(json.dumps(dict(scope="offline_stdio_client", tool_calls=len(calls),
+                                  calls=calls, tokens=None, retries=None)))
         print("PASS", mode, ordinal, "requests")
     finally:
         if p.poll() is None:
