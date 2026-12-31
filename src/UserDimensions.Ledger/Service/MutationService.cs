@@ -1005,10 +1005,25 @@ internal sealed partial class MutationService : IDisposable
             obsolete.Values.Select(item => (item.Position, item.Block)));
         bool complete = stored.AcceptanceConfirmed && stored.Ahead is null && confirmed.AllPublished;
         bool archived = false;
+        // Receipt order need not match event order. Store one-based journal ordinals
+        // (zero is absent). Defer duplicate failures until Visit reaches that event.
+        var ordinals = new int[stored.Intent.Count];
+        for (int n = 0; n < stored.RecordedPublications.Count; n++)
+        {
+            int position = stored.RecordedPublications[n].Position;
+            if ((uint)position < (uint)ordinals.Length)
+                ordinals[position] = ordinals[position] == 0 ? n + 1 : -1;
+        }
         retained.Visit(stored.Intent, (i, original) =>
         {
             var e = stored.Intent.EventAt(i);
-            var receipt = stored.RecordedPublications.SingleOrDefault(x => x.Position == i);
+            int ordinal = ordinals[i];
+            var receipt = ordinal switch
+            {
+                0 => null,
+                -1 => stored.RecordedPublications.SingleOrDefault(x => x.Position == i),
+                _ => stored.RecordedPublications[ordinal - 1]
+            };
             bool unsigned = obsolete.TryGetValue(i, out var obsoleteEvidence);
             Errors.Require(!unsigned || (original is null && receipt is null && stored.Ahead?.Position != i &&
                 history.ReadCandidate(e.BlockId, ledger.Limits) is null),
@@ -1016,7 +1031,7 @@ internal sealed partial class MutationService : IDisposable
             Errors.Require(original is null || original.Block.Compression == (e.Compress ? 1 : 0),
                 "REQUEST_CONFLICT", 4, "Retained original differs from the frozen representation option.");
             bool matching = receipt is not null && original is not null && receipt.Hash == original.Block.Hash;
-            bool proven = matching && stored.RecordedPublications.Take(stored.ConfirmedPublicationCount).Any(x => x.Position == i);
+            bool proven = matching && ordinal <= stored.ConfirmedPublicationCount;
             if (receipt is not null && !matching)
                 throw new LedgerException("REQUEST_HISTORY_INCOMPLETE", 4, "Recorded publication differs from authenticated retained history.");
             complete &= proven;

@@ -148,6 +148,10 @@ internal static partial class Tests
     public static void RunMutationObservationView()
     {
         Directory.CreateDirectory(Scratch);
+#if !UDDL_WIN_REGISTERED_WAL
+        if (OperatingSystem.IsWindows())
+            Check("receipt positions preserve confirmation, event order and first errors", ReceiptPositions);
+#endif
         if (OperatingSystem.IsWindows() || OperatingSystem.IsLinux())
             Check("recorded receipts share one inventory, ahead recovery verifies fresh originals", CheckReceiptObservation);
         Check("projection validates every shared observation, including matching originals", () =>
