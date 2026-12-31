@@ -132,6 +132,7 @@ internal static class DashboardJson
             json.WriteString("signedUtcMs", b.SignedUtcMs);
             json.WriteString("validatedUtcMs", b.ValidatedUtcMs);
             json.WriteString("durableUtcMs", b.DurableUtcMs);
+            if (b.Effect is not null) json.WriteString("effect", b.Effect);
             json.WriteEndObject();
         }
         json.WriteEndArray();

@@ -8,7 +8,11 @@ internal sealed record MutationRoutedStatus(MutationDatabaseTarget Target, Guid 
     bool Authorized, int RetainedCount, int PendingCount, int QuarantinedCount,
     long ProjectionDelaySeconds, long ObservedUtcMs, ProjectionReplayEntry? LatestReplay,
     ProjectionReplayEntry? SelectedReplay, Guid? LastCompletedGeneration, string? ReplayRecoveryCode,
-    ProjectionServiceStatus Projection);
+    ProjectionServiceStatus Projection)
+{
+    // Owner-local only. Never serialized to a management caller.
+    internal ProjectionEffects? Effects { get; init; }
+}
 
 internal sealed record ProjectionStatusCheckpoint(Guid Id, Guid Generation, string HistoryRevision, int AppliedEventCount);
 internal sealed record ProjectionStatusAge(long EvaluatedUtcMs, long CutoffUtcMs, long DelaySeconds, string HistoryRevision);
@@ -44,7 +48,7 @@ internal sealed partial class MutationService
                 recovery = e is LedgerException le ? le.Code : "REPLAY_RECOVERY_REQUIRED";
             }
             var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            var projection = CaptureProjectionStatus(config.ProjectionDelaySeconds, now, replay.Latest, recovery) with
+            var projection = CaptureProjectionStatus(config.ProjectionDelaySeconds, now, replay.Latest, recovery, out var effects) with
             {
                 PendingAuthorization = observed.Local.Blocks.Count(entry => entry.Block.LedgerId == databaseTarget.LedgerId &&
                     entry.Status == "pending" && entry.Reason == "PENDING_AUTHORITY")
@@ -53,13 +57,15 @@ internal sealed partial class MutationService
                 observed.Local.Blocks.Count,
                 observed.Local.Blocks.Count(x => x.Status == "pending"),
                 observed.Local.Blocks.Count(x => x.Status == "quarantined"),
-                config.ProjectionDelaySeconds, now, replay.Latest, replay.Selected, replay.LastCompletedGeneration, recovery, projection);
+                config.ProjectionDelaySeconds, now, replay.Latest, replay.Selected, replay.LastCompletedGeneration, recovery, projection) { Effects = effects };
         }
         finally { entered = false; }
     }
 
-    private ProjectionServiceStatus CaptureProjectionStatus(long delay, long now, ProjectionReplayEntry? latest, string? recovery)
+    private ProjectionServiceStatus CaptureProjectionStatus(long delay, long now, ProjectionReplayEntry? latest, string? recovery,
+        out ProjectionEffects? effects)
     {
+        effects = null;
         var (progress, ready) = reconstruction.Observe();
         var attempt = reconstruction.ObserveAttempt();
         if (recovery is not null)
@@ -73,7 +79,14 @@ internal sealed partial class MutationService
             try
             {
                 var active = RequireAdmittedProjection(progress, now, delay);
-                var age = ProjectionSchedule.Observe(active, progress, now, delay);
+                BlockWindow? window = null;
+                try { window = BlockSource?.Invoke()?.Capture(); }
+                catch (Exception) { /* Optional display observation cannot change status or trigger recovery. */ }
+                var ages = window?.Recent.Where(b => b.Kind < 0x20)
+                    .Select(b => (b.Id, b.Digest)).Distinct().ToDictionary(key => key, _ => false);
+                var age = ProjectionSchedule.Observe(active, progress, now, delay, ages);
+                if (window is not null && ages is { Count: > 0 })
+                    effects = ProjectionEffects.Capture(window, progress, ages);
                 return new("ready", null, "available", false,
                     new(progress.Checkpoint, progress.Generation, progress.HistoryDigest,
                         progress.VerifiedMaterializedCount(databaseTarget, active)),

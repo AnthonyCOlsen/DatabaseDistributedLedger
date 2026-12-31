@@ -179,6 +179,30 @@ assert.equal(observed.text('gate'),'Read gate unknown');
 assert.equal(observed.get('reads').hidden,true);
 assert(!observed.text('pending').includes('dependency 3'));
 
+// Block position stays fixed as evidence changes. A paused table must shed stale effects too.
+const effects = fixture();
+const effectFrame = (revision, effect, freshness = 'historical') => ({...ready,
+  sampleRevision:String(revision), freshness, activity:{...windowOf(0n,1),
+    recent:[effect ? {...block(1),effect} : block(1)]}});
+const effectCell = () => effects.get('blocks').children[0].children[5].textContent;
+assert(effects.send([effectFrame(1,'pending')]));
+effects.paint();
+effects.get('blocks').children[0].children[1].children[0].click();
+assert.equal(effectCell(),'Pending (at sample)');
+assert(effects.send([effectFrame(2,'applied')]));
+effects.paint();
+assert.equal(effectCell(),'Applied (at sample)');
+assert(effects.text('blockInfo').includes('Projection applied (at sample)'));
+effects.page.pauseScrolling(true);
+assert(effects.send([effectFrame(2,null,'invalidated')]));
+effects.paint();
+assert.equal(effectCell(),'Unknown');
+assert(effects.text('blockInfo').includes('Projection unknown'));
+assert(effects.send([effectFrame(3,'omitted')]));
+effects.paint();
+assert.equal(effectCell(),'Omitted (at sample)');
+effects.refuse([effectFrame(4,'applied','invalidated')]);
+
 const delayed = fixture();
 assert.equal(delayed.send([row(windowOf())]),true);
 assert.equal(delayed.send([row(null)]),true);

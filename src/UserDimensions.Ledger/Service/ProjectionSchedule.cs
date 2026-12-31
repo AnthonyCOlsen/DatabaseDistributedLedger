@@ -25,7 +25,8 @@ internal static class ProjectionSchedule
     // Exact previous originals keep their age eligibility but must still appear
     // in the current retained cohort.
     internal static Evaluation Observe(IReadOnlyList<SignedBlock> active,
-        ProjectionStagingWriter.VerifiedProgress previous, long nowUtcMs, long delaySeconds)
+        ProjectionStagingWriter.VerifiedProgress previous, long nowUtcMs, long delaySeconds,
+        Dictionary<(Guid, string), bool>? recentAgeHolds = null)
     {
         LedgerInstance.ValidateProjectionDelay(delaySeconds);
         var cutoff = checked(nowUtcMs - delaySeconds * 1000);
@@ -34,10 +35,16 @@ internal static class ProjectionSchedule
         foreach (var block in active)
         {
             if (block.Event is not { Kind: < 0x20 }) continue;
-            if (block.Timestamp <= cutoff || previous.Applied.GetValueOrDefault(block.Id) == block.Hash)
-                eligible.Add(KeyValuePair.Create(block.Id, block.Hash));
+            var digest = block.Hash;
+            if (block.Timestamp <= cutoff || previous.Applied.GetValueOrDefault(block.Id) == digest)
+                eligible.Add(KeyValuePair.Create(block.Id, digest));
             else
+            {
                 pending++;
+                // Annotate only the owner's existing bounded recent window.
+                if (recentAgeHolds?.ContainsKey((block.Id, digest)) == true)
+                    recentAgeHolds[(block.Id, digest)] = true;
+            }
         }
         var required = !eligible.Take(previous.Applied.Count).SequenceEqual(previous.Applied)
             ? Work.Reconstruct : eligible.Count > previous.Applied.Count ? Work.Append : Work.None;
