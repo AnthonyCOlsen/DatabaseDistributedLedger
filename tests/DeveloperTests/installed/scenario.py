@@ -671,7 +671,9 @@ def seed(client, target, publication):
     print("Signed schema baseline", schema_count, "events")
     if publication:
         print("PUBLICATION three inserts in one explicit COMMIT")
-    exchange(client, "insert", "inserted", end)
+    timed = publication and os.environ.get("UDDL_TEST_VISIBILITY") != "1"
+    exchange(client, "timed-insert" if timed else "insert", "inserted", end)
+    sample = line(client.stdout, end) if timed else None
     after = signed_history(target)
     effects = row_effects(before, after)
     original = projected(target, schema_count + len(effects), end)
@@ -712,7 +714,7 @@ def seed(client, target, publication):
         check(final["generation"] == original["generation"], "generation changed after UPDATE")
         exchange(client, "final", "parity", end)
         check(signed_history(target) == updated, "final reads changed signed history")
-        return effects
+        return effects, sample
     exchange(client, "read", "prepared", end)
     return original, after
 
@@ -1197,6 +1199,22 @@ def publication_test(target, service, effects):
     altered[str(uuid4())] = altered.pop(latest)
     check(not matched(altered), "accepted a substituted ACK ID")
     print("Substituted ACK ID rejected")
+    return request, attempt
+
+
+def report_commit_timing(sample, request, attempt):
+    # publication_test has already verified this signed request and its unique
+    # frozen attempt, including collective ACK coverage in both drained logs.
+    match = re.fullmatch(r"commit-timing ([0-9a-f]{32}) (-1|[0-9]{1,19}) (-1|[0-9]{1,19}) (-1|[0-9]{1,19})", sample)
+    check(match and UUID(hex=match[1]) == UUID(request), "timing record has wrong format or request")
+    begin, commit, returned = map(int, match.groups()[1:])
+    if -1 in (begin, commit, returned):
+        print("Native timing unavailable for request", request, "attempt", attempt)
+        return
+    check(begin <= commit <= returned, "unordered monotonic timing record")
+    print("Native timing", json.dumps(dict(request_id=request, attempt_id=attempt,
+          begin_ns=begin, commit_ns=commit, returned_ns=returned,
+          transaction_ns=returned-begin, commit_duration_ns=returned-commit)))
 
 
 def check_import(result, guid, block):
@@ -2604,8 +2622,13 @@ def main(mode):
     if mode == "publication":
         # ACK_SENT can be appended after the fork returns. Inspect both drained
         # writers, never compare clocks or assume delivery from a send alone.
-        verify_publication = visibility_receipts if os.environ.get("UDDL_TEST_VISIBILITY") == "1" else publication_test
-        verify_publication(target, Path(launch["service_eventlog"]), effects)
+        service = Path(launch["service_eventlog"])
+        if os.environ.get("UDDL_TEST_VISIBILITY") == "1":
+            visibility_receipts(target, service, effects)
+        else:
+            signed_effects, sample = effects
+            request, attempt = publication_test(target, service, signed_effects)
+            report_commit_timing(sample, request, attempt)
     if mode == "history":
         check(signed_history(target, replica=True) == effects, "signed history after host shutdown")
     if mode == "replay":
