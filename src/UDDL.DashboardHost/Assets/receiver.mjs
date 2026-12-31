@@ -244,9 +244,36 @@ export function receiver(doc, schedule, request, loadDetail = async () => null) 
         s.detail.length > 2100) return null;
     return s.detail;
   });
+  const displayedPath = get('registeredPath');
+  let copyAttempt = 0, copyTimer;
+  function clearCopyStatus() {
+    ++copyAttempt;
+    clearTimeout(copyTimer);
+    text('copyStatus', '');
+  }
+  get('copyPath').addEventListener('click', async () => {
+    const path = displayedPath.textContent;
+    if (!path || get('databaseLocation').hidden) return;
+    clearCopyStatus();
+    const attempt = copyAttempt;
+    let message;
+    try {
+      await doc.defaultView.navigator.clipboard.writeText(path);
+      message = 'Copied';
+    } catch {
+      message = 'Copy failed';
+    }
+    if (attempt !== copyAttempt) return;
+    text('copyStatus', message);
+    copyTimer = setTimeout(clearCopyStatus, 2500);
+  });
+
   function scope(row, path) {
     const location = row && typeof path === 'string' ? path : '';
-    text('registeredPath', location);
+    if (displayedPath.textContent !== location) {
+      clearCopyStatus();
+      displayedPath.textContent = location;
+    }
     get('databaseLocation').hidden = !location;
     for (const id of ['panes','recent','reads','blocksLink','projectionLink','readsLink'])
       get(id).hidden = !row;

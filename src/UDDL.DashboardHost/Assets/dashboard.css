@@ -20,6 +20,10 @@ main { margin: 1rem 4vw; grid-template-columns: 10rem minmax(0,1fr); }
 .pair { grid-template-columns: repeat(2,minmax(0,1fr)); }
 section { padding: .85rem 1rem; border: 1px solid #c8d7de; border-radius: .6rem; background: white; min-width: 0; }
 #databaseLocation { flex-basis: 100%; min-width: 0; color: #465e6d; }
+#databaseLocation:not([hidden]) { display: flex; align-items: center; gap: .4rem; }
+#databaseLocation > div { min-width: 0; }
+#copyPath { display: flex; flex: none; padding: .35rem; color: #00546a; cursor: pointer; }
+#copyPath:hover { background: #d9f4ed; }
 #registeredPath { margin-left: .4rem; color: #152f40; font-family: monospace; white-space: pre-wrap; }
 #reads { border-left: .3rem solid #587587; }
 small { margin-left: auto; font-weight: 500; color: #486473; }
