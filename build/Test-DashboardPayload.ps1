@@ -4,15 +4,46 @@ param([Parameter(Mandatory)][string]$Directory,
       [Parameter(Mandatory)][System.Collections.IDictionary]$Receipt)
 $ErrorActionPreference = 'Stop'
 if ($Receipt.rid -cne 'win-x64' -or $Receipt.version -cne '10.0.16') { throw 'Unsupported receipt' }
+$layout = @{}
+if ($Receipt.Contains('companions')) {
+    $layout = @{
+        embedded = @('uddl-embedded-read.exe','sqlite3.dll','UserDimensions.Ledger.dll','nethost.dll',
+            'BouncyCastle.Cryptography.dll','SharpCompress.dll','UserDimensions.Ledger.deps.json',
+            'UserDimensions.Ledger.runtimeconfig.json','LICENSE','THIRD_PARTY_NOTICES.txt')
+        telemetry = @('uddl_telemetry_sqlite3.dll')
+    }
+    if (!$Receipt.Contains('wal') -or $Receipt.companions -isnot [Collections.IDictionary] -or
+        $Receipt.companions.Count -ne ($layout.embedded.Count + $layout.telemetry.Count) -or
+        $Receipt.telemetry_source -cne 'cc0dd4aa2103947dfc019d8e8103c298906ccf36') { throw 'Invalid companion inventory' }
+}
 $files = @(Get-ChildItem -LiteralPath $Directory -Force)
-if ($files.Count -ne $Receipt.files.Count) { throw 'Inventory count' }
+if ($files.Count -ne ($Receipt.files.Count + $layout.Count)) { throw 'Inventory count' }
 foreach ($item in $files) {
-    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+    if ($item.PSIsContainer) {
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $layout.Keys -cnotcontains $item.Name) {
+            throw 'Unexpected payload directory'
+        }
+        $names = $layout[$item.Name]
+        $children = @(Get-ChildItem -LiteralPath $item.FullName -Force)
+        if ($children.Count -ne $names.Count) { throw 'Companion inventory count' }
+        foreach ($child in $children) {
+            $path = "$($item.Name)/$($child.Name)"
+            if ($child.PSIsContainer -or ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                $names -cnotcontains $child.Name -or $Receipt.companions[$path] -isnot [string] -or
+                (Get-FileHash -LiteralPath $child.FullName).Hash -cne $Receipt.companions[$path]) {
+                throw 'Companion mismatch'
+            }
+        }
+        $layout.Remove($item.Name)
+        continue
+    }
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
         !$Receipt.files.Contains($item.Name) -or
         (Get-FileHash -LiteralPath $item.FullName).Hash -cne $Receipt.files[$item.Name]) {
         throw 'Payload mismatch'
     }
 }
+if ($layout.Count) { throw 'Missing companion directory' }
 foreach ($name in 'UDDL.DashboardHost.exe','UDDL.DashboardHost.dll','UserDimensions.Ledger.dll',
     'hostfxr.dll','hostpolicy.dll','coreclr.dll','Microsoft.AspNetCore.Server.Kestrel.Core.dll',
     'Microsoft.AspNetCore.Server.Kestrel.Transport.Sockets.dll','LICENSE','THIRD_PARTY_NOTICES.txt') {
@@ -38,4 +69,6 @@ foreach ($framework in 'Microsoft.NETCore.App','Microsoft.AspNetCore.App') {
             $Receipt.files[$asset] -cne $Receipt.runtimeFiles[$asset])) { throw 'Runtime asset mismatch' }
     }
 }
-Write-Output "PASS self-contained win-x64 10.0.16 ($($files.Count) files)"
+$count = $Receipt.files.Count
+if ($Receipt.Contains('companions')) { $count += $Receipt.companions.Count }
+Write-Output "PASS self-contained win-x64 10.0.16 ($count files)"

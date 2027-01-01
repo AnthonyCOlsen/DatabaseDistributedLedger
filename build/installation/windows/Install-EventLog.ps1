@@ -249,14 +249,44 @@ if ($dashboard) {
         Require ($inventory.files.Contains($leaf)) 'Incomplete Dashboard deployment.'
     }
     Protected $hostDir $true
+    $layout = @{}
+    if ($inventory.Contains('companions')) {
+        $layout = @{
+            embedded = @('uddl-embedded-read.exe','sqlite3.dll','UserDimensions.Ledger.dll','nethost.dll',
+                'BouncyCastle.Cryptography.dll','SharpCompress.dll','UserDimensions.Ledger.deps.json',
+                'UserDimensions.Ledger.runtimeconfig.json','LICENSE','THIRD_PARTY_NOTICES.txt')
+            telemetry = @('uddl_telemetry_sqlite3.dll')
+        }
+        if (!$inventory.Contains('wal') -or $inventory.companions -isnot [Collections.IDictionary] -or
+            $inventory.companions.Count -ne ($layout.embedded.Count + $layout.telemetry.Count) -or
+            $inventory.telemetry_source -cne 'cc0dd4aa2103947dfc019d8e8103c298906ccf36') { throw 'Invalid companion inventory' }
+    }
     $items=@(Get-ChildItem -LiteralPath $hostDir -Force)
-    Require ($items.Count -eq $inventory.files.Count) 'Dashboard inventory count mismatch.'
+    Require ($items.Count -eq ($inventory.files.Count + $layout.Count)) 'Dashboard inventory count mismatch.'
     foreach ($item in $items) {
-        Require (!$item.PSIsContainer -and $inventory.files.Contains($item.Name)) 'Unexpected Dashboard file.'
+        if ($item.PSIsContainer) {
+            Require ($layout.Keys -ccontains $item.Name) 'Unexpected Dashboard directory.'
+            Protected $item.FullName $true
+            $null=[ReceiptNative]::Identity($item.FullName,$true)
+            $names=$layout[$item.Name]
+            $children=@(Get-ChildItem -LiteralPath $item.FullName -Force)
+            Require ($children.Count -eq $names.Count) 'Companion inventory count mismatch.'
+            foreach ($child in $children) {
+                Require (!$child.PSIsContainer -and $names -ccontains $child.Name) 'Unexpected Dashboard companion.'
+                Protected $child.FullName $false
+                $null=[ReceiptNative]::Identity($child.FullName,$false)
+                $pin=$inventory.companions["$($item.Name)/$($child.Name)"]
+                Require ($pin -is [string] -and (Get-FileHash -LiteralPath $child.FullName -Algorithm SHA256).Hash -ceq $pin) 'Dashboard companion mismatch.'
+            }
+            $layout.Remove($item.Name)
+            continue
+        }
+        Require ($inventory.files.Contains($item.Name)) 'Unexpected Dashboard file.'
         Protected $item.FullName $false
         $null=[ReceiptNative]::Identity($item.FullName,$false)
         Require ((Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash -ceq $inventory.files[$item.Name]) 'Dashboard payload mismatch.'
     }
+    Require ($layout.Count -eq 0) 'Missing Dashboard companion directory.'
 } else {
     Require (($argv.Count -eq 5 -and [IO.Path]::GetFileName($argv[0]) -ieq 'ledgerctl.exe') -or
         ($argv.Count -eq 6 -and [IO.Path]::GetFileName($argv[0]) -ieq 'dotnet.exe' -and [IO.Path]::GetFileName($argv[1]) -ieq 'ledgerctl.dll')) 'Unexpected service entry point.'

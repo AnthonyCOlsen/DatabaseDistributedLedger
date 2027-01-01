@@ -16,3 +16,11 @@ projector.lo: sqlite3.c
 
 sqlite3.projector.dll: projector.lo
 	$(LD) $(LDFLAGS) $(LTLINKOPTS) $(LTLIBPATHS) /DLL /DEF:projector.def /OUT:$@ projector.lo $(LTLIBS) $(TLIBS)
+
+# Build only from the Step 2 generated sqlite3.c, sqlite3.h and sqlite3.def in a
+# separate directory. No embedded flags reach the normal reader or projector.
+embedded.lo: pin.h
+	$(LTCOMPILE) $(CORE_COMPILE_OPTS) -DUDDL_MCP_EMBEDDED_READER=1 -FIpin.h -c sqlite3.c
+
+embedded-reader: embedded.lo
+	$(LD) $(LDFLAGS) $(LTLINKOPTS) $(LTLIBPATHS) /DLL /DEF:sqlite3.def /OUT:sqlite3.dll embedded.lo $(LTLIBS) $(TLIBS)
