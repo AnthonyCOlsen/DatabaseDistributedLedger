@@ -6,6 +6,9 @@ namespace UserDimensions.Ledger;
 internal sealed record DashboardBootstrap(Func<IDashboardActivation, Func<bool>, int, IDashboardModule> Factory,
     TimeSpan Budget, DashboardLaunch? Control, DashboardSettings? Settings)
 {
+    internal OptionalListeners? Listeners { get; init; }
+    internal Telemetry.DashboardReports? Reports { get; init; }
+    internal TimeSpan StopBudget => Listeners == null ? Budget : TimeSpan.FromSeconds(5);
     internal DashboardBootstrap(Func<IDashboardActivation, Func<bool>, IDashboardModule> factory,
         TimeSpan budget, DashboardLaunch? control = null)
         : this((activation, ready, _) => factory(activation, ready), budget, control, null) { }
@@ -25,10 +28,19 @@ internal sealed class DashboardServiceOwner
     private Task<bool> control = Task.FromResult(true);
     internal DashboardCoordinator Coordinator { get; }
 
-    private DashboardServiceOwner(MutationHost host, DashboardBootstrap bootstrap)
+    private readonly OptionalComponents? components;
+    private DashboardServiceOwner(MutationHost host, DashboardBootstrap bootstrap,
+        string? registryPath, Guid registryId)
     {
-        Coordinator = new(host, bootstrap);
-        budget = bootstrap.Budget;
+        if (bootstrap.Listeners is { } listeners && registryPath != null)
+        {
+            // Same protected installation root as ServiceEventLog. The registry
+            // identity survives restarts and is never interpreted as an agent ID.
+            var root = Path.GetDirectoryName(Paths.Absolute(registryPath))!;
+            components = new(host, listeners, registryPath, new(AppContext.BaseDirectory, root, registryId));
+        }
+        Coordinator = new(host, bootstrap with { Reports = components?.Reports });
+        budget = bootstrap.StopBudget;
         shutdown = new(ShutdownAsync);
     }
 
@@ -36,8 +48,9 @@ internal sealed class DashboardServiceOwner
     {
         var stopping = Coordinator.ShutdownAsync();
         var cancel = controlStop.CancelAsync();
-        await cancel.ConfigureAwait(false);
-        return await stopping.ConfigureAwait(false);
+        var others = components?.ShutdownAsync() ?? Task.FromResult(true);
+        await Task.WhenAll(cancel, stopping, others).ConfigureAwait(false);
+        return others.Result ? stopping.Result : DashboardCoordinator.Result.Incomplete;
     }
 
     // Called on the owning service thread while it holds the service namespace.
@@ -83,7 +96,8 @@ internal sealed class DashboardServiceOwner
     {
         var management = new DashboardManagement(Coordinator);
         // Reserve startup before accepting changes. Status does not wait on file IO.
-        var startup = management.InitializeAsync(controlStop.Token);
+        var startup = Task.WhenAll(management.InitializeAsync(controlStop.Token),
+            components?.InitializeAsync(controlStop.Token) ?? Task.CompletedTask);
         int lost = 0;
         void Lost()
         {
@@ -93,7 +107,7 @@ internal sealed class DashboardServiceOwner
         try
         {
             return await DashboardTransport.RunAsync(listener, management.DispatchAsync,
-                controlStop.Token, Lost).ConfigureAwait(false);
+                controlStop.Token, Lost, components == null ? null : components.DispatchAsync).ConfigureAwait(false);
         }
         finally
         {
@@ -112,9 +126,10 @@ internal sealed class DashboardServiceOwner
     // release. No Dashboard activation or module work on the startup path.
     internal static void Serve(MutationHost host, DashboardBootstrap bootstrap,
         CancellationToken stop, TextWriter diagnostics, Action<DashboardServiceOwner> endpoint,
-        DashboardEndpoint? address = null, Func<DashboardEndpoint, DashboardTransport.IListener>? bind = null)
+        DashboardEndpoint? address = null, Func<DashboardEndpoint, DashboardTransport.IListener>? bind = null,
+        string? registryPath = null, Guid registryId = default)
     {
-        var owner = new DashboardServiceOwner(host, bootstrap);
+        var owner = new DashboardServiceOwner(host, bootstrap, registryPath, registryId);
         using var registration = stop.UnsafeRegister(static value =>
             ((DashboardServiceOwner)value!).SignalShutdown(), owner);
         if (bootstrap.Control != null) owner.Open(address, diagnostics, bind ?? DashboardTransport.Bind);
@@ -124,12 +139,15 @@ internal sealed class DashboardServiceOwner
             // Windows dispatch treats cancellation as success. Do not let
             // that path hide an unresolved optional owner.
             if (!owner.Join(diagnostics) && error is OperationCanceledException)
-                throw new InvalidOperationException("Dashboard cleanup incomplete.", error);
+                throw new InvalidOperationException(owner.CleanupFailure, error);
             throw;
         }
         if (!owner.Join(diagnostics))
-            throw new InvalidOperationException("Dashboard cleanup incomplete.");
+            throw new InvalidOperationException(owner.CleanupFailure);
     }
+
+    private string CleanupFailure => components == null ? "Dashboard cleanup incomplete." :
+        "Optional host cleanup incomplete.";
 
     private async Task<bool> FinishAsync()
     {
@@ -152,7 +170,7 @@ internal sealed class DashboardServiceOwner
             if (FinishAsync().WaitAsync(budget).GetAwaiter().GetResult()) return true;
         }
         catch (Exception) { /* No module exception details in service output. */ }
-        try { diagnostics.WriteLine("Dashboard cleanup incomplete."); }
+        try { diagnostics.WriteLine(CleanupFailure); }
         catch (Exception) { /* Preserve the endpoint failure even if reporting fails. */ }
         return false;
     }

@@ -1,5 +1,7 @@
 using System.Collections.Immutable;
 using System.Globalization;
+using System.Text.Json;
+using UserDimensions.Ledger.Telemetry;
 
 namespace UserDimensions.Ledger;
 
@@ -15,6 +17,14 @@ public interface IDashboardReader
 {
     // Null requires refresh. An observed empty catalog has zero rows.
     DashboardDisplay? Capture();
+    IDashboardTelemetryView? WatchTelemetry(string? selection = null, Guid? agent = null,
+        int windowMinutes = 60) => null;
+}
+
+public interface IDashboardTelemetryView : IDisposable
+{
+    // Snapshot only. Null while waiting for the first sample or after revocation.
+    JsonElement? Capture();
 }
 
 // Membership and sample revisions are not delivery cursors.
@@ -50,11 +60,61 @@ public sealed record DashboardProjection(string State, string? GateReason, strin
 public enum DashboardFreshness { Unknown, Historical, Invalidated }
 
 // One reader per attachment. Never retarget a previously borrowed reader.
-internal sealed class DashboardReader(IDashboardObservations source) : IDashboardReader
+internal sealed class DashboardReader(IDashboardObservations source, DashboardReports? reports = null) : IDashboardReader
 {
     private IDashboardObservations? current = source;
 
-    internal void Revoke() => Interlocked.Exchange(ref current, null);
+    private readonly HashSet<Report> views = [];
+
+    internal void Revoke()
+    {
+        Interlocked.Exchange(ref current, null);
+        lock (views)
+        {
+            foreach (var view in views) view.Release();
+            views.Clear();
+        }
+    }
+
+    private sealed class Report(DashboardReader reader, DashboardReports.View view) : IDashboardTelemetryView
+    {
+        internal void Release() => view.Dispose();
+        public void Dispose()
+        {
+            lock (reader.views) if (reader.views.Remove(this)) Release();
+        }
+
+        public JsonElement? Capture()
+        {
+            if (view.Capture() is not { } sample) return null;
+            var result = JsonSerializer.SerializeToElement(sample, McpCalls.Json);
+            return Volatile.Read(ref reader.current) != null && view.Capture() != null ? result : null;
+        }
+    }
+
+    public IDashboardTelemetryView? WatchTelemetry(string? selection = null, Guid? agent = null,
+        int windowMinutes = 60)
+    {
+        if (reports == null || windowMinutes is < 1 or > 60) return null;
+        RegistrationSelection? target = null;
+        if (selection != null)
+        {
+            var provider = Volatile.Read(ref current);
+            if (provider?.Capture() is not { } snapshot) return null;
+            foreach (var row in snapshot.Rows)
+                if (Key(row.Selection) == selection) { target = row.Selection; break; }
+            if (target == null) return null;
+        }
+        lock (views)
+        {
+            if (current == null) return null;
+            var view = new Report(this, reports.Watch(new(windowMinutes, target, agent)));
+            views.Add(view);
+            return view;
+        }
+    }
+
+    private static string Key(RegistrationSelection id) => $"{id.HostRun:N}/{id.Feed:N}/{Number(id.Ordinal)}";
 
     public DashboardDisplay? Capture()
     {
@@ -107,7 +167,7 @@ internal sealed class DashboardReader(IDashboardObservations source) : IDashboar
                     window.Seconds.Select(Number).ToImmutableArray());
             }
             var ordinal = Number(id.Ordinal);
-            rows.Add(new DashboardDisplayRow($"{id.HostRun:N}/{id.Feed:N}/{ordinal}", row.Label ?? $"Registration {ordinal}", history)
+            rows.Add(new DashboardDisplayRow(Key(id), row.Label ?? $"Registration {ordinal}", history)
                 { Activity = activity, RegisteredPath = row.RegisteredPath });
         }
         var result = new DashboardDisplay(snapshot.HostRun, snapshot.Feed,

@@ -6,7 +6,7 @@ namespace UserDimensions.Ledger;
 // Admission transfers exclusive ownership of an already connected stream.
 // On refusal the acceptor still owns it and must retire it before accepting again.
 internal sealed class DashboardConnections(Func<Verb, CancellationToken, Task<Reply>> dispatch,
-    Action? signalFailure = null)
+    Action? signalFailure = null, OptionalDispatch? optional = null)
 {
     internal const int Limit = 8;
     private readonly object gate = new();
@@ -43,7 +43,7 @@ internal sealed class DashboardConnections(Func<Verb, CancellationToken, Task<Re
         var exchange = new DashboardControlStream(stream);
         try
         {
-            try { await exchange.ServeAsync(dispatch, stop.Token).ConfigureAwait(false); }
+            try { await exchange.ServeAsync(dispatch, stop.Token, optional).ConfigureAwait(false); }
             catch (Exception) { Fence(); }
             // Observe drain before invoking even a synchronously blocking disposal.
             // Each fault closes admission independently. Both retain this slot.

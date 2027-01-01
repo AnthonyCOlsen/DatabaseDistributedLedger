@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <ProjectReference Include="../../src/UDDL.DashboardHost/UDDL.DashboardHost.csproj" />
+    <ProjectReference Include="../UserDimensions.Ledger.Tests/UserDimensions.Ledger.Tests.csproj" />
+    <Compile Include="../../src/UDDL.DashboardHost/Telemetry/TraceApplication.cs" Link="TraceApplication.cs" />
+  </ItemGroup>
+</Project>

@@ -16,14 +16,14 @@
     <div><dt>Registrations</dt><dd id="count">Unknown</dd></div>
     <div><dt>Retained block copies</dt><dd>Unavailable</dd></div>
     <div><dt>Live peers</dt><dd>Unavailable</dd></div>
-    <div><dt>MCP calls / hour</dt><dd>Unavailable</dd></div>
+    <div><dt>MCP queries · last hour</dt><dd id="queryCount">Unavailable</dd></div>
   </dl>
 </header>
 <main>
   <nav aria-label="Overview sections">
     <a href="#scope">Overview</a><a href="#database">Databases</a>
     <a hidden id="blocksLink" href="#recent">Blocks</a><a hidden id="projectionLink" href="#projection">Projection</a>
-    <a hidden id="readsLink" href="#reads">Read gate</a><a href="#availability">Diagnostics</a>
+    <a hidden id="readsLink" href="#reads">Read gate</a><a href="#reports">Telemetry</a><a href="#availability">Diagnostics</a>
   </nav>
   <div class="workspace">
     <section id="scope" tabindex="-1" aria-label="Selected scope">
@@ -81,6 +81,28 @@
     </section>
     <section hidden id="reads" class="bar"><h2 id="gate">Read gate unknown</h2>
       <span id="progress">Generation, checkpoint and last apply time unavailable</span></section>
+    <section id="reports">
+      <h2>Telemetry <small>Last 60 minutes · Historical</small></h2>
+      <div class="pair">
+        <div>
+          <h3>Machine</h3>
+          <p id="machineWindow">Unavailable</p>
+          <dl class="rates">
+            <div><dt>Server queries</dt><dd id="machineQueries">Unavailable</dd></div>
+            <div><dt>Agent responses</dt><dd id="machineResponses">Unavailable</dd></div>
+            <div><dt>Separate turn totals</dt><dd id="machineTurns">Unavailable</dd></div>
+          </dl>
+        </div>
+        <div id="registrationReport" hidden>
+          <h3>Selected registration</h3>
+          <p id="selectedWindow"></p>
+          <dl class="rates">
+            <div><dt>Server queries</dt><dd id="selectedQueries"></dd></div>
+            <div><dt>Linked responses only</dt><dd id="selectedResponses"></dd></div>
+          </dl>
+        </div>
+      </div>
+    </section>
     <section id="availability">
       <h2>Diagnostics <small>Service state unknown</small></h2>
       <dl>
@@ -88,8 +110,6 @@
         <div><dt>Delivery sequence</dt><dd id="sequence">Unknown</dd></div>
         <div><dt>Peer discovery</dt><dd>Unavailable</dd></div>
         <div><dt>Network transfers</dt><dd>Unavailable</dd></div>
-        <div><dt>MCP activity</dt><dd>Unavailable</dd></div>
-        <div><dt>AI telemetry</dt><dd id="telemetry">Unavailable</dd></div>
       </dl>
     </section>
   </div>

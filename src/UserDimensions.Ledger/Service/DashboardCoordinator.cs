@@ -168,7 +168,7 @@ internal sealed class DashboardCoordinator
             s = current;
             RequestStop(s);
         }
-        try { return await s.Completion.WaitAsync(budget, cancellation).ConfigureAwait(false); }
+        try { return await s.Completion.WaitAsync(bootstrap.StopBudget, cancellation).ConfigureAwait(false); }
         catch (Exception e) when (e is TimeoutException or OperationCanceledException)
         {
             lock (gate)
@@ -192,7 +192,7 @@ internal sealed class DashboardCoordinator
     // module cancellation, so its completion includes all registered callbacks.
     private async Task CancelAtDeadlineAsync(CancellationToken finished, CancellationTokenSource stop)
     {
-        try { await delay(budget, finished).ConfigureAwait(false); }
+        try { await delay(bootstrap.StopBudget, finished).ConfigureAwait(false); }
         catch (OperationCanceledException) when (finished.IsCancellationRequested) { return; }
         await stop.CancelAsync().ConfigureAwait(false);
     }
@@ -232,7 +232,7 @@ internal sealed class DashboardCoordinator
             if (attachment is null) outcome = new(Result.Unavailable, s.Id);
             else
             {
-                var reader = new DashboardReader(attachment.Reader);
+                var reader = new DashboardReader(attachment.Reader, bootstrap.Reports);
                 lock (gate)
                 {
                     s.Startup.Token.ThrowIfCancellationRequested();

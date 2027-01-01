@@ -164,6 +164,13 @@ internal sealed class DashboardRoutes
                 frame.Snapshot.Length > 524288 - buffer.Length) throw new InvalidOperationException();
             // Keep the shared rows untouched. Finish this viewer's snapshot in the
             // suffix so long paths don't consume the fixed envelope/header buffer.
+            // Reports have their own as-of time, outside the live snapshot.
+            // Use spare envelope space only. An absent report clears the panel.
+            if (frame.Telemetry?.Capture() is { } reports && length + reports.Length + suffix.Length <= buffer.Length)
+            {
+                reports[0] = (byte)',';
+                suffix = [.. reports.AsSpan(0, reports.Length - 1), .. suffix];
+            }
             var snapshot = frame.Snapshot;
             if (frame.RegisteredPath is { } path)
             {

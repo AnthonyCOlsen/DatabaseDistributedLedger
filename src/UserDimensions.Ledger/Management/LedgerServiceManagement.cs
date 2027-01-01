@@ -14,7 +14,8 @@ public static class LedgerServiceManagement
     // Only the optional executable supplies a factory. No web module is
     // constructed until a validated control request selects delivery.
     public static int RunDashboardHost(string[] args, TextWriter stdout, TextWriter stderr,
-        CancellationToken stop, Func<IDashboardActivation, Func<bool>, int, IDashboardModule> factory)
+        CancellationToken stop, Func<IDashboardActivation, Func<bool>, int, IDashboardModule> factory,
+        OptionalListeners? listeners = null)
     {
         ArgumentNullException.ThrowIfNull(factory);
         var selected = HostArguments(args);
@@ -23,7 +24,7 @@ public static class LedgerServiceManagement
             stderr.WriteLine("Expected service run|dispatch --registry ABS.");
             return 2;
         }
-        return RunCore(selected, stdout, stderr, stop, factory);
+        return RunCore(selected, stdout, stderr, stop, factory, listeners);
     }
 
     // Reconstruct the two permitted forms. Never forward a caller-owned
@@ -35,15 +36,17 @@ public static class LedgerServiceManagement
         _ => null
     };
 
-    // Two four-second lifecycle phases leave margin inside ten-second dispatch.
+    // A five-second stop and four-second start leave margin inside ten-second dispatch.
     internal static DashboardBootstrap? Capability(
-        Func<IDashboardActivation, Func<bool>, int, IDashboardModule>? factory, DashboardLaunch launch, string registryPath) =>
-        factory == null ? null : new(factory, TimeSpan.FromSeconds(4), launch, new DashboardSettings(registryPath));
+        Func<IDashboardActivation, Func<bool>, int, IDashboardModule>? factory, DashboardLaunch launch, string registryPath,
+        OptionalListeners? listeners = null) =>
+        factory == null ? null : new(factory, TimeSpan.FromSeconds(4), launch, new DashboardSettings(registryPath))
+            { Listeners = listeners };
 
     private static int RunCore(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken stop,
-        Func<IDashboardActivation, Func<bool>, int, IDashboardModule>? factory)
+        Func<IDashboardActivation, Func<bool>, int, IDashboardModule>? factory, OptionalListeners? listeners = null)
     {
-        if (args is ["service", "dashboard", ..])
+        if (args is ["service", "dashboard" or "mcp" or "telemetry", ..])
         {
             try { return DashboardCommand.RunAsync(args, stdout, stop, DashboardLaunch.Normal).GetAwaiter().GetResult(); }
             catch (Exception) { return 6; } // Never append a second receipt after an output failure.
@@ -115,14 +118,14 @@ public static class LedgerServiceManagement
 #else
                 var endpoint = LinuxMutationEndpoint.Installed();
                 var linux = factory == null ? null : Capability(factory,
-                    DashboardLaunch.LinuxNormal(endpoint.SocketPath, endpoint.HostLockPath), args[3]);
+                    DashboardLaunch.LinuxNormal(endpoint.SocketPath, endpoint.HostLockPath), args[3], listeners);
                 RunLinux(args[3], endpoint, stdout, stderr, stop, linux);
 #endif
                 return 0;
             }
             if (!OperatingSystem.IsWindows())
                 throw new LedgerException("UNSUPPORTED_PLATFORM", 4, "The local service adapter currently requires Windows.");
-            var windows = factory == null ? null : Capability(factory, DashboardLaunch.Normal(), args[3]);
+            var windows = factory == null ? null : Capability(factory, DashboardLaunch.Normal(), args[3], listeners);
             if (args[1] is "dispatch" or "dispatch-provision")
                 return WindowsLedgerService.Dispatch(args[3], stdout, stderr, stop, args[1] == "dispatch-provision", windows);
             RunWindows(args[3], stdout, stderr, stop, dashboard: windows);
@@ -214,7 +217,8 @@ public static class LedgerServiceManagement
             else
                 DashboardServiceOwner.Serve(host, dashboard, stop, stderr, scope =>
                     LinuxMutationEndpoint.Run(listener, host, stop, scope.SignalShutdown).GetAwaiter().GetResult(),
-                    dashboard.Control?.ForLinux(endpoint.SocketPath, endpoint.HostLockPath));
+                    dashboard.Control?.ForLinux(endpoint.SocketPath, endpoint.HostLockPath),
+                    registryPath: registryPath, registryId: registry.Id);
         }
         eventLog?.Emit("COMPONENT_STOPPED",new{reason="CLEAN_SHUTDOWN"});
         stdout.WriteLine(JsonSerializer.Serialize(new { ok = true, operation = "service.stopped", registry_id = registry.Id }));
@@ -293,7 +297,8 @@ public static class LedgerServiceManagement
             else
                 DashboardServiceOwner.Serve(host, dashboard, stop, stderr, scope =>
                     server.Run(listener, stop, listening, scope.SignalShutdown).GetAwaiter().GetResult(),
-                    dashboard.Control?.ForWindows(registry.Id, registry.Disposable?.Id));
+                    dashboard.Control?.ForWindows(registry.Id, registry.Disposable?.Id),
+                    registryPath: registryPath, registryId: registry.Id);
         }
         // This terminal receipt follows pipe drain, context disposal and release
         // of the machine owner. A cleanup failure cannot announce a clean stop.

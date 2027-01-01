@@ -9,21 +9,7 @@ try
     {
         Name = "uddl_query",
         Description = "Run one read-only query on the configured UDDL database. Bind ? slots in order. INTEGER uses signed decimal strings, BLOB uses base64, REAL uses JSON numbers. Returns ordered columns and positional typed cells.",
-        InputSchema = JsonSerializer.Deserialize<JsonElement>("""
-        {
-          "type":"object","additionalProperties":false,"required":["sql","parameters"],
-          "properties":{
-            "sql":{"type":"string","maxLength":8192},
-            "parameters":{"type":"array","maxItems":32,"items":{"oneOf":[
-              {"type":"null"},
-              {"type":"object","additionalProperties":false,"required":["type","value"],
-               "properties":{"type":{"enum":["INTEGER","TEXT","BLOB"]},"value":{"type":"string","maxLength":8192}}},
-              {"type":"object","additionalProperties":false,"required":["type","value"],
-               "properties":{"type":{"const":"REAL"},"value":{"type":"number"}}}
-            ]}}
-          }
-        }
-        """)
+        InputSchema = Query.Schema
     };
     using var single = new SemaphoreSlim(1);
     var options = new McpServerOptions
