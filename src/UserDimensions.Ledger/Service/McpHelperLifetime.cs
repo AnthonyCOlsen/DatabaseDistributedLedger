@@ -66,6 +66,8 @@ internal sealed partial class MutationHost
                 if (!await execute(read.Grant, lifetime.Token).ConfigureAwait(false)) return false;
                 committed = await CompletePinned(lifetime, read, child.Measured, child.Acknowledge).ConfigureAwait(false);
             }
+            // A canceled launch without a confirmed outcome still owns its slot.
+            catch (OperationCanceledException error) when (!launchKnown) { throw new McpCleanupFailure(error); }
             catch (McpCleanupFailure) { cleanupFailed = true; throw; }
             finally
             {
@@ -73,7 +75,9 @@ internal sealed partial class MutationHost
                 var drained = read?.DrainAsync() ?? Task.CompletedTask;
                 var exit = child == null ? Task.FromResult(Retirement.Aborted) :
                     Task.Run(child.RetireAndConfirm);
-                await Task.WhenAll(stopped, drained, exit).ConfigureAwait(false);
+                // Retirement has its own deadline, independent of caller cancellation.
+                try { await Task.WhenAll(stopped, drained, exit).ConfigureAwait(false); }
+                catch (OperationCanceledException error) { throw new McpCleanupFailure(error); }
                 outcome = exit.Result;
                 if (!Enum.IsDefined(outcome) || outcome == Retirement.Unknown) throw new InvalidOperationException("Helper cleanup unconfirmed.");
                 if (launchKnown && !cleanupFailed) lock (host.gate) host.helperSlots.Remove(target.DatabasePath);
