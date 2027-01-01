@@ -294,7 +294,47 @@ export function receiver(doc, schedule, request, loadDetail = async () => null) 
         (p.checkpoint ?? unknown) + ' \u00b7 Last apply time unavailable'
       : 'Generation, checkpoint and last apply time unavailable');
   }
+  // A bounded historical report rides on this subscription only. The server
+  // supplies both scopes independently. Never derive a registration's usage
+  // from the machine total, or add cached input or turn totals twice.
+  function reports(data, hasSelection = false) {
+    const count = n => Number.isSafeInteger(n) && n >= 0 ? String(n) : 'Unknown';
+    const time = n => Number.isSafeInteger(n) ? utc(n) : 'Unknown';
+    const coverage = c => (c?.state ?? 'Unavailable') + (c?.partial ? ' · partial' : '') +
+      ' · known drops ' + count(c?.known_drops);
+    const calls = r => Object.entries(r?.query_outcomes ?? {});
+    const total = entries => entries.length ? count(entries.reduce((sum,[,n]) => sum + n, 0)) : 'Unknown';
+    function show(prefix, r) {
+      const entries = calls(r);
+      const ms = r?.query_duration_ms;
+      const duration = Number.isFinite(ms) ? ms.toLocaleString('en-US') + ' ms total' : 'Duration unknown';
+      text(prefix + 'Window', r ? time(r.from_utc_ms) + ' to ' + time(r.to_utc_ms) +
+        ' · As of ' + time(r.as_of_utc_ms) : 'Unavailable');
+      text(prefix + 'Queries', r ? [total(entries) + ' calls', duration,
+        ...entries.map(([name,n]) => count(n) + ' ' + name.replaceAll('_',' ')),
+        coverage(r.query)].join(' · ') : 'Unavailable');
+      function usage(n, u) {
+        if (!r) return 'Unavailable';
+        return count(n) + ' · ' + count(u?.total) + ' tokens · ' + count(u?.input) +
+          ' input (including ' + count(u?.cached_input) + ' cached) · ' + count(u?.output) +
+          ' output · ' + count(u?.retries) + ' retries · ' + coverage(r.agent);
+      }
+      text(prefix + 'Responses', usage(r?.response_count, r?.response_usage));
+      if (prefix === 'machine') text('machineTurns', usage(r?.turn_count, r?.turn_usage));
+    }
+    const machine = data?.machine;
+    const entries = calls(machine);
+    text('queryCount', entries.length ? total(entries) +
+      (machine.query?.partial ? ' · partial' : '') +
+      (machine.query?.state === 'stale' ? ' · stale' : '') : machine?.query?.state === 'available'
+      ? 'Unknown' : (machine?.query?.state ?? 'Unavailable'));
+    show('machine', machine);
+    get('registrationReport').hidden = !hasSelection;
+    show('selected', hasSelection ? data?.selected : null);
+  }
+
   function invalidate(gap) {
+    reports();
     scope(null);
     incomplete ||= gap;
     epoch = {};
@@ -359,14 +399,14 @@ export function receiver(doc, schedule, request, loadDetail = async () => null) 
         floor = {origin, seq};
         last = {raw, seq, gap:frame.historyGap, sourceGap:s.historyGap};
         incomplete ||= frame.historyGap;
-        pending = {ticket,s};
+        pending = {ticket,s,telemetry:frame.telemetry};
         if (!scheduled) {
           scheduled = true;
           schedule(() => {
             scheduled = false;
             const next = pending;
             pending = null;
-            if (next && next.ticket === active) paint(next.s);
+            if (next && next.ticket === active) paint(next.s, next.telemetry);
           });
         }
         return true;
@@ -391,7 +431,7 @@ export function receiver(doc, schedule, request, loadDetail = async () => null) 
     selected = null;
     choices(['Choose a registration'],0);
   }
-  function paint(s) {
+  function paint(s, telemetry) {
     const changed = shown.length !== s.rows.length ||
       shown.some((r,i) => r.key !== s.rows[i].key || r.label !== s.rows[i].label);
     shown = s.rows;
@@ -407,6 +447,7 @@ export function receiver(doc, schedule, request, loadDetail = async () => null) 
     const row = shown[index];
     scope(row, s.registeredPath);
     const stale = row?.freshness === 'invalidated';
+    reports(telemetry, !!row && !stale);
     text('count',String(shown.length));
     text('revision', row?.sampleRevision ?? 'Unknown');
     text('membershipRevision', s.membershipRevision);

@@ -15,6 +15,7 @@ Console.CancelKeyPress += cancel;
 try
 {
     return LedgerServiceManagement.RunDashboardHost(args, Console.Out, Console.Error, stop.Token,
-        static (activation, ready, port) => DashboardWeb.Factory(port)(activation, ready));
+        static (activation, ready, port) => DashboardWeb.Factory(port)(activation, ready),
+        new OptionalListeners(static () => new McpListener(), static () => new TraceListener()));
 }
 finally { Console.CancelKeyPress -= cancel; }

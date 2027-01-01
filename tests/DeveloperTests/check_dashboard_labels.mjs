@@ -27,11 +27,11 @@ function stream(key,bind,id) {
   const subscription=uuid(id);
   const channel=bind({activation,hostRun,feed,subscription});
   let baseline=true;
-  return (sequence,rows,registeredPath)=>{
+  return (sequence,rows,registeredPath,telemetry)=>{
     const snapshot={activation,hostRun,feed,sequence,historyGap:false,membershipRevision:sequence,
       membershipObservedAt:'2026-12-28T00:00:00+00:00',rows,registeredPath};
     const accepted=channel.receive(JSON.stringify({activation,subscription,key,sequence,
-      baseline,historyGap:false,snapshot}));
+      baseline,historyGap:false,snapshot,telemetry}));
     baseline=false;
     return accepted;
   };
@@ -172,3 +172,39 @@ scoped(true);
 assert.equal(status.textContent,'');
 await copy.click();
 assert.deepEqual(writes,[exact,exact,next]);
+
+// Reports follow the same subscription as the path, including gaps and late frames.
+const full={state:'available',partial:false,known_drops:0};
+const machine={query:full,agent:full,query_outcomes:{success:1},query_duration_ms:5,
+  response_count:1,response_usage:{input:9,cached_input:4,output:1,total:10},turn_count:1,turn_usage:{total:10}};
+const selectedReport={query:full,query_outcomes:{success:0},query_duration_ms:0,
+  agent:{...full,partial:true},response_count:null};
+const reports={machine,selected:selectedReport};
+const all=stream(null,page.begin(),16);
+assert(all('24',pair,undefined,reports));
+assert.equal(get('queryCount').textContent,'1');
+assert.match(get('machineResponses').textContent,/10 tokens .*9 input .*4 cached/);
+assert.match(get('machineTurns').textContent,/10 tokens/);
+assert.equal(get('registrationReport').hidden,true);
+const northReports=stream(pair[0].key,page.begin(pair[0].key),17);
+assert(northReports('25',pair,path,reports));
+assert.equal(get('registrationReport').hidden,false);
+assert.match(get('selectedQueries').textContent,/^0 calls .*0 ms total/);
+assert.match(get('selectedResponses').textContent,/Unknown tokens .*partial/);
+const southReports=stream(pair[1].key,page.begin(pair[1].key),18);
+assert.equal(get('registrationReport').hidden,true);
+assert.equal(get('selectedQueries').textContent,'Unavailable');
+assert.equal(northReports('26',pair,path,reports),false);
+for (const [seq,state] of [['26','disabled'],['27','unsupported'],['28','unavailable'],['29','stale']]) {
+  const source={state,partial:true,known_drops:2};
+  assert(southReports(seq,pair,next,{machine,selected:{agent:source,query:source}}));
+  assert(get('selectedResponses').textContent.includes(state + ' · partial · known drops 2'));
+}
+assert(southReports('30',pair,next));
+assert.equal(get('machineResponses').textContent,'Unavailable');
+assert.equal(get('selectedResponses').textContent,'Unavailable');
+assert(southReports('31',pair,next,reports));
+assert.equal(southReports('33',pair,next,reports),false);
+assert.equal(get('registrationReport').hidden,true);
+assert.equal(get('queryCount').textContent,'Unavailable');
+console.log('PASS scoped reports, late delivery, loss, unavailable and gap clearing');

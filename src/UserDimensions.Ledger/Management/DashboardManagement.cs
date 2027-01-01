@@ -58,15 +58,20 @@ internal static class DashboardCommand
     internal static async Task<int> RunAsync(string[] args, TextWriter output, CancellationToken stop,
         Func<DashboardLaunch> select, Func<DashboardEndpoint, CancellationToken, Task<Stream>>? connect = null)
     {
+        Component? target = args.Length == 3 ? args[1] switch
+        {
+            "dashboard" => Component.Dashboard, "mcp" => Component.Mcp,
+            "telemetry" => Component.Telemetry, _ => null
+        } : null;
         Verb? verb = args switch
         {
-            ["service", "dashboard", "start"] => Verb.Start,
-            ["service", "dashboard", "stop"] => Verb.Stop,
-            ["service", "dashboard", "restart"] => Verb.Restart,
-            ["service", "dashboard", "status"] => Verb.Status,
+            ["service", _, "start"] => Verb.Start,
+            ["service", _, "stop"] => Verb.Stop,
+            ["service", _, "restart"] => Verb.Restart,
+            ["service", _, "status"] => Verb.Status,
             _ => null
         };
-        if (verb is null) return Unknown(output, 2, "INVALID_ARGUMENT", "Invalid dashboard command.");
+        if (verb is null || target is null) return Unknown(output, 2, "INVALID_ARGUMENT", "Invalid local component command.");
 
         DashboardControlStream.Outcome outcome;
         try
@@ -75,15 +80,15 @@ internal static class DashboardCommand
             var endpoint = select().Endpoint;
             // The transport owns cancellation, late connections and final drain.
             // A stalled drain must not extend the finite caller's wait.
-            var exchange = DashboardTransport.CallAsync(endpoint, verb.Value, stop, connect);
+            var exchange = DashboardTransport.CallAsync(endpoint, verb.Value, stop, connect, target.Value);
             outcome = await exchange.WaitAsync(TimeSpan.FromSeconds(16), stop).ConfigureAwait(false);
         }
         catch (TimeoutException) { outcome = new(null, true); }
         catch (Exception) { outcome = new(null); }
         if (outcome.Reply == null)
             return Unknown(output, outcome.ExitCode, outcome.TimedOut ? "TIMEOUT" : "CONTROL_UNAVAILABLE",
-                "Dashboard state unknown.");
-        var result = ResultEnvelope(verb.Value, outcome.Reply);
+                target == Component.Dashboard ? "Dashboard state unknown." : "Component state unknown.");
+        var result = ResultEnvelope(verb.Value, outcome.Reply, target.Value);
         output.WriteLine(result.GetRawText());
         return outcome.ExitCode;
     }

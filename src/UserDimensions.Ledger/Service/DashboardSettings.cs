@@ -10,13 +10,16 @@ internal sealed class DashboardSettings
     internal const int MaxBytes = 4096;
     internal sealed record Snapshot(int Port, bool Autostart);
 
+    private readonly int defaultPort;
     private readonly string path;
     private readonly Func<string, Stream?> open;
     private readonly Lazy<Snapshot?> startup;
 
-    internal DashboardSettings(string registryPath, Func<string, Stream?>? open = null)
+    internal DashboardSettings(string registryPath, Func<string, Stream?>? open = null,
+        string suffix = ".dashboard.json", int defaultPort = DefaultPort)
     {
-        path = registryPath + ".dashboard.json";
+        path = registryPath + suffix;
+        this.defaultPort = defaultPort;
         this.open = open ?? Open;
         startup = new(Read);
     }
@@ -56,14 +59,14 @@ internal sealed class DashboardSettings
         {
             if (!Path.IsPathFullyQualified(path)) return null;
             using var stream = open(path);
-            if (stream == null) return new(DefaultPort, false);
+            if (stream == null) return new(defaultPort, false);
             var buffer = new byte[MaxBytes + 1];
             int length = stream.ReadAtLeast(buffer, buffer.Length, throwOnEndOfStream: false);
             if (length > MaxBytes) return null;
             using var document = StrictJson.Parse(buffer[..length], MaxBytes);
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object) return null;
-            int port = DefaultPort;
+            int port = defaultPort;
             bool autostart = false;
             foreach (var field in root.EnumerateObject())
             {

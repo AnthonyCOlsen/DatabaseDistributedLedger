@@ -25,10 +25,10 @@ internal sealed class DashboardControlStream(Stream stream, TimeProvider? clock 
         };
     }
 
-    internal async Task<Outcome> CallAsync(Verb command, CancellationToken stop)
+    internal async Task<Outcome> CallAsync(Verb command, CancellationToken stop, Component target = Component.Dashboard)
     {
         Begin();
-        var request = new Request(Guid.NewGuid(), command);
+        var request = new Request(Guid.NewGuid(), command, target);
         var frame = EncodeRequest(request);
         try
         {
@@ -45,7 +45,7 @@ internal sealed class DashboardControlStream(Stream stream, TimeProvider? clock 
     }
 
     internal async Task<bool> ServeAsync(Func<Verb, CancellationToken, Task<Reply>> dispatch,
-        CancellationToken stop)
+        CancellationToken stop, OptionalDispatch? optional = null)
     {
         Begin();
         try
@@ -53,7 +53,9 @@ internal sealed class DashboardControlStream(Stream stream, TimeProvider? clock 
             var parsed = await Stage(1, stop, async token =>
                 DecodeRequest(await Read(false, token).ConfigureAwait(false))).ConfigureAwait(false);
             if (parsed is not { } request) return false;
-            var result = await Stage(10, stop, token => dispatch(request.Command, token)).ConfigureAwait(false);
+            var result = await Stage(10, stop, token => request.Target == Component.Dashboard
+                ? dispatch(request.Command, token)
+                : (optional ?? throw new InvalidOperationException())(request.Target, request.Command, token)).ConfigureAwait(false);
             var response = EncodeReply(request, result);
             return await Stage(1, stop, token => Write(response, token)).ConfigureAwait(false);
         }

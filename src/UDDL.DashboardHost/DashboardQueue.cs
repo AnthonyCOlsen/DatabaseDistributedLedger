@@ -1,3 +1,4 @@
+using System.Text.Json;
 using UserDimensions.Ledger;
 
 namespace UDDL.DashboardHost;
@@ -14,9 +15,36 @@ internal sealed class DashboardQueue
         internal Selection? Selected { get; init; }
         internal string? Detail { get; init; }
         internal string? RegisteredPath { get; init; }
+        internal Reports? Telemetry { get; init; }
     }
 
     internal sealed record Selection(string Worker, string Position);
+
+    // One selection lifetime. Only the single in-flight write opens or samples
+    // views, outside the queue lock. Release waits for that write to settle.
+    internal sealed class Reports(IDashboardReader reader, string? key) : IDisposable
+    {
+        private IDashboardTelemetryView? machine, registration;
+
+        public void Dispose()
+        {
+            machine?.Dispose();
+            registration?.Dispose();
+        }
+
+        internal byte[]? Capture()
+        {
+            JsonElement? Sample(ref IDashboardTelemetryView? view, string? target)
+            {
+                try { return (view ??= reader.WatchTelemetry(target))?.Capture(); }
+                catch (Exception) { return null; } // A missing report must not interrupt the live feed.
+            }
+            var all = Sample(ref machine, null);
+            var selected = key == null ? null : Sample(ref registration, key);
+            if (all == null && selected == null) return null;
+            return JsonSerializer.SerializeToUtf8Bytes(new { telemetry = new { machine = all, selected } });
+        }
+    }
 
     private sealed class Viewer(string? key, bool reconnect, Selection? selected)
     {
@@ -29,6 +57,7 @@ internal sealed class DashboardQueue
         internal Frame? Sending;
         internal bool Writing => Sending is not null;
         internal Frame? Pending;
+        internal Reports? Telemetry;
     }
 
     private readonly object gate = new();
@@ -83,6 +112,7 @@ internal sealed class DashboardQueue
 
     private void Release(Guid id, Viewer v)
     {
+        v.Telemetry?.Dispose();
         viewers.Remove(id);
         CheckDrain();
     }
@@ -139,6 +169,7 @@ internal sealed class DashboardQueue
                         !v.Started, gap || v.Reconnect, payload)
                     {
                         Selected = v.Selected, Detail = detail,
+                        Telemetry = v.Selected is null ? (v.Telemetry ??= new(reader, v.Key)) : null,
                         RegisteredPath = v.Selected is null && v.Key is { } target ? rows[target].RegisteredPath : null
                     };
                     v.Started = true;

@@ -4,6 +4,11 @@ using UserDimensions.Ledger;
 #if UDDL_POST_UTC_PROBE
 if (args is ["--post-utc-replay"] && OperatingSystem.IsWindows()) { Tests.RunPostUtcComparison(); return Tests.Finish(); }
 #endif
+if (args is ["--optional-deadline"]) return await Tests.OptionalDeadline();
+if (args is ["--optional-host", var optionalPackage]) return await Tests.OptionalHost(optionalPackage);
+if (args is ["--telemetry-store", var telemetryPackage]) return TelemetryStorageChecks.Run(telemetryPackage).GetAwaiter().GetResult();
+if (args is ["--telemetry-pending"]) return TelemetryChecks.Pending().GetAwaiter().GetResult();
+if (args is ["--telemetry-library"]) return TelemetryChecks.Run().GetAwaiter().GetResult();
 if (args is ["--windows-setup-evidence"]) return OperatingSystem.IsWindows() ? Tests.WindowsSetupEvidence() : 2;
 #if UDDL_WIN_REGISTERED_WAL
 if (OperatingSystem.IsWindows())

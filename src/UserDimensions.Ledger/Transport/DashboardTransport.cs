@@ -28,7 +28,7 @@ internal static class DashboardTransport
 
     internal static async Task<bool> RunAsync(IListener listener,
         Func<Verb, CancellationToken, Task<Reply>> dispatch, CancellationToken stop,
-        Action? signalLoss = null)
+        Action? signalLoss = null, OptionalDispatch? optional = null)
     {
         // Revoke before any potentially unbounded cancellation, disposal or
         // drain. The owner signal is idempotent and never joins this loop.
@@ -42,7 +42,7 @@ internal static class DashboardTransport
             stop.ThrowIfCancellationRequested();
             token.ThrowIfCancellationRequested();
             return dispatch(verb, token);
-        }, Revoke);
+        }, Revoke, optional);
         bool clean = true;
         using var pending = new CancellationTokenSource();
         var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -80,7 +80,8 @@ internal static class DashboardTransport
     }
 
     internal static async Task<DashboardControlStream.Outcome> CallAsync(DashboardEndpoint? endpoint,
-        Verb verb, CancellationToken stop, Func<DashboardEndpoint, CancellationToken, Task<Stream>>? open = null)
+        Verb verb, CancellationToken stop, Func<DashboardEndpoint, CancellationToken, Task<Stream>>? open = null,
+        Component target = Component.Dashboard)
     {
         if (endpoint == null || stop.IsCancellationRequested) return new(null);
         try
@@ -104,7 +105,7 @@ internal static class DashboardTransport
                 }
             }
             var exchange = new DashboardControlStream(connection);
-            try { return await exchange.CallAsync(verb, stop).ConfigureAwait(false); }
+            try { return await exchange.CallAsync(verb, stop, target).ConfigureAwait(false); }
             finally
             {
                 try { await connection.DisposeAsync().ConfigureAwait(false); }

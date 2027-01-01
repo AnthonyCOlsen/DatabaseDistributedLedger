@@ -10,7 +10,9 @@ internal static class DashboardControlCodec
     internal const int RequestLimit = 256, ReplyLimit = 2048;
     internal enum Verb { Start, Stop, Restart, Status }
     internal enum Error { Busy, Failed, Timeout, CleanupIncomplete }
-    internal readonly record struct Request(Guid Id, Verb Command);
+    internal enum Component { Dashboard, Mcp, Telemetry }
+    internal readonly record struct Request(Guid Id, Verb Command, Component Target = Component.Dashboard);
+    internal delegate Task<Reply> OptionalDispatch(Component target, Verb verb, CancellationToken token);
     internal abstract record Reply;
     internal sealed record Success(DashboardStatus Observation) : Reply;
     internal sealed record Refusal(Error Code, DashboardState State) : Reply;
@@ -60,12 +62,16 @@ internal static class DashboardControlCodec
         var id = root.GetProperty("id");
         if (!id.TryGetGuid(out Guid guid) || guid == Guid.Empty || !id.ValueEquals(guid.ToString("D")))
             throw new JsonException();
-        return new(guid, ReadName<Verb>(root.GetProperty("verb")));
+        return new(guid, ReadName<Verb>(root.GetProperty("verb")),
+            root.TryGetProperty("component", out var selected) ? ReadName<Component>(selected) : Component.Dashboard);
     }
 
     private static JsonElement Header(Request request)
     {
         if (request.Id == Guid.Empty) throw new ArgumentException();
+        if (request.Target != Component.Dashboard)
+            return JsonSerializer.SerializeToElement(new { v = 1, id = request.Id,
+                component = Name(request.Target), verb = Name(request.Command) });
         return JsonSerializer.SerializeToElement(new { v = 1, id = request.Id, verb = Name(request.Command) });
     }
 
@@ -85,23 +91,28 @@ internal static class DashboardControlCodec
         catch (Exception e) when (Invalid(e)) { return null; }
     }
 
-    private static bool Loopback(string? url)
+    private static bool Loopback(string? url, Component target)
     {
         const string prefix = "http://127.0.0.1:";
-        return url is { Length: <= 32 } && url.StartsWith(prefix, StringComparison.Ordinal) &&
-            ushort.TryParse(url.AsSpan(prefix.Length).TrimEnd('/'), NumberStyles.None,
-                CultureInfo.InvariantCulture, out var port) && port != 0 &&
-            url == FormattableString.Invariant($"{prefix}{port}/");
+        string path = target switch { Component.Mcp => "/mcp", Component.Telemetry => "/v1/traces", _ => "/" };
+        return url != null && url.StartsWith(prefix, StringComparison.Ordinal) &&
+            url.EndsWith(path, StringComparison.Ordinal) && url.Length > prefix.Length + path.Length &&
+            ushort.TryParse(url.AsSpan(prefix.Length, url.Length - prefix.Length - path.Length),
+                NumberStyles.None, CultureInfo.InvariantCulture, out var port) && port != 0 &&
+            url == FormattableString.Invariant($"{prefix}{port}{path}");
     }
 
     private static JsonElement Envelope(Request request, Reply reply)
     {
         if (request.Id == Guid.Empty) throw new ArgumentException();
+        if (request.Target != Component.Dashboard)
+            return JsonSerializer.SerializeToElement(new { v = 1, id = request.Id, component = Name(request.Target),
+                verb = Name(request.Command), result = ResultEnvelope(request.Command, reply, request.Target) });
         return JsonSerializer.SerializeToElement(new { v = 1, id = request.Id, verb = Name(request.Command),
             result = ResultEnvelope(request.Command, reply) });
     }
 
-    internal static JsonElement ResultEnvelope(Verb command, Reply reply)
+    internal static JsonElement ResultEnvelope(Verb command, Reply reply, Component target = Component.Dashboard)
     {
         object? data = null, error = null;
         if (reply is Success(var status))
@@ -114,19 +125,20 @@ internal static class DashboardControlCodec
                 _ => false
             };
             if (!achieved || (status.State == DashboardState.Failed) != status.Failure.HasValue ||
-                (status.State == DashboardState.Running ? !Loopback(status.EffectiveUrl) : status.EffectiveUrl != null))
+                (status.State == DashboardState.Running ? !Loopback(status.EffectiveUrl, target) : status.EffectiveUrl != null))
                 throw new ArgumentException();
             data = new { state = Name(status.State), effective_url = status.EffectiveUrl,
                 failure = status.Failure is { } f ? Name(f) : null };
         }
         else if (reply is Refusal(var code, var state))
         {
+            string subject = target == Component.Mcp ? "MCP" : target.ToString();
             string message = code switch
             {
-                Error.Busy => "Dashboard control busy.",
-                Error.Failed => "Dashboard command failed.",
-                Error.Timeout => "Dashboard command timed out.",
-                Error.CleanupIncomplete => "Dashboard cleanup incomplete.",
+                Error.Busy => $"{subject} control busy.",
+                Error.Failed => $"{subject} command failed.",
+                Error.Timeout => $"{subject} command timed out.",
+                Error.CleanupIncomplete => $"{subject} cleanup incomplete.",
                 _ => throw new ArgumentException()
             };
             error = new { code = Name(code), message, retryable = false, details = new { state = Name(state) } };

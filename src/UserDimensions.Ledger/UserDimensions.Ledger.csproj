@@ -1,4 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><GenerateRuntimeConfigurationFiles>true</GenerateRuntimeConfigurationFiles><CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies></PropertyGroup><ItemGroup><PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0"/><PackageReference Include="SharpCompress" Version="1.0.0"/></ItemGroup>
+  <ItemGroup>
+    <Compile Include="../UDDL.SharedMcp/McpCalls.cs" Link="Service/McpCalls.cs" />
+    <Compile Include="../../tools/ai/uddl-mcp/QueryCodec.cs" Link="Service/QueryCodec.cs" />
+  </ItemGroup>
   <ItemGroup Condition="'$(UddlWindowsWalCompileOnly)' == 'true'">
     <AssemblyMetadata Include="UddlWindowsProjectorSha256" Value="$(UddlWindowsProjectorSha256)" />
   </ItemGroup>

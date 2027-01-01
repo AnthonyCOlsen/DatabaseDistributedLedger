@@ -12,6 +12,6 @@ public interface IDashboardActivation
 public enum DashboardHostFailure { BindFailed, StartFailed, ListenerLost }
 
 internal enum DashboardState { Disabled, Starting, Running, Stopping, Stopped, Failed }
-internal enum DashboardFailure { BindFailed, StartFailed, ListenerLost, CleanupIncomplete, ConfigurationInvalid }
+internal enum DashboardFailure { BindFailed, StartFailed, ListenerLost, CleanupIncomplete, ConfigurationInvalid, StorageUnavailable }
 internal readonly record struct DashboardStatus(DashboardState State, string? EffectiveUrl = null,
     DashboardFailure? Failure = null);
