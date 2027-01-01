@@ -381,6 +381,20 @@ internal sealed class MutationHistory : IDisposable
         return match;
     }
 
+    // No caller-supplied snapshot. Only the local inventory can supply parses,
+    // and no confirmation callback may have observed its mutable block arrays.
+    internal void VerifyWritableHistory(LedgerInstance ledger, MutationRetainedGenerations retainedGenerations)
+    {
+        var retained = new LedgerInstance.RetainedObservation(ledger);
+        var snapshot = retained.EvaluateLocal();
+        Verify(snapshot);
+        retainedGenerations.VerifyKnownHistory(snapshot);
+        _ = retainedGenerations.CaptureClaims();
+        ledger.RequireSettledMutationArtifacts();
+        VerifySharedCandidates(snapshot, ledger.Limits,
+            ledger.Manifest == original && retained.CanReusePrivateParses(ledger));
+    }
+
     // Keep the snapshot private until verification completes. Arbitrary callers
     // of VerifySharedCandidates may have mutated the arrays or changed limits.
     internal IReadOnlyList<SignedBlock> CaptureVerifiedProjection(LedgerInstance ledger,

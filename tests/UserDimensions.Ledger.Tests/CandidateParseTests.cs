@@ -5,6 +5,123 @@ using UserDimensions.Ledger;
 internal static partial class Tests
 {
     [SupportedOSPlatform("windows")]
+    internal static void WritableParseComparison()
+    {
+        Directory.CreateDirectory(Scratch);
+        Check("writable history accepts only private exact final parses", () =>
+        {
+            var root = Path.Combine(Scratch, "ledger");
+            var state = Path.Combine(Scratch, "history");
+            var directory = Path.Combine(state, "candidates");
+            var witness = Path.Combine(Scratch, "witness");
+            var files = new DurableFiles();
+            files.Directory(state);
+            files.Directory(directory);
+            files.Directory(witness);
+            LedgerInstance.Initialize(root);
+            using var ledger = LedgerInstance.OpenOwned(root);
+            var genesis = ledger.InitializeLedger();
+            var target = MutationOriginalIdentity.Target(root + ".DLDB");
+            var key = RandomNumberGenerator.GetBytes(32);
+            MutationCheckpoints.Provision(witness, ledger.Manifest, key, files);
+            using var checkpoints = new MutationCheckpoints(witness, ledger.Manifest, key, files);
+            using var history = new MutationHistory(state, ledger.Manifest, key, files, checkpoints);
+            using var generations = new MutationRetainedGenerations(new(target, state, witness), files);
+            history.Initialize(ledger.EvaluateRetained());
+
+            void Reference()
+            {
+                var snapshot = ledger.EvaluateRetained();
+                history.Verify(snapshot);
+                generations.VerifyKnownHistory(snapshot);
+                _ = generations.CaptureClaims();
+                ledger.RequireSettledMutationArtifacts();
+                history.VerifySharedCandidates(snapshot, ledger.Limits);
+            }
+            void Compare(string name, int before, int after, string? expected = null)
+            {
+                var saved = Qa014Inventory(Scratch);
+                int Count(Action check)
+                {
+                    var log = LogRoot();
+                    string? error = null;
+                    using (var writer = new EventLogWriter("LEDGER_SERVICE", "writable-control", _ => { }))
+                    {
+                        using var context = EventDiagnostics.Enter(new(writer, log, "SERVICE", new()));
+                        try { check(); }
+                        catch (LedgerException e) { error = e.Code; }
+                        catch (InvalidDataException e) { error = e.Message; }
+                        EventDiagnostics.RequireHealthy();
+                    }
+                    Assert(error == expected && saved.SequenceEqual(Qa014Inventory(Scratch)));
+                    var starts = TriggerRows(log, "OPERATION_STARTED").Select(r => r.GetProperty("details"))
+                        .Where(d => d.GetProperty("operation").GetString() == "VALIDATE")
+                        .Select(d => d.GetProperty("operation_id").GetString()).ToArray();
+                    var ends = TriggerRows(log, "OPERATION_FINISHED").Select(r => r.GetProperty("details"))
+                        .Where(d => d.GetProperty("operation").GetString() == "VALIDATE").ToArray();
+                    Assert(starts.Distinct().Count() == ends.Length &&
+                        starts.SequenceEqual(ends.Select(d => d.GetProperty("operation_id").GetString())));
+                    Assert(ends.Count(d => d.GetProperty("result").GetString() == "FAILURE") ==
+                        (expected == "BAD_SIGNATURE" ? 1 : 0));
+                    return ends.Length;
+                }
+                int oldCount = Count(Reference);
+                int newCount = Count(() => history.VerifyWritableHistory(ledger, generations));
+                Console.WriteLine($"WRITABLE {name} before={oldCount} after={newCount} {expected}");
+                Assert(oldCount == before && newCount == after);
+            }
+            Compare("empty", 1, 1);
+            var request = Guid.NewGuid();
+            SignedBlock block = genesis;
+            for (int i = 1; i <= 3; i++)
+            {
+                block = ledger.PublishForTesting(EventCodec.Encode(new(0x11, Guid.NewGuid())),
+                    Guid.NewGuid(), genesis.Timestamp + i, compress: i == 2).Block;
+                var snapshot = ledger.EvaluateRetained();
+                history.StagePublication(snapshot, block, request, i - 1, ledger.Limits);
+                history.Complete(snapshot);
+                Compare($"final-{i}", 2 * i + 1, i + 1);
+                if (i != 1) continue;
+                var path = Path.Combine(directory, block.Id.ToString("N") + ".candidate");
+                foreach (var leaf in new[] { ".confirm-" + Path.GetFileName(path), $".uddl-{Guid.NewGuid():N}.tmp" })
+                {
+                    var held = Path.Combine(directory, leaf);
+                    File.Move(path, held);
+                    try { Compare(leaf.StartsWith(".confirm-", StringComparison.Ordinal) ? "confirm" : "temporary", 3, 3); }
+                    finally { File.Move(held, path); }
+                }
+                var good = File.ReadAllBytes(path);
+                var changed = good.ToArray();
+                changed[^33] ^= 1;
+                var loose = Path.Combine(root, "BLK", "unexplained.tmp");
+                try
+                {
+                    File.WriteAllBytes(path, changed);
+                    File.WriteAllBytes(loose, [1]);
+                    try { Compare("settled-first", 2, 2, "SHARED_PUBLICATION_UNRESOLVED"); }
+                    finally { File.Delete(loose); }
+                    Compare("envelope", 2, 2, "Untrusted signed candidate envelope.");
+                    HMACSHA256.HashData(key, changed.AsSpan(..^32), changed.AsSpan(^32));
+                    File.WriteAllBytes(path, changed);
+                    Compare("changed-payload", 3, 3, "BAD_SIGNATURE");
+                }
+                finally { File.WriteAllBytes(path, good); }
+            }
+            CryptographicOperations.ZeroMemory(key);
+            var original = ledger.BlockPath(block, false);
+            var marker = Path.Combine(Path.GetDirectoryName(original)!, ".confirm-" + Path.GetFileName(original));
+            int callbacks = 0;
+            ledger.BindMutationConfirmationEvidence(b => { callbacks++; return b.Hash == block.Hash; });
+            File.Move(original, marker);
+            try { Compare("retained-confirm", 7, 7); }
+            finally { File.Move(marker, original); }
+            Assert(callbacks == 2);
+            ledger.BindMutationSharedHistory(_ => throw new Exception("Unexpected peer access"));
+            Compare("external", 7, 7);
+        });
+    }
+
+    [SupportedOSPlatform("windows")]
     internal static void CandidateParseComparison()
     {
         Directory.CreateDirectory(Scratch);

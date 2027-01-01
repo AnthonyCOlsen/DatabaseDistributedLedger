@@ -319,12 +319,7 @@ internal sealed partial class MutationService : IDisposable
             "A shared registration or history operation has an unresolved result; preserve requests and diagnose the same instance.");
         ValidateOriginalTarget(ledger, databaseTarget);
         MutationServiceStorage.ValidateBinding(ledger, serviceRoot, checkpointRoot, databaseTarget);
-        var snapshot = ledger.EvaluateRetained();
-        history.Verify(snapshot);
-        retainedGenerations.VerifyKnownHistory(snapshot);
-        _ = retainedGenerations.CaptureClaims();
-        ledger.RequireSettledMutationArtifacts();
-        history.VerifySharedCandidates(snapshot, ledger.Limits);
+        history.VerifyWritableHistory(ledger, retainedGenerations);
     }
 
     private void RequireHistoryBinding()
