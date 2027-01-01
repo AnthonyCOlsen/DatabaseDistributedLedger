@@ -59,8 +59,16 @@ internal sealed partial class MutationHost
                 child = await launch(target, lifetime.Token).ConfigureAwait(false);
                 launchKnown = true;
                 if (child == null) return false;
-                read = await McpOpenWire.Serve(host, lease, key, trustedHelper, child.Measured, target,
-                    child.Identity, child.Projection, lifetime, child.ArmClose).ConfigureAwait(false);
+                try
+                {
+                    read = await McpOpenWire.Serve(host, lease, key, trustedHelper, child.Measured, target,
+                        child.Identity, child.Projection, lifetime, child.ArmClose).ConfigureAwait(false);
+                }
+                catch (LedgerException error) when (error.Code == "PROJECTOR_CONTEXT_UNAVAILABLE")
+                {
+                    // Refuse admission. The finally below must still confirm cleanup.
+                    return false;
+                }
                 if (read == null || !lifetime.Live || !read.DuringExecution(child.Measured)) return false;
                 // Buffer only. No external delivery before successful task return.
                 if (!await execute(read.Grant, lifetime.Token).ConfigureAwait(false)) return false;
