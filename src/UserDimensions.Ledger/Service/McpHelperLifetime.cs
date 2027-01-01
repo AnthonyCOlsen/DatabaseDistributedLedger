@@ -59,13 +59,23 @@ internal sealed partial class MutationHost
                 child = await launch(target, lifetime.Token).ConfigureAwait(false);
                 launchKnown = true;
                 if (child == null) return false;
-                read = await McpOpenWire.Serve(host, lease, key, trustedHelper, child.Measured, target,
-                    child.Identity, child.Projection, lifetime, child.ArmClose).ConfigureAwait(false);
+                try
+                {
+                    read = await McpOpenWire.Serve(host, lease, key, trustedHelper, child.Measured, target,
+                        child.Identity, child.Projection, lifetime, child.ArmClose).ConfigureAwait(false);
+                }
+                catch (LedgerException error) when (error.Code == "PROJECTOR_CONTEXT_UNAVAILABLE")
+                {
+                    // Refuse admission. The finally below must still confirm cleanup.
+                    return false;
+                }
                 if (read == null || !lifetime.Live || !read.DuringExecution(child.Measured)) return false;
                 // Buffer only. No external delivery before successful task return.
                 if (!await execute(read.Grant, lifetime.Token).ConfigureAwait(false)) return false;
                 committed = await CompletePinned(lifetime, read, child.Measured, child.Acknowledge).ConfigureAwait(false);
             }
+            // A canceled launch without a confirmed outcome still owns its slot.
+            catch (OperationCanceledException error) when (!launchKnown) { throw new McpCleanupFailure(error); }
             catch (McpCleanupFailure) { cleanupFailed = true; throw; }
             finally
             {
@@ -73,7 +83,9 @@ internal sealed partial class MutationHost
                 var drained = read?.DrainAsync() ?? Task.CompletedTask;
                 var exit = child == null ? Task.FromResult(Retirement.Aborted) :
                     Task.Run(child.RetireAndConfirm);
-                await Task.WhenAll(stopped, drained, exit).ConfigureAwait(false);
+                // Retirement has its own deadline, independent of caller cancellation.
+                try { await Task.WhenAll(stopped, drained, exit).ConfigureAwait(false); }
+                catch (OperationCanceledException error) { throw new McpCleanupFailure(error); }
                 outcome = exit.Result;
                 if (!Enum.IsDefined(outcome) || outcome == Retirement.Unknown) throw new InvalidOperationException("Helper cleanup unconfirmed.");
                 if (launchKnown && !cleanupFailed) lock (host.gate) host.helperSlots.Remove(target.DatabasePath);
