@@ -16,14 +16,14 @@ internal static class ProductStorageEventLog
         if(name.EndsWith(".BLK",StringComparison.OrdinalIgnoreCase))return "BLOCK_HISTORY";
         return "OTHER_REQUIRED_STATE";
     }
-    internal static void Failed(string path,string operation,Exception error,bool? possible=null,string role="ORIGINAL")
+    internal static void Failed(string path,string operation,Exception error,bool? possible=null,string role="ORIGINAL", int? nativePrimary=null)
     {
         try {
             if(EventDiagnostics.Current is null)return;
             string? code=error is LedgerException le?le.Code:
                 error is UnauthorizedAccessException?"ACCESS_DENIED":error is IOException?"IO_ERROR":"UNEXPECTED_EXCEPTION";
             EventDiagnostics.Emit("STORAGE_OPERATION_FAILED",new {
-                artifact=Artifact(path),operation,error=new EventLogSchema.Error(code),error_role=role,possible_effect=possible
+                artifact=Artifact(path),operation,error=new EventLogSchema.Error(code, nativePrimary),error_role=role,possible_effect=possible
             });
         }catch{}
     }
@@ -47,10 +47,10 @@ internal static class ProductStorageEventLog
         }
     }
 
-    internal static T ObservedFailure<T>(string path, string operation, T error, bool? possible, string role = "ORIGINAL")
+    internal static T ObservedFailure<T>(string path, string operation, T error, bool? possible, string role = "ORIGINAL", int? nativePrimary = null)
         where T : Exception
     {
-        Failed(path, operation, error, possible, role);
+        Failed(path, operation, error, possible, role, nativePrimary);
         return error;
     }
 

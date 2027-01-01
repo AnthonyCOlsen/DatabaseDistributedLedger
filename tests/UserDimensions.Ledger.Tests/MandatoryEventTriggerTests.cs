@@ -71,6 +71,33 @@ internal static partial class Tests
             Assert(rows[1].GetProperty("details").GetProperty("checkpoint_id").ValueKind == JsonValueKind.Null &&
                 rows[1].GetProperty("generation_id").ValueKind == JsonValueKind.Null);
         });
+        Check("stage create diagnostic retains the supplied Win32 number and original exception", () =>
+        {
+            string sink = LogRoot();
+            using var writer = new EventLogWriter("LEDGER_SERVICE", null, _ => {});
+            using var scope = EventDiagnostics.Enter(new(writer, sink, "SERVICE", new()));
+            var original = new LedgerException("IO_ERROR", 6, "Synthetic stage failure");
+            try
+            {
+                throw ProductStorageEventLog.ObservedFailure(".uddl-wal-stages", "CREATE", original, null,
+                    nativePrimary: 5);
+            }
+            catch (LedgerException observed)
+            {
+                Assert(ReferenceEquals(original, observed) && observed.Code == "IO_ERROR" && observed.ExitCode == 6);
+            }
+            EventDiagnostics.RequireHealthy();
+            var detail = TriggerRows(sink, "STORAGE_OPERATION_FAILED").Single().GetProperty("details");
+            var error = detail.GetProperty("error");
+            Assert(detail.GetProperty("operation").GetString() == "CREATE" &&
+                detail.GetProperty("artifact").GetString() == "OTHER_REQUIRED_STATE" &&
+                detail.GetProperty("error_role").GetString() == "ORIGINAL" &&
+                detail.GetProperty("possible_effect").ValueKind == JsonValueKind.Null &&
+                error.GetProperty("code").GetString() == "IO_ERROR" &&
+                error.GetProperty("native_primary").GetInt32() == 5 &&
+                error.GetProperty("native_extended").ValueKind == JsonValueKind.Null);
+        });
+
         if (OperatingSystem.IsLinux())
             Check("failed replacement lock emits LOCK and preserves original bytes", () =>
             {
@@ -124,7 +151,7 @@ internal static partial class Tests
 
     private static JsonElement[] TriggerRows(string sink, string name) =>
         !Directory.Exists(sink) ? [] : Directory.GetFiles(sink, "*.jsonl")
-            .SelectMany(File.ReadAllLines).Select(line =>
+            .SelectMany(LiveLogLines).Select(line =>
             {
                 using var record = JsonDocument.Parse(line);
                 return record.RootElement.Clone();
@@ -135,6 +162,8 @@ internal static partial class Tests
         var detail = TriggerRows(sink, "STORAGE_OPERATION_FAILED").Single().GetProperty("details");
         Assert(detail.GetProperty("operation").GetString() == operation &&
             detail.GetProperty("artifact").GetString() == "CONFIG" &&
+            detail.GetProperty("error").GetProperty("native_primary").ValueKind == JsonValueKind.Null &&
+            detail.GetProperty("error").GetProperty("native_extended").ValueKind == JsonValueKind.Null &&
             detail.GetProperty("error_role").GetString() == "ORIGINAL");
     }
 }
