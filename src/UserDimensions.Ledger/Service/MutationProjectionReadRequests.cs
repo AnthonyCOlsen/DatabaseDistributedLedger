@@ -6,6 +6,8 @@ internal sealed record MutationRoutedProjectionRead(MutationDatabaseTarget Targe
     Guid Generation, bool Released, string? ImageHash)
 {
     [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? Checkpoint { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public long? ValidBeforeUtcMs { get; init; }
 #if UDDL_WIN_REGISTERED_WAL
     [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
@@ -56,7 +58,7 @@ internal sealed partial class MutationService
             }
 
             ledger.EnsureConfig();
-            if (position == MutationCallBinding.SubscribePinned && generation is { } original)
+            if (MutationCallBinding.IsSubscription(position) && generation is { } original)
                 reconstruction.RequireSameGeneration(original);
             var (progress, ready) = reconstruction.Observe();
 #if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
@@ -68,11 +70,11 @@ internal sealed partial class MutationService
                 if (ready || recovery.Owner != call.Diagnostic.Writer.Replacement(call.Diagnostic.Correlation))
                     throw new LedgerException("REPLAY_IN_PROGRESS", 4, "A fresh projection open is required.");
                 PilotCheckpoint.Require(recovery.Operation == MutationCallOperation.AcquireProjectionRead &&
-                    generation is null && position is MutationCallBinding.SubscribePinned or MutationCallBinding.UnpinnedOpenDiagnostic);
+                    generation is null && (MutationCallBinding.IsSubscription(position) || position == MutationCallBinding.UnpinnedOpenDiagnostic));
 #else
                 PilotCheckpoint.Require(!ready && recovery.Operation == MutationCallOperation.AcquireProjectionRead &&
                     recovery.Owner == call.Diagnostic.Writer.PilotPending && generation is null &&
-                    position == MutationCallBinding.SubscribePinned);
+                    MutationCallBinding.IsSubscription(position));
 #endif
             }
 #endif
@@ -84,10 +86,10 @@ internal sealed partial class MutationService
                     var config = ledger.RefreshOwnedInstanceConfiguration();
                     var active = RequireAdmittedProjection(progress, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                         config.ProjectionDelaySeconds);
-                    if (position == MutationCallBinding.SubscribePinned)
+                    if (MutationCallBinding.IsSubscription(position))
                         horizon = ReadHorizon(active, progress, config.ProjectionDelaySeconds);
                 }
-                catch (LedgerException e) when ((generation is null || position == MutationCallBinding.SubscribePinned) && e.Code == "REPLAY_REOPEN_REQUIRED")
+                catch (LedgerException e) when ((generation is null || MutationCallBinding.IsSubscription(position)) && e.Code == "REPLAY_REOPEN_REQUIRED")
                 {
                     throw new LedgerException("REPLAY_IN_PROGRESS", 4, "A fresh open is waiting for a consistent projection.");
                 }
@@ -112,14 +114,15 @@ internal sealed partial class MutationService
             if (position == MutationCallBinding.UnpinnedOpenDiagnostic)
                 throw new LedgerException(ready ? "PROJECTION_FENCE_UNAVAILABLE" : "REPLAY_IN_PROGRESS", 4,
                     "An open without a physical fence cannot acquire a reader lease.");
-            if (position == MutationCallBinding.SubscribePinned)
+            if (MutationCallBinding.IsSubscription(position))
             {
                 Errors.Require(subscription is not null && owner.Connected && ready && progress is not null,
                     "REPLAY_IN_PROGRESS", 4, "Projection subscription unavailable.");
 #if UDDL_WIN_REGISTERED_WAL
                 var objects = sqlEngine.ObjectsFor(progress!);
 #endif
-                var current = reconstruction.Subscribe(subscription!, horizon.Latest);
+                var current = reconstruction.Subscribe(subscription!, horizon.Latest,
+                    MutationCallBinding.IsCheckpointSubscription(position) ? progress : null);
 #if UDDL_WIN_REGISTERED_WAL
                 Errors.Require(current.Generation == progress!.Generation && current.ImageHash == progress.ImageHash,
                     "PROJECTION_RECOVERY_REQUIRED", 4, "The WAL writer changed during registration.");
@@ -135,6 +138,7 @@ internal sealed partial class MutationService
 #if UDDL_WIN_REGISTERED_WAL
                         WalObjects = objects,
 #endif
+                        Checkpoint = MutationCallBinding.IsCheckpointSubscription(position) ? current.Checkpoint : null,
                         ValidBeforeUtcMs = horizon.Until
                     };
             }

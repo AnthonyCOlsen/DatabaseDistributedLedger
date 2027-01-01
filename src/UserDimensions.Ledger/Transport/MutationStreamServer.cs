@@ -82,7 +82,7 @@ internal static class MutationStreamServer
                             sender?.BeforeDiscovery();
                         // Never mix the terminal, byte-level fence with the duplex feed.
                         Errors.Require(sender is null || call.Operation != MutationCallOperation.AcquireProjectionRead ||
-                            call.Position != MutationCallBinding.SubscribePinned, "SERVICE_BINDING_MISMATCH", 4,
+                            !MutationCallBinding.IsSubscription(call.Position), "SERVICE_BINDING_MISMATCH", 4,
                             "A pinned read requires its dedicated connection.");
 #endif
                         data = call.Operation switch {
@@ -117,7 +117,7 @@ internal static class MutationStreamServer
                             MutationCallOperation.AcquireProjectionRead or MutationCallOperation.ReleaseProjectionRead =>
                                 await session.ProjectionRead(call.Target, call.Proof!, call.Operation, call.Request, call.ProjectionGeneration, call.Position,
                                     call.Operation == MutationCallOperation.AcquireProjectionRead &&
-                                    call.Position == MutationCallBinding.SubscribePinned
+                                    MutationCallBinding.IsSubscription(call.Position)
                                         ? subscription = new(pipe) : null).ConfigureAwait(false),
                             MutationCallOperation.ImportHistory => await session.ImportHistory(call.Target, call.Proof!,
                                 call.Request, call.HistoryInput!).ConfigureAwait(false),

@@ -18,9 +18,18 @@ internal static class MutationPipeResults
             StrictJson.Uuid(StrictJson.Text(data, "Checkpoint")));
     }
     internal static MutationRoutedProjectionRead ProjectionRead(JsonElement data, MutationDatabaseTarget target,
-        Guid leaseId, Guid? requestedGeneration, bool release, bool subscribed = false)
+        Guid leaseId, Guid? requestedGeneration, bool release, bool subscribed = false, bool checkpointBound = false)
     {
-        if (subscribed)
+        if (checkpointBound)
+        {
+            Errors.Require(subscribed && !release, "SERVICE_RESPONSE_INVALID", 4, "Expected checkpoint subscription.");
+            StrictJson.Fields(data, "Target", "Correlation", "Generation", "Released", "ImageHash", "ValidBeforeUtcMs",
+#if UDDL_WIN_REGISTERED_WAL
+                "WalObjects",
+#endif
+                "Checkpoint");
+        }
+        else if (subscribed)
 #if UDDL_WIN_REGISTERED_WAL
             StrictJson.Fields(data, "Target", "Correlation", "Generation", "Released", "ImageHash", "ValidBeforeUtcMs", "WalObjects");
 #else
@@ -40,6 +49,7 @@ internal static class MutationPipeResults
                 WalObjects = subscribed ? Binary.Hex(StrictJson.Hex(StrictJson.Text(data, "WalObjects"), 60,
                     "SERVICE_RESPONSE_INVALID")) : null,
 #endif
+                Checkpoint = checkpointBound ? StrictJson.Uuid(StrictJson.Text(data, "Checkpoint")) : null,
                 ValidBeforeUtcMs = subscribed ? StrictJson.Integer(data, "ValidBeforeUtcMs") : null
             };
     }
