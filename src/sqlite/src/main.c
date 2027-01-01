@@ -3590,7 +3590,7 @@ static const char *uriParameter(const char *zFilename, const char *zParam){
 ** is UTF-8 encoded.
 */
 #ifdef SQLITE_ENABLE_UDDL_NATIVE
-static int uddlNativeLoad(sqlite3*, const char*);
+static int uddlNativeLoad(sqlite3*, const char*, char[80]);
 static u64 uddlGetLittle(const u8*, int);
 #elif defined(SQLITE_ENABLE_UDDL_STEP2A)
 static int publicationLoad(sqlite3*, const char*);
@@ -3609,6 +3609,7 @@ static int openDatabase(
   int i;                          /* Loop counter */
 #ifdef SQLITE_ENABLE_UDDL_NATIVE
   int diagnosticUnavailable=0;
+  char initialRefusal[80] = {0};
 #endif
 
 #ifdef SQLITE_ENABLE_API_ARMOR
@@ -4001,7 +4002,7 @@ static int openDatabase(
     sqlite3UddlLogId(db->uddlLogConnection);
     sqlite3UddlLogId(db->uddlLogAttempt);
     db->uddlLogInitialized=1;
-    rc = uddlNativeLoad(db,zOpen);
+    rc = uddlNativeLoad(db,zOpen,initialRefusal);
     diagnosticUnavailable=!uddlLoggerAvailable();
     sqlite3UddlLogAdmission(db,0,1,rc);
     rc=sqlite3UddlLogResult(db,rc);
@@ -4017,6 +4018,9 @@ static int openDatabase(
         }else{
           sqlite3ErrorWithMsg(db,rc,"UDDL: %s",zCode);
         }
+      }else if( rc==SQLITE_CANTOPEN && initialRefusal[0] ){
+        sqlite3ErrorWithMsg(db,rc,"UDDL: initial open refused (%.79s)",
+                            initialRefusal);
       }else{
         sqlite3ErrorWithMsg(db,rc,"UDDL: native target unavailable");
       }
@@ -7257,7 +7261,9 @@ static int uddlCaptureProjection(sqlite3 *db, const u8 generation[16]){
 }
 #endif
 
-static int uddlNativeLoad(sqlite3 *db, const char *path){
+static int uddlNativeLoad(
+  sqlite3 *db, const char *path, char initialRefusal[80]
+){
 #ifdef UDDL_PROJECTION_NATIVE
   u8 *call, result[280], identityCall[32];
   u8 lease[32] = {0}, imageHash[64];
@@ -7283,7 +7289,14 @@ static int uddlNativeLoad(sqlite3 *db, const char *path){
   rc=uddlBridgeInvokeFor(db,call,bytes+32,result,sizeof(result));
   sqlite3_mutex_enter(db->mutex);
   sqlite3_free(call);
-  if( rc!=SQLITE_OK ) return rc;
+  if( rc!=SQLITE_OK ){
+    /* Only operation 1. The bridge validates the code and zero padding.
+    ** Loader failures leave an empty header. Never adopt a failed receipt. */
+    if( rc==SQLITE_CANTOPEN && memcmp(result,"UDDLNR01",8)==0 ){
+      memcpy(initialRefusal,result+56,80);
+    }
+    return rc;
+  }
   connection=(i64)uddlGetLittle(result+20,8);
   if( !uddlConnectionResult(result,connection,"CONNECTION_BOUND") ){
     sqlite3_log(SQLITE_IOERR,"UDDL: invalid connection binding receipt");
@@ -7397,6 +7410,7 @@ static int uddlNativeLoad(sqlite3 *db, const char *path){
 #else
   UNUSED_PARAMETER(db);
   UNUSED_PARAMETER(path);
+  UNUSED_PARAMETER(initialRefusal);
   sqlite3_log(SQLITE_CANTOPEN,"UDDL: installed projection loader requires supported x64 platform and deserialize");
   return SQLITE_CANTOPEN;
 #endif

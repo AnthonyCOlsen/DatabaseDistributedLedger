@@ -106,6 +106,10 @@ def native_open(prefix):
         code = "PROJECTOR_UNAVAILABLE"
     elif message.startswith(b"UDDL: "):
         value = message[6:].decode("ascii", "replace")
+        if rc == 14:
+            refusal = re.fullmatch(r"initial open refused \(([A-Z0-9_]{1,79})\)", value)
+            if refusal:
+                value = refusal.group(1)
         if value in OPEN_CODES and value not in ("SQL_LOGIC_ERROR", "NATIVE_TARGET_UNAVAILABLE"):
             code = value
     return f"RC_{rc}_{ext if ext >= 0 else 'NONE'} {code}"
