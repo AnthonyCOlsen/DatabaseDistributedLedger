@@ -177,6 +177,15 @@ internal sealed class PilotReceiver(Guid target, Guid epoch)
     }
     internal Guid Epoch => epoch;
     internal long Sequence { get { lock (gate) return sequence; } }
+#if UDDL_WAL_TARGET_READER
+    private PilotPosition lastReady;
+    private long lastAdvance;
+    private long lastWithdrawal;
+    internal (PilotPosition Position, long Advance, long Withdrawal) Observation
+    {
+        get { lock (gate) return (position, lastAdvance, lastWithdrawal); }
+    }
+#endif
     internal PilotPosition Current { get { lock (gate) return position; } }
 
     internal void Invalidate()
@@ -201,6 +210,14 @@ internal sealed class PilotReceiver(Guid target, Guid epoch)
             var next = new PilotPosition(new Guid(frame.AsSpan(41,16)), new Guid(frame.AsSpan(57,16)));
             if (next.Ready != (next.Checkpoint != Guid.Empty)) Reject();
             sequence++;
+#if UDDL_WAL_TARGET_READER
+            if (!next.Ready) lastWithdrawal = sequence;
+            if (next.Ready && next != lastReady)
+            {
+                lastReady = next;
+                lastAdvance = sequence;
+            }
+#endif
             position = next;
             changed.TrySetResult();
             changed = NewSignal();
@@ -393,8 +410,8 @@ internal sealed class PilotCheckpoint
 #if UDDL_WAL_TARGET_READER
                 // The publisher can already hold the exclusive file fence.
                 // Neither form of this diagnostic may issue a reader lease.
-                Require(generation is null && b.Position is
-                    MutationCallBinding.SubscribePinned or MutationCallBinding.UnpinnedOpenDiagnostic);
+                Require(generation is null && (MutationCallBinding.IsSubscription(b.Position) ||
+                    b.Position == MutationCallBinding.UnpinnedOpenDiagnostic));
 #else
                 Require(b.Position == MutationCallBinding.SubscribePinned && generation is null);
 #endif

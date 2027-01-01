@@ -122,7 +122,8 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
 
     [SupportedOSPlatform("linux")]
     [SupportedOSPlatform("windows")]
-    internal (Guid Generation, string ImageHash) Subscribe(ProjectionReadiness.Subscription reader, long newestApplied)
+    internal (Guid Generation, string ImageHash, Guid Checkpoint) Subscribe(ProjectionReadiness.Subscription reader, long newestApplied,
+        ProjectionStagingWriter.VerifiedProgress? expected = null)
     {
         lock (sync)
         {
@@ -138,6 +139,10 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
             Errors.Require(OperatingSystem.IsLinux() && lastProgress?.WalSnapshot?.Matches(target, lastProgress) == true,
 #endif
                 "PROJECTION_RECOVERY_REQUIRED", 4, "No registered WAL transaction has been confirmed.");
+            if (expected is not null)
+                Errors.Require(lastProgress!.Generation == expected.Generation && lastProgress.Checkpoint != Guid.Empty &&
+                    lastProgress.Checkpoint == expected.Checkpoint && lastProgress.ImageHash == expected.ImageHash,
+                    "REPLAY_IN_PROGRESS", 4, "Installed checkpoint changed during subscription.");
             // Hold the logical grant until this exact subscription ends. A
             // disconnect still cannot prove physical release for replacement.
             admission.BindWalSnapshot(reader, current.Generation, current.ImageHash!,
@@ -147,7 +152,7 @@ internal sealed class ProjectionReconstruction(MutationDatabaseTarget target)
 #endif
             readers.Add(reader);
             latestApplied = Math.Max(latestApplied, newestApplied);
-            return (current.Generation, current.ImageHash!);
+            return (current.Generation, current.ImageHash!, lastProgress!.Checkpoint);
         }
     }
 

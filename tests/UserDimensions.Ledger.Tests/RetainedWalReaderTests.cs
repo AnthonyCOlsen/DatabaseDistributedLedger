@@ -28,6 +28,7 @@ internal static partial class Tests
         var generation = Guid.NewGuid();
         var feed = new PilotReceiver(id, Guid.NewGuid());
         using var session = new ProjectionSession(target) { Feed = feed };
+        Guid? restore = null;
         var listeners = new List<NamedPipeServerStream>();
         var exchanges = new List<Task>();
         int verified = 0;
@@ -52,7 +53,7 @@ internal static partial class Tests
             {
                 var call = MutationPipeProtocol.Decode(await MutationPipeProtocol.Read(pipe, token));
                 Assert(call.Challenge == (i == 0) && call.Operation == MutationCallOperation.AcquireProjectionRead &&
-                    call.Target == target && call.Position == MutationCallBinding.SubscribePinned &&
+                    call.Target == target && call.Position == MutationCallBinding.ReaderSubscription &&
                     call.ProjectionGeneration == previous);
                 var binding = MutationCallBinding.Create(target, call.Operation, call.Request,
                     position:call.Position, projectionGeneration:previous) with { Diagnostic = call.Diagnostic };
@@ -62,9 +63,15 @@ internal static partial class Tests
                 {
                     _ = challenges.Consume(binding, call.Proof!);
                     if (drop) { pipe.Dispose(); return; }
+                    if (restore is { } same)
+                    {
+                        feed.Accept(PilotWire.Frame(id, feed.Epoch, feed.Sequence + 1, new(generation, same)));
+                        restore = null;
+                    }
+                    var checkpoint = feed.Current.Checkpoint;
                     if (race) Advance();
                     data = new MutationRoutedProjectionRead(target, call.Request, generation, false, new string(hash, 128))
-                        { ValidBeforeUtcMs = long.MaxValue, WalObjects = objects };
+                        { Checkpoint = checkpoint, ValidBeforeUtcMs = long.MaxValue, WalObjects = objects };
                 }
                 await MutationPipeProtocol.Write(pipe, JsonSerializer.SerializeToUtf8Bytes(new {
                     version=1, request_id=call.Request, operation=(int)call.Operation,
@@ -92,6 +99,10 @@ internal static partial class Tests
             var open = await session.Open(Connect(null, 'a'), Guid.NewGuid(), token);
             Assert(open.Retrieved && Read() == new string('a', 128), open.Code);
             Console.WriteLine("Retained WAL fixture authenticated opening grant");
+            restore = feed.Current.Checkpoint;
+            feed.Accept(PilotWire.Frame(id, feed.Epoch, feed.Sequence + 1, default));
+            Assert(Read(refresh:'a') == new string('a',128));
+            Console.WriteLine("PASS revoked subscription obtains fresh exact-checkpoint grant");
             Advance();
             Assert(Read(held:true) == new string('a', 128));
             Advance(); // multiple ordinary commits while the original lease remains active
@@ -104,12 +115,12 @@ internal static partial class Tests
             Assert(Read(refresh:'d') == new string('d', 128));
             await Task.WhenAll(exchanges).WaitAsync(token);
             Console.WriteLine("Retained WAL fixture rejected a raced grant");
-            Assert(verified == 7 && listeners.Count == 4);
+            Assert(verified == 8 && listeners.Count == 5);
             // A confirmed replay beats both the earlier grant and a held lease.
             Advance();
             await listeners[^1].WriteAsync(new byte[] { (byte)ProjectionReadiness.State.Replay }, token);
             Assert(Read(held:true) is null && session.Retired);
-            Assert(Read() is null && verified == 7);
+            Assert(Read() is null && verified == 8);
             Console.WriteLine("PASS retained WAL grant, coalesced advance, raced reply and replay retirement");
 
             using var dropped = new ProjectionSession(target) { Feed = feed };
@@ -120,7 +131,15 @@ internal static partial class Tests
                 () => Connect(generation, 'f', drop:true), token) is null);
             Assert(dropped.Acquire(Guid.NewGuid(), generation, () => { },
                 () => throw new Exception("Ambiguous exchange retried"), token) is null);
-            Assert(listeners.Count == 6 && !dropped.Retired);
+            Assert(listeners.Count == 7 && !dropped.Retired);
+
+            using var changed = new ProjectionSession(target) { Feed = feed };
+            Assert((await changed.Open(Connect(null, 'a'), Guid.NewGuid(), token)).Retrieved);
+            restore = feed.Current.Checkpoint;
+            feed.Accept(PilotWire.Frame(id, feed.Epoch, feed.Sequence + 1, default));
+            Assert(changed.Acquire(Guid.NewGuid(), generation, () => { },
+                () => Connect(generation, 'b'), token) is null);
+            Console.WriteLine("PASS restored checkpoint with changed image withheld");
 
             using var lost = new ProjectionSession(target) { Feed = feed };
             Assert((await lost.Open(Connect(null, 'a'), Guid.NewGuid(), token)).Retrieved);
@@ -130,7 +149,7 @@ internal static partial class Tests
             Assert(lost.Acquire(Guid.NewGuid(), generation, () => { },
                 () => throw new Exception("Lost subscription renewed"), token) is null);
             await Task.WhenAll(exchanges).WaitAsync(token);
-            Assert(listeners.Count == 7);
+            Assert(listeners.Count == 10);
             Console.WriteLine("PASS ambiguous signed refresh and lost subscription refuse stale grants");
         }
         finally

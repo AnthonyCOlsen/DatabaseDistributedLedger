@@ -320,7 +320,7 @@ internal sealed class MutationPipeClient : IDisposable
 #endif
                 call, challenge: false, projectionGeneration: projectionGeneration);
             if (call.Operation == MutationCallOperation.AcquireProjectionRead &&
-                call.Position == MutationCallBinding.SubscribePinned && projectionGeneration.HasValue)
+                MutationCallBinding.IsSubscription(call.Position) && projectionGeneration.HasValue)
                 result = result with { ProjectionRefreshAnswered = true };
             EventLogBoundary.Observe(call,result);
             var expected = frozen?.Intent ?? retainedPublication;
@@ -374,7 +374,7 @@ internal sealed class MutationPipeClient : IDisposable
             if (result.Retrieved && call.Operation is MutationCallOperation.AcquireProjectionRead or MutationCallOperation.ReleaseProjectionRead)
                 result = result with { ProjectionRead = MutationPipeResults.ProjectionRead(result.Data!.Value, call.Target,
                     call.Request, projectionGeneration, call.Operation == MutationCallOperation.ReleaseProjectionRead,
-                    call.Position == MutationCallBinding.SubscribePinned) };
+                    MutationCallBinding.IsSubscription(call.Position), MutationCallBinding.IsCheckpointSubscription(call.Position)) };
             if (result.Retrieved && call.Operation == MutationCallOperation.ImportHistory)
                 result = result with { Imported = MutationPipeResults.Import(result.Data!.Value, call.Target, historyInput!) };
             if (result.Retrieved && call.Operation == MutationCallOperation.ClassifyHistory)

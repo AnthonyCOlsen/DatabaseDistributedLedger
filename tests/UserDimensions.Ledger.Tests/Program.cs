@@ -208,6 +208,15 @@ if (args is ["--wal-compatibility"])
     WalCompatibilityTests.Run();
     return 0;
 }
+if (args is ["--wal-checkpoint-subscription"])
+{
+    WalSubscriptionTests.CheckpointReplies();
+#if UDDL_WIN_REGISTERED_WAL
+    if (!OperatingSystem.IsWindows()) return 2;
+    await Tests.RetainedWalReader();
+#endif
+    return 0;
+}
 if (args is ["--wal-installed-push"]) { await WalSubscriptionTests.Run(); return 0; }
 if (args is ["--wal-reader-log"]) { WalReaderLogTests.Run(); return 0; }
 if (args is ["--wal-reader-restart-child", var nonce])

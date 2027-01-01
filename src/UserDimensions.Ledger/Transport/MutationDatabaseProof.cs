@@ -21,8 +21,17 @@ internal sealed record MutationCallBinding(MutationDatabaseTarget Target, Mutati
 #endif
     // A closed-image grant or pilot reply must never authorize a live WAL read.
     internal const int SubscribePinned = 3;
+    internal const int ReaderSubscription = 4;
 #else
     internal const int SubscribePinned = 2;
+    internal const int ReaderSubscription = SubscribePinned;
+#endif
+    internal static bool IsSubscription(int position) => position == SubscribePinned || IsCheckpointSubscription(position);
+    internal static bool IsCheckpointSubscription(int position) =>
+#if UDDL_WAL_TARGET_READER
+        position == ReaderSubscription;
+#else
+        false;
 #endif
     internal const int FenceFirstOpen = 0;
     internal const int UnpinnedOpenDiagnostic = 1;
@@ -56,7 +65,7 @@ internal sealed record MutationCallBinding(MutationDatabaseTarget Target, Mutati
         Errors.Require(operation switch
         {
             MutationCallOperation.ReadEvent => position is >= 0 and < FrozenIntent.MaxEvents,
-            MutationCallOperation.AcquireProjectionRead => position is -1 or SubscribePinned || (position is FenceFirstOpen or UnpinnedOpenDiagnostic &&
+            MutationCallOperation.AcquireProjectionRead => position == -1 || IsSubscription(position) || (position is FenceFirstOpen or UnpinnedOpenDiagnostic &&
                 projectionGeneration is null),
             _ => position == -1
         },

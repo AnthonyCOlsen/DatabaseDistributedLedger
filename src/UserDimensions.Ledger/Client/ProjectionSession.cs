@@ -29,6 +29,14 @@ internal sealed class ProjectionSession(MutationDatabaseTarget target) : IDispos
 #if UDDL_WAL_TARGET_READER
     // A push invalidates cached admission. It never supplies a snapshot digest.
     private PilotPosition registeredAt;
+    private long registeredAdvance;
+    private long registeredWithdrawal;
+    private MutationRoutedProjectionRead? originalGrant;
+    private bool registrationConsistent;
+
+    private static bool SameSnapshot(MutationRoutedProjectionRead? prior, MutationRoutedProjectionRead grant) =>
+        prior is not null && prior.Generation == grant.Generation && prior.Checkpoint == grant.Checkpoint &&
+        prior.ImageHash == grant.ImageHash;
 #endif
     internal bool Retired { get; private set; }
 
@@ -52,9 +60,9 @@ internal sealed class ProjectionSession(MutationDatabaseTarget target) : IDispos
 #if UDDL_WAL_TARGET_READER
             // Sample before requesting the grant. A notice racing the reply
             // must remain outstanding for the next unpinned admission.
-            var before = Feed?.Current ?? default;
+            var before = Feed?.Observation ?? default;
 #endif
-            var reply = await pipe.ProjectionRead(request, original, false, MutationCallBinding.SubscribePinned, stop)
+            var reply = await pipe.ProjectionRead(request, original, false, MutationCallBinding.ReaderSubscription, stop)
                 .ConfigureAwait(false);
             if (original.HasValue && reply.ProjectionRefreshAnswered && !reply.Retrieved && !reply.PossibleSubmission &&
                 reply.Code == "REPLAY_REOPEN_REQUIRED") Retired = true;
@@ -91,7 +99,22 @@ internal sealed class ProjectionSession(MutationDatabaseTarget target) : IDispos
                 Errors.Require(imageId is null || imageId == observed, "REPLAY_REOPEN_REQUIRED", 4,
                     "The pinned WAL file set changed.");
                 imageId = observed;
-                registeredAt = before;
+                Errors.Require(selected.Checkpoint.HasValue && selected.Checkpoint != Guid.Empty,
+                    "SERVICE_RESPONSE_INVALID", 4, "Missing authenticated checkpoint.");
+                var granted = new PilotPosition(selected.Generation, selected.Checkpoint.GetValueOrDefault());
+                bool restored = original.HasValue && !before.Position.Ready && SameSnapshot(originalGrant, selected);
+                registeredAt = restored ? granted : before.Position;
+                registeredAdvance = before.Advance;
+                registeredWithdrawal = before.Withdrawal;
+                registrationConsistent = registeredAt == granted &&
+                    !(originalGrant is { } priorImage && priorImage.Checkpoint == selected.Checkpoint &&
+                        priorImage.Generation == selected.Generation && priorImage.ImageHash != selected.ImageHash);
+                if (original is null)
+                {
+                    Errors.Require(registrationConsistent && Feed?.Observation == before, "REPLAY_IN_PROGRESS", 4,
+                        "Checkpoint changed during initial registration.");
+                    originalGrant = selected;
+                }
 #else
                 imageId = ImageIdentity();
 #endif
@@ -154,6 +177,9 @@ internal sealed class ProjectionSession(MutationDatabaseTarget target) : IDispos
         Func<MutationPipeClient>? refresh = null, CancellationToken stop = default, bool snapshotPinned = false)
     {
         bool retain = false;
+#if UDDL_WAL_TARGET_READER
+        bool renewed = false;
+#endif
         try
         {
             if (process != Environment.ProcessId || generation != (pendingGeneration ?? ready?.Generation)) return null;
@@ -164,8 +190,10 @@ internal sealed class ProjectionSession(MutationDatabaseTarget target) : IDispos
 #if UDDL_WAL_TARGET_READER
             // A live cursor, explicit transaction or direct WAL reader owns
             // its original lease. Defer only ordinary checkpoint advances.
-            if (state == State.Ready && !snapshotPinned && Feed?.Current is { } position &&
-                position.Generation == generation && position != registeredAt)
+            if (state == State.Ready && Feed?.Observation is { } observation &&
+                (observation.Withdrawal != registeredWithdrawal || (!snapshotPinned &&
+                observation.Position.Generation == generation && (!registrationConsistent || observation.Position != registeredAt ||
+                observation.Position.Checkpoint != ready?.Checkpoint || observation.Advance != registeredAdvance))))
                 state = State.Revalidate;
 #endif
             if (state == State.Revalidate)
@@ -173,6 +201,9 @@ internal sealed class ProjectionSession(MutationDatabaseTarget target) : IDispos
                 // Revalidation is neither retirement nor a grant. While still
                 // physically pinned, reauthenticate once for the SAME generation.
                 // No transparent refresh on EOF or other ambiguous state.
+#if UDDL_WAL_TARGET_READER
+                renewed = true;
+#endif
                 Dispose();
                 if (refresh is null) return null;
                 var (reply, withdrawal) = Register(refresh(), request, generation, stop).GetAwaiter().GetResult();
@@ -192,6 +223,11 @@ internal sealed class ProjectionSession(MutationDatabaseTarget target) : IDispos
             }
             if (ready is not { } grant || channel is null) return null;
             bool installed = StillInstalled(grant);
+#if UDDL_WAL_TARGET_READER
+            // Sample the feed first. A restored checkpoint cannot revive a grant
+            // withdrawn on its dedicated channel while this observation was taken.
+            var finalFeed = Feed?.Observation;
+#endif
             state = channel.ProjectionState;
             if (state == State.Replay) { Retired = true; return null; }
             if (state == State.Unknown || !installed || grant.ValidBeforeUtcMs is not long until ||
@@ -200,8 +236,13 @@ internal sealed class ProjectionSession(MutationDatabaseTarget target) : IDispos
 #if UDDL_WAL_TARGET_READER
             // An intervening advance cannot certify this grant. Do not loop
             // or consume the notice on behalf of a still-pinned snapshot.
-            if (Feed?.Current is not { } current || current.Generation != generation ||
-                (!snapshotPinned && current != registeredAt)) return null;
+            if (state != State.Ready || !registrationConsistent || finalFeed is not { } current || current.Position.Generation != generation ||
+                ((renewed || !snapshotPinned) && (current.Position != registeredAt || current.Position.Checkpoint != grant.Checkpoint ||
+                    current.Advance != registeredAdvance))) return null;
+            if (current.Withdrawal != registeredWithdrawal && (!renewed || !SameSnapshot(originalGrant, grant))) return null;
+            if (snapshotPinned && !SameSnapshot(originalGrant, grant)) return null;
+            registeredWithdrawal = current.Withdrawal;
+            originalGrant = grant;
 #endif
             // Another withdrawal raced this check. Do not loop or use old data.
             return state == State.Ready ? grant with { Correlation = request } : null;

@@ -224,6 +224,44 @@ internal static class WalSubscriptionTests
     }
 #endif
 
+    internal static void CheckpointReplies()
+    {
+        var target = new MutationDatabaseTarget("/fixture/S.DLDB", "/fixture/S", Guid.NewGuid(),
+            new('a',64), new('b',64), new('c',128));
+        var baseline = new MutationRoutedProjectionRead(target, Guid.NewGuid(), Guid.NewGuid(), false, new('d',128))
+        {
+#if UDDL_WIN_REGISTERED_WAL
+            WalObjects = new('e',120),
+#endif
+            ValidBeforeUtcMs = long.MaxValue
+        };
+        var bound = baseline with { Checkpoint = Guid.NewGuid() };
+        string encoded = System.Text.Json.JsonSerializer.Serialize(bound);
+        string legacy = System.Text.Json.JsonSerializer.Serialize(baseline);
+        MutationRoutedProjectionRead Decode(string json, int position)
+        {
+            using var doc = StrictJson.Parse(Binary.Utf8.GetBytes(json), MutationPipeProtocol.MaxFrameBytes);
+            return MutationPipeResults.ProjectionRead(doc.RootElement, target, baseline.Correlation,
+                baseline.Generation, false, MutationCallBinding.IsSubscription(position),
+                MutationCallBinding.IsCheckpointSubscription(position));
+        }
+        void Reject(string json, int position)
+        {
+            try { _ = Decode(json, position); }
+            catch (LedgerException) { return; }
+            throw new InvalidDataException("Unexpected WAL subscription reply accepted");
+        }
+        Check(MutationCallBinding.ReaderSubscription == 4 && MutationCallBinding.SubscribePinned == 3);
+        Check(Decode(encoded,4) == bound && Decode(legacy,3) == baseline);
+        Reject(encoded,3);
+        Reject(legacy,4);
+        foreach (string value in new[] { "null", "5", "\"bad\"", "\"" + Guid.Empty + "\"" })
+            Reject(encoded.Replace("\"" + bound.Checkpoint + "\"", value),4);
+        Reject(encoded[..^1] + ",\"Unknown\":0}",4);
+        Reject(encoded[..^1] + ",\"Checkpoint\":null}",4);
+        Console.WriteLine("PASS strict registered WAL subscription formats 3 and 4");
+    }
+
     private static void Check(bool value)
     {
         if (!value) throw new InvalidDataException("WAL subscription invariant failed.");
