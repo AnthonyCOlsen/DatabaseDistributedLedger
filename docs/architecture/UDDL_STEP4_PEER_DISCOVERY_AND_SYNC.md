@@ -31,6 +31,16 @@ Collapse aliases of one physical object and reject self-connections. Suppress du
 
 Maintain accessible registrations while the application is closed. Stop maintenance for an inaccessible location or unusable required key until normal revalidation. Confirmed absence of the projection with intact accessible support, identity and intended destination allows ledger maintenance. Only the normal authenticated application and trusted projector context can reconstruct that projection. No peer can open a local database, invoke SQL or redirect a pending request.
 
+### 2.1 Join an existing ledger at a local path
+
+**Planned for Step 4. This shell command is not implemented.** It is separate from Step 3 `--create`.
+
+`uddl-sqlite3 --join <LedgerID> "P/ABC.DLDB"`
+
+`<LedgerID>` identifies the existing ledger. `P/ABC.DLDB` names the destination for its local projection. The Ledger ID alone cannot establish trust. The existing `ledger join` rules in [Management API section 17](Distributed_Ledger_Management_API_Specification.md) require the exact original signed genesis and an independently verified SHA-512 fingerprint of the complete signed block.
+
+The replica keeps its own instance GUID and signing key. Joining creates no new genesis and grants no authority to publish mutations. The trusted projector builds the local image from authenticated signed history under the existing registration, replay and recovery rules.
+
 ## 3. How a connection starts
 
 The following order prioritizes local and operator-provided routes. It is a preference order among enabled methods. One stalled source cannot consume the whole search budget. Connected peers can exchange in both directions when the session permits, even if only one side can initiate.
