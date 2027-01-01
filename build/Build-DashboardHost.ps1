@@ -5,10 +5,13 @@ Build the optional self-contained Windows x64 managed Dashboard host in a fresh 
 .DESCRIPTION
 Supply -OfflineCache with a populated NuGet global-packages layout, or explicitly select -NuGetOrg.
 Run from a clean checkout. Only the out directory is the host payload. Keep its adjacent receipt
-for comparison. This development build does not install a service, enable viewing, or package
-registered native components. For an opt-in paired build, pass -RegisteredWindowsWalRoot
+for comparison. This build does not install a service or enable any feature.
+For an opt-in paired build, pass -RegisteredWindowsWalRoot
 (the Step 2 output root) and -RegisteredManifestSha256 (independent lowercase SHA-256).
-Retain both packages. Installed operation and browser qualification are separate.
+For the full Step 4 package also supply -CompanionRoot (embedded/, telemetry/ and
+companion-manifest.json) and -CompanionManifestSha256 from the reviewed companion build.
+The manifest binds rid, projector_sha256, telemetry_source and files (relative paths with
+forward slashes and uppercase SHA-256 values). Retain the Step 2 package separately. Installed operation and browser qualification are separate.
 #>
 [CmdletBinding(DefaultParameterSetName='Offline')]
 param(
@@ -16,7 +19,9 @@ param(
     [Parameter(Mandatory,ParameterSetName='Offline')][string]$OfflineCache,
     [Parameter(Mandatory,ParameterSetName='Online')][switch]$NuGetOrg,
     [ValidateNotNullOrEmpty()][string]$RegisteredWindowsWalRoot,
-    [ValidatePattern('\A[0-9a-f]{64}\z',Options='None')][string]$RegisteredManifestSha256
+    [ValidatePattern('\A[0-9a-f]{64}\z',Options='None')][string]$RegisteredManifestSha256,
+    [ValidateNotNullOrEmpty()][string]$CompanionRoot,
+    [ValidatePattern('\A[0-9a-f]{64}\z',Options='None')][string]$CompanionManifestSha256
 )
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') {
@@ -27,7 +32,7 @@ $Stage = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($Stage, 
 if ($Stage.StartsWith("$root\", [StringComparison]::OrdinalIgnoreCase) -or
     (Test-Path -LiteralPath $Stage) -or $Stage -match '[;*?%$]') { throw 'Use a new external stage' }
 # The reviewed Step 2 package remains separate. Its provisioning helper installs
-# the writer in protected service storage. Do not copy native DLLs to host/out.
+# the writer in protected service storage. Do not substitute the Step 2 reader for the embedded reader.
 function Read-RegisteredPair([string]$directory, [string]$expected) {
     $directory = [IO.Path]::GetFullPath($directory, $PWD.Path)
     $manifestPath = Join-Path $directory 'package-manifest.json'
@@ -76,6 +81,43 @@ function Read-RegisteredPair([string]$directory, [string]$expected) {
 $registered = $PSBoundParameters.ContainsKey('RegisteredWindowsWalRoot')
 if ($registered -ne $PSBoundParameters.ContainsKey('RegisteredManifestSha256')) { throw 'Supply both registered package arguments' }
 if ($registered) { $pair = Read-RegisteredPair $RegisteredWindowsWalRoot $RegisteredManifestSha256 }
+$full = $PSBoundParameters.ContainsKey('CompanionRoot')
+if ($full -ne $PSBoundParameters.ContainsKey('CompanionManifestSha256') -or ($full -and !$registered)) {
+    throw 'Companions require both companion arguments and a registered WAL pair'
+}
+if ($full) {
+    $CompanionRoot = [IO.Path]::GetFullPath($CompanionRoot, $PWD.Path)
+    $raw = [IO.File]::ReadAllBytes((Join-Path $CompanionRoot 'companion-manifest.json'))
+    if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($raw)).ToLowerInvariant() -cne $CompanionManifestSha256) {
+        throw 'Companion receipt differs from independent pin'
+    }
+    $inputs = [Text.UTF8Encoding]::new($false,$true).GetString($raw) | ConvertFrom-Json -AsHashtable
+    $roles = [ordered]@{
+        Helper='uddl-embedded-read.exe'; Reader='sqlite3.dll'; Bridge='UserDimensions.Ledger.dll'
+        NetHost='nethost.dll'; Crypto='BouncyCastle.Cryptography.dll'; Compress='SharpCompress.dll'
+        Deps='UserDimensions.Ledger.deps.json'; RuntimeConfig='UserDimensions.Ledger.runtimeconfig.json'
+    }
+    $paths = @(@($roles.Values) + @('LICENSE','THIRD_PARTY_NOTICES.txt') | ForEach-Object { "embedded/$_" })
+    $paths += 'telemetry/uddl_telemetry_sqlite3.dll'
+    if ($inputs.rid -cne 'win-x64' -or $inputs.projector_sha256 -cne $pair.projector_sha256 -or
+        $inputs.telemetry_source -cne 'cc0dd4aa2103947dfc019d8e8103c298906ccf36' -or
+        $inputs.files -isnot [Collections.IDictionary] -or $inputs.files.Count -ne $paths.Count) {
+        throw 'Expected matching Windows companions and upstream SQLite 3.54.1'
+    }
+    foreach ($path in $paths) {
+        $digest = $inputs.files[$path]
+        if ($inputs.files.Keys -cnotcontains $path -or $digest -isnot [string] -or $digest -cnotmatch '\A[0-9A-F]{64}\z') {
+            throw 'Invalid companion pin'
+        }
+        $file = Get-Item -LiteralPath (Join-Path $CompanionRoot $path) -Force
+        if ($file.PSIsContainer -or !$file.Length) { throw 'Unexpected companion source' }
+        for ($node = $file.Directory; $null -ne $node; $node = $node.Parent) {
+            if ($node.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Redirected companion source' }
+        }
+        if (($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            (Get-FileHash -LiteralPath $file.FullName).Hash -cne $digest) { throw 'Companion source mismatch' }
+    }
+}
 $feed = if ($NuGetOrg) { 'https://api.nuget.org/v3/index.json' }
         else { (Resolve-Path -LiteralPath $OfflineCache).Path }
 $rid = 'win-x64'
@@ -110,7 +152,7 @@ try {
     }
     # An installed matching host pack suppresses the SDK's download. Still require
     # the pinned archive and publish from the template verified below.
-    @'
+    $targets = @'
 <Project>
   <PropertyGroup>
     <NuGetLockFilePath>$(MSBuildThisFileDirectory)$(MSBuildProjectName).lock.json</NuGetLockFilePath>
@@ -119,7 +161,17 @@ try {
     <PackageDownload Include="Microsoft.NETCore.App.Host.win-x64" Version="[$(RuntimeFrameworkVersion)]" />
   </ItemGroup>
 </Project>
-'@ | Set-Content -LiteralPath "$Stage/locks.targets" -Encoding utf8NoBOM
+'@
+    if ($full) {
+        # Only fixed role names and verified hex enter the host Ledger assembly.
+        $metadata = foreach ($role in $roles.Keys) {
+            $pin = $inputs.files["embedded/$($roles[$role])"].ToLowerInvariant()
+            '    <AssemblyMetadata Include="UddlMcp{0}Sha256" Value="{1}" />' -f $role,$pin
+        }
+        $group = '  <ItemGroup Condition="''$(MSBuildProjectName)'' == ''UserDimensions.Ledger''">'
+        $targets = $targets.Replace('</Project>', ((@($group) + $metadata + @('  </ItemGroup>','</Project>')) -join [Environment]::NewLine))
+    }
+    $targets | Set-Content -LiteralPath "$Stage/locks.targets" -Encoding utf8NoBOM
     $opts = @("-p:RuntimeIdentifier=$rid", '-p:SelfContained=true', "-p:RuntimeFrameworkVersion=$version",
         '-p:DisableTransitiveFrameworkReferenceDownloads=true', "-p:CustomAfterMicrosoftCommonTargets=$Stage/locks.targets",
         "-p:ArtifactsPath=$Stage/artifacts", '-p:RestoreLockedMode=true', "-p:RestorePackagesPath=$Stage/packages")
@@ -187,6 +239,16 @@ try {
         packageSha256=$packs; runtimeFiles=$runtimeFiles; files=$manifest}
     if ($registered) {
         $receipt['wal'] = $pair
+    }
+    if ($full) {
+        foreach ($folder in 'embedded','telemetry') {
+            New-Item -ItemType Directory -Path (Join-Path $out $folder) | Out-Null
+        }
+        foreach ($path in $paths) {
+            [IO.File]::Copy((Join-Path $CompanionRoot $path), (Join-Path $out $path))
+        }
+        $receipt['companions'] = $inputs.files
+        $receipt['telemetry_source'] = $inputs.telemetry_source
     }
     & "$PSScriptRoot/Test-DashboardPayload.ps1" -Directory $out -Receipt $receipt
     foreach ($file in $locks.Keys) {

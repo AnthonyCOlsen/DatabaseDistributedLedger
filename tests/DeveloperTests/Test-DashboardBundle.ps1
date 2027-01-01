@@ -23,3 +23,9 @@ Assert-Rejected { param($s) $s.files['unexpected.dll'] = '00' } 'Inventory count
 Assert-Rejected { param($s) $s.files['UDDL.DashboardHost.exe'] = '00' } 'Payload mismatch'
 Assert-Rejected { param($s) $s.runtimeFiles['coreclr.dll'] = '00' } 'Runtime asset mismatch'
 Assert-Rejected { param($s) $s.runtimeFiles.Remove('Microsoft.AspNetCore.Server.Kestrel.Core.dll') } 'Runtime asset mismatch'
+if (($receipt | ConvertFrom-Json -AsHashtable).Contains('companions')) {
+    Assert-Rejected { param($s) $s.Remove('companions') } 'Inventory count'
+    Assert-Rejected { param($s) $s.companions.Remove('embedded/nethost.dll') } 'Invalid companion inventory'
+    Assert-Rejected { param($s) $s.companions['embedded/sqlite3.dll'] = '00' } 'Companion mismatch'
+    Assert-Rejected { param($s) $s.companions['telemetry/uddl_telemetry_sqlite3.dll'] = '00' } 'Companion mismatch'
+}
