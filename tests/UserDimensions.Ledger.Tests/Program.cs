@@ -425,6 +425,7 @@ if(args.Length==1 && args[0]=="--event-log-v2") {
     throw new PlatformNotSupportedException("Event-log custody controls require Linux or Windows.");
 }
 if(args.Length==1 && args[0]=="--event-log") { Tests.RunEventLog(); return Tests.Finish(); }
+if (args is ["--writable-parse-comparison"] && OperatingSystem.IsWindows()) { Tests.WritableParseComparison(); return Tests.Finish(); }
 if (args is ["--candidate-parse-comparison"] && OperatingSystem.IsWindows()) { Tests.CandidateParseComparison(); return Tests.Finish(); }
 if (args is ["--projection-cohort-comparison"] && OperatingSystem.IsWindows()) { Tests.RunProjectionCohortComparison(); return Tests.Finish(); }
 if (args is ["--terminal-compaction-comparison"] && OperatingSystem.IsWindows()) { Tests.TerminalBatchComparison(); return Tests.Finish(); }

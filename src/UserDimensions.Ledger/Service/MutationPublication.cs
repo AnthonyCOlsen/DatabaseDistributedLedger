@@ -177,13 +177,16 @@ public sealed partial class LedgerInstance
         private readonly List<(SignedBlock Block, string Path)> inventory =
             owner.Inventory(allowMutationConfirmation: owner.mutationConfirmationEvidence is not null);
 
+        internal bool CanReusePrivateParses(LedgerInstance current) =>
+            ReferenceEquals(ledger, current) && owned && current.HasOwnerOnlyHistory &&
+                manifest == current.Manifest && limits == current.Limits &&
+                !inventory.Any(entry => Path.GetFileName(entry.Path).StartsWith(".confirm-", StringComparison.OrdinalIgnoreCase));
+
         // Only ObserveCore passes its still-private view, before Visit. Re-read every
         // file and reuse only exact ordered matches. Never carry authority forward.
         internal List<(SignedBlock Block, string Path)> ReadProjectionInventory(LedgerInstance current)
         {
-            var previous = ReferenceEquals(ledger, current) && owned && current.HasOwnerOnlyHistory &&
-                manifest == current.Manifest && limits == current.Limits &&
-                !inventory.Any(entry => Path.GetFileName(entry.Path).StartsWith(".confirm-", StringComparison.OrdinalIgnoreCase))
+            var previous = CanReusePrivateParses(current)
                 ? new ProjectionInventoryView(inventory, null, limits, manifest.Binding) : null;
             return current.Inventory(allowMutationConfirmation: current.mutationConfirmationEvidence is not null,
                 previous: previous);
