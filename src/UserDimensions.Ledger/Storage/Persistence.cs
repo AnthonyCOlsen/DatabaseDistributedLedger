@@ -168,8 +168,8 @@ public sealed class DurableFiles(Action<string>? checkpoint = null)
             var failure = new LedgerException(error is 80 or 183 ? "OUTPUT_EXISTS" : "IO_ERROR",
                 error is 80 or 183 ? 4 : 6, "Stage directory creation failed.",
                 new { path, native_error = error });
-            ProductStorageEventLog.Failed(path, "CREATE", failure);
-            throw failure;
+            throw ProductStorageEventLog.ObservedFailure(path, "CREATE", failure, null,
+                nativePrimary: error > 0 ? error : null);
         }
         MoveCore(temporary, path, replace: false, createParent: false);
     }
