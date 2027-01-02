@@ -16,6 +16,20 @@ if ($Receipt.Contains('companions')) {
         $Receipt.companions.Count -ne ($layout.embedded.Count + $layout.telemetry.Count) -or
         $Receipt.telemetry_source -cne 'cc0dd4aa2103947dfc019d8e8103c298906ccf36') { throw 'Invalid companion inventory' }
 }
+if ($Receipt.Contains('wal')) {
+    if ($Receipt.wal.projector_directory -isnot [string] -or $Receipt.wal.projector_directory -cne 'projector') {
+        throw 'Expected registered projector directory'
+    }
+    $projector = @{
+        'projection-engine.v1.json' = $Receipt.wal.descriptor_sha256
+        'sqlite3.projector.dll' = $Receipt.wal.projector_sha256
+    }
+    foreach ($digest in $projector.Values) {
+        if ($digest -isnot [string] -or $digest -cnotmatch '\A[0-9a-f]{64}\z') { throw 'Invalid projector pin' }
+    }
+    if ($Receipt.wal.reader_sha256 -ceq $Receipt.wal.projector_sha256) { throw 'Projector role mismatch' }
+    $layout.projector = @($projector.Keys)
+}
 $files = @(Get-ChildItem -LiteralPath $Directory -Force)
 if ($files.Count -ne ($Receipt.files.Count + $layout.Count)) { throw 'Inventory count' }
 foreach ($item in $files) {
@@ -27,6 +41,14 @@ foreach ($item in $files) {
         $children = @(Get-ChildItem -LiteralPath $item.FullName -Force)
         if ($children.Count -ne $names.Count) { throw 'Companion inventory count' }
         foreach ($child in $children) {
+            if ($item.Name -ceq 'projector') {
+                if ($child.PSIsContainer -or ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                    $names -cnotcontains $child.Name -or
+                    (Get-FileHash -LiteralPath $child.FullName).Hash.ToLowerInvariant() -cne $projector[$child.Name]) {
+                    throw 'Projector mismatch'
+                }
+                continue
+            }
             $path = "$($item.Name)/$($child.Name)"
             if ($child.PSIsContainer -or ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
                 $names -cnotcontains $child.Name -or $Receipt.companions[$path] -isnot [string] -or
@@ -70,5 +92,6 @@ foreach ($framework in 'Microsoft.NETCore.App','Microsoft.AspNetCore.App') {
     }
 }
 $count = $Receipt.files.Count
+if ($Receipt.Contains('wal')) { $count += $projector.Count }
 if ($Receipt.Contains('companions')) { $count += $Receipt.companions.Count }
 Write-Output "PASS self-contained win-x64 10.0.16 ($count files)"

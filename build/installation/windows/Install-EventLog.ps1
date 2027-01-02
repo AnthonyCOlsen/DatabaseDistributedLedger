@@ -261,6 +261,18 @@ if ($dashboard) {
             $inventory.companions.Count -ne ($layout.embedded.Count + $layout.telemetry.Count) -or
             $inventory.telemetry_source -cne 'cc0dd4aa2103947dfc019d8e8103c298906ccf36') { throw 'Invalid companion inventory' }
     }
+    if ($inventory.wal.projector_directory -isnot [string] -or $inventory.wal.projector_directory -cne 'projector') {
+        throw 'Expected registered projector directory'
+    }
+    $projector = @{
+        'projection-engine.v1.json' = $inventory.wal.descriptor_sha256
+        'sqlite3.projector.dll' = $inventory.wal.projector_sha256
+    }
+    foreach ($digest in $projector.Values) {
+        if ($digest -isnot [string] -or $digest -cnotmatch '\A[0-9a-f]{64}\z') { throw 'Invalid projector pin' }
+    }
+    if ($inventory.wal.reader_sha256 -ceq $inventory.wal.projector_sha256) { throw 'Projector role mismatch' }
+    $layout.projector = @($projector.Keys)
     $items=@(Get-ChildItem -LiteralPath $hostDir -Force)
     Require ($items.Count -eq ($inventory.files.Count + $layout.Count)) 'Dashboard inventory count mismatch.'
     foreach ($item in $items) {
@@ -275,6 +287,10 @@ if ($dashboard) {
                 Require (!$child.PSIsContainer -and $names -ccontains $child.Name) 'Unexpected Dashboard companion.'
                 Protected $child.FullName $false
                 $null=[ReceiptNative]::Identity($child.FullName,$false)
+                if ($item.Name -ceq 'projector') {
+                    Require ((Get-FileHash -LiteralPath $child.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $projector[$child.Name]) 'Dashboard projector mismatch.'
+                    continue
+                }
                 $pin=$inventory.companions["$($item.Name)/$($child.Name)"]
                 Require ($pin -is [string] -and (Get-FileHash -LiteralPath $child.FullName -Algorithm SHA256).Hash -ceq $pin) 'Dashboard companion mismatch.'
             }

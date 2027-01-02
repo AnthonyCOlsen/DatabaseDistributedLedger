@@ -23,6 +23,14 @@ Assert-Rejected { param($s) $s.files['unexpected.dll'] = '00' } 'Inventory count
 Assert-Rejected { param($s) $s.files['UDDL.DashboardHost.exe'] = '00' } 'Payload mismatch'
 Assert-Rejected { param($s) $s.runtimeFiles['coreclr.dll'] = '00' } 'Runtime asset mismatch'
 Assert-Rejected { param($s) $s.runtimeFiles.Remove('Microsoft.AspNetCore.Server.Kestrel.Core.dll') } 'Runtime asset mismatch'
+if (($receipt | ConvertFrom-Json -AsHashtable).Contains('wal')) {
+    Assert-Rejected { param($s) $s.wal.Remove('projector_directory') } 'Expected registered projector directory'
+    Assert-Rejected { param($s) $s.wal.projector_directory = 'other' } 'Expected registered projector directory'
+    Assert-Rejected { param($s) $s.wal.projector_sha256 = $s.wal.reader_sha256 } 'Projector role mismatch'
+    Assert-Rejected { param($s) $s.wal.descriptor_sha256 = '0' * 64 } 'Projector mismatch'
+    Assert-Rejected { param($s) $s.wal.projector_sha256 = '0' * 64 } 'Projector mismatch'
+    Assert-Rejected { param($s) $s.wal.Remove('descriptor_sha256') } 'Invalid projector pin'
+}
 if (($receipt | ConvertFrom-Json -AsHashtable).Contains('companions')) {
     Assert-Rejected { param($s) $s.Remove('companions') } 'Inventory count'
     Assert-Rejected { param($s) $s.companions.Remove('embedded/nethost.dll') } 'Invalid companion inventory'

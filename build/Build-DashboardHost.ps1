@@ -31,8 +31,8 @@ $root = (Resolve-Path "$PSScriptRoot/..").Path
 $Stage = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($Stage, $PWD.Path))
 if ($Stage.StartsWith("$root\", [StringComparison]::OrdinalIgnoreCase) -or
     (Test-Path -LiteralPath $Stage) -or $Stage -match '[;*?%$]') { throw 'Use a new external stage' }
-# The reviewed Step 2 package remains separate. Its provisioning helper installs
-# the writer in protected service storage. Do not substitute the Step 2 reader for the embedded reader.
+# A registered service provisions fresh locations from its own app base.
+# Copy only the validated projector pair. The Step 2 reader stays separate.
 function Read-RegisteredPair([string]$directory, [string]$expected) {
     $directory = [IO.Path]::GetFullPath($directory, $PWD.Path)
     $manifestPath = Join-Path $directory 'package-manifest.json'
@@ -80,7 +80,10 @@ function Read-RegisteredPair([string]$directory, [string]$expected) {
 }
 $registered = $PSBoundParameters.ContainsKey('RegisteredWindowsWalRoot')
 if ($registered -ne $PSBoundParameters.ContainsKey('RegisteredManifestSha256')) { throw 'Supply both registered package arguments' }
-if ($registered) { $pair = Read-RegisteredPair $RegisteredWindowsWalRoot $RegisteredManifestSha256 }
+if ($registered) {
+    $RegisteredWindowsWalRoot = [IO.Path]::GetFullPath($RegisteredWindowsWalRoot, $PWD.Path)
+    $pair = Read-RegisteredPair $RegisteredWindowsWalRoot $RegisteredManifestSha256
+}
 $full = $PSBoundParameters.ContainsKey('CompanionRoot')
 if ($full -ne $PSBoundParameters.ContainsKey('CompanionManifestSha256') -or ($full -and !$registered)) {
     throw 'Companions require both companion arguments and a registered WAL pair'
@@ -238,7 +241,13 @@ try {
     $receipt = [ordered]@{sdk=$sdk; rid=$rid; version=$version; source=$PSCmdlet.ParameterSetName
         packageSha256=$packs; runtimeFiles=$runtimeFiles; files=$manifest}
     if ($registered) {
+        $pair['projector_directory'] = 'projector'
         $receipt['wal'] = $pair
+        $projector = Join-Path $out 'projector'
+        New-Item -ItemType Directory -Path $projector | Out-Null
+        foreach ($leaf in 'projection-engine.v1.json','sqlite3.projector.dll') {
+            [IO.File]::Copy((Join-Path $RegisteredWindowsWalRoot "package/projector/$leaf"), (Join-Path $projector $leaf))
+        }
     }
     if ($full) {
         foreach ($folder in 'embedded','telemetry') {
