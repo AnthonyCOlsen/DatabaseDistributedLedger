@@ -52,12 +52,15 @@ internal sealed partial class EventLogWriter : IDisposable
     private long recoveredCount;
     private bool resumePending;
     private sealed record Job(string Name, JsonElement Details, EventLogSchema.Correlation Correlation,
-        string Root, string Sink, string? FallbackRoot, long Timestamp, long Elapsed, long Deadline,
+        string Root, string Sink, string? FallbackRoot, long Timestamp, long Elapsed, EventLogCustody.CapacityWait Wait,
         bool ReserveOnly = false, EventLogCustody.Ticket? Prepared = null, bool BindRequestOnly = false, bool ResolveUnusedOverride = false, bool Probe = false, ServiceRecoveryProof? Recovery=null, EventLogCustody.Ticket? Historical=null,bool ValidationCompletion=false
 #if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
         ,PilotCheckpoint.Permit? Pilot=null
 #endif
-        );
+        )
+    {
+        internal long Deadline => Wait.Deadline;
+    }
     internal Guid WriterId {get{lock(gate)return writer;}}
     private long RawElapsed
     {
@@ -132,12 +135,12 @@ internal sealed partial class EventLogWriter : IDisposable
             if(!acquired || closed || stopped || cancellation.IsCancellationRequested || Stopwatch.GetTimestamp()>=expires)
                 throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
             var job=new Job(name,captured,correlation,root,sink,fallbackRoot,
-                utc().ToUnixTimeMilliseconds(),RawElapsed,expires,reserveOnly,prepared,
+                utc().ToUnixTimeMilliseconds(),RawElapsed,new(expires,cancellation),reserveOnly,prepared,
                 bindRequestOnly,resolveUnusedOverride,probe,recovery,historicalTicket,validationCompletion);
 #if UDDL_WAL_PILOT || UDDL_WAL_TARGET_READER
             if (pilot is not null) job=job with {Pilot=pilot};
 #endif
-            var result=Execute(job,cancellation);
+            var result=Execute(job);
             succeeded=true;
             return result with {WaitedMilliseconds=checked(spent+
                 (int)Math.Ceiling(Stopwatch.GetElapsedTime(begin).TotalMilliseconds))};
@@ -302,7 +305,7 @@ internal sealed partial class EventLogWriter : IDisposable
             recoveredCount++;
         }
         old.PublishHealth(root,"RECOVERING",unknown:old.Pending().Any(t=>!old.IsReadable(t)));
-        old.RetireReadable();
+        old.RetireReadable(job.Wait);
         lock(gate)historical.Remove(ticket.Record);
         unresolved.Remove(ticket.Correlation);
 #if UDDL_WAL_TARGET_READER
@@ -324,7 +327,7 @@ internal sealed partial class EventLogWriter : IDisposable
         var pending=custody.Pending();
         var known=new HashSet<Guid>(pending.Where(custody.IsReadable).Select(t=>t.Record));
         required.ExceptWith(known);
-        custody.RetireReadable();
+        custody.RetireReadable(job.Wait);
         foreach(var sink in sinks.Values)sink.Dispose();
         sinks.Clear();
         var output=Sink(job.Root);output.Directory.BindCustody(custody.Root);
@@ -349,7 +352,7 @@ internal sealed partial class EventLogWriter : IDisposable
             throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
         }
         custody.PublishHealth(output.Root,"RECOVERING",unknown:remaining.Length!=0 || unresolved.Count!=0);
-        custody.RetireReadable();
+        custody.RetireReadable(job.Wait);
         bool otherFailures=failedTargets.Any(target=>target!=key) || priorUnbound.Count!=0;
         var details=EventLogSchema.Capture("EVENT_LOG_RESUMED",new {
             recovered_count=EventLogSchema.Number(recovered),
@@ -478,7 +481,7 @@ internal sealed partial class EventLogWriter : IDisposable
         }
         if(job.ReserveOnly)
             return custody!.Reserve(job.Name,job.Correlation,job.Recovery,destination,
-                EventLogSchema.CurrentVersion,durableReservation:true);
+                EventLogSchema.CurrentVersion,durableReservation:true,wait:job.Wait);
         byte[] line=Array.Empty<byte>();
         byte[] Encode(EventLogCustody.Ticket assigned)
         {
@@ -488,7 +491,7 @@ internal sealed partial class EventLogWriter : IDisposable
             return line=EventLogSchema.Encode(observation,component,build,writer,job.Sink,assigned.RecordVersion);
         }
         var ticket=job.Prepared is {} prepared ? custody!.Capture(prepared,Encode)
-            : custody!.CaptureImmediate(job.Name,job.Correlation,destination,Encode);
+            : custody!.CaptureImmediate(job.Name,job.Correlation,destination,Encode,job.Wait);
         try
         {
             if (Stopwatch.GetTimestamp() >= job.Deadline) throw new EventLogFailure("EVENT_LOG_UNAVAILABLE",true);
@@ -503,7 +506,7 @@ internal sealed partial class EventLogWriter : IDisposable
                 stopped=true;
                 Task running=Flush.Stop();
                 CloseSegments();
-                custody.RetireReadable();
+                custody.RetireReadable(job.Wait);
                 if(Flush.FirstFailure is {} failure)throw new EventLogFailure("EVENT_LOG_UNAVAILABLE",true,failure.NativeCode);
                 if(running.IsCompletedSuccessfully)PublishClosed(output.Root);
                 else
@@ -514,21 +517,21 @@ internal sealed partial class EventLogWriter : IDisposable
             }
             else custody.CompleteAppend(ticket,output.Directory.CurrentSegment,output.Root,
                 Flush.Failed || failedTargets.Count!=0 || unresolved.Count!=0 ? "RECOVERING" : "HEALTHY",
-                unclassifiedFailures.Count!=0 || unresolved.Count!=0);
+                unclassifiedFailures.Count!=0 || unresolved.Count!=0,job.Wait);
             return ticket;
         }
         catch(EventLogFailure failure){failure.CapturedRecord=ticket.Record;throw;}
         catch(Exception error) {throw new EventLogFailure("EVENT_LOG_UNAVAILABLE",true,
             EventLogFailure.StorageCode(error)){CapturedRecord=ticket.Record};}
     }
-    private EventLogCustody.Ticket Execute(Job job,CancellationToken cancellation)
+    private EventLogCustody.Ticket Execute(Job job)
     {
         try
         {
             var ticket=Deliver(job);
             string? root=job.Root==NativeEventLog.UserSink ? ConnectionRoot(job.Correlation.ConnectionId) : job.Root;
             if(root is not null)Flush.RequireAvailable(root);
-            if(cancellation.IsCancellationRequested || Stopwatch.GetTimestamp()>=job.Deadline)
+            if(job.Wait.Expired)
                 throw new EventLogFailure("EVENT_LOG_UNAVAILABLE",true);
             return ticket;
         }

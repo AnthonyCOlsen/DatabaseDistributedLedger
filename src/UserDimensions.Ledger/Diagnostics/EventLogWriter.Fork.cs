@@ -101,9 +101,9 @@ internal sealed partial class EventLogWriter
             job.Name == "COMPONENT_STOPPED")
             throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
 #if UDDL_WAL_TARGET_READER
-        var ticket = job.Prepared ?? store.ReserveUnboundFork(job.Name, job.Correlation, job.Recovery, job.ReserveOnly);
+        var ticket = job.Prepared ?? store.ReserveUnboundFork(job.Name, job.Correlation, job.Recovery, job.ReserveOnly, job.Wait);
 #else
-        var ticket = job.Prepared ?? store.Reserve(job.Name, job.Correlation, job.Recovery,recordVersion:EventLogSchema.CurrentVersion,durableReservation:job.ReserveOnly);
+        var ticket = job.Prepared ?? store.Reserve(job.Name, job.Correlation, job.Recovery,recordVersion:EventLogSchema.CurrentVersion,durableReservation:job.ReserveOnly,wait:job.Wait);
 #endif
         if (store.Destination(ticket) is not null) throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
         stagedUnbound = true;
@@ -137,7 +137,7 @@ internal sealed partial class EventLogWriter
                 }
                 if (Stopwatch.GetTimestamp() >= job.Deadline) throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
                 if (store.IsCaptured(item) && !store.IsReadable(item))
-                    DeliverSavedForkRecord(store, item, job.Root);
+                    DeliverSavedForkRecord(store, item, job.Root, job.Wait);
             }
             stagedUnbound = remaining;
         }
@@ -178,18 +178,18 @@ internal sealed partial class EventLogWriter
                         else if (!unresolved.Contains(original.Correlation)) unresolved.Add(original.Correlation);
                         continue;
                     }
-                    DeliverSavedForkRecord(old, old.Pending().Single(t => t.Record == original.Record), job.Root);
+                    DeliverSavedForkRecord(old, old.Pending().Single(t => t.Record == original.Record), job.Root, job.Wait);
                     recoveredCount++;
                     resumePending = true;
                 }
                 if (old.Pending().Any(t => old.IsReadable(t) && old.Destination(t) == binding))
-                    old.RetireReadable();
+                    old.RetireReadable(job.Wait);
             }
         }
         scannedBindings.Add(binding);
     }
 
-    private void DeliverSavedForkRecord(EventLogCustody store, EventLogCustody.Ticket ticket, string root)
+    private void DeliverSavedForkRecord(EventLogCustody store, EventLogCustody.Ticket ticket, string root, EventLogCustody.CapacityWait wait)
     {
         if (store.IsReadable(ticket)) return;
         using var previous = store.Writer == writer ? null : new EventLogDirectory(root, store.Writer);
@@ -199,6 +199,6 @@ internal sealed partial class EventLogWriter
         output.Append(store.Read(ticket), utc().ToUnixTimeMilliseconds(),ticket.RecordVersion);
         store.MarkReadable(ticket, output.CurrentSegment);
         store.PublishHealth(root, Flush.Failed || store.Pending().Any(t => !store.IsReadable(t)) ? "RECOVERING" : "HEALTHY");
-        if (store.Writer == writer) store.RetireReadable();
+        if (store.Writer == writer) store.RetireReadable(wait);
     }
 }

@@ -3,6 +3,7 @@ using SinkStorage = UserDimensions.Ledger.WalReaderLog;
 #else
 using SinkStorage = UserDimensions.Ledger.MutationPrivateStorage;
 #endif
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
 
@@ -259,7 +260,12 @@ internal sealed class EventLogCustody : IDisposable
         }
         catch { poisoned=true;throw; }
     }
-    private FileStream BudgetLock()
+    internal readonly record struct CapacityWait(long Deadline, CancellationToken Cancellation)
+    {
+        internal bool Expired => Cancellation.IsCancellationRequested || Stopwatch.GetTimestamp() >= Deadline;
+    }
+
+    private FileStream BudgetLock(CapacityWait? wait)
     {
         string path=Path.Combine(root,"custody.v3","capacity.lock");
         if(!Paths.ExistsOrRefuse(path))
@@ -267,8 +273,30 @@ internal sealed class EventLogCustody : IDisposable
             try { durable.Publish(path,Array.Empty<byte>()); }
             catch(LedgerException e)when(e.Code=="OUTPUT_EXISTS") { }
         }
-        MutationPrivateStorage.ValidatePrivateFile(path);
-        return new(path,FileMode.Open,FileAccess.ReadWrite,FileShare.None);
+        // Only the exclusive open can be retried. Creation, validation and
+        // all protected work stay outside the contention handler.
+        while (true)
+        {
+            MutationPrivateStorage.ValidatePrivateFile(path);
+            if (!OperatingSystem.IsLinux() || wait is not { } budget)
+                return new(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+
+            if (budget.Expired) throw new TimeoutException();
+            FileStream held;
+            try { held = new(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException error) when (error.HResult == 11) // Linux EAGAIN
+            {
+                long remaining = budget.Deadline - Stopwatch.GetTimestamp();
+                if (remaining <= 0 || budget.Cancellation.IsCancellationRequested) throw;
+                int delay = (int)Math.Min(5, remaining * 1000 / Stopwatch.Frequency);
+                if (delay == 0) Thread.Yield();
+                else if (budget.Cancellation.WaitHandle.WaitOne(delay)) throw;
+                continue;
+            }
+            if (!budget.Expired) return held;
+            held.Dispose();
+            throw new TimeoutException();
+        }
     }
     private void CheckBudget(bool forkInventory=false)
     {
@@ -291,21 +319,22 @@ internal sealed class EventLogCustody : IDisposable
         if(slots>=MaximumPending || bytes>MaximumBytes-EventLogSchema.MaximumRecord)
             throw new EventLogFailure("EVENT_LOG_CAPACITY");
     }
-    internal Ticket Reserve(string name, EventLogSchema.Correlation correlation, ServiceRecoveryProof? recovery=null, string? destination=null,int recordVersion=2,bool durableReservation=false)
-        => ReserveCore(name,correlation,recovery,destination,recordVersion,durableReservation,false);
+    internal Ticket Reserve(string name, EventLogSchema.Correlation correlation, ServiceRecoveryProof? recovery=null, string? destination=null,int recordVersion=2,bool durableReservation=false,
+        CapacityWait? wait=null)
+        => ReserveCore(name,correlation,recovery,destination,recordVersion,durableReservation,false,wait);
 
 #if UDDL_WAL_TARGET_READER
     // Only the fork's private outbox before a target is known. No destination
     // is accepted here. Bound work and all recovery use the full validator.
     internal Ticket ReserveUnboundFork(string name, EventLogSchema.Correlation correlation,
-        ServiceRecoveryProof? recovery, bool durableReservation)
-        => ReserveCore(name,correlation,recovery,null,EventLogSchema.CurrentVersion,durableReservation,true);
+        ServiceRecoveryProof? recovery, bool durableReservation, CapacityWait? wait=null)
+        => ReserveCore(name,correlation,recovery,null,EventLogSchema.CurrentVersion,durableReservation,true,wait);
 #endif
 
     private Ticket ReserveCore(string name, EventLogSchema.Correlation correlation, ServiceRecoveryProof? recovery,
-        string? destination, int recordVersion, bool durableReservation, bool unboundFork)
+        string? destination, int recordVersion, bool durableReservation, bool unboundFork, CapacityWait? wait)
     {
-        using var budget=BudgetLock();
+        using var budget=BudgetLock(wait);
         CheckBudget(unboundFork || destination is not null);
         using var held=StateLock();state=Load();
         return ReserveHeld(name,correlation,recovery,destination,recordVersion,durableReservation,true);
@@ -316,9 +345,9 @@ internal sealed class EventLogCustody : IDisposable
     // its precise identity in a single state update. Explicit Prepare and
     // earlier version obligations retain their separate durable boundary.
     internal Ticket CaptureImmediate(string name,EventLogSchema.Correlation correlation,
-        string? destination,Func<Ticket,byte[]> encode)
+        string? destination,Func<Ticket,byte[]> encode, CapacityWait? wait=null)
     {
-        using var budget=BudgetLock();
+        using var budget=BudgetLock(wait);
         CheckBudget(destination is not null);
         using var held=StateLock();state=Load();
         if(!OsAccepted)throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
@@ -580,9 +609,10 @@ internal sealed class EventLogCustody : IDisposable
 
     // Keep the state lock through watermark publication and retirement.
     // No segment allocation or product callback while holding either lock.
-    internal void CompleteAppend(Ticket ticket,string? segment,string root,string health,bool unknown)
+    internal void CompleteAppend(Ticket ticket,string? segment,string root,string health,bool unknown,
+        CapacityWait? wait=null)
     {
-        using var budget=BudgetLock();
+        using var budget=BudgetLock(wait);
         using var held=StateLock();state=Load();
         MarkReadableHeld(ticket,segment);
         PublishHealthHeld(root,health,unknown);
@@ -666,12 +696,12 @@ internal sealed class EventLogCustody : IDisposable
             throw new EventLogFailure("EVENT_LOG_UNAVAILABLE");
         return receipt.Original.AsSpan().SequenceEqual(HealthBytes(state,false));
     }
-    internal void RetireReadable()
+    internal void RetireReadable(CapacityWait? wait=null)
     {
         // Keep the original identity/digest indexed until deletion is confirmed.
         // A restart can resume this retirement even if unlink already completed;
         // it never treats an unindexed/orphan payload as disposable.
-        using var budget=BudgetLock();
+        using var budget=BudgetLock(wait);
         using var held=StateLock();state=Load();
         RetireHeld();
     }
