@@ -17,7 +17,11 @@ public static class MutationNativeBridge
     internal static MutationDatabaseTarget? DiagnosticTarget(long handle)
     {
 #if UDDL_MCP_BOUND_BRIDGE
+#if UDDL_WIN_REGISTERED_WAL
         return OperatingSystem.IsWindows() ? McpNativeRead.Dedicated.Target(handle) : null;
+#else
+        return OperatingSystem.IsLinux() ? McpNativeRead.Dedicated.Target(handle) : null;
+#endif
 #else
         try{lock(gate)return connections.TryGetValue(handle,out var c)?c.Client?.DiagnosticTarget:null;}catch{return null;}
 #endif
@@ -139,7 +143,11 @@ public static class MutationNativeBridge
     public static int Invoke(IntPtr input, int inputLength, IntPtr output, int outputCapacity)
     {
 #if UDDL_MCP_BOUND_BRIDGE
+#if UDDL_WIN_REGISTERED_WAL
         if (!OperatingSystem.IsWindows()) return Misuse;
+#else
+        if (!OperatingSystem.IsLinux()) return Misuse;
+#endif
         return McpNativeRead.Exchange(input, inputLength, output, outputCapacity, ref callLogFailure);
 #else
         using var diagnosticCall=EventCallCorrelation.Enter(NativeEventLog.TakeCallContext());

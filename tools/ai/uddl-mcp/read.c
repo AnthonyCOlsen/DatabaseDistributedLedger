@@ -51,7 +51,7 @@ static int bytes(const void *p, int n) {
     return n >= 0 && n <= 65536 && number(n) && emit(p, (size_t)n);
 }
 
-static int bind(sqlite3_stmt *s, int i) {
+static int bind_sql_parameter(sqlite3_stmt *s, int i) {
     int32_t type, n;
     sqlite3_int64 integer;
     double real;
@@ -129,7 +129,7 @@ static int query(sqlite3 *db, sqlite3_stmt **stmt, QueryState *state) {
     while (*tail && strchr(" \t\r\n", *tail)) ++tail;
     if (*tail || !read_exact(&count, 4) || count < 0 || count > 32 ||
         count != q_bind_parameter_count(*stmt)) return 2;
-    for (int i = 1; i <= count; ++i) if (!bind(*stmt, i)) return 2;
+    for (int i = 1; i <= count; ++i) if (!bind_sql_parameter(*stmt, i)) return 2;
     if (getchar() != EOF || ferror(stdin)) return 2;
     return output(db, *stmt, state);
 }

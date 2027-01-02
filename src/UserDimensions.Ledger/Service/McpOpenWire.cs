@@ -152,22 +152,31 @@ internal static class McpOpenWire
             catch { helper.Dispose(); throw; }
         }
 
+#if UDDL_WAL_TARGET_READER
 #if UDDL_WIN_REGISTERED_WAL
+        private const int GrantSize = 164;
+#else
+        private const int GrantSize = 104;
+#endif
         // Only for the native AcquirePinnedProjectionRead callback. SQLite
         // holds and verifies the actual shared handle. Never acquire by path.
+#if UDDL_WIN_REGISTERED_WAL
         [SupportedOSPlatform("windows")]
-        internal async Task<WindowsGrant> AcquirePinned(Stream projection, McpModulePins loaded)
+#else
+        [SupportedOSPlatform("linux")]
+#endif
+        internal async Task<PinnedGrant> AcquirePinned(Stream projection, McpModulePins loaded)
         {
             try
             {
                 Require(Interlocked.CompareExchange(ref state, 1, 0) == 0 && loaded == measured &&
                     !ReferenceEquals(identityChannel, projection));
                 stop.ThrowIfCancellationRequested();
-                var fence = WindowsGrant.Fence(target);
+                var fence = PinnedGrant.Fence(target);
                 await Respond(projection, Op.AcquireProjectionRead).ConfigureAwait(false);
-                var bytes = await Receive(projection, 164, stop).ConfigureAwait(false);
+                var bytes = await Receive(projection, GrantSize, stop).ConfigureAwait(false);
                 var grant = DecodeGrant(bytes, target, pair.Projection, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-                var session = new WindowsGrant(this, grant, fence, WindowsGrant.Files(target), projection);
+                var session = new PinnedGrant(this, grant, fence, PinnedGrant.Files(target), projection);
                 Require(session.Current(loaded));
                 return session;
             }
@@ -177,17 +186,30 @@ internal static class McpOpenWire
         internal static MutationRoutedProjectionRead DecodeGrant(ReadOnlySpan<byte> bytes,
             MutationDatabaseTarget target, Guid request, long now)
         {
-            Require(bytes.Length == 164 && request != Guid.Empty && new Guid(bytes[..16], true) == request);
+            Require(bytes.Length == GrantSize && request != Guid.Empty && new Guid(bytes[..16], true) == request);
             var generation = new Guid(bytes[16..32], true);
             var horizon = BinaryPrimitives.ReadInt64LittleEndian(bytes[96..104]);
             Require(generation != Guid.Empty && horizon > now);
             return new(target, request, generation, false, Binary.Hex(bytes[32..96].ToArray()))
-                { ValidBeforeUtcMs = horizon, WalObjects = Binary.Hex(bytes[104..].ToArray()) };
+                {
+                    ValidBeforeUtcMs = horizon,
+#if UDDL_WIN_REGISTERED_WAL
+                    WalObjects = Binary.Hex(bytes[104..].ToArray())
+#endif
+                };
         }
 
+#if UDDL_WIN_REGISTERED_WAL
         [SupportedOSPlatform("windows")]
-        internal sealed class WindowsGrant(Helper owner, MutationRoutedProjectionRead grant, string fence,
+#else
+        [SupportedOSPlatform("linux")]
+#endif
+        internal sealed class PinnedGrant(Helper owner, MutationRoutedProjectionRead grant, string fence,
+#if UDDL_WIN_REGISTERED_WAL
             ProjectionStagingWriter.WindowsSet image, Stream channel)
+#else
+            WalReaderFiles image, Stream channel)
+#endif
         {
             private int retired;
             private int closeBound;
@@ -197,11 +219,20 @@ internal static class McpOpenWire
                 Require(Interlocked.Exchange(ref closeBound, 1) == 0 && Current(loaded));
                 return new McpFenceClose(connection, grant);
             }
+#if UDDL_WIN_REGISTERED_WAL
             internal static string Fence(MutationDatabaseTarget t) => ProjectionPhysicalStorage.PhysicalFileIdentity(
                 Path.Combine(t.InstanceRoot, ProjectionReadFence.Leaf));
             internal static ProjectionStagingWriter.WindowsSet Files(MutationDatabaseTarget t) =>
                 ProjectionStagingWriter.WindowsSet.Observe(RegisteredOpenImage.ForTarget(t).Proposed());
 
+#else
+            // This embedded child runs as the existing service. Observe metadata
+            // only: opening and closing SQLite files here can drop POSIX locks.
+            internal static string Fence(MutationDatabaseTarget t) => WalReaderFiles.Fence(
+                Path.Combine(t.InstanceRoot, ProjectionReadFence.Leaf), LinuxMutationEndpoint.Installed().ServiceUid);
+            internal static WalReaderFiles Files(MutationDatabaseTarget t) =>
+                WalReaderFiles.Observe(RegisteredOpenImage.ForTarget(t).Proposed().Main, LinuxMutationEndpoint.Installed().ServiceUid);
+#endif
             internal bool Current(McpModulePins loaded)
             {
                 if (Volatile.Read(ref retired) != 0) return false;
@@ -209,9 +240,16 @@ internal static class McpOpenWire
                 try
                 {
                     valid = loaded == owner.measured && !owner.stop.IsCancellationRequested &&
-                        grant.WalObjects == image.Objects && fence == Fence(grant.Target) &&
+#if UDDL_WIN_REGISTERED_WAL
+                        grant.WalObjects == image.Objects &&
+#endif
+                        fence == Fence(grant.Target) &&
                         image == Files(grant.Target) && grant.ValidBeforeUtcMs > DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() &&
+#if UDDL_WIN_REGISTERED_WAL
                         ProjectionReadiness.Observe(channel is McpDuplex pair ? pair.Input : channel) == ProjectionReadiness.State.Ready &&
+#else
+                        ProjectionReadiness.Observe(channel) == ProjectionReadiness.State.Ready &&
+#endif
                         Volatile.Read(ref owner.state) == 1;
                     return valid;
                 }

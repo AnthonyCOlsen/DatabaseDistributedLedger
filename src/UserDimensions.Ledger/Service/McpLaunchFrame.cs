@@ -1,4 +1,7 @@
-#if UDDL_WIN_REGISTERED_WAL
+#if UDDL_WAL_TARGET_READER
+#if !UDDL_WIN_REGISTERED_WAL
+using McpDuplex = System.Net.Sockets.NetworkStream;
+#endif
 using System.Buffers.Binary;
 using System.IO.Pipes;
 using System.Runtime.Versioning;
@@ -6,6 +9,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace UserDimensions.Ledger;
 
+#if UDDL_WIN_REGISTERED_WAL
 [SupportedOSPlatform("windows")]
 internal sealed class McpDuplex(Stream input, Stream output) : Stream
 {
@@ -45,6 +49,9 @@ internal sealed class McpDuplex(Stream input, Stream output) : Stream
 }
 
 [SupportedOSPlatform("windows")]
+#else
+[SupportedOSPlatform("linux")]
+#endif
 internal static class McpLaunchFrame
 {
     internal const int BodySize = 224;
@@ -80,7 +87,11 @@ internal static class McpLaunchFrame
         var ends = new long[4];
         for (int i = 0; i < ends.Length; i++)
             ends[i] = BinaryPrimitives.ReadInt64LittleEndian(bytes.Slice(8 + 8*i, 8));
+#if UDDL_WIN_REGISTERED_WAL
         Require(ends.All(x => x > 0) && ends.Distinct().Count() == 4);
+#else
+        Require(ends is [3, 3, 4, 4]); // One duplex socket per proof channel.
+#endif
         var key = new McpObservationKey(new Guid(bytes[80..96], true),
             new(new Guid(bytes[40..56], true), new Guid(bytes[56..72], true),
                 BinaryPrimitives.ReadInt64LittleEndian(bytes[72..80])));
@@ -96,7 +107,7 @@ internal static class McpLaunchFrame
 #if UDDL_MCP_BOUND_BRIDGE
     // Exact process images and target must agree with inherited evidence
     // before the first signature. The worker keeps the original key alive
-    // through completion of the second proof. No installed route lookup.
+    // through completion of the second proof. No ordinary IPC fallback.
     internal static async Task<(McpOpenWire.Helper Session, McpDuplex Identity, McpDuplex Projection,
         McpModulePins Measured, SigningIdentity Key)> Identify(string nativePath, CancellationToken stop)
     {
@@ -105,10 +116,17 @@ internal static class McpLaunchFrame
         var executable = Environment.ProcessPath ?? throw new InvalidDataException();
         var directory = Path.GetDirectoryName(executable) ?? throw new InvalidDataException();
         var bridge = typeof(McpLaunchFrame).Assembly.Location;
+#if UDDL_WIN_REGISTERED_WAL
+        const string helperName = "uddl-embedded-read.exe", readerName = "sqlite3.dll";
+        const StringComparison comparison = StringComparison.OrdinalIgnoreCase;
+#else
+        const string helperName = "uddl-embedded-read", readerName = "libsqlite3-uddl.so";
+        const StringComparison comparison = StringComparison.Ordinal;
+#endif
         var reader = process.Modules.Cast<System.Diagnostics.ProcessModule>()
-            .Single(m => string.Equals(m.ModuleName, "sqlite3.dll", StringComparison.OrdinalIgnoreCase)).FileName;
-        Require(executable == Path.Combine(directory, "uddl-embedded-read.exe") &&
-            reader == Path.Combine(directory, "sqlite3.dll") &&
+            .Single(m => string.Equals(m.ModuleName, readerName, comparison)).FileName;
+        Require(executable == Path.Combine(directory, helperName) &&
+            reader == Path.Combine(directory, readerName) &&
             bridge == Path.Combine(directory, "UserDimensions.Ledger.dll"));
         static string Measure(string path)
         {
@@ -140,10 +158,17 @@ internal static class McpLaunchFrame
     {
         static McpDuplex Connect(long read, long write)
         {
+#if UDDL_WIN_REGISTERED_WAL
             var input = new NamedPipeClientStream(PipeDirection.In, false, true, new SafePipeHandle((IntPtr)read, true));
             try { return new(input, new AnonymousPipeClientStream(PipeDirection.Out,
                 new SafePipeHandle((IntPtr)write, true))); }
             catch { input.Dispose(); throw; }
+#else
+            Require(read == write);
+            var socket = new System.Net.Sockets.Socket(new System.Net.Sockets.SafeSocketHandle((IntPtr)read, true));
+            try { return new(socket, ownsSocket: true); }
+            catch { socket.Dispose(); throw; }
+#endif
         }
         var identity = Connect(ends[0], ends[1]);
         McpDuplex? projection = null;
