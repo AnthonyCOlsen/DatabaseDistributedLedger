@@ -139,6 +139,7 @@ internal static partial class Tests
     {
         if(!OperatingSystem.IsLinux() && !OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("These custody controls require qualified Linux or Windows persistence.");
+        if (OperatingSystem.IsLinux()) RunCapacityWait();
         foreach (string scenario in new[] { "healthy", "closed", "unresolved", "missing receipt" })
         Check("v2 historical writer scan: " + scenario, () => {
             string root = LogRoot();

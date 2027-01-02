@@ -283,6 +283,20 @@ if (args is ["--replay-hold-production-exclusion"]) return ReplayHoldControl.Pro
 if (args is ["--replay-hold-control"]) return ReplayHoldControl.Run();
 #endif
 
+return await RemainingCommands.RunAsync(args);
+
+internal static class RemainingCommands
+{
+    internal static async Task<int> RunAsync(string[] args)
+    {
+if (OperatingSystem.IsLinux() && args is ["--event-log-capacity-child", var capacityRoot])
+    return Tests.HoldCapacity(capacityRoot);
+if (OperatingSystem.IsLinux() && args is ["--event-log-capacity"])
+{
+    Tests.RunCapacityWait();
+    return Tests.Finish();
+}
+
 if(args is ["--event-log-writer-child",var logRoot])
 {
     using var sink=new EventLogDirectory(logRoot,Guid.NewGuid());
@@ -471,6 +485,8 @@ Tests.RunMutationObservationView();
 Tests.RunPreSigningRecovery();
 Tests.RunMissingGenesis();
 return Tests.Finish();
+    }
+}
 
 internal static partial class Tests
 {
