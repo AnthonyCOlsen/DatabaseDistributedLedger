@@ -507,7 +507,14 @@ def effective(args, isolated=False):
         protected_binary(path)
     require((isolated or os.path.basename(args.cli) == "ledgerctl.dll") and os.path.basename(args.dotnet) == "dotnet",
             "expected installed runtime and Ledger CLI")
-    argv = [args.dotnet, args.cli, "service", "run", "--registry", registry]
+    # Management and WAL provisioning continue to use the installed CLI.
+    command = [args.dotnet, args.cli]
+    if not isolated and getattr(args, "optional_host", False):
+        package = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        host = os.path.join(package, "host", "UDDL.DashboardHost")
+        protected_binary(host)
+        command = [host]
+    argv = [*command, "service", "run", "--registry", registry]
     env = launch_environment(args.dotnet, account)
     # Check access with the exact launch UID/GID and no supplementary privileges.
     pid = os.fork()
@@ -518,7 +525,8 @@ def effective(args, isolated=False):
             os.setresuid(uid, uid, uid)
             usable = (os.access(state, os.R_OK | os.W_OK | os.X_OK) and
                       os.access(os.path.join(state, "eventlog"), os.R_OK | os.W_OK | os.X_OK) and
-                      os.access(registry, os.R_OK) and os.access(args.dotnet, os.X_OK) and os.access(args.cli, os.R_OK))
+                      os.access(registry, os.R_OK) and os.access(args.dotnet, os.X_OK) and os.access(args.cli, os.R_OK) and
+                      (len(command) == 2 or os.access(command[0], os.X_OK)))
         except OSError:
             usable = False
         os._exit(0 if usable else 1)
@@ -745,6 +753,8 @@ if __name__ == "__main__":
                                          "isolated-create", "isolated-verify", "isolated-launch"])
     for name in ("deployment", "state", "registry", "dotnet", "cli"):
         parser.add_argument("--" + name, required=True)
+    parser.add_argument("--optional-host", action="store_true",
+                        help="select the installed host/UDDL.DashboardHost for normal service hosting")
     parser.add_argument("--uid", type=int, required=True)
     parser.add_argument("--reader-uid", type=int, required=True, help="operator-selected Linux SQL reader UID")
     parser.add_argument("--collector-gid", type=int, required=True)
@@ -754,6 +764,8 @@ if __name__ == "__main__":
     parser.add_argument("--input", help="protected registry input for isolated-create or root-owned target for prepare-reader")
     parser.add_argument("--expect-launch-sha256", help="retained isolated launch digest")
     args = parser.parse_args()
+    if args.optional_host and args.action.startswith("isolated-"):
+        parser.error("--optional-host applies only to the normal installed service")
     if args.action == "isolated-create" and not args.input:
         parser.error("isolated-create requires the protected input registry")
     if args.action.startswith("isolated-") and not all(

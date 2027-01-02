@@ -25,6 +25,9 @@ internal sealed class McpCalls(McpObservationLease lease, McpCalls.Execute execu
 #if UDDL_WIN_REGISTERED_WAL && !UDDL_MCP_BOUND_BRIDGE
             if (OperatingSystem.IsWindows())
                 return McpWindowsLauncher.Run(host, owned, key, input, validate, stop);
+#elif UDDL_WAL_TARGET_READER && !UDDL_MCP_BOUND_BRIDGE
+            if (OperatingSystem.IsLinux() && McpLinuxLauncher.Packaged)
+                return McpLinuxLauncher.Run(host, owned, key, input, validate, stop);
 #endif
             return Task.FromResult<byte[]?>(null);
         }

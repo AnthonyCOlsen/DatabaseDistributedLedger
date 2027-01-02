@@ -1,4 +1,7 @@
-#if UDDL_WIN_REGISTERED_WAL
+#if UDDL_WAL_TARGET_READER
+#if !UDDL_WIN_REGISTERED_WAL
+using McpDuplex = System.Net.Sockets.NetworkStream;
+#endif
 using System.Buffers.Binary;
 using System.Text;
 using System.Runtime.InteropServices;
@@ -8,12 +11,21 @@ namespace UserDimensions.Ledger;
 
 // Dedicated helper only. One bootstrap, one connection, one original grant.
 // A refresh is a short-lived probe of that same grant, never a second open.
+#if UDDL_WIN_REGISTERED_WAL
 [SupportedOSPlatform("windows")]
+#else
+[SupportedOSPlatform("linux")]
+#endif
 internal sealed class McpNativeRead(Func<string, McpNativeRead.Binding> identify, Stream reports)
 {
     internal sealed record Binding(MutationDatabaseTarget Target, Guid Request, Action VerifyIdentity,
         Func<long, Pin> Acquire, Action Dispose);
     internal sealed record Pin(Func<MutationRoutedProjectionRead?> Snapshot, McpFenceClose Receipt);
+#if UDDL_WIN_REGISTERED_WAL
+    private const int LeaseSize = 292;
+#else
+    private const int LeaseSize = 232;
+#endif
     private const long Connection = 1; // One process per invocation.
     private enum Phase { Empty, Bound, Identified, Reading, Released, Closed, Failed }
     private Phase phase;
@@ -130,7 +142,7 @@ internal sealed class McpNativeRead(Func<string, McpNativeRead.Binding> identify
     {
         // No heap allocation in the fallback. Publish magic only after all
         // fields and the cleared payload have reached the caller's buffer.
-        Span<byte> refused = stackalloc byte[292];
+        Span<byte> refused = stackalloc byte[Math.Max(280, LeaseSize)];
         refused.Clear();
         "UDDLNR01"u8.CopyTo(refused);
         BinaryPrimitives.WriteInt32LittleEndian(refused[8..], rc);
@@ -158,7 +170,7 @@ internal sealed class McpNativeRead(Func<string, McpNativeRead.Binding> identify
         var owner = BinaryPrimitives.ReadInt64LittleEndian(call[12..]);
         var body = call[32..];
         Require(owner == (op == 1 ? 0 : Connection));
-        int length = op switch { 11 => 280, 17 or 18 or 19 => 292, _ => 136 };
+        int length = op switch { 11 => 280, 17 or 18 or 19 => LeaseSize, _ => 136 };
         Require(capacity >= length);
         var reply = new byte[length];
         "UDDLNR01"u8.CopyTo(reply);
@@ -248,7 +260,9 @@ internal sealed class McpNativeRead(Func<string, McpNativeRead.Binding> identify
         Binary.GuidBytes(op == 19 ? grant.Correlation : probe).CopyTo(extra);
         Binary.GuidBytes(grant.Generation).CopyTo(extra[16..]);
         StrictJson.Hex(grant.ImageHash!, 64).CopyTo(extra[32..]);
+#if UDDL_WIN_REGISTERED_WAL
         StrictJson.Hex(grant.WalObjects!, 60).CopyTo(extra[96..]);
+#endif
         return reply;
     }
 

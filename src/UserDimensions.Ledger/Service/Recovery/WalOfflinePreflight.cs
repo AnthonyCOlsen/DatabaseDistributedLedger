@@ -114,20 +114,27 @@ internal static class WalOfflinePreflight
             current.AsSpan().SequenceEqual(Binary.Utf8.GetBytes(launch.GetRawText() + "\n")));
         StrictJson.Fields(launch,"argv","env","uid","gid","registry_id","effective_directories","wal");
         var args = launch.GetProperty("argv");
-        Require(args.GetArrayLength() == 6 && args[2].GetString() == "service" && args[3].GetString() == "run" &&
-            args[4].GetString() == "--registry" && args[5].GetString() == pin.RegistryPath &&
+        int prefix = args.GetArrayLength() - 4;
+        Require(prefix is 1 or 2 && args[prefix].GetString() == "service" && args[prefix + 1].GetString() == "run" &&
+            args[prefix + 2].GetString() == "--registry" && args[prefix + 3].GetString() == pin.RegistryPath &&
             StrictJson.Integer(launch,"uid") == binding.ServiceUid && StrictJson.Integer(launch,"gid") is >= 0 and < uint.MaxValue &&
             StrictJson.Text(launch,"registry_id") == binding.Registry.ToString("D"));
-        var dotnet = args[0].GetString() ?? "";
-        var cli = args[1].GetString() ?? "";
-        Absolute(dotnet);
-        Absolute(cli);
-        Require(dotnet.EndsWith("/dotnet",StringComparison.Ordinal) && cli.EndsWith("/managed/ledgerctl.dll",StringComparison.Ordinal));
         var env = launch.GetProperty("env");
         StrictJson.Fields(env,"DOTNET_ROOT","DOTNET_CLI_TELEMETRY_OPTOUT","HOME","PATH");
         Absolute(StrictJson.Text(env,"HOME"));
-        Require(StrictJson.Text(env,"DOTNET_ROOT") + "/dotnet" == dotnet &&
-            StrictJson.Text(env,"DOTNET_CLI_TELEMETRY_OPTOUT") == "1" && StrictJson.Text(env,"PATH") == "/usr/bin:/bin");
+        var dotnet = StrictJson.Text(env,"DOTNET_ROOT") + "/dotnet";
+        Absolute(dotnet);
+        var executable = args[0].GetString() ?? "";
+        Absolute(executable);
+        if (prefix == 1)
+            Require(executable.EndsWith("/host/UDDL.DashboardHost", StringComparison.Ordinal));
+        else
+        {
+            var cli = args[1].GetString() ?? "";
+            Absolute(cli);
+            Require(executable == dotnet && cli.EndsWith("/managed/ledgerctl.dll", StringComparison.Ordinal));
+        }
+        Require(StrictJson.Text(env,"DOTNET_CLI_TELEMETRY_OPTOUT") == "1" && StrictJson.Text(env,"PATH") == "/usr/bin:/bin");
         var dirs = launch.GetProperty("effective_directories");
         Require(dirs.GetArrayLength() == 4 && dirs.EnumerateArray().All(x => x.GetUInt64() > 0) &&
             (dirs[0].GetUInt64() != dirs[2].GetUInt64() || dirs[1].GetUInt64() != dirs[3].GetUInt64()));

@@ -27,7 +27,9 @@ static void uddlLogUnavailable(void);
 enum { UDDL_ACQUIRE_PROJECTION = 17, UDDL_RELEASE_PROJECTION = 18, UDDL_ACQUIRE_PINNED_PROJECTION = 19, UDDL_PROBE_UNPINNED_PROJECTION = 20 };
 static int uddlProjectionLeaseRpc(i64,int,u8*,u8*,char*,u8*);
 static int uddlCloseProjectionFence(sqlite3*);
-#if defined(UDDL_MCP_EMBEDDED_READER) && defined(UDDL_WIN_LIVE_READER)
+#if defined(UDDL_MCP_EMBEDDED_READER) && (defined(UDDL_WIN_LIVE_READER) \
+ || (defined(__linux__) && defined(__x86_64__) && defined(UDDL_WAL_TARGET_READER)))
+# define UDDL_MCP_TERMINAL_RECEIPT 1
 typedef struct UddlMcpClose UddlMcpClose;
 struct UddlMcpClose {
   int flags, fenceRc, releaseRc, probeRc;
@@ -1489,7 +1491,7 @@ void sqlite3LeaveMutexAndCloseZombie(sqlite3 *db){
 #ifdef UDDL_PROJECTION_NATIVE
   u8 projectionLease[32], projectionProbe[32];
   int projectionLeaseActive, projectionProbeActive;
-#if defined(UDDL_MCP_EMBEDDED_READER) && defined(UDDL_WIN_LIVE_READER)
+#ifdef UDDL_MCP_TERMINAL_RECEIPT
   UddlMcpClose terminal = {0, SQLITE_ERROR, SQLITE_ERROR, SQLITE_OK};
 #endif
 #endif
@@ -1611,7 +1613,7 @@ void sqlite3LeaveMutexAndCloseZombie(sqlite3 *db){
   projectionProbeActive=db->uddlProjectionProbeActive;
   memcpy(projectionLease,db->uddlProjectionLease,sizeof(projectionLease));
   memcpy(projectionProbe,db->uddlProjectionProbe,sizeof(projectionProbe));
-#if defined(UDDL_MCP_EMBEDDED_READER) && defined(UDDL_WIN_LIVE_READER)
+#ifdef UDDL_MCP_TERMINAL_RECEIPT
   /* Capture before dropping the handle. An absent fence also returns OK.
   ** No pointer or file name crosses the bridge. */
   if( db->publicationManaged==3 && (db->openFlags&7)==SQLITE_OPEN_READONLY
@@ -1664,7 +1666,7 @@ void sqlite3LeaveMutexAndCloseZombie(sqlite3 *db){
   ** remains in use while managed transport cancellation/disposal runs. */
 #ifdef UDDL_PROJECTION_NATIVE
   if( projectionProbeActive ){
-#if defined(UDDL_MCP_EMBEDDED_READER) && defined(UDDL_WIN_LIVE_READER)
+#ifdef UDDL_MCP_TERMINAL_RECEIPT
     terminal.probeRc=uddlProjectionLeaseRpc(uddlConnection,
         UDDL_RELEASE_PROJECTION,projectionProbe,0,0,0);
 #else
@@ -1672,7 +1674,7 @@ void sqlite3LeaveMutexAndCloseZombie(sqlite3 *db){
 #endif
   }
   if( projectionLeaseActive ){
-#if defined(UDDL_MCP_EMBEDDED_READER) && defined(UDDL_WIN_LIVE_READER)
+#ifdef UDDL_MCP_TERMINAL_RECEIPT
     terminal.releaseRc=uddlProjectionLeaseRpc(uddlConnection,
         UDDL_RELEASE_PROJECTION,projectionLease,0,0,0);
 #else
@@ -1685,7 +1687,7 @@ void sqlite3LeaveMutexAndCloseZombie(sqlite3 *db){
   if( uddlDestroyedSize>=0 ) uddlLogSend(uddlDestroyed,uddlDestroyedSize);
   uddlCloseDiagnostics(uddlConnection,uddlRequest,uddlGuid,
                        uddlOriginal,uddlFinal,uddlCleanup,uddlPending);
-#if defined(UDDL_MCP_EMBEDDED_READER) && defined(UDDL_WIN_LIVE_READER)
+#ifdef UDDL_MCP_TERMINAL_RECEIPT
   uddlMcpTerminal(uddlConnection,projectionLease,&terminal);
 #else
   sqlite3UddlNativeClose(uddlConnection);
@@ -6501,8 +6503,8 @@ static int uddlConnectionResult(
   return 1;
 }
 
-#if defined(UDDL_MCP_EMBEDDED_READER) && defined(UDDL_WIN_LIVE_READER)
-/* Dedicated Windows reader only. The bridge must match the original
+#ifdef UDDL_MCP_TERMINAL_RECEIPT
+/* Dedicated embedded reader only. The bridge must match the original
 ** lease and its op18 retirement independently. No retry on failed op10. */
 static void uddlMcpTerminal(i64 connection, const u8 *lease, const UddlMcpClose *p){
   u8 call[88], result[136];

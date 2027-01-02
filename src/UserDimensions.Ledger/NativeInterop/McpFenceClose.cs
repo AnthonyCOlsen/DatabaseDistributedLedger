@@ -1,4 +1,4 @@
-#if UDDL_WIN_REGISTERED_WAL
+#if UDDL_WAL_TARGET_READER
 using System.Buffers.Binary;
 
 namespace UserDimensions.Ledger;
