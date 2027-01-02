@@ -122,7 +122,7 @@ Use a central, ordinary upstream SQLite database in the installation-wide
 Ledger data area, separate from each database's support directory. For
 example, adding `ABC.DLDB` does not create a telemetry store in `ABC/`.
 Telemetry stays local and outside signed history, replay and peer replication.
-Existing UDDL event logging and recovery obligations continue unchanged.
+MCP and telemetry observations remain independent of [diagnostic event levels](UDDL_EVENT_LOG_CONTRACT.md). Never populate them from diagnostic log contents or use them as substitutes for enabled synchronous appends. Telemetry loss and an enabled diagnostic logging failure retain their separate failure rules. Product recovery is independent of both.
 
 Users decide whether to configure their agents to export OpenTelemetry data
 and are responsible for what they send. MCP observations describe tool calls.
